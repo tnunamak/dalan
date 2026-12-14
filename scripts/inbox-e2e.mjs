@@ -98,18 +98,53 @@ try {
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[b.request_id]); assert.equal(consumed(),1);
   await cli('get',b.request_id,'--json'); await cli('get',foreign.request_id,'--json');
   assert.equal((await inbox('--all')).total,0,'only undecided items remain');
-  // 3. A question appears with the note command, and leaves once the owner answers.
+  // 3. Start at the real owner-scoped lookup for an identified question or a legacy question note.
+  const questionSteps=id=>[
+    `dalan questions ${id} --json`,
+    'If the question has a non-clarification purpose, it is human-only: take the required operator action yourself.',
+    `Otherwise, answer the matching open question using its listed question_id: dalan answer ${id} QUESTION_ID "..." --json`,
+    `Only for a legacy progress note, after the lookup shows no matching identified question: dalan note ${id} "..." --json`,
+  ];
+  const identified=await claim(await submit(producer,'identified question fixture'));
+  const ask=(await rpc('list_tools',{})).tools.find(tool=>tool.name==='ask_question');
+  assert.ok(ask?.schema_hash,'missing native question registration');
+  const questionId='fixture-exact-question';
+  await rpc('call_tool_write',{tool:ask.name,schema_hash:ask.schema_hash,idempotency_key:randomUUID(),
+    arguments:{...identified,question_id:questionId,text:'Choose between the fixture options.',purpose:'human_decision'}});
+  const beforeQuestionReads=consumed();
+  box=await inbox(); assert.deepEqual(ids(box,'question'),[identified.request_id]);
+  const identifiedItem=box.items[0]; assert.equal(identifiedItem.status,'question');
+  assert.deepEqual(identifiedItem.next,questionSteps(identified.request_id));
+  assert(!JSON.stringify(identifiedItem).includes(questionId),'inbox must not supply or guess a question ID');
+  const identifiedPlain=await cli('inbox','--producer',producer);
+  assert.equal(identifiedPlain.code,0,identifiedPlain.stderr);
+  assert(identifiedPlain.stdout.includes(questionSteps(identified.request_id).join(' | ')));
+  assert(!identifiedPlain.stdout.includes(questionId));
+  assert(!((await rawInbox('--producer',other)).items.some(i=>i.request_id===identified.request_id)),'foreign inbox saw an identified question');
+  const lookup=await cli('questions',identified.request_id,'--json');
+  assert.equal(lookup.code,0,lookup.stderr);
+  assert.equal(json(lookup).request_id,identified.request_id);
+  assert.deepEqual(json(lookup).questions.map(row=>[row.question_id,row.purpose,row.answered_at,row.consumed_at]),
+    [[questionId,'human_decision',null,null]]);
+  assert.deepEqual(ids(await inbox(),'question'),[identified.request_id],'passive reads must not clear the question');
+  assert.equal(consumed(),beforeQuestionReads,'passive reads must not consume a result');
+  // Clear only this disposable job before the legacy and blocker cases.
+  assert.equal((await cli('cancel',identified.request_id,'--json')).code,0);
   const q=await claim(await submit());
   const hostile='QUESTION: which\u001b]8;;https://evil.invalid\u0007click\u001b]8;;\u0007\u001b[31mred\u001b[0m\u009b2J\u0085\rspoof\nmore\u0007';
   await rpc('progress',{...q,note:hostile,blocker:true});
   box=await inbox(); assert.deepEqual(ids(box,'question'),[q.request_id]);
-  const qi=box.items[0]; assert.equal(qi.status,'question'); assert.equal(qi.text,hostile.split('\n')[0]); assert.deepEqual(qi.next,[`dalan get ${q.request_id}`,`dalan note ${q.request_id} "..."`]);
+  const qi=box.items[0]; assert.equal(qi.status,'question'); assert.equal(qi.text,hostile.split('\n')[0]); assert.deepEqual(qi.next,questionSteps(q.request_id));
   const safePlain=await cli('inbox','--producer',producer); assert.equal(safePlain.code,0,safePlain.stderr); assert(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(safePlain.stdout),`plain inbox has terminal controls: ${JSON.stringify(safePlain.stdout)}`); assert.match(safePlain.stdout,/\\x1b\]8;;https:\/\/evil\.invalid\\x07/); assert.match(safePlain.stdout,/\\x0dspoof/);
   const logicalJson=await rawInbox('--producer',producer); assert.equal(logicalJson.items.find(i=>i.request_id===q.request_id).text,hostile.split('\n')[0],'JSON preserves logical worker text');
+  const legacyLookup=await cli('questions',q.request_id,'--json'); assert.equal(legacyLookup.code,0,legacyLookup.stderr);
+  assert.deepEqual(json(legacyLookup).questions,[]);
   assert.equal((await cli('note',q.request_id,'json please')).code,0);
   assert.equal((await inbox()).total,0,'answered question stayed in the inbox');
   await rpc('progress',{...q,note:'BLOCKED: need the schema',blocker:true});
-  assert.equal((await inbox()).items[0].status,'blocker');
+  const blockerItem=(await inbox()).items[0]; assert.equal(blockerItem.status,'blocker');
+  assert.deepEqual(blockerItem.next,[`dalan get ${q.request_id} --json`]);
+  assert.equal(consumed(),beforeQuestionReads,'questions, legacy notes and blocker guidance do not consume a result');
   // 4. Expiry cancels a queued request; the owner sees the reason until it reads it. An owner cancel is not listed.
   const soon=new Date(Date.now()+1500).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
   const expiring=await submit(producer,'expiring task',{prepared_at:prepared,valid_until:soon});

@@ -40,6 +40,27 @@ const free={held:null};
   assert.equal(await makeWait({ DOT_DRAINED_UNREACHABLE_MS: '5000' }, 'return unreachableMs')(), 5000);
 }
 
+// The recipe's explicit zero limits use the actual CLI parser, before pidfiles or bridge reads.
+{
+  const source = readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+  const option = source.indexOf('function option(name)');
+  const optionEnd = source.indexOf('\n', option);
+  const start = source.indexOf('async function waitDrained()');
+  const boundary = source.indexOf('  fs.mkdirSync(drainedDir', start);
+  assert.ok(option >= 0 && optionEnd > option && start >= 0 && boundary > start);
+  const readLimits = args => runInNewContext(source.slice(option, optionEnd) + '\n' +
+    source.slice(start, boundary) + '\nreturn limits;\n}\nwaitDrained', {
+    args, producerId: () => 'fixture-producer', process: { env: {} },
+    fs: { mkdirSync: () => assert.fail('limit parsing reached side effects') },
+  })();
+  const defaults = await readLimits([]);
+  assert.equal(defaults.maxClaimed, 0);
+  assert.equal(defaults.maxQueued, 1);
+  const exact = await readLimits(['--max-claimed', '0', '--max-queued', '0']);
+  assert.equal(exact.maxClaimed, 0);
+  assert.equal(exact.maxQueued, 0);
+}
+
 // Nothing in flight: refill now.
 assert.equal(decideDrained([],free,memo())?.status,'drained');
 // Above low water, then two finish: drained, with the finished list.
@@ -47,6 +68,15 @@ let m=memo();
 assert.equal(decideDrained([s('a','claimed'),s('b','claimed'),s('c','queued')],free,m),null);
 const out=decideDrained([s('a','finished'),s('b','cancelled'),s('c','queued')],free,m);
 assert.deepEqual(out,{status:'drained',in_flight:{queued:1,claimed:0},finished:[{request_id:'a',status:'finished'},{request_id:'b',status:'cancelled'}]});
+// The same batch under explicit zero limits is not drained until the last queued/claimed job stops.
+const exactLimits={maxClaimed:0,maxQueued:0}, exactMemo=memo();
+assert.equal(decideDrained([s('a','claimed'),s('b','claimed'),s('c','queued')],free,exactMemo,exactLimits),null);
+assert.equal(decideDrained([s('a','finished'),s('b','cancelled'),s('c','queued')],free,exactMemo,exactLimits),null);
+assert.equal(decideDrained([s('a','finished'),s('b','cancelled'),s('c','claimed')],free,exactMemo,exactLimits),null);
+assert.deepEqual(decideDrained([s('a','finished'),s('b','cancelled'),s('c','finished')],free,exactMemo,exactLimits),{
+  status:'drained',in_flight:{queued:0,claimed:0},
+  finished:[{request_id:'a',status:'finished'},{request_id:'b',status:'cancelled'},{request_id:'c',status:'finished'}],
+});
 // One queued at start is already low; wait for it to finish rather than wake at once (no spin).
 m=memo();
 assert.equal(decideDrained([s('a','queued')],free,m),null);

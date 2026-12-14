@@ -145,7 +145,7 @@ function matchesOriginalTerminal(row) {
 }
 
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
-export function readW2Return(db,id,{at,reader}={}) {
+export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
   // separate reads would look like a missing receipt even though it committed with the terminal state.
   const row=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
@@ -168,7 +168,11 @@ export function readW2Return(db,id,{at,reader}={}) {
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
   const verified=cutoff!==null&&usableClock&&!expired&&ref!==null&&
     readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
-  const artifact=ref===null?{state:'not_applicable'}:expired?{state:'expired'}:verified
+  // A ready descriptor is an availability claim about these exact bytes. The verification
+  // may have crossed the cutoff, and a backwards/unavailable clock cannot establish readiness.
+  const checkedAt=verified?now():null;
+  const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
+  const artifact=ref===null?{state:'not_applicable'}:(expired||verifiedTime&&checkedAt>=cutoff)?{state:'expired'}:verifiedTime
     ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:'unavailable'};
   // Historical cancellation journals sampled the clock later. The ordinary durable cancellation,
   // not that secondary sample, is the timestamp we can report without rewriting history.

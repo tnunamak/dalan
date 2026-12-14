@@ -146,6 +146,7 @@ test('option errors fail before any output, file or connection', () => {
     ['--client', 'zed', '--cancel', 'fixture'], ['--client', 'zed', '--path', path.join(home, 'x.json')],
     ['--client', 'zed', '--command', 'relative/dalan'], ['--client', 'zed', '--home', '~/bridge'],
     ['--client', 'zed', '--home', '/h/${HOME}'], ['--client', 'zed', '--write', '--bogus'],
+    ['--client', 'zed', '--replace-existing'], ['--client', 'zed', '--write', '--replace-existing=yes'],
   ];
   for (const args of bad) {
     const run = cli(home, ['setup', ...args]);
@@ -155,33 +156,70 @@ test('option errors fail before any output, file or connection', () => {
   }
   assert.deepEqual(fs.readdirSync(home), []);
   assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--write=1']), /takes no value/);
+  assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--replace-existing']), /requires --write/);
+  assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--write', '--replace-existing=yes']), /takes no value/);
 });
 
-test('--write merges only the dalan entry, keeps everything else and is idempotent', () => {
+test('setup adds, preserves, previews and only explicitly replaces the dalan entry', () => {
   for (const row of REQUESTER_CLIENTS.filter(client => client.config.format === 'json')) {
     const home = scratch();
-    const file = configFilePath(row, { env: { HOME: home }, platform: 'linux' });
+    const env = fixtureEnv(home);
+    const file = configFilePath(row, { env, platform: 'linux' });
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    const [key] = row.config.key;
+    if (row.config.key.length !== 1) throw new Error('table has a nested key path; extend this fixture');
     const other = { command: 'fictional-other' };
-    const before = { theme: 'dark', [row.config.key[0]]: { other } };
-    if (row.config.key.length > 1) throw new Error('table has a nested key path; extend this fixture');
+    const before = { theme: 'dark', [key]: { other } };
     fs.writeFileSync(file, JSON.stringify(before, null, 2), { mode: 0o640 });
-    const first = cli(home, ['setup', '--client', row.id, '--write'], fixtureEnv(home));
+    // The host's umask can strip the group-read bit at creation.
+    fs.chmodSync(file, 0o640);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640, 'the disposable fixture starts at 0640');
+
+    const originalHome = path.join(home, 'previous-bridge');
+    const originalCommand = path.join(home, 'previous-launcher');
+    const originalArgs = ['setup', '--client', row.id, '--home', originalHome, '--command', originalCommand];
+    const first = cli(home, [...originalArgs, '--write'], env);
     assert.equal(first.status, 0, `${row.id}: ${first.stderr}`);
     assert.match(first.stdout, /Added the dalan entry to/);
     const written = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(written.theme, 'dark', 'other settings survive');
-    assert.deepEqual(written[row.config.key[0]].other, other, 'other servers survive');
-    assert.deepEqual(written[row.config.key[0]].dalan, serverEntry(row, { env: {} }));
+    const oldEntry = serverEntry(row, { env: {}, home: originalHome, command: originalCommand });
+    assert.deepEqual(written, { theme: 'dark', [key]: { other, dalan: oldEntry } });
     assert.equal(fs.statSync(file).mode & 0o777, 0o640, 'an existing file keeps its permissions');
-    const bytes = fs.readFileSync(file);
-    const second = cli(home, ['setup', '--client', row.id, '--write'], fixtureEnv(home));
+
+    const bytes = `${JSON.stringify(written)}\n\n`;
+    fs.writeFileSync(file, bytes);
+    const second = cli(home, [...originalArgs, '--write'], env);
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stdout, /Already up to date/);
-    assert.deepEqual(fs.readFileSync(file), bytes, 'a second run changes nothing');
-    const moved = cli(home, ['setup', '--client', row.id, '--write', '--home', path.join(home, 'h2')], fixtureEnv(home));
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes, 'equivalent JSON is not rewritten');
+
+    const targetHome = path.join(home, 'different-bridge');
+    const retarget = ['setup', '--client', row.id, '--home', targetHome];
+    const desired = serverEntry(row, { env: {}, home: targetHome });
+    const conflict = cli(home, [...retarget, '--write', '--path', file], env);
+    assert.equal(conflict.status, 1, conflict.stderr);
+    assert.equal(conflict.stdout, '');
+    assert.match(conflict.stderr, /existing dalan entry.*differs\. Nothing was written/);
+    assert.match(conflict.stderr, /without --write or --path/);
+    assert.match(conflict.stderr, /--replace-existing/);
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes, 'conflict does not write or reformat the file');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+    assert.deepEqual(mergeClientConfig(bytes, row, desired), { action: 'conflict' }, 'conflict carries no config');
+
+    const preview = cli(home, retarget, env);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.deepEqual(JSON.parse(preview.stdout), { [key]: { dalan: desired } });
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes, 'preview is nonmutating');
+
+    const moved = cli(home, [...retarget, '--write', '--path', file, '--replace-existing'], env);
+    assert.equal(moved.status, 0, moved.stderr);
     assert.match(moved.stdout, /Replaced the dalan entry in/);
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))[row.config.key[0]]).sort(), ['dalan', 'other']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { theme: 'dark', [key]: { other, dalan: desired } });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+    for (const result of [second, conflict, preview, moved]) {
+      assert(!(result.stdout + result.stderr).includes(originalHome), 'old environment stays private');
+      assert(!(result.stdout + result.stderr).includes(originalCommand), 'old command stays private');
+    }
     assert.deepEqual(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp')), [], 'no temporary file is left');
   }
 });
@@ -217,6 +255,13 @@ test('--write refuses a file it cannot merge and leaves it untouched', () => {
     assert.match(run.stderr, message);
     assert.equal(fs.readFileSync(settings, 'utf8'), text, 'the unreadable file is left as it was');
   }
+  const broken = '{"context_servers":{"dalan":{"env":{"DALAN_HOME":not-a-json-value}}}}';
+  fs.writeFileSync(settings, broken);
+  const cannotReplace = cli(home, ['setup', '--client', 'zed', '--write', '--replace-existing'], env);
+  assert.equal(cannotReplace.status, 1);
+  assert.equal(cannotReplace.stdout, '');
+  assert.equal(cannotReplace.stderr, `dalan: ${settings} is not plain JSON; add the entry by hand\n`);
+  assert.equal(fs.readFileSync(settings, 'utf8'), broken);
   assert.equal(mergeClientConfig('', requesterClientProfile('zed'), { command: 'dalan' }).action, 'added', 'an empty file merges cleanly');
 });
 
@@ -229,6 +274,9 @@ test('TOML clients are print-only and --write says why', () => {
   const run = cli(home, ['setup', '--client', 'codex-cli', '--write'], { ...fixtureEnv(home), CODEX_HOME: path.dirname(config) });
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /TOML.*merge the printed entry by hand/);
+  const forced = cli(home, ['setup', '--client', 'codex-cli', '--write', '--replace-existing'], { ...fixtureEnv(home), CODEX_HOME: path.dirname(config) });
+  assert.equal(forced.status, 1);
+  assert.match(forced.stderr, /TOML.*merge the printed entry by hand/);
   assert.equal(fs.readFileSync(config, 'utf8'), original);
   assert.throws(() => runClientSetup({ argv: ['--client', 'codex-cli', '--write'], env: { HOME: home }, out: { write() {} }, say() {} }), /TOML/);
 });
