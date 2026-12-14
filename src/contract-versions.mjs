@@ -2,7 +2,7 @@
 // This is Dalan's own job format. It is separate from the MCP protocolVersion, which the MCP initialize handshake negotiates.
 import fs from 'node:fs';
 
-export const SUPPORTED_ASSIGNMENT_VERSIONS = Object.freeze([1]);
+export const SUPPORTED_ASSIGNMENT_VERSIONS = Object.freeze([1, 2]);
 export const DALAN_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 export const ASSIGNMENT_VERSION_REFUSAL = 'assignment_version_unsupported';
 
