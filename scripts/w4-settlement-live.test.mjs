@@ -21,7 +21,7 @@ function open(settlement = {}, file = join(home, `s${++n}.db`)) {
 }
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
 const claim = (s, id) => s.claim(id, 'dot', 'local-principal', 6);
-const envelope = (s, id) => s.db.prepare('SELECT * FROM settlement_envelopes WHERE request_id=?').get(id);
+const envelope = (s, id) => s.db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
 const refusal = fn => { try { fn(); } catch (error) { return error; } return null; };
 
 test('MigrationBackfillsOpenJobsOnly', () => {
@@ -181,4 +181,61 @@ test('OlderBinaryTerminalWritesStillSettle', () => {
   raw.exec("PRAGMA recursive_triggers=ON; UPDATE assignments SET status='cancelled',cancelled_reason='expired',cancelled_at='2026-12-14T00:00:00Z' WHERE request_id='old-bin'");
   assert.equal(raw.prepare("SELECT outcome FROM settlement_envelopes WHERE request_id='old-bin'").get().outcome, 'expired');
   raw.close();
+});
+
+test('OtherObligationKindsShareCapacityAndNeverOutliveTheirJob', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 3 });
+  submit(store, 'host');
+  const tx = fn => store.transaction(fn);
+  const at = ms => store.nowMs() + ms;
+  // A clarification asked for 60 min is clamped to its job's 10 min deadline: a new obligation never extends the bound.
+  const q = tx(() => store.settlement.reserveObligationInTransaction({ kind: 'clarification', obligationId: 'q1', requestId: 'host', dueMs: at(60 * MIN) }));
+  assert.equal(q.due_ms, store.settlement.deadlineMs('host'));
+  tx(() => store.settlement.reserveObligationInTransaction({ kind: 'proposal', obligationId: 'p1', dueMs: at(5 * MIN) }));
+  assert.equal(refusal(() => tx(() => store.settlement.reserveObligationInTransaction({ kind: 'proposal', obligationId: 'p2', dueMs: at(5 * MIN) })))?.code,
+    'settlement_capacity_full', 'all kinds charge one capacity');
+  assert.ok(store.settlement.settleObligationInTransaction('proposal', 'p1', 'completed'));
+  assert.equal(refusal(() => tx(() => store.settlement.reserveObligationInTransaction({ kind: 'proposal', obligationId: 'p3', dueMs: at(1_000) })))?.code,
+    'deadline_unverified', 'an already due obligation is not inserted behind the cursor');
+  // The drain asks the registered handler; a kind with no handler is isolated, not guessed at.
+  const seen = [];
+  store.settlement.registerKind('clarification', e => { seen.push(e.obligation_id); return { outcome: 'expired' }; });
+  tx(() => store.settlement.reserveObligationInTransaction({ kind: 'batch_slot', obligationId: 'b1', dueMs: at(8 * MIN) }));
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.deepEqual(seen, ['q1']);
+  const kindRow = (kind, id) => store.db.prepare('SELECT state,outcome FROM settlement_envelopes WHERE kind=? AND obligation_id=?').get(kind, id);
+  assert.deepEqual({ ...kindRow('clarification', 'q1') }, { state: 'settled', outcome: 'expired' });
+  assert.deepEqual({ ...kindRow('batch_slot', 'b1') }, { state: 'isolated', outcome: 'settlement_fault' });
+  assert.equal(store.db.prepare("SELECT repair_class FROM settlement_faults WHERE obligation_id='b1'").get().repair_class, 'kind_unsupported');
+  assert.equal(envelope(store, 'host').outcome, 'capacity_timeout');
+  store.db.close();
+});
+
+test('JobDeadlineHookEndsAParkedJobItsOwnWay', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN });
+  submit(store, 'parked'); submit(store, 'plain');
+  const ends = [];
+  store.settlement.onJobDeadline((e, a) => a.request_id === 'parked'
+    ? { outcome: 'blocked', end: () => { ends.push(a.request_id); store.cancelInTransaction(a.request_id, 'settlement_deadline', 'system'); } } : null);
+  clock.t = 11 * MIN;
+  const round = store.settlement.drain();
+  assert.deepEqual(round.ended.sort(), ['parked', 'plain']);
+  assert.deepEqual(ends, ['parked']);
+  assert.equal(envelope(store, 'parked').outcome, 'blocked');
+  assert.equal(envelope(store, 'plain').outcome, 'capacity_timeout');
+  store.db.close();
+});
+
+test('AlertedFaultsAreMarkedByIncident', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN });
+  submit(store, 'bad');
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='bad'").run();
+  clock.t = 11 * MIN;
+  store.settlement.drain();
+  const [fault] = store.settlement.unalertedFaults();
+  assert.equal(fault.request_id, 'bad');
+  store.settlement.markFaultsAlerted([fault.incident_id]);
+  assert.deepEqual(store.settlement.unalertedFaults(), []);
+  store.db.close();
 });
