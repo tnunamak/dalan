@@ -778,7 +778,7 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   fs.writeFileSync(path.join(home, 'bin/t3code'), `#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{threads:[{id:'thread_a',projectId:'project_fake',updatedAt:'2026-10-09T00:00:00.000Z'}]}}));\n`, { mode: 0o755 });
   }
   if (prepare) await prepare(home);
-  const env = { ...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, ...envOverrides };
+  const env = { ...process.env,DALAN_ENABLE_T3_TOOLS:'1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin/t3code'), T3CODE_HOME: path.join(home, '.t3-unused'), ...envOverrides };
   delete env.DOT_BRIDGE_WORKERS_FILE;
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let port = null, stderr = '', exited = null;

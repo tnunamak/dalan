@@ -167,7 +167,8 @@ const noGit = join(home, 'plain');
 const cleanEnv = Object.fromEntries(Object.keys(process.env).filter(k => /^(DOT_|OAUTH_)/.test(k)).map(k => [k, '']));
 const env = { ...process.env, ...cleanEnv, HOME: home, DALAN_LEGACY_PROFILE: '1', XDG_CONFIG_HOME: join(home, '.config'),
   XDG_STATE_HOME: join(home, '.local/state'), DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
-  DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}` };
+  DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_PORT: '0', PATH: `${join(home, 'bin')}:${process.env.PATH}`,
+  NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin/t3code'), T3CODE_HOME: join(home, '.t3-unused') };
 const adapters = [];
 let service, serviceExited, serviceOutput = '', port, bridgeSecret;
 const started = Date.now();

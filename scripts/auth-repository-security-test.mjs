@@ -459,7 +459,7 @@ test('I5: real MCP denials are bounded and rate-limited per principal before arg
   } }), { mode: 0o600 });
   const stub = path.join(home, 't3code');
   fs.writeFileSync(stub, '#!/usr/bin/env node\nrequire("fs").appendFileSync(process.env.HOME+"/invoked","yes\\n"); console.log(JSON.stringify({ok:true,data:{threads:[]}}));\n', { mode: 0o700 });
-  const env = { ...process.env, NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DALAN_ENABLE_T3_TOOLS: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_T3CODE_BIN: stub };
+  const env = { ...process.env, NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1', DALAN_ENABLE_T3_TOOLS: '1', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_PORT: String(port), DALAN_T3CODE_BIN: stub, T3CODE_HOME: path.join(home, '.t3-unused') };
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: path.resolve(new URL('..', import.meta.url).pathname), env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = ''; child.stderr.on('data', b => stderr += b);
   try {

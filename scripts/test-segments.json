@@ -603,5 +603,7 @@
   "node --test scripts/first-run-steps-test.mjs",
   "node scripts/assignment-version-test.mjs",
   "node scripts/decision-actor-digest-test.mjs",
-  "node --test scripts/tool-grant-expiry-test.mjs"
+  "node --test scripts/tool-grant-expiry-test.mjs",
+  "node scripts/t3-supported-surface-test.mjs",
+  "node scripts/t3-deliver-production-path-e2e.mjs"
 ]

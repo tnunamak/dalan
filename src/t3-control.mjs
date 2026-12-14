@@ -39,7 +39,7 @@ function idsFrom(value) {
 
 function withIds(data) { return {...data, _audit_ids: idsFrom(data)}; }
 
-// `t3code threads list` can return large records. The worker polls it, so the list returns the newest threads (updatedAt desc)
+// `threads list` can return large records. The worker polls it, so the list returns the newest threads (updatedAt desc)
 // in a compact shape: at most `limit` entries and at most `budget` bytes of serialized thread entries, plus total and
 // per-project counts.
 export const THREAD_LIST_LIMIT=50, THREAD_LIST_BUDGET=16000;
@@ -93,7 +93,7 @@ export async function runT3Tool(name, a) {
       try {
         return withIds(await callT3(waitArgs({thread:a.threadId,timeout,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
       } catch(error) {
-        if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !error.message.startsWith('t3code timeout after ')) throw error;
+        if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !error.message.startsWith('T3 command timeout after ')) throw error;
         const partial=await callT3(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:5000});
         return withIds({still_running:true,timeout_seconds:timeout,partial,error:error.message});
       }

@@ -49,7 +49,7 @@ test('explicit T3 opt-in allows only announced schema changes; default refuses r
  async function start(codeRoot,home,profile,enable,extra={}) {
   if(process.platform==='linux')assert.ok(Buffer.byteLength(path.join(home,'.local/share/dot-bridge/admin.sock'))<=SOCKET_PATH_LIMIT,
     'Linux catalog fixture should fit the ordinary admin socket path without its production fallback');
-  const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DOT_BRIDGE_T3CODE_BIN:t3Stub,...extra};
+  const env={HOME:home, DALAN_LEGACY_PROFILE: '1',PATH:process.env.PATH,NODE_ENV:'test',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_CATALOG_PROFILE:profile,DALAN_T3CODE_BIN:t3Stub,T3CODE_HOME:path.join(home,'.t3-unused'),...extra};
   if(enable!==undefined)env[profile==='questions-v1'?'DOT_BRIDGE_ENABLE_T3_TOOLS':'DALAN_ENABLE_T3_TOOLS']=enable;
   const child=spawn(process.execPath,['src/server.mjs'],{cwd:codeRoot,env,stdio:['ignore','pipe','pipe']});running.add(child);
   let output='',errors='',port;

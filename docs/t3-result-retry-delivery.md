@@ -24,6 +24,8 @@ From a source checkout installed with `npm ci`, run `node scripts/t3-result-deli
 
 ## Owner-run live proof
 
+**Out of date:** this harness loads the internal API of the `@bvdm/t3code-cli` 0.3.0 package, which T3's desktop install replaced. It cannot run until it is ported to the supported `t3` CLI and server API.
+
 This harness requires a source checkout installed with `npm ci` and the matching local T3 installation described below; its script is not included in the npm package. It defaults to dry-run. It reads the supplied SQLite database in read-only mode, verifies that the explicit project maps to the exact supplied repository root, and prints the planned operation. It does not issue auth or dispatch unless `--execute` is present. For execution, it creates an empty scratch thread with the installed `@bvdm/t3code-cli` internal API and a `thread.create` command. The pinned API package version and exported method shapes are checked first. The scratch uses model metadata with approval-required runtime and plan interaction settings; it sends no provider prompt and never calls `launchThread`.
 
 Each of two result sends uses the real `dispatchT3Result` path, which creates a fresh auth and WebSocket session. Before and after each send, the harness opens the supplied database read-only and checks command receipt, stable message, thread run, and outbox counts. It requires one persisted receipt, message, and held run after the first send; no `provider-turn.start` outbox effect or running/starting run before or after either send; and identical scoped counts after the retry. The scratch thread is left held for owner review. The harness does not archive it or release the run.

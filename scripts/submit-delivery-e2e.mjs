@@ -17,7 +17,7 @@ const delegated='thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-0
 const provider='thread:provider:codex:native-thread:provider-thread%3Aprovider%3Acodex%3Anative-thread%3Apending%253Arun%253Athread%253A00000000-0000-4000-8000-000000000005%253Aordinal%253A1%3A'+'a'.repeat(17);
 const home=mkdtempSync(join(tmpdir(),'dalan-bridge-delivery-'));
 let port=null;
-const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
+const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin','t3code')};
 const sleep=ms=>new Promise(resolveSleep=>setTimeout(resolveSleep,ms));
 const assignment=request_id=>({schema_version:1,request_id,brief:'delivery mode test',inputs:[],expected_output:'result',execution_scope:'read-only'});
 function run(args,input='') { return new Promise(resolveRun=>{const child=spawn(args[0],args.slice(1),{cwd:repo,env,stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>resolveRun({code,stdout,stderr}));child.stdin.end(input);}); }

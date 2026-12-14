@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
 
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
@@ -19,18 +20,25 @@ export function textSummary(text) {
 }
 
 const executable=file=>{ try { fs.accessSync(file,fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } };
-// The production default still uses PATH. An explicit fixture override must name one executable file.
+// Dalan's own T3 command (src/t3-cli.mjs). It reaches T3 only through the server API and the matching `t3` command. Never
+// `t3code`: since T3's desktop install that name is the desktop app, which ignores CLI arguments and opens a window.
+export const t3CliPath=fileURLToPath(new URL('./t3-cli.mjs',import.meta.url));
+// The one place that decides which program answers the adapter's T3 commands. A fixture override in test or dry-run mode must
+// name one executable file.
 export function t3Bin() {
   const configured=(process.env.NODE_ENV==='test'||readEnv('DALAN_T3_DRY_RUN')==='1')?readEnv('DALAN_T3CODE_BIN'):null;
-  if(!configured) return 't3code';
+  if(!configured) return t3CliPath;
   if(!path.isAbsolute(configured)||!executable(configured))
     throw Object.assign(new Error('The configured T3 CLI must be an absolute path to an executable file.'),{code:'DALAN_T3_INVALID_BINARY'});
   return configured;
 }
-// No spawn or T3 call is needed to check availability.
+// The command Dalan's T3 command needs on this host: DALAN_T3_COMMAND, else `t3` on PATH.
+export const t3AuthCommand=()=>readEnv('DALAN_T3_COMMAND')||'t3';
+const resolvable=(bin,pathVar)=>bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
+// Is T3 usable on this host? No spawn and no T3 call. With the default command, that is the `t3` command resolving.
 export function t3Available(bin,pathVar=process.env.PATH??'') {
   try { bin??=t3Bin(); } catch(error) { if(error.code==='DALAN_T3_INVALID_BINARY')return false; throw error; }
-  return bin.includes('/')?executable(bin):pathVar.split(path.delimiter).some(dir=>dir&&executable(path.join(dir,bin)));
+  return bin===t3CliPath?resolvable(t3AuthCommand(),pathVar):resolvable(bin,pathVar);
 }
 
 export function cliFailureWithUnconfirmedStop(failure) {
@@ -52,7 +60,9 @@ export function callT3(args,input='',options={}) {
   const maxOutputBytes = options.maxOutputBytes ?? 5 * 1024 * 1024;
   return new Promise((resolve,reject)=>{
     const bin=t3Bin();
-    const child=spawn(bin,['--json','--origin',t3Origin,...args],{stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
+    // Dalan's own command runs under this Node; a fixture override is an executable of its own.
+    const [command,prefix]=bin===t3CliPath?[process.execPath,[bin]]:[bin,[]];
+    const child=spawn(command,[...prefix,'--json','--origin',t3Origin,...args],{stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
     const processGroupId=process.platform!=='win32'?child.pid:null;
     let output='',error='',spawnError=null,limitError=null;
     let outputBytes=0;
@@ -63,7 +73,7 @@ export function callT3(args,input='',options={}) {
     };
     const timer=setTimeout(()=>{timedOut=true;killTree();},timeoutMs);
     const capture=(which,b)=>{
-      if(outputBytes+b.length>maxOutputBytes) { limitError=new Error(`t3code output exceeded ${maxOutputBytes} bytes`); killTree(); return; }
+      if(outputBytes+b.length>maxOutputBytes) { limitError=new Error(`T3 command output exceeded ${maxOutputBytes} bytes`); killTree(); return; }
       outputBytes+=b.length;
       if(which==='stdout') output+=b; else error+=b;
     };
@@ -81,22 +91,22 @@ export function callT3(args,input='',options={}) {
         } catch { cleanupUnconfirmed=true; }
       }
       const refuse = error => reject(cleanupUnconfirmed ? cliFailureWithUnconfirmedStop(error) : error);
-      if(timedOut)return refuse(Object.assign(new Error(`t3code timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
+      if(timedOut)return refuse(Object.assign(new Error(`T3 command timeout after ${timeoutMs}ms`),{code:'DALAN_T3_TIMEOUT'}));
       if(limitError)return refuse(limitError);
       if(spawnError)return refuse(spawnError);
       if(code!==0) {
         let parsed;
         try { parsed=JSON.parse(output||error); } catch {}
         const outcome=signal?`signal ${signal}`:`exit ${code}`;
-        const err=new Error(`t3code ${outcome}: ${safeDiagnostic(error||output,2000)}`);
+        const err=new Error(`T3 command ${outcome}: ${safeDiagnostic(error||output,2000)}`);
         err.exitCode=code;
         if(signal) err.signal=signal;
         if(parsed?.error?.code) err.t3ErrorCode=parsed.error.code;
         return refuse(err);
       }
       try {
-        const parsed=parseJsonBody(output,'t3code output');
-        if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'t3code error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}
+        const parsed=parseJsonBody(output,'T3 command output');
+        if(!parsed.ok){const err=new Error(safeDiagnostic(parsed.error?.message||'T3 command error',2000));if(parsed.error?.code)err.t3ErrorCode=parsed.error.code;throw err;}
         if(cleanupUnconfirmed) return reject(cliFailureWithUnconfirmedStop());
         resolve(parsed.data);
       } catch(e){refuse(e);}
