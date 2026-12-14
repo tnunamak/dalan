@@ -1,0 +1,161 @@
+{
+ "_note": "v3:41 tuning-constant oracles. Every pacing or scheduling tuning constant is listed with the oracle that justifies its value; baseline-pre-v3 is only for values that predate v3 and are unchanged. A new or changed value needs an oracle of the form scripts/FILE or docs/FILE, then #, then what it measured. Checked by scripts/tuning-oracle-test.mjs.",
+ "constants": [
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.dispatchBoundMs",
+   "value": 1200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.startBoundMs",
+   "value": 1200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.intervalMs",
+   "value": 600000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxCount",
+   "value": 3,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.silenceMs",
+   "value": 1200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.claimIdleWarningMs",
+   "value": 900000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.leaseMs",
+   "value": 3600000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.workerClaimLeaseMs",
+   "value": {},
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.workerPostStartHoldMs",
+   "value": {},
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.workerClaimHint",
+   "value": {},
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.workerClaimMinGapMs",
+   "value": {},
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.laneCapacity",
+   "value": 6,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.rewakeMs",
+   "value": 90000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.rewakeWindowMs",
+   "value": 7200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.rewakeStaleMs",
+   "value": 1200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.breakSilenceMs",
+   "value": 1200000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.breakProbeMs",
+   "value": 1800000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxClaimsPerHour",
+   "value": 90,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxToolCallsPerHour",
+   "value": 1000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxToolCallsPer24h",
+   "value": 10000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxResponseBytesPerHour",
+   "value": 8000000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.maxResponseBytesPer24h",
+   "value": 100000000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/store.mjs",
+   "name": "learnedFloorFraction",
+   "value": 0.25,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/pull-pacing.mjs",
+   "name": "maxBatchPull",
+   "value": 8,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/pull-pacing.mjs",
+   "name": "sampleLifetimeMs",
+   "value": 900000,
+   "oracle": "baseline-pre-v3"
+  },
+  {
+   "file": "src/pull-pacing.mjs",
+   "name": "recoveryIntervalMs",
+   "value": 30000,
+   "oracle": "baseline-pre-v3"
+  }
+ ]
+}
