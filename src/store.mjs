@@ -42,6 +42,7 @@ import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
 import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -1367,6 +1368,8 @@ export class Store {
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
+      migrateConsumption(this.db);
+      settleConsumedWaitNotices(this.db,new Date().toISOString());
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2305,7 +2308,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2381,6 +2384,7 @@ export class Store {
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     recordFrozenRequirements(this.db,id,requirements);
+    if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
     bindW2Return(this.db,id,w2Horizon);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
@@ -3812,7 +3816,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -5836,11 +5840,11 @@ export class Store {
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
     return changed.changes===1?{...row,state:'waiting',attempt_id:attemptId}:null;
   }); }
-  settleWaiterDelivery(id, consume=true) { return this.transaction(() => {
+  settleWaiterDelivery(id, consume=true, readers=[]) { return this.transaction(() => {
     const row=this.db.prepare('SELECT kind,request_id,body FROM notifications WHERE id=?').get(id);
     const changed=this.db.prepare("UPDATE notifications SET state='delivered',last_error='',uncertain_reason=NULL WHERE id=? AND state='waiting'").run(id).changes;
     // A result notification has no body; blocker attention carries the note.
-    if(consume&&changed&&row?.request_id&&row.body===null) this.consumeOnce(row.request_id,'wait');
+    if(consume&&changed&&row?.request_id&&row.body===null) { this.consumeOnce(row.request_id,'wait'); this.receiveInTransaction(row.request_id,readers,'wait'); }
   }); }
   // The owner received a finished report (wait delivery or admin get). Only the first receipt per request counts.
   consumeOnce(id,via) {
@@ -5849,6 +5853,7 @@ export class Store {
     if(this.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(id)?.status!=='finished') return false;
     if(this.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='consumed' LIMIT 1").get(id)) return false;
     this.lifecycle(id,'consumed','owner',via);
+    settleConsumedWaitNotices(this.db,this.stamp(),id);
     return true;
   }
   // Read-only view of one request for the owner's inbox: what the owner has and has not seen. Writes nothing.
@@ -5883,12 +5888,30 @@ export class Store {
     return {kind:row.held_kind,reason:event?.reason??'parent_stopped',detail:row.last_error||null,since:event?.at??null,notification_id:row.id};
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
-  markInboxRead(id,via) { return this.transaction(() => {
+  markInboxRead(id,via,readers=[]) { return this.transaction(() => {
     const status=this.get(id).status, v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
-    this.consumeOnce(id,via); return unread;
+    this.consumeOnce(id,via); this.receiveInTransaction(id,readers,'inbox-read'); return unread;
   }); }
-  recordConsumed(id,via) { return this.transaction(() => this.consumeOnce(id,via)); }
+  recordConsumed(id,via,readers=[]) { return this.transaction(() => { const first=this.consumeOnce(id,via); this.receiveInTransaction(id,readers,via); return first; }); }
+  // The named consumer of a job takes in its result by one of the read paths. Only a caller that speaks as the stored
+  // consumer counts; a listing, a notice or another caller's read records nothing. A read-only result the consumer has taken in
+  // is accepted by rule (DD5) unless someone already decided it. A patch is never decided here: apply, merge and close decide it.
+  receiveResult(id,readers,path) { return this.transaction(() => this.receiveInTransaction(id,readers,path)); }
+  unreceiptedResults(now=Date.now()) { return unreceiptedResults(this.db,now); }
+  consumptionFor(id) { return consumptionOf(this.db,id); }
+  receiveInTransaction(id,readers,path) {
+    if(!readers?.length) return null;
+    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
+    if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)) this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
+    return receipt;
+  }
+  producesPatch(id) {
+    if(this.db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 LIMIT 1").get(id)) return true;
+    const a=this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id), report=this.db.prepare('SELECT workspace_evidence FROM reports WHERE request_id=?').get(id);
+    try { if(JSON.parse(report?.workspace_evidence??'null')?.patch_artifact) return true; } catch {}
+    try { return JSON.parse(a.payload).execution_scope==='implementation'; } catch { return true; }
+  }
   // Latest decision on a request: the decisions table, else the legacy accept/reject events from before it existed.
   latestDecision(id) {
     const row=this.db.prepare('SELECT decision,note,actor,actor_kind,result_digest,via,at FROM decisions WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
