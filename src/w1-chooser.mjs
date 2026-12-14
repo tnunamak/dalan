@@ -16,11 +16,12 @@ export const W1_DISCOVERY_BOUND_SOURCE = 'w4_admission_bound';
 // and count like any other grant; there is no separate pointer or priority jump.
 export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
 // Amendment 6 W1-19: legacy admission ends at the contract-v1 submit cutover (W2a-11; Amendment 5:
-// "From release 0.9.81 a contract-v1 submit with no named consumer is refused"). From that release a
+// "a contract-v1 submit with no named consumer is refused"). That flip is not in 0.9.81, so the cutover
+// is 0.9.82 (audit ruling (g): the cutover follows the flip). From that release a
 // queued legacy job (consumer unnamed-legacy) gets no fresh grant. A held legacy claim keeps its
 // rights: held work never passes the chooser, and it leaves only by stop proof or retirement.
 // The signal is the running release (contract-versions.mjs DALAN_VERSION), not a clock.
-export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.81';
+export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.82';
 const releaseParts = v => String(v).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0);
 export function w1LegacyAdmissionClosed(release = DALAN_VERSION) {
   const have = releaseParts(release), cut = releaseParts(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);

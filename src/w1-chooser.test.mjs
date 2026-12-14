@@ -151,9 +151,10 @@ test('caller_waiting orders no job: H stays FIFO by service sequence (Amendment 
 });
 
 test('legacy admission ends at the contract-v1 cutover; a held legacy claim keeps its rights (Amendment 6 W1-19)', t => {
-  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.81');
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.82');
   assert.equal(w1LegacyAdmissionClosed('0.9.80'), false);
-  assert.equal(w1LegacyAdmissionClosed('0.9.81'), true);
+  assert.equal(w1LegacyAdmissionClosed('0.9.81'), false);
+  assert.equal(w1LegacyAdmissionClosed('0.9.82'), true);
   assert.equal(w1LegacyAdmissionClosed('0.10.0'), true);
   const { open, tick } = fixture(t);
   const before = open({ release: '0.9.80' });
@@ -163,11 +164,11 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   const held = claim(before, 'H1', 'acq-legacy');
   assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
   before.db.close();
-  const after = open({ release: '0.9.81' });
+  const after = open({ release: '0.9.82' });
   const pointer = pointers(after);
   assert.throws(() => claim(after, 'H2'), error => {
     assert.equal(error.code, 'legacy_admission_closed');
-    assert.equal(JSON.parse(error.message).cutover_release, '0.9.81');
+    assert.equal(JSON.parse(error.message).cutover_release, '0.9.82');
     return true;
   });
   assert.deepEqual(pointers(after), pointer, 'a refused legacy claim moves nothing');
