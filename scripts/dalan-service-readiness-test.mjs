@@ -304,7 +304,7 @@ test('DoctorReadinessKeepsMissingAndUntrustedMetadataUnknown', t => {
 test('DoctorReadinessUsesTheSelectedHomeAndCannotRunOtherDoctorModes', t => {
   const shell = makeHome(t), selected = makeHome(t);
   receipt(selected, record(selected), { config: 'dot-bridge' });
-  fs.mkdirSync(path.join(shell, '.config', 'dalan'), { recursive: true });
+  fs.mkdirSync(path.join(shell, '.config', 'dalan'), { recursive: true, mode: 0o700 }); // private like an installed home, whatever the umask
   fs.writeFileSync(path.join(shell, '.config', 'dalan', 'home'), selected + '\n');
   assert.deepEqual(json(shell, ''), report('recorded', 'installer-record-present'));
   assert.deepEqual(json(shell, shell), report('unknown', 'installer-record-missing'));
