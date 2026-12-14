@@ -694,5 +694,6 @@
   "node --test src/w1-chooser.test.mjs",
   "node scripts/timeout-late-finish-joined-test.mjs",
   "node --test src/w1-retirement.test.mjs",
-  "node scripts/w1-retirement-e2e.mjs"
+  "node scripts/w1-retirement-e2e.mjs",
+  "node --test src/w1-exposure.test.mjs"
 ]

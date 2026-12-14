@@ -20,10 +20,13 @@ export const unitStopped = shown => !!shown && !(shown.LoadState !== 'not-found'
 
 export function createHostLentStopObserver({ store, systemd, log = () => {}, runEnded: ended = runEnded }) {
   const db = store.db;
+  // A held epoch's job: still claimed, or ended as execution_unknown at its W4 deadline with the hold kept (W1-23). Proof for
+  // the latter frees its lane; the job stays ended.
+  const heldJob = `(a.status='claimed' OR (${store.constructor.EXECUTION_UNKNOWN_JOB}))`;
   const hasRuns = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lent_runs'").get();
   // The claim an open hold belongs to, only while it is still the job's current active epoch.
   const currentClaim = hold => db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
-    WHERE c.request_id=? AND c.claim_id=? AND c.epoch=? AND c.state='active' AND a.status='claimed'`).get(hold.request_id, hold.claim_id, hold.epoch);
+    WHERE c.request_id=? AND c.claim_id=? AND c.epoch=? AND c.state='active' AND ${heldJob}`).get(hold.request_id, hold.claim_id, hold.epoch);
   // Every host-run record of this epoch. A row with no claim recorded (made before the columns existed) cannot be placed in an
   // epoch, so it counts for every epoch of its job.
   const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
@@ -45,7 +48,7 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   async function sweep() {
     const resolved = [];
     const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h JOIN assignments a USING(request_id)
-      WHERE h.resolved_at IS NULL AND a.status='claimed' ORDER BY h.held_at LIMIT 50`).all();
+      WHERE h.resolved_at IS NULL AND ${heldJob} ORDER BY h.held_at LIMIT 50`).all();
     for (const first of holds) {
       try {
         const claim = currentClaim(first);
@@ -61,8 +64,13 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
           const runs = epochRuns(live);
           // A run started since the readings were taken has no reading, so it blocks until the next pass.
           if (!provable(live, hold, runs, readings)) return false;
-          return store.resolveStopUnprovedInTransaction(hold.request_id, hold.claim_id, 'stop_proved',
-            `observer:${HOST_LENT_STOP_OBSERVER}: at ${observedAt}: ${runs.map(run => run.id).join(',') || 'none'}`);
+          const by = `observer:${HOST_LENT_STOP_OBSERVER}: at ${observedAt}: ${runs.map(run => run.id).join(',') || 'none'}`;
+          if (!store.resolveStopUnprovedInTransaction(hold.request_id, hold.claim_id, 'stop_proved', by)) return false;
+          // W1-22: the disposition is the resolved hold plus this append-only event naming the evidence. W1 v3-silent: no
+          // lifecycle type names an observed stop, so it is the revocation's control type with outcome 'confirmed'.
+          store.lifecycle(hold.request_id, 'revoke_grant', `observer:${HOST_LENT_STOP_OBSERVER}`, `stop_proved: ${by}`, live,
+            { scope: `claim:${hold.claim_id}@${hold.epoch}`, outcome: 'confirmed' });
+          return true;
         })) resolved.push(first.request_id);
       } catch (error) { log({ kind: 'host_lent_stop_observer_failed', request_id: first.request_id, reason: String(error?.message).slice(0, 200) }); }
     }

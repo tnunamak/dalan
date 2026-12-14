@@ -674,6 +674,7 @@ export class Store {
       this.initializeSubscriptionStorage();
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),...options.settlement});
       this.transaction(()=>this.settlement.backfillInTransaction());
+      this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
@@ -2914,7 +2915,7 @@ export class Store {
   activeClaims(subject,worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
-  ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.localHostStopCharges(worker)) {
+  ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
     if(!stops.length)return active.length;
     const charged=new Set(active.map(row=>row.request_id));
     // Use the recorded lane binding, just as activeClaims does. In particular,
@@ -5689,13 +5690,39 @@ export class Store {
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredRunStopped(claim));
   }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
-  localHostStopCharges(worker) {
+  // Lanes still charged after their job left 'claimed', because a stop is unproved: a host check with no verified stop, and a
+  // held epoch whose job the W4 deadline ended as execution_unknown (heldJobDeadline). Each keeps its lane until stop proof.
+  chargesWithoutStopProof(worker) {
     // The same sparse persisted stop evidence applies to both existing caps.
     return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key FROM check_jobs j JOIN claims c
       ON c.request_id=j.request_id AND c.claim_id=j.claim_id
-      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?`).all(worker);
+      WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?
+      UNION SELECT c.request_id,c.lane_scope,c.lane_key FROM stop_unproved_holds h JOIN claims c
+      ON c.request_id=h.request_id AND c.claim_id=h.claim_id JOIN assignments a ON a.request_id=h.request_id
+      WHERE h.resolved_at IS NULL AND ${Store.EXECUTION_UNKNOWN_JOB} AND c.worker=?`).all(worker,worker);
   }
-  workerOccupiedClaims(worker,exceptId=null,stops=this.localHostStopCharges(worker)) {
+  // A job the W4 deadline ended while its epoch was held (heldJobDeadline). Its claim row stays active and fenced.
+  static EXECUTION_UNKNOWN_JOB="a.status='cancelled' AND a.cancelled_reason='execution_unknown'";
+  // v3 W1.2 exposed-fenced (W1-23): at the W4 deadline a job whose current epoch is held without stop proof settles as terminal
+  // execution_unknown. The hold stays open, so the lane stays charged (chargesWithoutStopProof) and the epoch stays fenced: its
+  // only remaining calls are a late finish, kept as late evidence, and readback. A later stop_proved frees the lane; the job is
+  // never reissued. Returns null for any other job, which keeps the settlement default.
+  heldJobDeadline(envelope) {
+    const id=envelope.request_id;
+    const held=this.db.prepare(`SELECT h.* FROM stop_unproved_holds h JOIN claims c ON c.request_id=h.request_id AND c.claim_id=h.claim_id
+      AND c.epoch=h.epoch AND c.state='active' JOIN assignments a ON a.request_id=h.request_id
+      WHERE h.request_id=? AND h.resolved_at IS NULL AND a.status='claimed'`).get(id);
+    if(!held) return null;
+    const deadline=new Date(envelope.due_ms).toISOString();
+    return {outcome:'execution_unknown',end:()=>{
+      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+        `[bridge] execution_unknown: the W4 deadline ${deadline} passed while epoch ${held.epoch} was held with no proof that its run stopped. `+
+        'The job has ended and will not run again. Its lane stays charged until stop proof is recorded; output it sends later is kept as late evidence.',
+        this.stamp(),held.worker);
+      this.cancelInTransaction(id,'execution_unknown','system');
+    }};
+  }
+  workerOccupiedClaims(worker,exceptId=null,stops=this.chargesWithoutStopProof(worker)) {
     const charged=new Set(this.liveWorkerClaimRows(worker,exceptId).map(row=>row.request_id));
     // Even when this grant is the candidate, expiry or cancellation is not local stop proof.
     for(const {request_id} of stops)charged.add(request_id);
@@ -5708,7 +5735,7 @@ export class Store {
     if(this.ordinaryLaneOccupancy(subject,worker,id)+1>=limit) throw capacityFull(worker,`Worker ${worker} has a lane reserved for another request.`,'wait for a running job to finish, or raise worker_lane_capacity (up to 10) in limits.json');
   }
   freeLanes(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
-    const stops=this.localHostStopCharges(worker);
+    const stops=this.chargesWithoutStopProof(worker);
     const legacy=Math.min(laneCapacity,claimCapacity)-this.ordinaryLaneOccupancy(subject,worker,null,undefined,stops);
     const max=this.workerMaxClaims(worker);
     const reserved=this.admissionReservation(worker);
@@ -5971,6 +5998,11 @@ export class Store {
   // A committed report retry reads its receipt; the original grant still binds worker and subject, but needs no live lease.
   assertFinishClaim(id,claimId,subject='local-principal',worker='dot') {
     const report=this.db.prepare('SELECT claim_id,worker FROM reports WHERE request_id=?').get(id);
+    if(!report&&this.db.prepare(`SELECT 1 FROM assignments a WHERE a.request_id=? AND ${Store.EXECUTION_UNKNOWN_JOB}`).get(id)) {
+      // v3:108 (W1-23): the held epoch of an execution_unknown job may still finish. finishOnce keeps it as late evidence only.
+      const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+      if(c&&c.subject===subject&&c.worker===worker&&this.stopUnprovedHold(id,claimId)&&this.mayAct(worker,id)) return c;
+    }
     if(!report) return this.assertClaim(id,claimId,subject,worker);
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!claim||claim.subject!==subject||claim.worker!==worker||report.claim_id!==claimId||report.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);

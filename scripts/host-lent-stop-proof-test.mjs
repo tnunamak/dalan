@@ -83,8 +83,11 @@ test('once every run of the epoch has ended the next sweep proves the stop and t
   assert.equal(row.resolution, 'stop_proved');
   assert.match(row.resolved_by, new RegExp(`^observer:${HOST_LENT_STOP_OBSERVER}: at \\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z: ${f.run_id}$`));
   assert.ok(Date.parse(row.resolved_by.match(/ at (\S+): /)[1]) > Date.parse(row.held_at), 'the manager was read after the hold began');
-  // The stop request, the revocation and the observed stop are three records; the observer wrote only the third.
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='revoke_grant'").get(requestId).n, 1);
+  // The stop request, the revocation and the observed stop are three records; the observer wrote only the third: the hold
+  // resolution and its append-only event naming the evidence (W1-22).
+  const revocations = f.store.db.prepare("SELECT actor,outcome,reason FROM lifecycle_events WHERE request_id=? AND type='revoke_grant' ORDER BY id").all(requestId);
+  assert.deepEqual(revocations.map(e => [e.actor, e.outcome]), [['system', 'done'], [`observer:${HOST_LENT_STOP_OBSERVER}`, 'confirmed']]);
+  assert.equal(revocations[1].reason, `stop_proved: ${row.resolved_by}`);
   assert.equal(f.lent.row(f.run_id).cancel_requested_at, null);
   assert.deepEqual([...f.store.sweepStaleLeases()], [requestId], 'the next sweep requeues it');
   assert.equal(f.status(), 'queued');
