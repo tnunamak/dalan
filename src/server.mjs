@@ -1188,8 +1188,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
 // Stored only for this process and only for the currently verified grant.
 const lastOwnerOffer=new Map();
 const offerKey=({worker,connection_id})=>JSON.stringify([worker,connection_id]);
-const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()
-  .filter(pin=>pin.worker==='dot'||pin.worker==='muse')));
+const ownerBoundOffer=principal=>Boolean(as&&ownerBoundPullWorker(principal,releaseTargets()));
 // Measure the same admission intersection we advertise, never learned/hosted
 // advice. A verified subscription is required for this historical metric.
 const workerStarvation=createWorkerStarvation(store,demand=>inspectWorkerStarvation(store,demand,{
@@ -1200,7 +1199,7 @@ function recordStarvation(step) {
 }
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
-  return Object.fromEntries(releaseTargets().filter(({worker})=>worker==='dot'||worker==='muse').map(pin=>{
+  return Object.fromEntries(releaseTargets().map(pin=>{
     const {free_lanes,ready_queued,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
     const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
     return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
