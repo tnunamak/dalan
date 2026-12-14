@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createW1AllocationFixture} from '../src/w1-allocation.mjs';
+import {createW1ExchangeFixture} from '../src/w1-exchange.mjs';
+import {createW1TimeHoldFixture} from '../src/w1-time-hold.mjs';
+
+const realm='fixture-realm';
+const f = {tenant:'t1',profile:'p',seat:'s1',actor:'actor-t1',configGeneration:1,authorized:true,qualified:true,held:false,contended:false};
+const todo=(id,priority)=>({id,priority,tenant:f.tenant,profile:f.profile,actor:f.actor,eligible:true});
+const sample = (elapsed,options={}) => ({issuer:'fixture-clock',boot:'fixture-boot',elapsed,lower:elapsed,upper:elapsed,...options});
+const expect=(r,s)=>assert.equal(r.status,s);
+function fixtures() {
+  const store=createW1AllocationFixture({enabled:true,settings:{pool:'pool',cap:1,retirement:'off',
+    tenants:[{id:'t1',cap:1}],seats:[{id:'s1',tenant:'t1',profile:'p'}]}});
+  const allocate=store.open();
+  const time=createW1TimeHoldFixture({enabled:true});
+  time.sample(sample(0));
+  const exchange=createW1ExchangeFixture({enabled:true,allocate,time});
+  allocate.enqueue(todo('already-held','H'));
+  const old=allocate.acquire({route:'poll',fact:f});
+  assert.equal(old.status,'granted');
+  allocate.enqueue(todo('new-priority','H'));
+  allocate.enqueue(todo('new-ordinary','L'));
+  const finish={receiptId:'fixture-finish',issuer:'fixture-w5',acceptedAt:0,id:old.id,epoch:old.epoch,
+    seat:f.seat,tenant:f.tenant,profile:f.profile,actor:f.actor,realm};
+  const opts={receiptId:finish.receiptId,fact:f,fixtureWaiter:true,fixtureExecutor:true,freshIntent:true};
+  const release=proof=>allocate.release({id:old.id,epoch:old.epoch,fact:f,disposition:proof});
+  return {allocate,time,exchange,old,finish,opts,release,store};
+}
+
+test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
+  assert.equal(createW1ExchangeFixture().status,'disabled');
+  const x=fixtures();
+  expect(x.exchange.offer(x.finish),'unreleased');
+  expect(x.release('fixture-stop-proved'),'released');
+  expect(x.exchange.offer({...x.finish,epoch:2}),'unreleased');
+  expect(x.exchange.offer(x.finish),'offered');
+  expect(x.exchange.offer(x.finish),'offered');
+  x.time.sample(sample(29_999));
+  expect(x.exchange.attempt(x.opts),'too-early');
+  x.time.sample(sample(30_000));
+  for(const unsafe of [{fixtureExecutor:false},{fixtureWaiter:false},{freshIntent:false},{fact:{...f,seat:'s2'}}]) {
+    expect(x.exchange.attempt({...x.opts,...unsafe}),'continuity-unverified');
+  }
+  const before=x.allocate.observe().domains[0].commits;
+  assert.equal(before,1);
+  // Time advancement and offer replay do not acquire a seat.
+  assert.equal(x.allocate.observe().charges.length,0);
+  const work=x.exchange.attempt(x.opts);
+  expect(work,'exchanged');
+  assert.equal(work.take.id,'new-priority');
+  assert.equal(work.take.seat,f.seat);
+  assert.deepEqual(x.exchange.attempt(x.opts),work);
+  assert.equal(x.allocate.observe().domains[0].commits,before+1);
+  x.store.close();
+  const y=fixtures();
+  expect(y.release('fixture-stop-proved'),'released');
+  expect(y.exchange.offer(y.finish),'offered');
+  y.time.sample(sample(120_000));
+  expect(y.exchange.attempt(y.opts),'expired');
+  assert.equal(y.allocate.observe().domains[0].commits,1);
+  y.store.close();
+});
+
+test('ExchangeCannotReallocateHeldWork', () => {
+  const x=fixtures();
+  x.time.sample(sample(31_000));
+  expect(x.release('fixture-stop-unknown'),'uncertain');
+  expect(x.exchange.offer(x.finish),'unreleased');
+  expect(x.exchange.attempt(x.opts),'no-offer');
+  const old=x.exchange.resume({fact:f,id:x.old.id,epoch:x.old.epoch});
+  expect(old,'resumed'); assert.equal(old.id,x.old.id);
+  assert.equal(x.allocate.observe().domains[0].commits,1);
+  expect(x.release('fixture-stop-proved'),'released');
+  expect(x.exchange.offer(x.finish),'offered');
+  expect(x.exchange.attempt({...x.opts,freshIntent:false}),'continuity-unverified');
+  expect(x.exchange.attempt(x.opts),'exchanged');
+  assert.equal(x.allocate.observe().domains[0].commits,2);
+  x.store.close();
+});
