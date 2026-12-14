@@ -1,6 +1,6 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
-import { assignmentInput } from './projects.mjs';
+import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';

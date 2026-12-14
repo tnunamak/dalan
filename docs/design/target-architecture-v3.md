@@ -15,6 +15,14 @@ Four categories govern decisions:
 
 The harness owns which work matters, its consumer, task suitability, waiting and fallback. A worker and its host own execution opportunity, approvals and actual runtime. Dalan owns the durable commitments, identity, authority checks and evidence for its mediated operations. **A notification is a request to act. A grant is authorized responsibility. A start is an observed event.** Three different receipts can be valid for one job. A missing receipt stays unknown within the observed window.
 
+## Product layers
+
+- **Core** owns queue state, admission, claims, durable results, and worker identity. It checks invariants against job data and the policy supplied to it. For pinned repository inputs, `src/assignment-input.mjs#assignmentInput` checks only the input shape, not owner configuration or checkout state.
+- **Configuration** reads and validates owner settings, client profiles, and tool definitions. It supplies values to the entry point; a setting is not a grant, and reading it does not schedule work.
+- **Orchestration** composes the other two at entry points. It owns scheduling, notifications, chaining, and landing; it acts on core decisions without treating a queued wake as a start or a verified result as publication authority.
+
+Dependency direction: orchestration can use configuration and core; configuration can reuse pure core contracts; core uses its own contracts and injected values, not client profiles, tool registries, or orchestration adapters. This is an incremental boundary: Store still has legacy direct dependencies on paths, environment settings, worker configuration, and destination adapters, and other indirect mixed paths remain. The design-docs test guards direct literal imports from named core entry points; it does not certify the whole dependency tree.
+
 ## Research and supersession
 
 The search covered remote-agent delegation, queue systems, hosted integration and capability, fenced effects, verification and acceptance. Use the lifecycle taxonomy from intent and admission through execution, evidence, integration and acceptance. The useful dimensions here are D0/D1 work and context, D4 durability, D5 questions and changes, D7 proof, D8 delivery, D9 demand, D11 reliability, D12/D14/D19 authority, D15 use and D16 attention. Preserve separate hosting and portability decisions D17/D18. No work graph (D6) or fleet allocation optimizer follows from this contract. [Taxonomy](https://github.com/tnunamak/divan-personal/blob/e30293215ee67f5dcc326c4b1d81128a17214703/remote-agent-delegation/taxonomy-v2-remote-coding-delegation-is-a-six-stage-lifecycle-with-twenty-dimensions-each-owning-one-design-decision.md)
