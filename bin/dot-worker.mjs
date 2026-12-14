@@ -1737,7 +1737,8 @@ async function main() {
         if(['http:','https:'].includes(origin.protocol)&&origin.origin===snapshot.resource_origin)resourceOrigin=origin.origin;
       } catch { /* Unknown origin is not a failed sign-in. */ }
       const workersObserved=Array.isArray(snapshot?.workers)?snapshot.workers.filter(row=>/^[a-z][a-z0-9_-]{0,31}$/.test(row?.name??''))
-        .map(({name,last_activity_age_ms:age})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null})):null;
+        .map(({name,last_activity_age_ms:age,unmediated_effects:declared})=>({name,last_activity_age_ms:Number.isSafeInteger(age)&&age>=0?age:null,
+          ...(declared===undefined?{}:{unmediated_effects:typeof declared==='boolean'?declared:null})})):null;
       let homeStorage=null, homeStorageReason=null;
       if(homeSelected) try {
         const {observeServiceHome,storageObservationRecord}=await import('../src/home-storage.mjs');

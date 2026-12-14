@@ -134,7 +134,7 @@ try {
   for(const clear of [false,true]) {
     const id=clear?'lark-cleared-break':'lark-break',D=START+LEASE;now=START;
     const s=new Store(join(dir,id+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1},
-      workers:parseWorkers({workers:{lark:{}}},{builtin:true})});stores.add(s);
+      workers:parseWorkers({workers:{lark:{unmediated_effects:false}}},{builtin:true})});stores.add(s);
     s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,'lark');
     const c=s.claim(id,'holder','subject',1,null,'lark',null,LEASE,null);
     now=START+LEASE/2;s.setBreak('test break');

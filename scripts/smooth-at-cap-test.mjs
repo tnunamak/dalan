@@ -14,7 +14,7 @@ const dir=mkdtempSync(join(tmpdir(),'dalan-smooth-at-cap-'));
 const MIN=60000, START=Date.parse('2026-12-11T00:00:00.000Z');
 const W='helper', SUBJECT='helper-subject';
 let now=START;
-const workers=parseWorkers({workers:{[W]:{connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
+const workers=parseWorkers({workers:{[W]:{unmediated_effects:false,connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
 const base={leaseMs:60*MIN,laneCapacity:4};
 const stores=[];
 const open=(name,limits={})=>{

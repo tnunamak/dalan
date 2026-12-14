@@ -99,7 +99,7 @@ try {
   // Worker policy caps the persisted lease, including sliding and explicit renewal.
   const cap=900000, hour=3600000;
   const capped=new Store(path.join(root,'worker-cap.db'),{now:()=>now,limits:{leaseMs:hour,workerClaimLeaseMs:{muse:cap}},
-    workers:parseWorkers({workers:{dot:{connections:[{issuer:'issuer',subject:'dot',client_id:'dot'}]},muse:{connections:[{issuer:'issuer',subject:'muse',client_id:'muse'}]}}})});
+    workers:parseWorkers({workers:{dot:{unmediated_effects:false,connections:[{issuer:'issuer',subject:'dot',client_id:'dot'}]},muse:{unmediated_effects:false,connections:[{issuer:'issuer',subject:'muse',client_id:'muse'}]}}})});
   try {
     const row=id=>capped.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     const submit=(id,worker,protocol=false)=>capped.submit({...payload(id),...(protocol?{protocol:{profile:'job-v0',source:'test',scope:'test',policy:'test',destination:'test',retain_until_ms:now+24*hour}}:{})},{mode:'none'},null,'owner',false,null,'normal',null,null,null,worker,'worker');

@@ -1183,7 +1183,7 @@ function notifyStalePrCancellation(requestId) {
     json(waiter.res,200,waitSummary(requestId));
   }
 }
-// Expired claims (Store.sweepStaleLeases): requeued when the claim fence proves the run can change nothing, else held as stop_unproved.
+// Expired claims (Store.sweepStaleLeases): requeued when the claim fence is a release basis (the run can change nothing through the bridge), else held as stop_unproved.
 function sweepStaleLeases(options) {
   const ids=store.sweepStaleLeases(20,options);
   if(ids.held?.length) log({kind:'claims_stop_unproved',count:ids.held.length,request_ids:ids.held});
@@ -2724,7 +2724,8 @@ const adminServer=http.createServer(async(req,res)=>{
         const lastCall=store.db.prepare('SELECT max(last_call_at) AS at FROM worker_activity WHERE worker=?');
         workersSeen=[...workers.workers.keys()].sort().map(name=>{
           const at=Date.parse(lastCall.get(name).at??'');
-          return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null};
+          const declared=workers.workers.get(name).unmediatedEffects;
+          return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null,unmediated_effects:typeof declared==='boolean'?declared:null};
         });
       } catch { /* Store busy or closing during a restart: workers were not observed. */ }
       let origin=null, pendingRestore=null;

@@ -220,7 +220,7 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const body=JSON.parse(ok.text);
   assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','owner_attention','port_bound','resource_origin','schema_version','update_restore_marker','workers']);
   assert.deepEqual(Object.keys(body.owner_attention).sort(),['channel','reason','state']);
-  for(const row of body.workers) assert.deepEqual(Object.keys(row).sort(),['last_activity_age_ms','name']);
+  for(const row of body.workers) { assert.deepEqual(Object.keys(row).sort(),['last_activity_age_ms','name','unmediated_effects']); assert.ok(row.unmediated_effects===null||typeof row.unmediated_effects==='boolean'); }
   assert.equal(body.resource_origin,'https://doctor.example.test');
   assert.equal(body.update_restore_marker,false);
   // P2-4: an open update window refuses other admin reads but not the snapshot, which reports the marker.

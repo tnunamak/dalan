@@ -51,9 +51,9 @@ const rid = label => `req_${label}_${randomUUID().slice(0, 8)}`;
 const ISS = 'https://idp.example/realm';
 const profileJson = {
   workers: {
-    dot: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-dot' }], capabilities: ['t3'] },
-    lark: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-lark' }] },
-    grok: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-grok' }] }
+    dot: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-dot' }], capabilities: ['t3'] },
+    lark: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-lark' }] },
+    grok: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-grok' }] }
   }
 };
 async function fixture(name) {

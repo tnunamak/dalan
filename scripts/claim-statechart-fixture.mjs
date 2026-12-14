@@ -25,7 +25,7 @@ export function fixture(t) {
   const dir=fs.mkdtempSync(path.join(root,'store-')),file=path.join(dir,'bridge.db');
   const auth=new AsStore(path.join(dir,'as.sqlite'));
   let now=Date.now();
-  const profile=workers.parseWorkers({default_execution:'worker',workers:{dot:{destination:declaration,guidance:'resume'},other:{destination:declaration}}},{builtin:true,builtinConnectionIds:w=>auth.liveConnectionIds(w)});
+  const profile=workers.parseWorkers({default_execution:'worker',workers:{dot:{unmediated_effects:false,destination:declaration,guidance:'resume'},other:{unmediated_effects:false,destination:declaration}}},{builtin:true,builtinConnectionIds:w=>auth.liveConnectionIds(w)});
   const options={workers:profile,destinationProfile:()=>profile,now:()=>now,resumeIdleMs:1,connectionIsLive:c=>auth.connectionIsLive(c)};
   let store=new Store(file,options);
   t.after(()=>{store.db.close();auth.close();fs.rmSync(dir,{recursive:true,force:true});});

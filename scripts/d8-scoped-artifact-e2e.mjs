@@ -77,7 +77,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   const audience = 'https://dot-bridge.test';
   const workersFile=join(config,'workers.json');
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
-    workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
+    workspaceAllowed: true, unmediated_effects: false, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
   } } }), { mode: 0o600 });
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
   fs.writeFileSync(join(config, 'limits.json'),JSON.stringify({max_claimed_outer_assignments:2}),{mode:0o600});

@@ -11,7 +11,8 @@ import { parseExecution, ADAPTER_QUALIFICATIONS } from './execution.mjs';
 const fail=message=>{throw new Error(`workers: ${message}`);};
 const object=(v,keys)=>{if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!keys.includes(k))) fail(`expected object with keys ${keys.join(', ')}`);};
 const text=v=>{if(typeof v!=='string'||!v||v.length>2048) fail('connection fields must be non-empty strings');return v;};
-const legacyWorker={connections:[],capabilities:new Set(['t3']),guidance:'resume'};
+// The built-in legacy worker is the hosted worker, which holds its own GitHub access.
+const legacyWorker={connections:[],capabilities:new Set(['t3']),guidance:'resume',unmediatedEffects:true};
 // Enrollment never revives an ended relationship. A new relationship requires an explicit future transition.
 export function ensureWorkerRelationship(db,worker,pattern='outbound_only') {
   db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at)
@@ -94,7 +95,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish']);
+    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish','unmediated_effects']);
     if(config.publish!==undefined&&!['patch','draft_pr'].includes(config.publish)) fail(`${name}.publish must be "patch" or "draft_pr"`);
     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
     if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
@@ -117,9 +118,12 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(config.workspaceAllowed!==undefined&&typeof config.workspaceAllowed!=='boolean') fail(`${name}.workspaceAllowed must be boolean`);
     // auto_implementation: the owner lets the bridge pick this worker for implementation work that names no worker.
     if(config.auto_implementation!==undefined&&typeof config.auto_implementation!=='boolean') fail(`${name}.auto_implementation must be boolean`);
+    // unmediated_effects: the owner declares whether this worker can act outside Dalan with its own credentials (for
+    // example push to GitHub). Absent means undeclared: its expired jobs stay held instead of being released by the fence.
+    if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...repoSettings,
+    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');

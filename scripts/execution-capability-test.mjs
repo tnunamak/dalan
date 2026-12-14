@@ -69,7 +69,7 @@ async function withServer({ port, workersFile, hideBwrap }, fn) {
   fs.writeFileSync(path.join(fixture, '.dot-bridge.json'), JSON.stringify({ checks: { default: { argv: ['sh', '-c', 'true'], prerequisites: { binaries: ['definitely-missing-binary-xyz'] } } } }));
   git('add', '-A'); git('commit', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
-  const profile=structuredClone(workersFile??{default_execution:'host',workers:{dot:{connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}]}}});
+  const profile=structuredClone(workersFile??{default_execution:'host',workers:{dot:{unmediated_effects:false,connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}]}}});
   for(const worker of Object.values(profile.workers))worker.repos??=['test/fixture'];
   fs.mkdirSync(path.join(home,'.config/dot-bridge'),{recursive:true});fs.writeFileSync(path.join(home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });

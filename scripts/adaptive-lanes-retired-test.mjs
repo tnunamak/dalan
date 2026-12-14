@@ -21,7 +21,7 @@ try {
   assert.equal(existsSync(new URL('../src/adaptive-lanes.mjs',import.meta.url)),false,'the learning module is gone');
 
   let now=START;
-  const workers=parseWorkers({workers:{[W]:{connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
+  const workers=parseWorkers({workers:{[W]:{unmediated_effects:false,connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
   s=new Store(join(dir,'cap.db'),{now:()=>now,capacity:4,resumeIdleMs:0,workers,limits:{leaseMs:10*MIN,laneCapacity:4,workerMaxClaims:{[W]:4}}});
   const payload=id=>({schema_version:1,request_id:id,brief:`retired ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
   // One job claimed and left to expire three times: the fair queue order grants only the job that is next.

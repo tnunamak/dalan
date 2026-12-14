@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 // v3 W1.2 (rows W1-15, W1-21): lease or silence expiry is not proof that a run stopped. The claim fence can be: an abandoned
 // epoch's every later call and finish is refused. So a job whose grant opens no effect outside those fenced calls requeues
-// on expiry, recorded as credential_fenced. A native protocol job, or one whose worker holds a write tool that acts outside
+// on expiry, recorded as epoch_fenced_no_outside_effect. A native protocol job, or one whose worker holds a write tool that acts outside
 // the claim, is held (stop_unproved): its lane stays charged and no other run gets the job until the held run releases or
-// comes back, or the owner abandons it (recorded, and the next run is told to reconcile).
+// comes back, stop proof is recorded, or the retirement policy retires it. The worker record must declare
+// unmediated_effects: an undeclared worker's jobs are held, and a release for a worker that declares true records the
+// residual worker_unmediated_effects_possible.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
+import { LEGACY_PROFILE } from '../src/workers.mjs';
+import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
 
 const home=await mkdtemp(join(tmpdir(),'dalan-stop-unproved-'));
 const MIN=60000,HOUR=3600000;
@@ -23,9 +27,13 @@ function grantTool(s,name,kind,expiresAt=null,job=null) {
   s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run(name,job?'@dot':'dot',s.stamp(),expiresAt,
     job?JSON.stringify({request_id:job,expires_at:new Date(Date.parse(s.stamp())+30*86400000).toISOString()}):null);
 }
-function fixture({outside=false}={}) {
+// declared: the fixture worker record's unmediated_effects (true, false, or 'undeclared'). The default is the
+// legacy profile's built-in hosted worker, which declares true.
+function fixture({outside=false,declared='legacy'}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base});
+  const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');
+  const workers=declared==='legacy'?undefined:{...LEGACY_PROFILE,workers:new Map([['dot',declared==='undeclared'?dot:{...dot,unmediatedEffects:declared}]])};
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base,...(workers?{workers}:{})});
   if(outside) grantTool(s,'fixture_publish','command');
   // A bridge start counts as activity; start the fixture clock after it.
   s.startedMs=clock.now-HOUR;
@@ -154,7 +162,7 @@ test('a job whose grant opens no outside effect is freed by the fence, which ref
   assert.deepEqual([...swept],['fenced']); assert.deepEqual(swept.held,[]);
   assert.equal(status(s,'fenced'),'queued'); assert.equal(lane(s),2,'the fence frees the lane');
   const row=hold(s,'fenced');
-  assert.equal(row.resolution,'credential_fenced','the basis of the recovery is recorded'); assert.equal(row.resolved_by,'system');
+  assert.equal(row.resolution,'epoch_fenced_no_outside_effect','the basis of the recovery is recorded'); assert.equal(row.resolved_by,'system');
   assert.ok(refusal(()=>s.progress('fenced',old.claim_id,'late note')),'the fenced epoch cannot report progress');
   const next=claim(s,'fenced','acq-next');
   assert.equal(next.epoch,2); assert.equal(next.previous_run,undefined,'a fenced epoch needs no overlap warning');
@@ -167,7 +175,7 @@ test('an inline takeover before the sweep records the fence basis', ()=>{
   submit(s,'inline'); claim(s,'inline','acq-1'); clock.now+=HOUR+MIN;
   const next=claim(s,'inline','acq-2');
   assert.equal(next.epoch,2); assert.equal(next.previous_run,undefined);
-  assert.equal(hold(s,'inline').resolution,'credential_fenced');
+  assert.equal(hold(s,'inline').resolution,'epoch_fenced_no_outside_effect');
 });
 
 test('an expired outside-effect grant no longer blocks the fence', ()=>{
@@ -176,7 +184,7 @@ test('an expired outside-effect grant no longer blocks the fence', ()=>{
   assert.equal(s.fenceRefusal({request_id:'none',worker:'dot'}),'outside_effect_tools: fixture_old_publish');
   submit(s,'lapsed'); expire(s,clock,'lapsed');
   assert.deepEqual([...s.sweepStaleLeases()],['lapsed']);
-  assert.equal(hold(s,'lapsed').resolution,'credential_fenced');
+  assert.equal(hold(s,'lapsed').resolution,'epoch_fenced_no_outside_effect');
 });
 
 test('a command tool attached to one job holds only that job', ()=>{
@@ -187,7 +195,7 @@ test('a command tool attached to one job holds only that job', ()=>{
   const swept=s.sweepStaleLeases();
   assert.deepEqual([...swept],['plain']); assert.deepEqual(swept.held,['attached']);
   assert.equal(hold(s,'attached').fence_refused,'outside_effect_tools: fixture_attached_command');
-  assert.equal(hold(s,'plain').resolution,'credential_fenced');
+  assert.equal(hold(s,'plain').resolution,'epoch_fenced_no_outside_effect');
 });
 
 test('a native protocol job needs real stop proof', ()=>{
@@ -237,4 +245,117 @@ test('a refused call from a fenced epoch is stored', ()=>{
   assert.equal(row.claim_id,old.claim_id); assert.equal(row.epoch,1); assert.equal(row.count,2); assert.equal(row.tool,'progress');
   assert.equal(s.recordFencedCallRefusal({request_id:'late',claim_id:'clm_invented',worker:'dot',tool:'progress',error}),false,'an unknown claim is not stored');
   assert.equal(s.recordFencedCallRefusal({request_id:'late',claim_id:old.claim_id,worker:'muse',tool:'progress',error}),false,'another worker cannot write a row for this claim');
+});
+
+test('an undeclared worker keeps its quiet job held until its record declares unmediated_effects', ()=>{
+  const {s,clock}=fixture({declared:'undeclared'});
+  submit(s,'undeclared'); expire(s,clock,'undeclared');
+  const swept=s.sweepStaleLeases();
+  assert.deepEqual([...swept],[]); assert.deepEqual(swept.held,['undeclared']);
+  assert.equal(hold(s,'undeclared').fence_refused,'worker_unmediated_effects_undeclared');
+  assert.equal(lane(s),1,'the held run keeps its lane');
+  const shown=s.status().lease_recovery.by_worker.dot;
+  assert.equal(shown.unmediated_effects,'undeclared'); assert.equal(shown.held_stop_unproved,1);
+  // The owner declares the field and restarts: the next sweep frees the job on the fence.
+  s.workers={...s.workers,workers:new Map([['dot',{...s.workers.workers.get('dot'),unmediatedEffects:false}]])};
+  assert.deepEqual([...s.sweepStaleLeases()],['undeclared']);
+  const row=hold(s,'undeclared');
+  assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.fence_refused,null); assert.equal(row.residual,null);
+});
+
+test('a worker that declares unmediated effects is freed by the fence with the residual recorded and shown', ()=>{
+  const {s,clock}=fixture({declared:true});
+  submit(s,'hosted'); const old=expire(s,clock,'hosted');
+  assert.deepEqual([...s.sweepStaleLeases()],['hosted']);
+  const row=hold(s,'hosted');
+  assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.residual,'worker_unmediated_effects_possible');
+  assert.notEqual(row.resolution,'stop_proved','the fence is never stop proof');
+  assert.ok(refusal(()=>s.progress('hosted',old.claim_id,'late note')),'the fenced epoch is still refused');
+  const shown=s.status().lease_recovery.by_worker.dot;
+  assert.equal(shown.unmediated_effects,'true'); assert.equal(shown.fenced_releases_with_residual_7d,1);
+  assert.equal(shown.note,'this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub');
+});
+
+test('a worker that declares no unmediated effects is freed with no residual', ()=>{
+  const {s,clock}=fixture({declared:false});
+  submit(s,'mediated'); expire(s,clock,'mediated');
+  assert.deepEqual([...s.sweepStaleLeases()],['mediated']);
+  const row=hold(s,'mediated');
+  assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.residual,null);
+  assert.equal(s.status().lease_recovery.by_worker.dot.fenced_releases_with_residual_7d,0);
+});
+
+test('a write grant still holds the job of a worker that declares unmediated effects', ()=>{
+  const {s,clock}=fixture({outside:true,declared:true});
+  submit(s,'writer'); expire(s,clock,'writer');
+  assert.deepEqual(s.sweepStaleLeases().held,['writer']);
+  assert.equal(hold(s,'writer').fence_refused,'outside_effect_tools: fixture_publish');
+});
+
+test('doctor shows the declaration in plain words and blocks on an undeclared worker', ()=>{
+  const facts={homeSelected:true,running:true,snapshot:{port_bound:true},diskFree:null,resourceOrigin:null,hostReady:true,
+    workers:[{name:'dot',last_activity_age_ms:0,unmediated_effects:true},{name:'strata',last_activity_age_ms:0,unmediated_effects:null},{name:'quiet',last_activity_age_ms:0,unmediated_effects:false}]};
+  const result=buildDoctorLayers(facts);
+  const w2=result.layers.find(layer=>layer.name==='w2_readiness');
+  assert.equal(w2.status,'blocked');
+  assert.deepEqual(w2.findings.map(f=>f.id),['worker_unmediated_effects','worker_unmediated_effects_undeclared']);
+  assert.match(w2.findings[1].remedy,/"unmediated_effects": true .* or false to worker "strata"/);
+  const text=formatDoctorLayers(result).join('\n');
+  assert.match(text,/worker "dot": this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub/);
+  assert.doesNotMatch(text,/stop proof|stop_proved/);
+  const old=buildDoctorLayers({...facts,workers:[{name:'dot',last_activity_age_ms:0}]});
+  assert.equal(old.layers.find(layer=>layer.name==='w2_readiness').findings.length,0,'an older snapshot without the field adds nothing');
+});
+
+// v3 Amendment 6 item 3: a cancel is a stop request, which never frees a lane by itself.
+test('cancelling a held job ends it but keeps its lane charged until stop proof', ()=>{
+  const {s,clock}=fixture({outside:true});
+  submit(s,'cancel-held'); const old=expire(s,clock,'cancel-held');
+  assert.deepEqual(s.sweepStaleLeases().held,['cancel-held']); assert.equal(lane(s),1);
+  assert.match(s.stopUnprovedView({...old,state:'active'}).stop_unproved.remedy,/Cancelling the job ends it but does not free this lane, because the run may still be working\./);
+  const result=s.cancel('cancel-held','owner stop');
+  assert.equal(result.status,'cancelled'); assert.equal(result.compute_stopped,false,'a cancel does not claim the run stopped');
+  assert.equal(lane(s),1,'the held run still charges its lane');
+  assert.equal(hold(s,'cancel-held').resolved_at,null,'the hold stays open');
+  assert.ok(refusal(()=>s.progress('cancel-held',old.claim_id,'late note')),'the cancelled run is refused');
+  assert.equal(s.status().lease_recovery.by_worker.dot.held_stop_unproved,1);
+  s.transaction(()=>s.resolveStopUnprovedInTransaction('cancel-held',old.claim_id,'stop_proved','observer:fixture: stopped'));
+  assert.equal(lane(s),2,'stop proof frees the lane');
+});
+
+test('cancelling a running job with outside effects holds its run and keeps the lane', ()=>{
+  const {s}=fixture({outside:true});
+  submit(s,'cancel-live'); const c=claim(s,'cancel-live','acq-first');
+  s.cancel('cancel-live','owner stop');
+  const row=hold(s,'cancel-live');
+  assert.equal(row.claim_id,c.claim_id); assert.match(row.reason,/^cancelled: owner stop/); assert.equal(row.resolved_at,null);
+  assert.equal(row.fence_refused,'outside_effect_tools: fixture_publish');
+  assert.equal(lane(s),1,'the cancel does not free the lane');
+});
+
+test('cancelling a running native protocol job holds its run too', ()=>{
+  const {s}=fixture();
+  submit(s,'native-cancel'); claim(s,'native-cancel','acq-first');
+  s.isProtocolJob=id=>id==='native-cancel';
+  // The protocol cancel command runs this same transaction step after its owner-token checks.
+  s.transaction(()=>s.cancelInTransaction('native-cancel','owner stop'));
+  assert.equal(hold(s,'native-cancel').fence_refused,'native_protocol_job'); assert.equal(lane(s),1);
+});
+
+test('cancelling a running no-effect job frees its lane on the fence, with the basis and residual recorded', ()=>{
+  const {s}=fixture({declared:true});
+  submit(s,'cancel-plain'); const c=claim(s,'cancel-plain','acq-first');
+  s.cancel('cancel-plain','owner stop');
+  assert.equal(lane(s),2);
+  const row=hold(s,'cancel-plain');
+  assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.residual,'worker_unmediated_effects_possible');
+  assert.match(row.reason,/^cancelled: owner stop/); assert.equal(row.resolved_by,'owner');
+  assert.ok(refusal(()=>s.progress('cancel-plain',c.claim_id,'late note')),'the fenced run is refused');
+});
+
+test('cancelling a running job of an undeclared worker holds its run', ()=>{
+  const {s}=fixture({declared:'undeclared'});
+  submit(s,'cancel-undeclared'); claim(s,'cancel-undeclared','acq-first');
+  s.cancel('cancel-undeclared','owner stop');
+  assert.equal(hold(s,'cancel-undeclared').fence_refused,'worker_unmediated_effects_undeclared'); assert.equal(lane(s),1);
 });

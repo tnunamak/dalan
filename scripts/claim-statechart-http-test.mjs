@@ -50,7 +50,7 @@ async function fixture(t) {
   const env={...process.env};for(const k of Object.keys(env))if(k.startsWith('DALAN_')||k.startsWith('DOT_BRIDGE_'))delete env[k];
   Object.assign(env,{HOME:home,NODE_ENV:'test',DALAN_LOOPBACK:'1',DALAN_AUTH_MODE:'builtin',DALAN_PORT:String(port),DALAN_ENABLE_WORKSPACE:'1',DALAN_GITHUB_URL_EXAMPLE_FIXTURE:fixtureRepo});
   fs.mkdirSync(config,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({default_execution:'worker',workers:{dot:{workspaceAllowed:true,destination:declaration},other:{}}}),{mode:0o600});
+  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({default_execution:'worker',workers:{dot:{unmediated_effects:false,workspaceAllowed:true,destination:declaration},other:{unmediated_effects:false}}}),{mode:0o600});
   workers.updateWorkerRepoPolicy(path.join(config,'workers.json'),'dot','allow','example/fixture');
 
   await reservedPort({start:async candidate=>{

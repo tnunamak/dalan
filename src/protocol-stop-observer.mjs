@@ -100,7 +100,8 @@ export function createProtocolStopObserver(store, {authorize,resolveEvidence} = 
       if (store.protocolRevision(job)!==input.revision) fail('revision_conflict');
       const status=db.prepare('SELECT status FROM assignments WHERE request_id=?').get(job)?.status;
       // A held epoch (its lease expired without stop proof, v3 W1.2) may also be observed: a confirmed stop is the proof that frees it.
-      const held=status==='claimed'&&store.stopUnprovedHold(job,next.b.claim)?.epoch===next.b.epoch;
+      // A cancelled job's run can be held too: the cancel was a stop request, not a stop.
+      const held=['claimed','cancelled'].includes(status)&&store.stopUnprovedHold(job,next.b.claim)?.epoch===next.b.epoch;
       if (!['cancelled','finished'].includes(status) && !held) fail('terminal_required');
       if (!evidence || evidence.verified!==true || json(evidence.binding)!==json(next.b) ||
           typeof evidence.stopped!=='boolean' || !Array.isArray(evidence.remaining_pids) ||

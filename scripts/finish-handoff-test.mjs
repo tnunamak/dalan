@@ -30,7 +30,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   if (limits) { fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true }); fs.writeFileSync(path.join(home, '.config/dalan/limits.json'), JSON.stringify(limits), { mode: 0o600 }); }
   const workersFile = path.join(home, 'workers.json');
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
-    connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
+    unmediated_effects: false, connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
   const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
@@ -255,7 +255,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 // Keep first-action, duplicate and restart-boundary checks on a fake clock.
 {
   const worker='alpha',subject='local-principal';
-  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  const workers=parseWorkers({workers:{[worker]:{unmediated_effects:false,connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
   const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
   try {
@@ -298,7 +298,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 // Workspace housekeeping can outlast the start window. Hold it without a timer, then move the store clock.
 {
   const worker='alpha',subject='local-principal';
-  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  const workers=parseWorkers({workers:{[worker]:{unmediated_effects:false,connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
   const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
   const workspace=Object.assign(Object.create(Workspace.prototype),{store,activeChecks:new Set()});

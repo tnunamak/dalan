@@ -243,8 +243,8 @@ async function startServer(name, workers) {
 const dbRead = (server, sql, ...args) => { const db = new DatabaseSync(server.dbPath, { readOnly: true }); try { return db.prepare(sql).all(...args); } finally { db.close(); } };
 
 const profile = { workers: {
-  dot: { connections: [{ issuer, subject: 'owner', client_id: 'client-dot' }] },
-  lark: { connections: [{ issuer, subject: 'owner', client_id: 'client-lark' }] },
+  dot: { unmediated_effects: false, connections: [{ issuer, subject: 'owner', client_id: 'client-dot' }] },
+  lark: { unmediated_effects: false, connections: [{ issuer, subject: 'owner', client_id: 'client-lark' }] },
 } };
 const T = { lark: token('client-lark') };
 let server = null;

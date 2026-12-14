@@ -38,6 +38,14 @@ export function buildDoctorLayers(facts) {
   const w2 = Array.isArray(workers) ? workers.filter(row => row.last_activity_age_ms !== null && row.last_activity_age_ms > workerIdleMs)
     .map(row => finding('worker_unavailable', 'blocked', `worker_${row.name}_silent_${Math.floor(row.last_activity_age_ms / 60000)}_min`,
       `start or reconnect the worker "${row.name}" so it calls the bridge again`)) : [];
+  // The worker record's unmediated_effects declaration (v3 Amendment 6). Undeclared: that worker's quiet jobs stay held.
+  // Declared true: its quiet jobs are freed, but the old run may still act outside Dalan; shown, never called stop proof.
+  if (Array.isArray(workers)) for (const row of workers) {
+    if (row.unmediated_effects === null) w2.push(finding('worker_unmediated_effects_undeclared', 'blocked', `worker_${row.name}_unmediated_effects_undeclared`,
+      `add "unmediated_effects": true (it can act outside Dalan with its own credentials) or false to worker "${row.name}" in workers.json, then restart the service`));
+    else if (row.unmediated_effects === true) w2.push({ ...finding('worker_unmediated_effects', 'ok', `worker_${row.name}_unmediated_effects_possible`),
+      note: `worker "${row.name}": this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub` });
+  }
   const status = (findings, observed) => findings.some(f => f.status === 'blocked') ? 'blocked' : observed ? 'observed' : 'unknown';
   const layer = (name, findings, observed, facts) => ({ name, status: status(findings, observed), facts, findings });
   const layers = [
@@ -56,5 +64,5 @@ export function formatDoctorLayers({ layers, first_blocking }) {
   return ['setup layers:', ...layers.map(entry => {
     const why = entry.findings.filter(f => f.status === 'blocked').map(f => `${f.id}: ${f.reason}`).join('; ');
     return `  ${entry.name}: ${entry.status === 'unknown' ? 'not observed' : entry.status}${why ? ` (${why})` : ''}`;
-  }), `first blocking layer: ${first_blocking ?? 'none'}`];
+  }), ...layers.flatMap(entry => entry.findings.filter(f => f.note).map(f => `  ${f.note}`)), `first blocking layer: ${first_blocking ?? 'none'}`];
 }

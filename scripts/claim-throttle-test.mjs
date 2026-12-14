@@ -15,7 +15,7 @@ const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN};
 const open=(name,limits,options={})=>{
   const s=new Store(join(dir,`${name}.db`),{now:()=>now,random:()=>0.5,capacity:CAP,limits:{...base,...limits},...options});
   const connections=subject=>[{issuer:'issuer',subject,client_id:'client'}];
-  s.workers=parseWorkers({workers:{dot:{connections:connections('subject_d')},muse:{connections:[...connections('subject_m'),...connections('subject_n')]}}});
+  s.workers=parseWorkers({workers:{dot:{unmediated_effects:false,connections:connections('subject_d')},muse:{unmediated_effects:false,connections:[...connections('subject_m'),...connections('subject_n')]}}});
   return s;
 };
 const payload=id=>({schema_version:1,request_id:id,brief:`throttle ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});

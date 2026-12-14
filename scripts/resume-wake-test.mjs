@@ -20,7 +20,7 @@ const { createSignal } = await import('../src/signal.mjs');
 const { lifecycleMetrics, explainMetrics } = await import('../src/lifecycle.mjs');
 const MIN=60000, IDLE=2*MIN, LEASE=20*MIN; let now=Date.parse('2026-10-24T00:00:00.000Z');
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:LEASE};
-const workers=parseWorkers({workers:{lark:{guidance:'resume'},other:{}}},{builtin:true});
+const workers=parseWorkers({workers:{lark:{guidance:'resume',unmediated_effects:false},other:{unmediated_effects:false}}},{builtin:true});
 const file=path.join(home,'bridge.db');
 const open=(extra={})=>new Store(file,{now:()=>now,capacity:6,limits,workers,...extra});
 const payload=id=>({schema_version:1,request_id:id,brief:`resume ${id}`,inputs:[],expected_output:'one',execution_scope:'read-only'});
