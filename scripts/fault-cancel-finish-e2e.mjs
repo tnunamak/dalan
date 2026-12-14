@@ -30,7 +30,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
   const inherited=cleanEnvironment?fixtureEnv(home):process.env;
   const env={...inherited,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
-    PATH:join(home,'bin')+':'+inherited.PATH};
+    PATH:join(home,'bin')+':'+inherited.PATH,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin/t3code')};
   // Bind in the child, rather than releasing a probe's port before startup.
   if(isolatedServiceHome)env.DALAN_HOME=home;
   env.DOT_BRIDGE_PORT='0';

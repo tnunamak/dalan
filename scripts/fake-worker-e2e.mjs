@@ -22,7 +22,8 @@ const env = {
   DOT_BRIDGE_RESUME_IDLE_MS: '0', // This fixture verifies the legacy duplicate-claim contract.
   DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
   DOT_BRIDGE_PORT: '0',
-  PATH: `${join(home, 'bin')}:${fixtureEnv(home).PATH}`
+  PATH: `${join(home, 'bin')}:${fixtureEnv(home).PATH}`,
+  NODE_ENV: 'test', DALAN_T3CODE_BIN: join(home, 'bin', 't3code'), T3CODE_HOME: join(home, '.t3-unused')
 };
 
 function log(line) { console.log(line); }

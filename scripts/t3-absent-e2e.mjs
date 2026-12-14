@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
-// A fresh install works with T3 absent. HOME is new, PATH holds node, git and coreutils but no t3code, and workers.json
+// A fresh install works with T3 absent. HOME is new, PATH holds node, git and coreutils but no t3 command, and workers.json
 // (profile mode) names one generic worker w1. The real server, the real dot-worker CLI and an MCP-over-HTTP worker run one
 // job and one cancel without any step needing T3, and no user-visible text talks about T3. Every check reports PASS/FAIL, so the
 // same file can run against older code and show what it fails.
@@ -29,7 +29,7 @@ const rid = label => `req_${label}_${randomUUID().slice(0, 8)}`;
 const assignment = id => ({ schema_version: 1, request_id: id, brief: `Read-only review ${id}: summarize the change.`, inputs: [{ revision: 'abc' }], expected_output: 'one short result', execution_scope: 'read-only' });
 const t3Words = /t3/i;
 
-// A PATH with only what the bridge needs. t3code must not resolve in it.
+// A PATH with only what the bridge needs. The t3 command (and the retired t3code name) must not resolve in it.
 const bin = path.join(root, 'bin'); fs.mkdirSync(bin);
 const realPath = process.env.PATH ?? '';
 const which = name => { for (const dir of realPath.split(path.delimiter)) { const file = path.join(dir, name); try { fs.accessSync(file, fs.constants.X_OK); if (fs.statSync(file).isFile()) return file; } catch {} } return null; };
@@ -99,8 +99,10 @@ async function startServer(name, workers, { loaderGuard = false } = {}) {
 }
 
 try {
-  await check('the test PATH has node and git and no t3code, and no T3 env var reaches the server', async () => {
+  await check('the test PATH has node and git and no t3 command, and no T3 env var reaches the server', async () => {
+    assert.equal(resolves('t3'), false, 'the t3 command resolves in the test PATH');
     assert.equal(resolves('t3code'), false, 't3code resolves in the test PATH');
+    assert.equal(fs.existsSync(path.join(bin, 't3')), false);
     assert.equal(fs.existsSync(path.join(bin, 't3code')), false);
     assert.ok(resolves('node') && resolves('git'), 'node and git must resolve');
     const home = path.join(root, 'probe');
@@ -215,7 +217,7 @@ try {
       const id = rid('t3');
       const r = server.cli(['submit', '--stdin', '--json', '--worker', 'w1', '--deliver', 't3:thread_abcdef'], JSON.stringify(assignment(id)));
       assert.notEqual(r.code, 0);
-      assert.match(r.stderr + r.stdout, /t3code was not found on PATH/);
+      assert.match(r.stderr + r.stdout, /the t3 command was not found on PATH/);
       assert.doesNotMatch(r.stderr + r.stdout, /ENOENT|spawn/);
       const missing = server.cli(['get', id, '--json']);
       assert.notEqual(missing.code, 0, 'a refused submit stored a job');
@@ -243,7 +245,7 @@ try {
     });
   } finally { await server.stop(); }
 
-  await check('a worker with the t3 capability and no t3code fails startup with one clear line', async () => {
+  await check('a worker with the t3 capability and no t3 command fails startup with one clear line', async () => {
     const bad = await startServer('cap', profile({ capabilities: ['t3'] }));
     try {
       assert.equal(bad.port, null, 'the server started');
@@ -251,7 +253,7 @@ try {
       assert.ok(bad.exited !== null && bad.exited !== 0, `exit code ${bad.exited}`);
       const lines = bad.stderr.trim().split('\n').filter(Boolean);
       assert.equal(lines.length, 1, `stderr was ${lines.length} lines: ${bad.stderr}`);
-      assert.equal(lines[0], 'dalan: startup: worker w1 has capability t3 but t3code was not found on PATH; install T3 Code or remove the capability');
+      assert.equal(lines[0], 'dalan: startup: worker w1 has capability t3 but the t3 command was not found on PATH; install T3 Code (or set DALAN_T3_COMMAND) or remove the capability');
     } finally { await bad.stop(); }
   });
 } finally {

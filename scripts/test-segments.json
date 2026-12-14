@@ -401,6 +401,7 @@
   "node scripts/t3-result-delivery-test.mjs",
   "node scripts/t3-wake-fence-e2e.mjs",
   "node scripts/t3-transport-protocol-test.mjs",
+  "node scripts/t3-supported-surface-test.mjs",
   "node scripts/regrant-question-fencing-test.mjs",
   "node scripts/regrant-unknown-delivery-test.mjs",
   "node scripts/regrant-waiter-fencing-test.mjs",

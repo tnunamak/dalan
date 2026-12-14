@@ -167,7 +167,7 @@ if(t3ToolsEnabled&&!legacyProfile) {
   const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
   if(t3Workers.length) {
     const {t3Available}=await import('./t3.mjs');
-    for(const [name] of t3Workers) if(!t3Available()) { console.error(`dalan: startup: worker ${name} has capability t3 but t3code was not found on PATH; install T3 Code or remove the capability`); process.exit(1); }
+    for(const [name] of t3Workers) if(!t3Available()) { console.error(`dalan: startup: worker ${name} has capability t3 but the t3 command was not found on PATH; install T3 Code (or set DALAN_T3_COMMAND) or remove the capability`); process.exit(1); }
   }
 }
 function currentRepoPolicy() {
@@ -2526,8 +2526,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
       const retry=typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id);
       const delivery=parseDelivery(body.delivery===undefined?'none':body.delivery), destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
-      // Profile mode: T3 delivery needs t3code on this host. Refuse before anything is stored, with the recovery in the message.
-      if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available())) throw new Error('delivery t3:... needs T3 Code, but t3code was not found on PATH on the bridge host; submit without --deliver/--thread (quiet delivery) or install T3 Code');
+      // Profile mode: T3 delivery needs the t3 command on this host. Refuse before anything is stored, with the recovery in the message.
+      if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available())) throw new Error('delivery t3:... needs T3 Code, but the t3 command was not found on PATH on the bridge host; submit without --deliver/--thread (quiet delivery) or install T3 Code');
       if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)) throw new Error('invalid assignment: must be a JSON object');
       if(typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
       if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment: inputs must be an array (use [] when the assignment has no repository input)');
