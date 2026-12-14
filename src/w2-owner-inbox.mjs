@@ -1,3 +1,6 @@
+import {createHash} from 'node:crypto';
+import {ownerAccessError} from './requester-advice.mjs';
+
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
 const projection='w2-inbox';
@@ -63,4 +66,45 @@ export function formatW2Inbox({w2_return:row}) {
     not_applicable:()=>'no report artifact was promised for this outcome',
   };
   return `W2 inbox: ${row.outcome}; ${details[a.state]()}.`;
+}
+
+const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256'];
+const maxReportBytes=8*1024*1024;
+const digestPattern=/^[0-9a-f]{64}$/u;
+const jobIdPattern=/^[-\w]{8,128}$/u;
+
+/** The existing private artifact endpoint serves W2 only when the request includes the complete reference. */
+export function serveW2ReportProjection({store,method,parameters,owner,res}) {
+  if(![...parameters.keys()].some(key=>key.startsWith('w2_')))return false;
+  if(method!=='GET'||[...parameters.keys()].some(key=>!reportKeys.includes(key))||
+    reportKeys.some(key=>parameters.getAll(key).length!==1))throw new Error('invalid W2 report projection');
+  const artifactId=parameters.get('id'), requestId=parameters.get('w2_job'), receiptId=parameters.get('w2_receipt');
+  const sizeText=parameters.get('w2_size'), size=Number(sizeText), sha256=parameters.get('w2_sha256');
+  if(!jobIdPattern.test(artifactId)||!jobIdPattern.test(requestId)||!shortId(receiptId)||
+    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256))
+    throw new Error('invalid W2 report projection');
+  let bytes;
+  try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
+  catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
+  if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
+  res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',
+    'content-length':bytes.length,'x-artifact-sha256':sha256,
+    'x-dalan-w2-request':requestId,'x-dalan-w2-receipt':receiptId});
+  res.end(bytes);
+  return true;
+}
+
+/** Client accepts only bytes from the exact W2 receipt, never the older unqualified artifact response. */
+export async function readW2ReportViaOwner(request,requestArchive,requestId,owner) {
+  const {w2_return:row}=await readW2InboxViaOwner(request,requestId,owner);
+  if(row.state!=='terminal'||!shortId(row.receipt_id)||row.artifact.state!=='ready')
+    throw new Error('No verified W2 report is available for this request; use --w2-inbox for status.');
+  const {artifact_id:artifactId,size,sha256}=row.artifact, receiptId=row.receipt_id;
+  if(size>maxReportBytes)throw new Error('W2 report exceeds the archive limit.');
+  const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256});
+  const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:maxReportBytes});
+  if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||
+    !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==size||createHash('sha256').update(reply.bytes).digest('hex')!==sha256)
+    throw new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
+  return reply.bytes;
 }

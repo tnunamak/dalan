@@ -36,6 +36,31 @@ function setup(t) {
   return {db,tx,insertJob,insertArtifact,bind,record,project};
 }
 
+test('W2 report readback binds the original receipt, bytes and accepted horizon',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind({seconds:60,minimum_seconds:61});f.insertArtifact();});
+  const pinned={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let reads=0;
+  const bytes=()=>{reads++;return Buffer.from(body);};
+  const read=(ref=pinned,at=now,reader=bytes,requestId=job)=>journal.readW2Archive(f.db,requestId,ref,{at,reader});
+  assert.equal(typeof journal.readW2Archive,'function','there must be a verified W2 archive readback');
+  assert.equal(read(),null,'an uncommitted result never returns archive bytes');
+  assert.equal(reads,0);
+  f.tx(()=>f.record());
+  for(const ref of [
+    {...pinned,receiptId:'different-receipt'},{...pinned,artifactId:'art_different'},
+    {...pinned,size:pinned.size+1},{...pinned,sha256:'a'.repeat(64)},
+  ])assert.equal(read(ref),null,'a conflicting reference may not read bytes');
+  assert.equal(read(pinned,now,bytes,'other-fictional-job'),null);
+  assert.equal(read(pinned,now+60_000),null,'short accepted horizon beats surviving legacy metadata');
+  assert.equal(reads,0);
+  assert.deepEqual(read(pinned,now+59_999),body);
+  assert.equal(read(pinned,now,()=>Buffer.alloc(body.length)),null,'same-length corruption never returns bytes');
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_return_terminal').get().n,1,'readback changes no receipt');
+  f.db.prepare('DELETE FROM artifacts WHERE id=?').run(artifact.artifact_id);
+  assert.equal(read(),null,'erased bytes cannot be reconstructed from a terminal reference');
+});
+
 test('exact terminal result survives artifact and journal crash cuts',t=>{
   const f=setup(t);
   f.tx(()=>{f.insertJob();f.bind();});
@@ -140,7 +165,36 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   assert.equal(count(),before,'new recovery must not arm any delivery');
   clock=now+30*DAY_MS-1;
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
-  clock++;
+
+  const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const fakeInbox=(_route,_method,_body,headers)=>({kind:'w2-owner-inbox',request_id:requestId,
+    w2_return:store.readW2Inbox(requestId,headers['x-owner-capability'])});
+  const fakeArchive=(route,options)=>{
+    const parsed=new URL(route,'http://fixture.invalid');
+    const result={};
+    assert.equal(parsed.pathname,'/artifact');
+    assert.equal(options.responseType,'w2-report');
+    assert.equal(serveW2ReportProjection({store,method:'GET',parameters:parsed.searchParams,owner:options.token,res:{
+      writeHead:(status,headers)=>{assert.equal(status,200);assert.equal(headers['cache-control'],'no-store');
+        result.sha256=headers['x-artifact-sha256'];result.requestId=headers['x-dalan-w2-request'];
+        result.receiptId=headers['x-dalan-w2-receipt'];},
+      end:bytes=>{result.bytes=bytes;},
+    }}),true);
+    return result;
+  };
+  const archived=await readW2ReportViaOwner(fakeInbox,fakeArchive,requestId,owner);
+  assert.equal(JSON.parse(archived.toString('utf8')).result,result);
+  assert.equal(createHash('sha256').update(archived).digest('hex'),ready.artifact.sha256);
+  const archiveRef={receiptId:ready.receipt_id,artifactId:ready.artifact.artifact_id,
+    sha256:ready.artifact.sha256,size:ready.artifact.size};
+  assert.throws(()=>store.readW2Report(requestId,'other-fixture-owner',archiveRef),/invalid owner capability/u);
+  await assert.rejects(readW2ReportViaOwner(fakeInbox,(route,options)=>fakeArchive(route,{...options,token:'other-fixture-owner'}),
+    requestId,owner),{message:'W2 report unavailable for this receipt',owner_access_unavailable:true});
+  await assert.rejects(readW2ReportViaOwner(fakeInbox,(route,options)=>{
+    clock++; // the report expires after the inbox read but before byte disclosure
+    return fakeArchive(route,options);
+  },requestId,owner),{message:'W2 report unavailable for this receipt',owner_access_unavailable:true});
+  assert.equal(count(),before,'exact readback or expiry may not arm another delivery');
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'expired');
   const cancelled='fixture-w2-native-cancel';
   submit(cancelled);
@@ -318,4 +372,41 @@ test('the shipped W2 owner read uses one original-receipt GET, never a fallback 
   assert.equal(fallbacks,1,'an unqualified daemon response never falls back to the broad get');
   await assert.rejects(readW2InboxViaOwner(()=>assert.fail('missing authority cannot call the bridge'),requestId,''),/original owner receipt/u);
   assert.deepEqual(ownerProblem(400,{error:'invalid owner capability'}),ownerProblem(404,{error:'assignment not found'}));
+});
+
+test('W2 readback refuses stale server responses and validates the exact bytes before display',async()=>{
+  const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const id='fixture-report-job', receiptId='fixture-receipt', artifactId='art_fixture-report';
+  const authority='fictional-owner-reference';
+  const w2_return={state:'terminal',outcome:'completed',horizon:{kind:'owner-report',seconds:60,minimum_seconds:60},
+    event_sequence:1,receipt_id:receiptId,occurred_at:'2034-01-01T00:00:00.000Z',
+    artifact:{state:'ready',kind:'owner-report',artifact_id:artifactId,size:body.length,sha256:digest,
+      expires_at:'2034-01-01T00:01:00.000Z'}};
+  const exactInbox=async(_path,_method,_payload,headers)=>{
+    assert.equal(headers['x-owner-capability'],authority);
+    return {kind:'w2-owner-inbox',request_id:id,w2_return};
+  };
+  const query=new URLSearchParams({id:artifactId,w2_job:id,w2_receipt:receiptId,w2_size:String(body.length),w2_sha256:digest});
+  const exactArchive={bytes:body,sha256:digest,requestId:id,receiptId};
+  const read=fetch=>readW2ReportViaOwner(exactInbox,fetch,id,authority);
+  let calls=0;
+  assert.deepEqual(await read((path,options)=>{
+    calls++;
+    assert.equal(path,'/artifact?'+query);
+    assert.deepEqual(options,{token:authority,responseType:'w2-report',maxResponseBytes:8*1024*1024});
+    return exactArchive;
+  }),body);
+  for(const denied of [
+    {bytes:body,sha256:digest}, {...exactArchive,receiptId:'another-fixture-receipt'},
+    {...exactArchive,requestId:'another-fixture-job'}, {...exactArchive,bytes:Buffer.alloc(body.length)},
+  ])await assert.rejects(read(()=>{calls++;return denied;}),/verified W2 report/u);
+  assert.equal(calls,5,'there is no fallback retry');
+  const response={writeHead:()=>assert.fail('cannot write response headers'),end:()=>assert.fail('cannot write bytes')};
+  const store={readW2Report:()=>assert.fail('invalid reference must not reach Store')};
+  assert.throws(()=>serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams('id='+artifactId+'&w2_receipt='+receiptId),
+    owner:authority,res:response}),/invalid W2 report projection/u);
+  assert.throws(()=>serveW2ReportProjection({store,method:'POST',parameters:query,owner:authority,res:response}),
+    /invalid W2 report projection/u);
+  assert.equal(serveW2ReportProjection({store,method:'GET',parameters:new URLSearchParams('id='+artifactId),
+    owner:authority,res:response}),false,'legacy path is not made into a W2 read');
 });

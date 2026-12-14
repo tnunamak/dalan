@@ -38,7 +38,7 @@ import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBound
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
-import {bindW2Return,migrateW2ReturnJournal,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+import {bindW2Return,migrateW2ReturnJournal,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
@@ -2122,6 +2122,12 @@ export class Store {
   readW2Inbox(id,ownerToken) {
     this.owner(id,ownerToken);
     return readW2Return(this.db,id,{at:this.nowMs()});
+  }
+  readW2Report(id,ownerToken,reference) {
+    return this.inTransaction(()=>{
+      this.owner(id,ownerToken);
+      return readW2Archive(this.db,id,reference,{at:this.nowMs(),now:()=>this.nowMs()});
+    });
   }
 
   // These are internal Store seams only. A future transport must authenticate the installation and harness,

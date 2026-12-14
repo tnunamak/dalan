@@ -91,3 +91,19 @@ export function readW2Return(db,id,{at,reader}={}) {
   return {state:'terminal',horizon,event_sequence:1,outcome:row.outcome,receipt_id:row.receipt_id,
     occurred_at:new Date(row.occurred_ms).toISOString(),artifact};
 }
+
+/** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
+export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
+  if(!reference||!Number.isSafeInteger(at)||at<0)return null;
+  const {receiptId,artifactId,size,sha256}=reference;
+  if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
+    typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
+  const terminal=db.prepare(`SELECT expires_ms FROM w2_return_terminal
+    WHERE request_id=? AND receipt_id=? AND outcome='completed' AND artifact_id=? AND
+      artifact_size=? AND artifact_sha256=? AND expires_ms>?`).get(id,receiptId,artifactId,size,sha256,at);
+  if(!terminal)return null;
+  const bytes=readVerifiedOwnerBytes(exactOwnerArtifact(db,id,{kind:'owner-report',artifact_id:artifactId,size,sha256}),reader);
+  if(!bytes)return null;
+  const checkedAt=now();
+  return Number.isSafeInteger(checkedAt)&&checkedAt>=at&&checkedAt<terminal.expires_ms?bytes:null;
+}

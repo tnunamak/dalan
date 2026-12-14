@@ -40,7 +40,8 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
-import {readW2InboxViaOwner,formatW2Inbox} from '../src/w2-owner-inbox.mjs';
+import {readW2InboxViaOwner,readW2ReportViaOwner,formatW2Inbox} from '../src/w2-owner-inbox.mjs';
+import {adminRequest} from '../src/admin-http-client.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
 import { applyPatch, listPatchFiles, materialize, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
@@ -763,9 +764,16 @@ async function main() {
       break;
     }
     case 'get': {
-      const w2=args.includes('--w2-inbox');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox'],requestId:true,strictPositionals:w2});
+      const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report');
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report'],requestId:true,strictPositionals:w2||w2Report});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
+      if(w2Report) {
+        if(id.startsWith('msg_')||w2||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-report [--json]');
+        const owner=receipt(id).token;
+        const exact=await readW2ReportViaOwner(request,(route,options)=>adminRequest(socket,route,options),id,owner);
+        result=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(exact));
+        break;
+      }
       if(w2) {
         if(id.startsWith('msg_')||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-inbox [--json]');
         result=await readW2InboxViaOwner(request,id,receipt(id).token);
