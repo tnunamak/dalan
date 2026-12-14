@@ -43,6 +43,8 @@ node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.rea
 echo "ref $ref -> $sha"
 # Release notes may not call a client route supported or qualified without its receipts (qualification/routes).
 node scripts/check-release-route-claims.mjs
+# v3 release gate: the candidate crosswalk must be present and honest.
+node scripts/check-release-crosswalk.mjs
 if ! $dry && npm view "$pkg@$version" version >/dev/null 2>&1; then
   echo "$pkg@$version is already on npm" >&2; exit 1
 fi
