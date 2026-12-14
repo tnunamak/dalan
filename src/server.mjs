@@ -3208,9 +3208,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
       const relationshipId=str(body.relationship_id,'relationship_id',128);
-      const changed=store.db.prepare('UPDATE relationships SET ended_at=COALESCE(ended_at,?) WHERE relationship_id=?').run(new Date(store.nowMs()).toISOString(),relationshipId);
-      if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
-      return json(res,200,{relationship:store.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId)});
+      return json(res,200,store.endRelationship(relationshipId));
     }
     if(url.pathname==='/grants'&&req.method==='GET') {
       adminOperator(req);

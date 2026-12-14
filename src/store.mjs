@@ -4075,6 +4075,27 @@ export class Store {
     const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
     return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
   }
+  // W6.1 revocation: ending a requester relationship also cancels its queued work and fences its claimed work, in one
+  // transaction. A claimed job is fenced by the existing cancel path: its status becomes cancelled, so the worker's next
+  // write or finish is refused and kept only as late evidence. Finished results are untouched and stay owner-readable.
+  endRelationship(relationshipId) { return this.transaction(()=>{
+    const row=this.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationshipId);
+    if(!row) throw new Error(refusalText('relationship_not_found'));
+    if(row.ended_at===null) this.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(new Date(this.nowMs()).toISOString(),relationshipId);
+    const reason='requester_authority_revoked';
+    let cancelled=0,fenced=0;
+    for(const {request_id,status} of this.db.prepare("SELECT request_id,status FROM assignments WHERE relationship_id=? AND status IN ('queued','claimed') ORDER BY created_at,rowid").all(relationshipId)) {
+      if(status==='queued') {
+        if(!this.cancelIfQueuedInTransaction(request_id).cancelled) continue;
+        this.db.prepare('UPDATE assignments SET cancelled_reason=? WHERE request_id=?').run(reason,request_id);
+        cancelled++;
+      } else {
+        this.cancelInTransaction(request_id,reason);
+        fenced++;
+      }
+    }
+    return {relationship:this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId),cancelled,fenced};
+  }); }
   setPublishGrant(relationshipId,grant) {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
     if(!changed.changes) throw new Error(refusalText('relationship_not_found'));

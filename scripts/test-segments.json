@@ -661,5 +661,6 @@
   "node --test scripts/service-uninstall-roles.test.mjs",
   "node --test scripts/service-manifest.test.mjs",
   "node --test scripts/consumer-named-test.mjs",
-  "node scripts/checkpoint-second-run-test.mjs"
+  "node scripts/checkpoint-second-run-test.mjs",
+  "node --test scripts/w6a-requester-end-fences.test.mjs"
 ]
