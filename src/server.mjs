@@ -28,6 +28,7 @@ import { issuerGeneration } from './restore-witness.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession } from './wake.mjs';
+import { W2_OWNER } from './w2-effects.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -1161,13 +1162,13 @@ store.onSessionLost=(requestId,receiptId)=>{
   } catch(error) { log({kind:'session_lost_followup_failed',request_id:requestId,reason:error.message}); }
 };
 // Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The runner is
-// `dalan resume-run`; the owner's switch and caps live in wake.json and are read on every check, so no restart is needed.
+// `dalan resume-run`; the owner's switch lives in wake.json and is read on every check; caps and permits live in the Store's W2 ledger.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  wakeGate:createWakeGate({dataDir,configDir,get:id=>store.get(id)})});
+  wakeGate:createWakeGate({configDir})});
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -3137,7 +3138,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
+    if(url.pathname==='/status') return json(res,200,{unconsumed_results:store.unreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null});
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

@@ -1314,6 +1314,7 @@ async function main() {
     case 'wake': {
       const {wakeCommand}=await import('../src/wake-cli.mjs');
       result=wakeCommand(args,{configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root});
+      if(args[0]==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
       if(!json&&args[0]!=='record') { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
       break;
     }

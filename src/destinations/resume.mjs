@@ -1,6 +1,13 @@
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { assignmentDeliveryMuted, parseResumeAddress } from './index.mjs';
+import { W2_OWNER } from '../w2-effects.mjs';
+
+/** v3-silent default (named): one model turn is one unit of continuation cost. The binding's ceiling is the same unit. */
+export const WAKE_UNIT_COST=1;
+const SETTLED_STATES=['sending','host_accepted','turn_started','used','uncertain'];
+const typedReason=reason=>/^(inbox_only|suppressed):/.test(reason??'')?reason:`inbox_only:${reason??'refused'}`;
 
 const eventId=value=>typeof value==='string'&&/^[A-Za-z0-9_.:-]{1,160}$/.test(value);
 const localPath=value=>typeof value==='string'&&value.length<=4096&&path.isAbsolute(value)&&!/[\u0000-\u001f]/.test(value);
@@ -82,7 +89,7 @@ function runOwnerCommand(argv,args) {
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,wakeGate,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,wakeGate,installationFor=()=>null,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -146,6 +153,23 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
   }
+  /** The reserve call of v3:356 for the receiver caller. The owner's switch for this harness is the binding for this exact session
+   *  (named default: the enable-switch build replaces the auto-bind with explicit bindings). */
+  function reserveWake(row,item,prompt) {
+    const effects=store.w2Effects;
+    if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
+    const route=`resume:${row.thread_id}`, revision=Number(row.revision);
+    const out=store.transaction(()=>{
+      effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
+      return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
+        eventId:item.id,kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update(prompt).digest('hex'),
+        cost:WAKE_UNIT_COST,...(installationFor(row)??{})});
+    });
+    if(out.state==='reserved') return {ok:true,effectKey:out.effectKey};
+    // A replay of an effect already past `reserved` may have started: never start it again.
+    if(out.replayed&&SETTLED_STATES.includes(out.state)) return {ok:false,uncertain:true};
+    return {ok:false,reason:typedReason(out.reason)};
+  }
   let heldCursor=null;
   return {
     name:'resume',quietReason:muted,admit(){},
@@ -155,7 +179,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     async canAdmitContinuation(row) { const {ok,reason}=await inspect(row);return ok?{ok}:{ok,reason}; },
     argv:()=>null,
     async send(item,{started}={}) {
-      let sendStarted=false;
+      let sendStarted=false, effectKey=null;
       try {
         const row={...store.get(item.request_id)};
         const firstStop=localFence(item,row,started); if(firstStop) return firstStop;
@@ -176,20 +200,26 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
         if(ledger.has(attempt)) return uncertain(false);
 
-        const claimed=wakeGate?.claim(current,item);
-        if(claimed&&!claimed.ok) return hold(item,claimed.reason);
-
+        // The Store's action ledger decides whether this wake may start (v3:347, 356, 358, 360): one reserve in one transaction,
+        // then `sending` made durable before the first invocation. A refusal is a typed `inbox_only:` reason, never a retry.
+        const claimed=reserveWake(current,item,prompt);
+        if(claimed.uncertain) return uncertain(false);
+        if(!claimed.ok) return answer('suppressed',claimed.reason);
+        effectKey=claimed.effectKey;
+        if(!store.w2Effects.markSending(effectKey)) return answer('suppressed','inbox_only:window_expired');
         // Fence the non-idempotent side effect before invoking the runner. A crash anywhere after
         // writing the marker can lose a wake, but it must not wake a session a second time blindly.
         ledger.record(attempt);
         if(!ledger.has(attempt)) return uncertain(false);
         sendStarted=true;
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item)});
-        wakeGate?.done?.(effectFor(item),result?.state==='delivered'?'delivered':'uncertain');
+        // No refund for an ambiguous acceptance (v3:360). The host-receipt owner replaces these two edges with its signed receipt.
+        store.w2Effects.transition(effectKey,'sending',result?.state==='delivered'?'host_accepted':'uncertain',result?.state==='delivered'?null:'resume_unconfirmed');
         if(result?.state!=='delivered') return uncertain(true);
         ledger.record(ack);
         return ledger.has(ack)?answer('delivered','',true):uncertain(true);
       } catch {
+        if(sendStarted) try { store.w2Effects.transition(effectKey,'sending','uncertain','resume_unconfirmed'); } catch {}
         return sendStarted?uncertain(true):answer('pending','resume wake preparation failed');
       }
     },

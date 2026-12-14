@@ -30,7 +30,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { returnRoute as sessionReturnRoute, takePermit, currentSession } from './wake.mjs';
+import { returnRoute as sessionReturnRoute, currentSession } from './wake.mjs';
 import { newSessionNotice } from './work-recovery.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
@@ -993,9 +993,10 @@ export async function localRequesterWork(name,args) {
 }
 
 const tasks = createTaskRoute({
-  submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
+  // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
+  // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
+  submit: args => submitJob({ ...args, return_to: 'none' }, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
-  claimFollow: requestId => takePermit(defaultPath(serviceHomeFor(), '.local/share/dot-bridge'), requestId, 'follower'),
 });
 
 async function invokeTool(tool, rawArgs, call) {
