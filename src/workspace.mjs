@@ -21,7 +21,7 @@ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
-import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -31,6 +31,9 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
 const materializedCandidates=path.join(root,'materialized-candidates');
+// Keep internal finish proof off the public pending reply, including its
+// historical serialized shape. Only this bridge-created object can name it.
+const busyFinishAttempts=new WeakMap();
 const WORKSPACE_RETENTION_MS=6*3600000;
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
@@ -1269,7 +1272,17 @@ export class Workspace {
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     const file=path.join(artifacts,id),fd=fs.openSync(file,'wx',0o600);
     onRollback(()=>fs.rmSync(file,{force:true}));
-    try {fs.writeFileSync(fd,bytes);} finally {fs.closeSync(fd);}
+    try {
+      fs.writeFileSync(fd,bytes);
+      if(kind==='patch') fs.fsyncSync(fd);
+    } finally {fs.closeSync(fd);}
+    if(kind==='patch') {
+      // Sync data and directory entries before the caller can commit the seal.
+      for(const directory of [artifacts,root]) {
+        const dirFd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+        try {fs.fsyncSync(dirFd);} finally {fs.closeSync(dirFd);}
+      }
+    }
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
@@ -1771,7 +1784,12 @@ export class Workspace {
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
       const deferBusy=()=>{
         this.autoChecked.delete(attempt);
-        return {checks_pending:true,reason:'check_busy',retryable:true,...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        const reply={checks_pending:true,reason:'check_busy',retryable:true,
+          ...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        if(observed.checkRunId) busyFinishAttempts.set(reply,{
+          check_run_id:observed.checkRunId,base_sha:input.base_sha,diff_sha256:diffSha
+        });
+        return reply;
       };
       const busyAfter=async result=>{
         observed.checkRunId=result?.check_run_id??null;
@@ -2116,6 +2134,24 @@ export class Workspace {
       this.finishVerificationNotRun(requestId,reportId,'verification_interrupted');
       throw error;
     }).finally(()=>{ building.delete(name);active.delete(requestId); });
+  }
+
+  busyFinishAttempt(pending) {
+    return busyFinishAttempts.get(pending)??null;
+  }
+
+  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback) {
+    const refuse=()=>Object.assign(coded('busy_finish_intake_fenced','The busy check is not a proved no-start for this exact finish.'),{code:'busy_finish_intake_fenced'});
+    if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
+      requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
+    })) throw refuse();
+    this.store.assertSealedArtifacts(requestId,claimId,artifactIds);
+    const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+    // Recompute after capture: if either the workspace or the saved bytes
+    // changed, the caller rolls the transaction and newly written files back.
+    if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
+      captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
+    return captured;
   }
 
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {

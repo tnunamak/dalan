@@ -2004,7 +2004,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null,workerWorkspaceEnabled=false;
+        let captureEvidence=null,workerWorkspaceEnabled=false,busyIntake=null,busyDeferral=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -2043,15 +2043,23 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker);
               const busy=pending.reason==='check_busy';
-              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
+              const deferral={request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
                 ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),...(busy?{retryable:true}:{}),
                 guidance:busy?'The report was not stored. The check was busy and did not run. Wait briefly, then retry finish with the same arguments.':
                   'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
                 ...repaired.marks};
+              // Only ordinary patch intake may proceed past a busy result.
+              // Store's finish transaction must independently verify no-start,
+              // old-effect fences and the exact candidate before storing it.
+              busyIntake=busy&&!strictJob?workspace.busyFinishAttempt(pending):null;
+              if(!busyIntake) return deferral;
+              busyDeferral=deferral;
             }
           }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length)) {
-            captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+            captureEvidence=onRollback=>busyIntake
+              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],busyIntake,onRollback)
+              :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
           }
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
@@ -2078,7 +2086,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
-        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
+        let receipt;
+        try {
+          receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
+        } catch(error) {
+          if(busyDeferral&&error.code==='busy_finish_intake_fenced') return busyDeferral;
+          throw error;
+        }
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -2099,7 +2113,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               'verification_materialization_not_scheduled',store.stamp()));
           cleanupFinishedWorkspace(requestId);
         }
-        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
+        return finishReply({...receipt,...repaired.marks,...(busyIntake&&!receipt.duplicate&&!receipt.late
+          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);

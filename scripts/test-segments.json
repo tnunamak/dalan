@@ -559,5 +559,6 @@
   "node --test src/lent-tools.test.mjs",
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
-  "node --test src/worker-run-cap.test.mjs"
+  "node --test src/worker-run-cap.test.mjs",
+  "node --test scripts/w5-finish-intake.test.mjs"
 ]

@@ -126,6 +126,23 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
 }
 
+// Intake may ignore the busy verifier only on a confirmed no-start for this
+// exact claim and diff. A completed check in another job is irrelevant; any
+// unfenced prior check in this request still holds the existing lane.
+export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
+  if(!db.isTransaction||!checkRunId||!/^[a-f0-9]{64}$/.test(diffSha??'')) return false;
+  return !!db.prepare(`SELECT 1 FROM check_jobs j
+    WHERE j.id=? AND j.request_id=? AND j.claim_id=? AND j.diff_sha256=?
+      AND j.status='busy' AND j.error='check_busy' AND j.stop_verified=1
+      AND json_extract(j.delegated_finish_facts,'$.host_invoked')=0
+      AND json_extract(j.stop_evidence,'$.host.verified')=1
+      AND json_extract(j.stop_evidence,'$.host.reason') IN ('host_supervisor_not_started','durable_host_admission_sealed')
+      AND NOT EXISTS(SELECT 1 FROM check_runs WHERE id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM check_jobs prior WHERE prior.request_id=j.request_id
+        AND (prior.status='running' OR prior.stop_verified IS NOT 1))
+    LIMIT 1`).get(checkRunId,requestId,claimId,diffSha);
+}
+
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
