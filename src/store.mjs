@@ -1,6 +1,6 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
-import { assignmentInput } from './projects.mjs';
+import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
@@ -2933,10 +2933,30 @@ export class Store {
     return this.startBreak({since:last,reason:`inferred: no worker tool call for ${Math.round(silenceMs/60000)} min after an availability event was delivered, with work queued`,source:'inferred'});
   }); }
   // Breaks whose start or end alert has not gone out yet; the caller marks each after it publishes.
-  breakAlertsDue() { return this.db.prepare('SELECT * FROM worker_breaks WHERE (until IS NULL AND attention_published_at IS NULL) OR (until IS NOT NULL AND attention_published_at IS NOT NULL AND end_alerted_at IS NULL) ORDER BY id').all(); }
-  observeBreakAlert(id,at) { this.db.prepare('UPDATE worker_breaks SET alert_first_observed_at=? WHERE id=? AND attention_published_at IS NULL').run(at,id); }
+  breakAlertsDue() {
+    const legacy=this.workers.workers.has('dot')?this.db.prepare("SELECT *, 'dot' worker FROM worker_breaks WHERE (until IS NULL AND attention_published_at IS NULL) OR (until IS NOT NULL AND attention_published_at IS NOT NULL AND end_alerted_at IS NULL) ORDER BY id").all():[];
+    // Named breaks already use negative public IDs. Keep their alert state in the durable episode ledger, separate from historical usage.
+    const scoped=this.db.prepare(`SELECT -b.id id,b.worker,b.since,b.until,b.reason,'owner' source,b.end_source,
+      a.started_at alert_first_observed_at,a.attention_sent_at attention_published_at
+      FROM scoped_worker_breaks b LEFT JOIN alert_episodes a ON a.condition=('scoped_worker_break:'||b.id)
+      WHERE (b.until IS NULL AND a.attention_sent_at IS NULL) OR (b.until IS NOT NULL AND a.active=1 AND a.attention_sent_at IS NOT NULL)
+      ORDER BY b.id`).all().filter(b=>this.workers.workers.has(b.worker));
+    return [...legacy,...scoped];
+  }
+  observeBreakAlert(id,at) {
+    if(id>=0) { this.db.prepare('UPDATE worker_breaks SET alert_first_observed_at=? WHERE id=? AND attention_published_at IS NULL').run(at,id);return; }
+    const key=`scoped_worker_break:${-id}`;
+    if(at===null) this.db.prepare('DELETE FROM alert_episodes WHERE condition=? AND attention_sent_at IS NULL').run(key);
+    else this.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at) VALUES(?,1,?,?) ON CONFLICT(condition) DO NOTHING').run(key,at,at);
+  }
   markBreakAlert(id,edge) {
     const now=this.stamp();
+    if(id<0) {
+      const key=`scoped_worker_break:${-id}`;
+      if(edge==='start') this.db.prepare('UPDATE alert_episodes SET attention_sent_at=?,last_change_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NULL').run(now,now,key);
+      else this.db.prepare('UPDATE alert_episodes SET active=0,last_change_at=? WHERE condition=? AND active=1 AND attention_sent_at IS NOT NULL').run(now,key);
+      return;
+    }
     if(edge==='start')this.db.prepare('UPDATE worker_breaks SET start_alerted_at=?,attention_published_at=? WHERE id=?').run(now,now,id);
     else this.db.prepare('UPDATE worker_breaks SET end_alerted_at=? WHERE id=?').run(now,id);
   }

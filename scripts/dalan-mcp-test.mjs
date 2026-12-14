@@ -404,8 +404,30 @@ try {
 
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
-  assert.deepEqual(tools.map(t => t.name).sort(), ['dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast', 'dalan_jobs', 'dalan_questions', 'dalan_result', 'dalan_status', 'dalan_submit', 'dalan_wait', 'dalan_work_answer', 'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions', 'dalan_work_recover', 'dalan_work_withdraw']);
+  const expectedOrdinaryNames = [
+    'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
+    'dalan_jobs', 'dalan_note', 'dalan_questions', 'dalan_result', 'dalan_status',
+    'dalan_submit', 'dalan_tell', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
+    'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
+    'dalan_work_recover', 'dalan_work_withdraw',
+  ];
+  const toolNames = listed => listed.map(tool => tool.name).sort();
+  assert.deepEqual(toolNames(tools), expectedOrdinaryNames, 'one ordinary entry per tool on the legacy wire');
+  assert.deepEqual(toolNames(modernList.result.tools), [...expectedOrdinaryNames, 'dalan_delegate'].sort(),
+    'the modern catalog adds only the negotiated Tasks tool');
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
+  for (const [name, required, optional, destructiveHint, idempotentHint] of [
+    ['dalan_note', ['request_id', 'text'], [], false, false],
+    ['dalan_tell', ['text'], ['worker', 'request_id'], false, false],
+    ['dalan_untell', ['message_id'], ['worker'], true, true],
+  ]) {
+    const tool = byName[name];
+    assert.deepEqual(tool.inputSchema.required, required);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), [...required, ...optional].sort());
+    const { readOnlyHint, destructiveHint: destructive, idempotentHint: idempotent, openWorldHint } = tool.annotations;
+    assert.deepEqual({ readOnlyHint, destructive, idempotent, openWorldHint },
+      { readOnlyHint: false, destructive: destructiveHint, idempotent: idempotentHint, openWorldHint: false }, name);
+  }
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
@@ -432,6 +454,9 @@ try {
   assert.match('fixture-question:1', qidPattern);
   assert.equal(byName.dalan_answer.annotations.readOnlyHint, false);
   assert.equal(byName.dalan_answer.annotations.idempotentHint, true);
+  assert.deepEqual(byName.dalan_note.inputSchema.required, ['request_id', 'text']);
+  assert.equal(byName.dalan_note.annotations.readOnlyHint, false);
+  assert.equal(byName.dalan_note.annotations.idempotentHint, false);
   assert.match(byName.dalan_wait.description, /dalan_questions.*dalan_answer.*dalan_wait/);
   for (const [name, destructiveHint] of [['dalan_cancel', true], ['dalan_accept', false], ['dalan_correct', false]]) {
     const { annotations: { readOnlyHint, destructiveHint: destructive, idempotentHint, openWorldHint } } = byName[name];
@@ -643,6 +668,54 @@ try {
   assert.notEqual(textOf(notFinished).status, 'finished');
 
   const { claim_id } = await workerCall('claim', { request_id: requestId, claimant: 'acme-agent' });
+  // Messaging reaches only this disposable bridge and its fixture worker.
+  const noteText = 'é'.repeat(2048);
+  const note = await call('dalan_note', { request_id: requestId, text: noteText });
+  assert.notEqual(note.isError, true, JSON.stringify(note));
+  const noted = textOf(note);
+  assert.deepEqual(Object.keys(noted).sort(), ['at', 'id', 'request_id'], 'the owner reply is a receipt, not a text echo');
+  assert.equal(noted.request_id, requestId);
+  assert.match(noted.id, /^note_owner_/);
+  assert.ok(Number.isFinite(Date.parse(noted.at)), 'the owner receipt has a valid timestamp');
+  const savedNote = (await workerCall('get', { request_id: requestId })).owner_notes.find(item => item.id === noted.id);
+  assert.equal(savedNote?.text, noteText, 'only the same stored note supplies its text');
+  const oversizedNote = await call('dalan_note', { request_id: requestId, text: 'é'.repeat(2049) });
+  assert.equal(oversizedNote.isError, true);
+  assert.match(oversizedNote.content[0].text, /4096 UTF-8 bytes/);
+  assert.equal((await call('dalan_note', { request_id: 'req_missing_note_fixture', text: 'fixture note' })).isError, true);
+
+  const tellText = 'Fixture message  with "--worker" as ordinary text.';
+  const told = await call('dalan_tell', { text: tellText, worker: WORKER, request_id: requestId });
+  assert.notEqual(told.isError, true, JSON.stringify(told));
+  const messageId = textOf(told).message_id;
+  assert.match(messageId, /^msg_/);
+  const pendingMessage = async id => (await workerCall('list_pending', {})).assignments.find(item => item.message_id === id);
+  const pendingTell = await pendingMessage(messageId);
+  assert.equal(pendingTell?.title, tellText);
+  assert.equal(pendingTell?.bound_request_id, requestId);
+  const unlinked = await call('dalan_tell', { text: 'Unlinked fixture message', worker: WORKER });
+  assert.notEqual(unlinked.isError, true, JSON.stringify(unlinked));
+  const unlinkedId = textOf(unlinked).message_id;
+  assert.equal((await pendingMessage(unlinkedId))?.bound_request_id, undefined);
+  assert.ok(await pendingMessage(unlinkedId));
+  for (const [name, args] of [
+    ['dalan_note', { request_id: requestId, text: '-fixture note' }],
+    ['dalan_tell', { text: '--work', worker: WORKER }],
+    ['dalan_tell', { text: 'fixture message', worker: 'no-such-worker' }],
+    ['dalan_tell', { text: 'fixture message', request_id: 'req_missing_tell_fixture' }],
+    ['dalan_untell', { message_id: messageId, worker: '' }],
+    ['dalan_untell', { message_id: messageId, worker: 'no-such-worker' }],
+  ]) assert.equal((await call(name, args)).isError, true, name);
+  assert.ok(await pendingMessage(messageId), 'a refused withdrawal must not change the pending message');
+  const untold = await call('dalan_untell', { message_id: messageId, worker: WORKER });
+  assert.notEqual(untold.isError, true, JSON.stringify(untold));
+  assert.equal(textOf(untold).message_id, messageId);
+  assert.equal(textOf(untold).status, 'withdrawn');
+  assert.equal(await pendingMessage(messageId), undefined);
+  assert.equal((await workerCall('get', { request_id: messageId })).message.status, 'withdrawn');
+  assert.equal(textOf(await call('dalan_untell', { message_id: unlinkedId })).status, 'withdrawn');
+  assert.equal((await workerCall('get', { request_id: requestId })).owner_notes.length, 1);
+
   // openSession is a real generic worker client; questions-v1 exposes identified questions.
   const questionId = 'roundtrip.question';
   await workerCall('ask_question', { request_id: requestId, claim_id, question_id: questionId, text: 'Which report phrase?', purpose: 'clarification' });

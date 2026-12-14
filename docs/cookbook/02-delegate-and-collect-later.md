@@ -19,10 +19,22 @@ dalan get REQUEST_ID --json
 
 `dalan inbox` lists what needs you: finished results you have not read, open questions, undecided results and bridge-cancelled jobs, by default for the last 72 hours. Outside an agent session, `dalan inbox --all` lists every producer's jobs on this bridge home. `dalan get` on a finished job prints the report and marks it read.
 
-Two ways to be told instead of checking:
+### Wait for one job, or wait for room to refill
 
-- `dalan wait REQUEST_ID` blocks until the job stops (see [the first recipe](01-delegate-and-wait.md) for exit codes).
-- `dalan wait --drained` waits until all of one producer's jobs have settled. It prints one JSON line and exits 0 (`drained`), 3 (`attention`: a new blocker or question), 5 (`worker_break`), 6 (`paused`), 124 (timeout) and so on. Pass `--producer-thread ID` outside an agent session; inside a Claude Code or Codex session the producer comes from the session.
+- **One job:** `dalan wait REQUEST_ID` blocks until the job stops, needs attention, or times out. See [the first recipe](01-delegate-and-wait.md) for exit codes.
+- **Room to refill:** `dalan wait --drained` normally exits at zero claimed jobs and **at most one queued job** for the producer, when refilling is allowed. Check `in_flight.queued` and `in_flight.claimed` in the JSON. If one job is queued already when the wait starts, it waits for a job to finish rather than immediately exiting to refill.
+
+For zero queued and zero claimed jobs, use both limits:
+
+```sh
+dalan wait --drained --producer-thread PRODUCER_ID --max-claimed 0 --max-queued 0
+```
+
+Use the producer ID that submitted the jobs. Inside the same Claude Code or Codex session, omit `--producer-thread` to use that session's ID. This looks at the producer's readable jobs, not a snapshot of your batch. If the JSON lists IDs under `unknown`, check them separately; zero in flight does not mean those jobs finished.
+
+The command prints one JSON line. Exit 0 (`drained`) means the selected limits were met. Exit 3 (`attention`) means a new blocker or question; 5 (`worker_break`), 6 (`paused`), and 124 (`timeout`) do not mean the queue is empty. An existing pause, break, or throttle hold can delay the refill signal.
+
+For an exact batch, keep its request IDs and check each with `dalan get REQUEST_ID --json` or wait on each ID. A terminal job may be cancelled or have a blocked or failed report. Review the outcome and patch before recording a decision, even when nothing is queued or claimed.
 
 If you lose the request ID, `dalan recent-jobs` finds recent jobs you submitted from this bridge home.
 

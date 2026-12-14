@@ -1,5 +1,6 @@
 // The one-command install on both systems, with fakes for launchctl, systemctl and Gozar: `service install --worker W --route R`,
 // a second run that changes nothing, the update job, the default-home pointer, the CLI following the updater, and uninstall.
+import { readServiceReadiness } from '../src/service-readiness.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -49,7 +50,11 @@ const preferred = process.env.TMPDIR ?? path.join(os.homedir(), '.tmp');
 const deepest = path.join('d1-XXXXXX', 'unknown-install', '.local/share/dalan-service/.local/share/dalan/admin.sock');
 const scratch = Buffer.byteLength(path.join(preferred, deepest)) <= 103 ? preferred : fs.realpathSync('/tmp');
 fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
-const root = fs.mkdtempSync(path.join(scratch, 'd1-'));
+// Hosted check runners may spell a disposable directory through /tmp. Use the
+// real path before passing its child to the installer's unchanged path fence.
+const canonicalScratch = fs.realpathSync(scratch);
+const root = fs.mkdtempSync(path.join(Buffer.byteLength(path.join(canonicalScratch, deepest)) <= 103
+  ? canonicalScratch : fs.realpathSync('/tmp'), 'd1-'));
 const sandbox = name => {
   const userHome = path.join(root, name);
   fs.mkdirSync(path.join(userHome, '.config'), { recursive: true, mode: 0o700 });
@@ -71,13 +76,22 @@ const fakeLaunchctl = () => {
 };
 const systemctlCalls = [];
 const spawnSystemctl = (cmd, args) => { systemctlCalls.push([cmd, ...args]); return { status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' }; };
+const fakePlistLint = (command, args) => {
+  assert.equal(command, 'plutil');
+  assert.equal(args.length, 2);
+  assert.equal(args[0], '-lint');
+  assert.ok(args[1].startsWith(root + path.sep), 'the fake linter only reads a disposable generated plist');
+  const xml = fs.readFileSync(args[1], 'utf8');
+  const generated = xml.includes(MARKER) && xml.includes('<plist version="1.0">') && xml.trimEnd().endsWith('</plist>');
+  return { status: generated ? 0 : 1, stdout: '', stderr: '' };
+};
 const seamsFor = (name, platform, extra = {}) => {
   const box = sandbox(name), launchctl = fakeLaunchctl(), gozar = createFakeGozar({ providerIds: { cand_stable: 'qz-opaque-17' } });
   const closed = [];
   const closeRoute = gozar.closeRoute; gozar.closeRoute = async request => { closed.push(request.handle); return closeRoute(request); };
   const ensure = gozar.ensureRoute; gozar.ensureRoute = async query => { const view = await ensure(query); return { ...view, verification: { ...(view.verification ?? {}), status: 'verified', method: 'challenge' } }; };
   const seams = { env: box.env, platform, gozar, node: '/usr/bin/node', repo: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'), spawn: spawnSystemctl,
-    waitForSocket: async () => true, freePort: async () => 8789, launchd: { spawn: launchctl.spawn, uid: 501, env: box.env }, consent: async () => true, ...extra };
+    waitForSocket: async () => true, freePort: async () => 8789, launchd: { spawn: launchctl.spawn, plistSpawn: fakePlistLint, uid: 501, env: box.env }, consent: async () => true, ...extra };
   return { ...box, launchctl, gozar, closed, seams };
 };
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
@@ -420,6 +434,98 @@ try {
       assert.deepEqual(box.gozar.fake.state.calls, [], '--write-units-only: Gozar is not asked for anything');
       assert.ok(written.units.every(unit => fs.existsSync(path.join(unitDirOf(box), unit))));
     }
+    // A failed ordinary Linux write must not leave a malformed unit under a final name.
+    {
+      const box = seamsFor('wuo-part', 'linux'), home = options(box).home, dir = unitDirOf(box);
+      const unexpected = () => { throw new Error('offline unit preview performed a live operation'); };
+      const prepare = () => installService(options(box, { writeUnitsOnly: true }),
+        { ...box.seams, spawn: unexpected, waitForSocket: unexpected, freePort: unexpected });
+      const write = fs.writeFileSync;
+      let attempted = 0;
+      try {
+        fs.writeFileSync = (file, value, options) => {
+          if (typeof file === 'string' && file.startsWith(dir + path.sep) && ++attempted === 2) {
+            write.call(fs, file, value.slice(0, 7), options);
+            throw Object.assign(new Error('fixture partial unit write'), { code: 'EIO' });
+          }
+          return write.call(fs, file, value, options);
+        };
+        await assert.rejects(prepare(), /fixture partial unit write/);
+      } finally { fs.writeFileSync = write; }
+      assert.equal(attempted, 2, 'the second unit write was interrupted after bytes were written');
+      assert.deepEqual(fs.readdirSync(dir), [], 'OfflineLinuxPreviewDoesNotPublishAnIncompleteUnitSet');
+      const written = await prepare();
+      const files = written.units.map(name => path.join(dir, name));
+      const inodes = files.map(file => fs.lstatSync(file, { bigint: true }).ino);
+      const bytes = files.map(file => fs.readFileSync(file, 'utf8'));
+      assert.ok(bytes.every(contents => contents.length > 7));
+      assert.deepEqual((await prepare()).units, written.units);
+      assert.deepEqual(files.map(file => fs.lstatSync(file, { bigint: true }).ino), inodes);
+      assert.deepEqual(fs.readdirSync(dir).sort(), [...written.units].sort(), 'private staging is cleaned up');
+      assert.equal(fs.existsSync(home), false);
+      assert.deepEqual(box.gozar.fake.state.calls, []);
+      console.log('PASS OfflineLinuxPreviewDoesNotPublishAnIncompleteUnitSet');
+    }
+    // Offline launchd preparation is create-only even if the existing file
+    // still carries Dalan's own generation marker.
+    {
+      const box = seamsFor('wuo-mac', 'darwin'), home = options(box).home;
+      const prepare = () => installService(options(box, { writeUnitsOnly: true }), box.seams);
+      const written = await prepare();
+      assert.equal(written.started, false);
+      assert.equal(written.route, null);
+      const file = path.join(box.userHome, 'Library', 'LaunchAgents', written.units[0]);
+      const original = fs.readFileSync(file, 'utf8');
+      const before = fs.lstatSync(file, { bigint: true });
+      assert.ok(original.includes(MARKER));
+      assert.deepEqual((await prepare()).units, written.units);
+      assert.equal(fs.lstatSync(file, { bigint: true }).ino, before.ino, 'identical offline retry replaces no file');
+      const edited = original + '\n<!-- retained operator edit -->\n';
+      fs.writeFileSync(file, edited);
+      await assert.rejects(prepare(), /offline unit preview will not replace a different file/,
+        'OfflineLaunchdPreviewPreservesAnEditedGeneratedUnit');
+      assert.equal(fs.readFileSync(file, 'utf8'), edited, 'a generation marker does not authorize a preview overwrite');
+      assert.equal(fs.existsSync(home), false);
+      assert.deepEqual(box.launchctl.log, [], 'no actual or simulated supervisor operation');
+      assert.deepEqual(box.gozar.fake.state.calls, [], 'no route provider operation');
+    }
+    // A preparation that changes while the fake supervisor check is pending
+    // is not the plan this invocation may confirm or publish.
+    {
+      const box = seamsFor('plan-binding', 'linux'), home = options(box).home;
+      let observedFile;
+      await assert.rejects(installService(options(box), { ...box.seams, waitForSocket: async () => {
+        observedFile = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
+        const pending = JSON.parse(fs.readFileSync(observedFile, 'utf8'));
+        fs.writeFileSync(observedFile, JSON.stringify({ ...pending, workers: ['changed-fixture-worker'] }));
+        return true;
+      } }), /no longer matches the inspected install plan/, 'InstallDoesNotConfirmChangedReviewedPlan');
+      const preserved = JSON.parse(fs.readFileSync(observedFile, 'utf8'));
+      assert.deepEqual(preserved.workers, ['changed-fixture-worker'], 'the mismatched record is not silently repaired');
+      assert.equal(preserved.install_phase, 'prepared');
+      assert.equal(fs.existsSync(path.join(home, 'resource-url')), false);
+      assert.equal(readServiceReadiness(home).installation, 'unknown');
+    }
+    // The fake supervisor keeps the receipt bytes but replaces their directory.
+    // Reusing the same pathname is not continuation of the same preparation.
+    {
+      const box = seamsFor('home-binding', 'linux'), home = options(box).home;
+      let observedFile, original;
+      await assert.rejects(installService(options(box), { ...box.seams, waitForSocket: async () => {
+        const config = defaultPath(home, '.config/dot-bridge');
+        observedFile = path.join(config, 'service-install.json');
+        original = fs.readFileSync(observedFile);
+        fs.renameSync(config, config + '-fixture-old');
+        fs.mkdirSync(config, { mode: 0o700 });
+        fs.writeFileSync(observedFile, original, { mode: 0o600 });
+        return true;
+      } }), /no longer the inspected service home/, 'InstallDoesNotContinueInReplacedServiceHome');
+      assert.deepEqual(fs.readFileSync(observedFile), original, 'the unchanged receipt is not rewritten');
+      assert.equal(JSON.parse(original.toString('utf8')).install_phase, 'prepared');
+      assert.equal(fs.existsSync(path.join(home, 'resource-url')), false);
+      assert.equal(readServiceReadiness(home).installation, 'unknown');
+      assert.equal(readServiceReadiness(home).reason, 'installer-home-binding-mismatch');
+    }
     // A failure after the allocation keeps the route's handle in the receipt, so `dalan service uninstall` releases it.
     {
       const box = seamsFor('late', 'linux'), home = options(box).home;
@@ -428,6 +534,21 @@ try {
       assert.ok(pin, 'the route was allocated');
       const kept = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.deepEqual(kept.route_handle, pin.view.handle, 'the receipt holds the handle of the allocated route');
+      assert.match(kept.install_plan_sha256, /^[0-9a-f]{64}$/, 'the prepared receipt binds the original setup plan');
+      assert.match(kept.install_home_sha256, /^[0-9a-f]{64}$/, 'the prepared receipt binds the actual local directories');
+      assert.equal(kept.install_phase, 'prepared', 'an interrupted install must not publish a completion milestone');
+      assert.equal(readServiceReadiness(home).installation, 'prepared');
+      const resumed = await installService(options(box), box.seams);
+      assert.equal(resumed.started, true);
+      const complete = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
+      assert.equal(complete.install_phase, 'completed', 'successful retry records completion after the original preparation');
+      assert.equal(complete.install_plan_sha256, kept.install_plan_sha256, 'retry preserves the exact prepared plan binding');
+      assert.equal(complete.install_home_sha256, kept.install_home_sha256, 'retry keeps the same owned directories');
+      assert.deepEqual(complete.route_handle, pin.view.handle, 'recovery retains the single original route record');
+      const observation = readServiceReadiness(home);
+      assert.equal(observation.installation, 'completed');
+      assert.equal(observation.runtime, 'not-checked');
+      assert.equal(observation.managed_readiness, 'unqualified');
       await uninstallService({ home, confirmRouteStop: async () => true }, box.seams);
       assert.deepEqual(box.closed, [pin.view.handle], 'uninstall releases the route the failed install allocated');
     }
