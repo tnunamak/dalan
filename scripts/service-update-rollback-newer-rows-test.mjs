@@ -44,6 +44,8 @@ function fixture(onCandidateRestart) {
     installRelease: async (_h, r) => { const c = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return c; },
     probeService: async h => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(h, 'current')), 'package.json'), 'utf8')).version, catalogs }),
     probeCandidate: async () => ({ version: '0.7.0', catalogs }),
+    // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.
+    rehearseMigration: async () => null,
     controlService: async (_r, action) => { if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
     healthTimeoutMs: 200,
   };
