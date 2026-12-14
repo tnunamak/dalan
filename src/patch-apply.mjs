@@ -19,6 +19,7 @@ const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
+export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
 const grantError = (local_code, message) => Object.assign(new Error(local_code + ': ' + message), {local_code});
 
 export function readMaterializeGrant(file) {
@@ -119,8 +120,9 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, prBase=null, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
+  if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
     throw new Error('materialize needs a current, finished result');
@@ -209,7 +211,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
       Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
+        repo,branch:decision.branch,title,description,introduction,fetchBase,prBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -368,7 +370,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   scanPublicationText(read.stdout,budget);
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, prBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -431,9 +433,15 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     // Fetch only from the already matched push URL, even if the remote's fetch URL differs.
     gitCmd(dir,['fetch','--no-tags',remote,baseSha],'fetch pinned base commit',undefined,true);
   }
-  const targetBase = ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
+  // A repository that builds on a branch other than its default names it; the pinned base must already be part of that branch.
+  const targetBase = prBase ?? ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
   if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
-  gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify repository default branch');
+  gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],prBase?'verify pull request base branch':'verify repository default branch');
+  if(prBase) {
+    gitCmd(dir,['fetch','--no-tags',remote,'refs/heads/'+prBase],'fetch pull request base branch',undefined,true);
+    const reachable=budget.git(dir,['merge-base','--is-ancestor',baseSha,'FETCH_HEAD'],undefined,privateEnv).status===0;
+    if(!reachable) throw Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${prBase} branch of ${ghRepo}, so a pull request into ${prBase} would carry unrelated history. Pin the job to a commit on ${prBase}, or publish without --base`),{local_code:'base_not_on_pr_base'});
+  }
   const worktree = path.join(temp,'checkout');
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
@@ -750,3 +758,6 @@ export async function detectPresentPatches(builds, cwd, { fetchPatch, onError = 
   }
   return done;
 }
+
+// Reused by the steward to check a fix patch exactly as a first publication is checked.
+export { publicationBudget, githubPushRepo, verifyPreparedEntries, scanPublicationText, verifyPreparedBlobs };

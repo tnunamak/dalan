@@ -1,0 +1,130 @@
+// Put a worker's sealed patch on top of an existing pull request branch. The push is a compare-and-set: it succeeds only while
+// the branch still points at the commit the patch was made against. A branch that moved is reported as stale and is never
+// pushed over. The commit is built in a private index, so the clone's own files and index are not touched.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { gitEnv } from './git-env.mjs';
+import { ghEnv } from './gh-env.mjs';
+import { githubPushRepo, listPatchFiles, publicationBudget, scanPublicationText, verifyPreparedBlobs, verifyPreparedEntries } from './patch-apply.mjs';
+
+const sha40 = /^[a-f0-9]{40}$/;
+const branchName = /^dalan\/[-\w]{8,128}$/;
+const identityKeys = new Set(['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE']);
+
+function run(clone, args, { input, env, label, timeout = 60000, encoding = 'utf8' }) {
+  const result = spawnSync(process.env.DALAN_GIT || 'git', ['-C', clone, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+    { input, env, encoding, maxBuffer: 64 * 1024 * 1024, timeout, killSignal: 'SIGKILL' });
+  result.label = label;
+  return result;
+}
+function must(clone, args, options) {
+  const result = run(clone, args, options);
+  if (result.error || result.status !== 0) throw new Error(`steward: ${options.label} failed${result.status == null ? '' : ` (exit ${result.status})`}${result.stderr ? `: ${String(result.stderr).trim().split('\n').pop().slice(0, 200)}` : ''}`);
+  return typeof result.stdout === 'string' ? result.stdout.trim() : result.stdout;
+}
+
+// The one remote of the clone whose push URL is this GitHub repository, as materialize requires.
+export function remoteForRepo(clone, repo) {
+  const env = gitEnv();
+  must(clone, ['rev-parse', '--show-toplevel'], { env, label: 'verify the clone' });
+  const names = must(clone, ['remote'], { env, label: 'list remotes' }).split(/\r?\n/).filter(Boolean);
+  const matching = names.filter(name => {
+    const urls = must(clone, ['remote', 'get-url', '--push', '--all', '--', name], { env, label: 'read push URL' }).split(/\r?\n/);
+    return urls.length === 1 && githubPushRepo(urls[0]) === repo.toLowerCase();
+  });
+  if (matching.length !== 1) throw new Error(`steward: ${clone} needs exactly one remote whose push URL is github.com/${repo}`);
+  return matching[0];
+}
+
+// The author and committer the owner's own git would use; the date is fixed so a repeat builds the identical commit.
+function commitIdentity(clone, commitDate) {
+  const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') || identityKeys.has(key)));
+  const env = { ...gitEnv(), GIT_TERMINAL_PROMPT: '0' };
+  for (const role of ['AUTHOR', 'COMMITTER']) {
+    const text = must(clone, ['var', `GIT_${role}_IDENT`], { env: { ...base, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }, label: 'read the local commit identity' });
+    const parts = /^([^<>\u0000-\u001f\u007f]{1,250}) <([^<>\u0000-\u001f\u007f]{1,250})> (\d{1,16}) ([+-]\d{4})$/u.exec(text);
+    if (!parts) throw new Error('steward: the clone needs a git user.name and user.email to commit with');
+    env[`GIT_${role}_NAME`] = parts[1];
+    env[`GIT_${role}_EMAIL`] = parts[2];
+    env[`GIT_${role}_DATE`] = commitDate ?? `${parts[3]} ${parts[4]}`;
+  }
+  return env;
+}
+
+function remoteTip(clone, remote, ref, env) {
+  const out = must(clone, ['ls-remote', '--heads', remote, ref], { env, label: 'read the remote branch' });
+  if (!out) return null;
+  const cols = out.split(/\s+/);
+  if (cols.length !== 2 || !sha40.test(cols[0]) || cols[1] !== ref) throw new Error('steward: the remote answered with an unexpected branch');
+  return cols[0];
+}
+
+// Returns {sha, pushed:true}, {sha, already:true} when the branch already holds this exact commit, or {stale:true}.
+// beforePush(sha) runs once the commit exists and before the push, so the caller can record the SHA it is about to publish.
+export function applySealedPatchToBranch({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, beforePush = () => {}, timeoutMs = 120000 }) {
+  if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
+  if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
+  const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
+  const ref = `refs/heads/${branch}`;
+  const budget = publicationBudget(timeoutMs);
+  const localEnv = gitEnv(); delete localEnv.GIT_ASKPASS; localEnv.GIT_NO_REPLACE_OBJECTS = '1';
+  const netEnv = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
+  must(clone, ['rev-parse', '--show-toplevel'], { env: localEnv, label: 'verify the clone' });
+  const has = sha => run(clone, ['cat-file', '-e', `${sha}^{commit}`], { env: localEnv, label: 'look for the commit' }).status === 0;
+  if (!has(expectedSha)) {
+    run(clone, ['fetch', '--no-tags', remote, ref], { env: netEnv, label: 'fetch the branch' });
+    if (!has(expectedSha)) run(clone, ['fetch', '--no-tags', remote, expectedSha], { env: netEnv, label: 'fetch the base commit' });
+    if (!has(expectedSha)) throw new Error('steward: the commit this fix was made against is not in the clone or on the remote');
+  }
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-'));
+  try {
+    const files = listPatchFiles(temp, body, undefined, budget.git);
+    const indexEnv = { ...localEnv, GIT_INDEX_FILE: path.join(temp, 'index') };
+    must(clone, ['read-tree', expectedSha], { env: indexEnv, label: 'read the base tree' });
+    for (const phase of [['--check'], []]) {
+      const applied = run(clone, ['-c', 'apply.ignoreWhitespace=no', 'apply', '--cached', '--whitespace=nowarn', ...phase, '-'], { input: body, env: indexEnv, label: 'apply the sealed patch' });
+      if (applied.status !== 0) throw Object.assign(new Error('steward: the sealed patch does not apply to the commit it was made against'), { local_code: 'patch_does_not_apply' });
+    }
+    const baseTree = must(clone, ['rev-parse', `${expectedSha}^{tree}`], { env: localEnv, label: 'read the base tree' });
+    const tree = must(clone, ['write-tree'], { env: indexEnv, label: 'write the patched tree' });
+    if (tree === baseTree) throw Object.assign(new Error('steward: the sealed patch changes nothing'), { local_code: 'patch_empty' });
+    const changed = run(clone, ['diff-tree', '-r', '--raw', '--no-abbrev', '-z', '--no-renames', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-relative', baseTree, tree],
+      { env: localEnv, label: 'list the changed files', encoding: 'buffer' });
+    const prepared = verifyPreparedEntries(changed, files);
+    for (const name of prepared.paths) scanPublicationText(Buffer.from(name), budget);
+    scanPublicationText(Buffer.from(message), budget);
+    verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);
+    const commitEnv = commitIdentity(clone, commitDate);
+    const sha = must(clone, ['commit-tree', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
+    if (!sha40.test(sha)) throw new Error('steward: git did not return a commit');
+    const tip = remoteTip(clone, remote, ref, netEnv);
+    if (tip === sha) return { sha, already: true };
+    if (tip !== expectedSha) return { stale: true };
+    beforePush(sha);
+    const push = run(clone, ['push', '--no-follow-tags', `--force-with-lease=${ref}:${expectedSha}`, remote, `${sha}:${ref}`], { env: netEnv, label: 'push the branch' });
+    if (push.status === 0) return { sha, pushed: true };
+    // Either the lease held the push back (the branch moved), the reply was lost after the push worked, or the push failed.
+    const after = remoteTip(clone, remote, ref, netEnv);
+    if (after === sha) return { sha, already: true };
+    if (after !== expectedSha) return { stale: true };
+    throw new Error(`steward: the push failed: ${String(push.stderr ?? '').trim().split('\n').pop().slice(0, 200)}`);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+}
+
+// The files a merge of the pull request branch into its base would conflict on, or [] when git cannot tell (older git, no network).
+export function conflictingPaths({ clone, remote, base, branch }) {
+  try {
+    const env = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, local = gitEnv();
+    const tip = ref => {
+      must(clone, ['fetch', '--no-tags', remote, ref], { env, label: 'fetch a branch' });
+      return must(clone, ['rev-parse', 'FETCH_HEAD'], { env: local, label: 'read the fetched commit' });
+    };
+    const baseTip = tip(`refs/heads/${base}`), headTip = tip(`refs/heads/${branch}`);
+    const merged = run(clone, ['merge-tree', '--write-tree', '--name-only', '--no-messages', baseTip, headTip], { env: local, label: 'try the merge' });
+    if (merged.status !== 1) return [];
+    const [, ...rest] = String(merged.stdout).split('\n');
+    return [...new Set(rest.slice(0, rest.indexOf('') < 0 ? rest.length : rest.indexOf('')))].filter(Boolean).slice(0, 50);
+  } catch { return []; }
+}

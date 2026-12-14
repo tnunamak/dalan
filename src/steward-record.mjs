@@ -1,0 +1,89 @@
+// The steward's durable record: one row per action, written as an intent before the external effect and settled after it.
+// A pass that dies between the two finds the intent and reads the remote state before it acts again. Nothing here talks to
+// GitHub or the bridge.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { writeAtomic } from './as-files.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
+import { defaultPath } from './paths.mjs';
+
+export const PASS_PERIOD_SECONDS = 300;
+export const stewardDir = home => defaultPath(home, '.local/share/dot-bridge', 'steward');
+export const sha256 = value => createHash('sha256').update(value).digest('hex');
+
+function privateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const info = fs.lstatSync(dir);
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`steward directory ${dir} must be a real directory`);
+  fs.chmodSync(dir, 0o700);
+}
+
+// Two passes never overlap: the lock is held by the kernel for the life of the process.
+export function acquirePassLock(dir) {
+  privateDir(dir);
+  return acquirePrivateLock(path.join(dir, 'pass.lock'), 'another steward pass is running');
+}
+
+// A preview (`dryRun`) of a home with no record yet reads an empty one in memory and creates no file.
+export function openRecord(dir, { now = () => new Date(), dryRun = false } = {}) {
+  const file = path.join(dir, 'steward.sqlite');
+  const volatile = dryRun && !fs.existsSync(file);
+  if (!volatile) privateDir(dir);
+  const db = new DatabaseSync(volatile ? ':memory:' : file);
+  if (!volatile) fs.chmodSync(file, 0o600);
+  db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;${volatile ? '' : ' PRAGMA journal_mode=WAL;'}
+    CREATE TABLE IF NOT EXISTS actions(key TEXT PRIMARY KEY, object TEXT, action TEXT, input_sha TEXT,
+      state TEXT CHECK(state IN ('intent','done','retry','terminal')), detail TEXT, payload TEXT, attempts INTEGER, created_at TEXT, updated_at TEXT);
+    CREATE TABLE IF NOT EXISTS pushed(repo TEXT, pr INTEGER, sha TEXT, PRIMARY KEY(repo,pr,sha));`);
+  if (!volatile) for (const suffix of ['-wal', '-shm']) try { fs.chmodSync(file + suffix, 0o600); } catch { /* not created yet */ }
+  const stamp = () => now().toISOString();
+  const get = key => db.prepare('SELECT * FROM actions WHERE key=?').get(key) ?? null;
+  return {
+    get,
+    // Write the intent before the effect. The payload is kept as first written: a retry resends those bytes. A row in
+    // `retry` becomes an intent again and counts the attempt; a settled row stays as it is.
+    begin({ key, object, action, input, payload = null }) {
+      const at = stamp();
+      db.prepare(`INSERT INTO actions(key,object,action,input_sha,state,detail,payload,attempts,created_at,updated_at) VALUES(?,?,?,?,'intent',NULL,?,1,?,?)
+        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, updated_at=excluded.updated_at WHERE state='retry'`)
+        .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
+      return get(key);
+    },
+    settle(key, state, detail = null) {
+      db.prepare('UPDATE actions SET state=?, detail=?, updated_at=? WHERE key=?').run(state, detail === null ? null : String(detail), stamp(), key);
+    },
+    // Observations the steward makes without an effect (a pull request's current state). Not an intent.
+    note(key, object, action, detail) {
+      const at = stamp();
+      db.prepare(`INSERT INTO actions(key,object,action,state,detail,attempts,created_at,updated_at) VALUES(?,?,?,'done',?,0,?,?)
+        ON CONFLICT(key) DO UPDATE SET detail=excluded.detail, updated_at=excluded.updated_at`).run(key, object, action, String(detail), at, at);
+    },
+    forget(key) { db.prepare('DELETE FROM actions WHERE key=?').run(key); },
+    all: () => db.prepare('SELECT * FROM actions ORDER BY created_at, key').all(),
+    byAction: (action, object) => object === undefined
+      ? db.prepare('SELECT * FROM actions WHERE action=? ORDER BY created_at, key').all(action)
+      : db.prepare('SELECT * FROM actions WHERE action=? AND object=? ORDER BY created_at, key').all(action, object),
+    addPushed: (repo, pr, sha) => { db.prepare('INSERT OR IGNORE INTO pushed(repo,pr,sha) VALUES(?,?,?)').run(repo.toLowerCase(), pr, sha); },
+    isPushed: (repo, pr, sha) => !!db.prepare('SELECT 1 FROM pushed WHERE repo=? AND pr=? AND sha=?').get(repo.toLowerCase(), pr, sha),
+    pushedFor: (repo, pr) => db.prepare('SELECT sha FROM pushed WHERE repo=? AND pr=?').all(repo.toLowerCase(), pr).map(row => row.sha),
+    stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),
+    close() { db.close(); },
+  };
+}
+
+// The summary the bridge and `dalan steward status` read. Written whole or not at all; a dry run never calls it.
+export function writeLastPass(dir, summary) {
+  privateDir(dir);
+  const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0, ...summary.counts };
+  const body = { schema_version: 1, started_at: summary.started_at, finished_at: summary.finished_at, version: summary.version,
+    policy_sha256: summary.policy_sha256, ok: summary.ok, period_seconds: PASS_PERIOD_SECONDS, counts, errors: summary.errors ?? [] };
+  writeAtomic(path.join(dir, 'last-pass.json'), JSON.stringify(body, null, 2) + '\n');
+  return body;
+}
+
+export function readLastPass(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'last-pass.json'), 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}

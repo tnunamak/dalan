@@ -1,0 +1,79 @@
+# Steward: the owner's standing duties, run by Dalan
+
+Status: built, 2026-12-14 (engine only). User guide: [steward](../features/steward.md).
+
+## Problem
+
+An owner who runs work every day repeats the same chores after each job: publish the finished patch, send a fix job when a pull request fails CI, and record that a merged patch was useful. Owner scripts do this with private markers and fail without telling anyone.
+
+## What the steward is
+
+A deterministic, level-triggered reconciler. `dalan steward tick` reads one policy file and the observed state (bridge jobs, GitHub pull requests and checks) and takes the actions that move the observed state toward the declared state. It writes no code: it submits worker jobs, applies their sealed patches and records results. It calls only core operations, so it cannot do anything the owner could not do by hand with the same grants.
+
+| Layer | Owns | Lives in |
+|---|---|---|
+| Core | `materialize` (now with `prBase`), job submit, `decide`, sealed-patch preparation checks. | `src/patch-apply.mjs`, bridge |
+| Configuration | Repos, clones, repair worker, attempt budget, `pr_base`, `exclude`. | `steward.json` (policy), `materialize.json` (grant, unchanged) |
+| Orchestration | Duty order, durable record, last-pass summary. | `src/steward.mjs`, `src/steward-record.mjs`, `src/steward-cli.mjs` |
+
+The pass is pure over an injected `ops` object (`listOwned`, `getJob`, `owns`, `listPulls`, `baseFailures`, `failureBrief`, `materialize`, `authorizeFix`, `applyFix`, `submit`, `decide`). A dry run calls only read operations. Tests use a fake `ops` and real SQLite; one test uses real git against a bare remote.
+
+## Modules
+
+- `steward-policy.mjs`: strict policy loader (the `materialize.json` file rules) returning a normalized object and `policy_sha256`.
+- `steward-record.mjs`: `steward.sqlite` (tables `actions`, `pushed`), the exclusive `pass.lock`, and `last-pass.json` (atomic write).
+- `steward-github.mjs`: `gh` reads: pull requests with checks, default-branch failures, log excerpts (at most 25 matching lines per check and 7000 characters, absolute paths stripped, secrets redacted).
+- `steward-git.mjs`: `applySealedPatchToBranch`, a compare-and-set push of a sealed patch.
+- `steward.mjs`: the three duties.
+- `steward-cli.mjs`, `bin/dot-worker.mjs`: `tick`, `check`, `status`. Submit goes through the same code path as `dalan submit --file`.
+
+## Duties
+
+### Publish
+
+Owned finished implementation jobs with a sealed patch, in a repository with `publish: true`, finished at or after `publish_since`, not `steward-fix-*` or `steward-merge-*`, and not matching `exclude`. Calls `materialize` standing-only with the policy's `pr_base`.
+
+Outcomes are recorded under the key `publish:<id>`:
+
+- Published: `done` with URL, branch and head.
+- A refusal that can change (`no_standing_grant`, `no_work_grant`, `per_pr_approval_required`, transport errors): `retry`. It is tried again at once when the policy or grant file changed, and otherwise after an hour. Transport errors become terminal after five attempts.
+- A refusal that cannot change (`relationship_ended`, `patch_outside_scope`, `report_not_completed`, `content_unqualified`, a patch that cannot be prepared, `base_not_on_pr_base`): `terminal`.
+- `draft_unconfirmed`, or an error after the branch was pushed: `terminal` and counted as `needs_owner`. It is never retried, because a second try could not tell a draft that exists from one that does not.
+- `exclude` matches write an informational `excluded:<id>` row and leave the publish key empty, so removing the pattern publishes the job.
+
+### Repair
+
+For each pull request with head `dalan/<id>` where the job is owned (a receipt exists) or published by the steward. Per pass and pull request, in order:
+
+1. Human stop. The head SHA must be in the record's `pushed` table. Otherwise `human_owned`, once. SHAs are written before the push, so a crash cannot make the steward's own commit look like a person's.
+2. Apply finished fix jobs (`apply:<fixId>`). A fix whose base is not the current head is `fix_stale`. Otherwise the steward builds the commit in a temporary index (no checkout), with the job's report time as the commit date, so a retry builds the same SHA, and pushes with `--force-with-lease=refs/heads/BRANCH:EXPECTED_SHA`. A rejected lease is `fix_stale`. A tip that already equals the built commit counts as applied. The commit passes the same file-mode and secret scans as publication.
+3. A running fix job: wait. Pending checks: wait.
+4. Failed checks: drop those that also fail on the base branch (`pr_base` when set, else the default branch). Submit one fix job for the rest.
+5. A conflicting pull request: submit one merge job.
+6. The budget is the count of fix and merge jobs for the pull request. At `max_fix_attempts`, `needs_owner`.
+
+The exact submit payload is stored with the intent row and resent byte for byte on retry. Fix patch scope is the whole repository (`scope_paths: ["."]`).
+
+### Decide
+
+A merged pull request whose patch job is `done` or that has applied fix jobs records `applied` once per job (`decide:<jobId>`) when `decide_merged` is true. A closed unmerged pull request records nothing.
+
+## Record and idempotency
+
+One row per effect in `actions(key, object, action, input_sha, state, detail, payload, attempts, ...)` with `state` in `intent`, `done`, `retry`, `terminal`. The intent row is written before the effect and settled after, so a crash leaves an `intent` that the next pass resolves from remote state. SQLite runs with WAL and `synchronous=FULL`. `pass.lock` is an exclusive SQLite lock. A dry run opens the record read-only or in memory and writes nothing.
+
+## Changes to core
+
+- `materialize` takes `prBase` (CLI `--base BRANCH`). It is the `gh pr create --base` target and the post-create check target. It fetches `refs/heads/<prBase>` and refuses a job whose base commit is not an ancestor, with `base_not_on_pr_base`.
+- `patch-apply.mjs` exports its publication checks for reuse by fix patches.
+
+## Not built in this version
+
+- `dalan service steward on|off` (timer units) and bridge-side `steward_stale` and `steward_failing` alerts. The last-pass file carries what they need.
+- A fix-patch scope check against the original job's writable scope.
+- A listing of owned jobs past the newest 80 receipts.
+- A "work plan" duty that submits new work.
+
+## What it does not do
+
+It does not merge, approve or review. It does not generate work. It does not re-wake workers. It does not touch a pull request that a person opened or pushed to.

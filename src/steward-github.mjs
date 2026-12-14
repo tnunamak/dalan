@@ -1,0 +1,96 @@
+// Read-only GitHub questions the steward asks through `gh`: which pull requests Dalan opened, which checks failed and why, and
+// which checks already fail on the base branch. Everything is parsed here into plain shapes so the pass never sees gh output.
+import { spawnSync } from 'node:child_process';
+import { ghEnv } from './gh-env.mjs';
+import { redactSinkText } from './redaction.mjs';
+
+export const MAX_EXCERPT_LINES_PER_CHECK = 25;
+export const MAX_EXCERPT_CHARS = 7000;
+
+function gh(args, { timeout = 60000, env = ghEnv() } = {}) {
+  const result = spawnSync(process.env.DALAN_GH || 'gh', args, { encoding: 'utf8', env: { ...env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' }, timeout, maxBuffer: 32 * 1024 * 1024, killSignal: 'SIGKILL' });
+  if (result.error || result.status !== 0) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed${result.status == null ? '' : ` (exit ${result.status})`}: ${String(result.stderr ?? result.error?.message ?? '').trim().split('\n').pop().slice(0, 200)}`);
+  return result.stdout;
+}
+const json = (args, options) => JSON.parse(gh(args, options) || 'null');
+
+const failedConclusions = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR']);
+const okConclusions = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+
+// A check run or a commit status, as {name, state: passed|failed|pending, detailsUrl, jobId}.
+export function normalizeCheck(item) {
+  if (item?.__typename === 'StatusContext' || item?.context) {
+    const state = String(item.state ?? '').toUpperCase();
+    return { name: item.context, state: state === 'SUCCESS' ? 'passed' : ['FAILURE', 'ERROR'].includes(state) ? 'failed' : 'pending', detailsUrl: item.targetUrl ?? null, jobId: jobIdFromUrl(item.targetUrl) };
+  }
+  const status = String(item?.status ?? '').toUpperCase(), conclusion = String(item?.conclusion ?? '').toUpperCase();
+  const state = status !== 'COMPLETED' ? 'pending' : okConclusions.has(conclusion) ? 'passed' : failedConclusions.has(conclusion) ? 'failed' : 'pending';
+  return { name: item?.name ?? '', state, detailsUrl: item?.detailsUrl ?? null, jobId: jobIdFromUrl(item?.detailsUrl) };
+}
+const jobIdFromUrl = url => /\/job\/(\d+)/.exec(String(url ?? ''))?.[1] ?? null;
+
+export function normalizePull(raw) {
+  return { number: raw.number, head: raw.headRefName, headSha: raw.headRefOid, base: raw.baseRefName, state: String(raw.state).toLowerCase(),
+    merged: raw.mergedAt != null || String(raw.state).toUpperCase() === 'MERGED', mergeable: String(raw.mergeable ?? 'UNKNOWN').toLowerCase(), url: raw.url,
+    checks: (raw.statusCheckRollup ?? []).map(normalizeCheck).filter(check => check.name) };
+}
+
+// Open and recently changed pull requests whose branch Dalan names.
+export function listDalanPulls(repo) {
+  const rows = json(['pr', 'list', '--repo', repo, '--state', 'all', '--limit', '200', '--json', 'number,headRefName,headRefOid,baseRefName,mergeable,state,mergedAt,url,statusCheckRollup']);
+  return rows.filter(row => /^dalan\/[-\w]{8,128}$/.test(row.headRefName)).map(normalizePull);
+}
+
+export const defaultBranch = repo => gh(['repo', 'view', repo, '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name']).trim();
+
+// Names of the checks that failed in the latest completed run of each workflow on the base branch.
+export function baseBranchFailures(repo, branch) {
+  const base = branch ?? defaultBranch(repo);
+  const runs = json(['run', 'list', '--repo', repo, '--branch', base, '--status', 'completed', '--limit', '60', '--json', 'databaseId,workflowName,conclusion,createdAt']);
+  const latest = new Map();
+  for (const run of [...runs].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))) if (!latest.has(run.workflowName)) latest.set(run.workflowName, run);
+  const names = new Set();
+  for (const run of latest.values()) {
+    if (!failedConclusions.has(String(run.conclusion).toUpperCase())) continue;
+    const view = json(['run', 'view', String(run.databaseId), '--repo', repo, '--json', 'jobs']);
+    for (const job of view?.jobs ?? []) if (failedConclusions.has(String(job.conclusion).toUpperCase())) names.add(job.name);
+  }
+  return names;
+}
+
+const absolutePath = /(?<![\w./~-])((?:\/[\w.@+=-]+){2,})/g;
+// A log names files by where the runner kept them. The worker needs the repository path, not the runner's directory layout.
+export function stripAbsolutePaths(text) {
+  return text
+    .replace(/\/(?:home\/runner\/work|__w|github\/workspace)\/[^/\s]+(?:\/[^/\s]+)?\//g, '')
+    .replace(/\/(?:home|Users)\/[^/\s]+\//g, '')
+    .replace(absolutePath, match => match.split('/').slice(-2).join('/'));
+}
+
+const interesting = /\b(error|errors|fail|failed|failure|assert|assertion|expected|panic|exception|cannot|unable|not ok|✗|✖)\b/i;
+// Up to MAX_EXCERPT_LINES_PER_CHECK matching lines of one failed log, without timestamps, runner paths or secrets.
+export function failureExcerpt(log, limit = MAX_EXCERPT_LINES_PER_CHECK) {
+  const lines = String(log).split(/\r?\n/).map(line => line.replace(/^\S+\t[^\t]*\t/, '').replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s*/, '').trimEnd());
+  const picked = lines.filter(line => line && interesting.test(line)).slice(0, limit);
+  return stripAbsolutePaths(redactSinkText(picked.join('\n')));
+}
+
+export function checkLogExcerpt(repo, check) {
+  if (!check.jobId) return '(no log is available for this check)';
+  try { return failureExcerpt(gh(['run', 'view', '--repo', repo, '--job', check.jobId, '--log-failed'], { timeout: 120000 })) || '(the log has no error lines)'; }
+  catch (error) { return `(the log could not be read: ${error.message.slice(0, 120)})`; }
+}
+
+// Excerpts for every failed check, newest information first, within MAX_EXCERPT_CHARS in total.
+export function failureBrief(repo, failed, readExcerpt = check => checkLogExcerpt(repo, check)) {
+  const parts = [];
+  let used = 0;
+  for (const check of failed) {
+    const room = MAX_EXCERPT_CHARS - used;
+    if (room < 200) { parts.push(`${check.name}: (log omitted to keep this brief short)`); continue; }
+    const text = `### ${check.name}\n${readExcerpt(check).slice(0, room - check.name.length - 10)}`;
+    parts.push(text);
+    used += text.length;
+  }
+  return parts.join('\n\n');
+}

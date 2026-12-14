@@ -268,6 +268,7 @@ dalan worker deny assistant OWNER/REPO
 | Chaining | Follow one job with another, on the same worker or a new one. | [Chain jobs](docs/features/chaining.md) |
 | Host tools | Give a worker a tool that runs a command on your computer, such as a test suite. | [Host tool calls](docs/features/host-tools.md) |
 | Pull requests | Publish an accepted patch as a draft pull request. | [Publish a pull request](docs/features/publish-pr.md) |
+| Steward | Publish finished patches, send fixes for failing checks and record merges on a schedule. | [Steward](docs/features/steward.md) |
 | Corrections | Replace a job's brief; the old result can no longer be accepted. | `dalan correct --help` |
 
 <a id="next-steps"></a>
