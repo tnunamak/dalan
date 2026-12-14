@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { applySealedPatchToBranch, mergeInputs } from '../src/steward-git.mjs';
+import { buildFixCommit } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -107,7 +107,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
     const number = w.nextPr++;
     return { published: true, pr_url: `https://github.com/${REPO}/pull/${number}`, branch: `dalan/${id}`, verified_head_sha: sha(`head-${id}`) };
   };
-  w.applyImpl = async ({ beforePush, expectedSha }) => { const result = sha(`fixed-${expectedSha}-${w.calls.applyFix.length}`); beforePush(result); return { sha: result, pushed: true }; };
+  w.applyImpl = async ({ expectedSha }) => ({ sha: sha(`fixed-${expectedSha}-${w.calls.applyFix.length}`), ready: true });
   w.ops = {
     scanReceipts: async ({ sinceMs, settled }) => { w.calls.scan.push({ sinceMs, settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
     statuses: async items => items.map(item => ({ id: item.id, status: w.jobs.get(item.id).status })),
@@ -117,11 +117,9 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
     listPulls: async repo => structuredClone(w.pulls.get(repo) ?? []),
     baseFailures: async (repo, branch) => { w.calls.baseFailures.push([repo, branch]); return w.baseFailing; },
     failureBrief: async () => { w.calls.failureBrief++; return w.evidence ? { text: 'FAILED: expected 1 to equal 2 at src/a.test.js:3', evidence: true } : { text: '### unit\n(the log could not be read: HTTP 404)', evidence: false }; },
-    mergeInputs: async () => { w.calls.mergeInputs.push(true); return { baseTip: w.baseTip, paths: ['a.txt'] }; },
     grantFingerprint: () => w.grant,
     materialize: async args => { w.calls.materialize.push(args); return w.materializeImpl(args); },
-    authorizeFix: () => ({ push: true, reason: 'standing_grant' }),
-    applyFix: async args => { w.calls.applyFix.push(args); return w.applyImpl(args); },
+    buildFix: async args => { w.calls.applyFix.push(args); return w.applyImpl(args); },
     submit: async ({ payload, worker, execution }) => {
       w.calls.submit.push({ payload, worker, execution });
       if (w.failSubmit-- > 0) throw new Error('bridge is not running');
@@ -418,7 +416,7 @@ test('owner states are read 500 at a time, and one unreadable receipt does not h
 
 // ---------------------------------------------------------------- decide
 
-test('a merge records applied once for the patch job and each applied fix', async () => {
+test('a merge records applied once for the patch job; a fix kept for the owner is not a decision', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-merge-1', { checks: [check('ci')] });
   await w.pass();
@@ -428,11 +426,11 @@ test('a merge records applied once for the patch job and each applied fix', asyn
   assert.equal(w.calls.applyFix.length, 1);
   w.pulls.set(REPO, [pull('job-merge-1', sha('final'), { merged: true, state: 'merged' })]);
   const merged = await w.pass();
-  assert.deepEqual(w.calls.decide.map(call => call[0]).sort(), [fixId, 'job-merge-1'].sort());
+  assert.deepEqual(w.calls.decide.map(call => call[0]), ['job-merge-1']);
   assert.ok(w.calls.decide.every(call => call[1] === 'applied' && call[2] === `merged in https://github.com/${REPO}/pull/1`));
-  assert.equal(merged.counts.decided, 2);
+  assert.equal(merged.counts.decided, 1);
   await w.pass();
-  assert.equal(w.calls.decide.length, 2);
+  assert.equal(w.calls.decide.length, 1);
 
   const off = world({ repos: { [REPO]: repoEntry({ decide_merged: false }) } });
   off.addJob(finishedJob('job-off-1'));
@@ -442,7 +440,7 @@ test('a merge records applied once for the patch job and each applied fix', asyn
   assert.deepEqual(off.calls.decide, []);
 });
 
-test('a close without a merge records not_useful once for the patch and each applied fix; a later merge still records applied', async () => {
+test('a close without a merge records not_useful once for the patch; a later merge still records applied', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-closed-1', { checks: [check('unit')] });
   await w.pass();
@@ -453,20 +451,20 @@ test('a close without a merge records not_useful once for the patch and each app
   w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
   const closed = await w.pass();
   const note = 'pull request #1 closed without merge';
-  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]).sort(), [[fixId, 'not_useful', note], ['job-closed-1', 'not_useful', note]].sort());
-  assert.equal(closed.counts.decided, 2);
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1], call[2]]).sort(), [['job-closed-1', 'not_useful', note]]);
+  assert.equal(closed.counts.decided, 1);
   // A repeat pass writes nothing.
   const rows = JSON.stringify(w.record.all());
   const again = await w.pass();
-  assert.equal(w.calls.decide.length, 2);
+  assert.equal(w.calls.decide.length, 1);
   assert.deepEqual(again.actions, []);
   assert.equal(JSON.stringify(w.record.all()), rows);
   // Reopened and merged: applied is appended, once.
   w.pulls.set(REPO, [pull('job-closed-1', sha('y'), { merged: true, state: 'merged' })]);
   await w.pass();
   await w.pass();
-  assert.deepEqual(w.calls.decide.slice(2).map(call => [call[0], call[1]]).sort(), [[fixId, 'applied'], ['job-closed-1', 'applied']].sort());
-  assert.equal(w.calls.decide.length, 4);
+  assert.deepEqual(w.calls.decide.slice(1).map(call => [call[0], call[1]]), [['job-closed-1', 'applied']]);
+  assert.equal(w.calls.decide.length, 2);
 
   // A pull request the steward never published or fixed gets no decision when it closes.
   const other = world({ repos: { [REPO]: repoEntry() } });
@@ -571,15 +569,9 @@ test('a fix job is never sent without failure evidence', async () => {
   assert.equal(v.record.get(fixKey(vhead)).attempts, 3);
   await v.pass();
   assert.equal(v.calls.submit.length, 1);
-
-  // A merge job carries the conflict itself and needs no log.
-  const m = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  await publishAndWatch(m, 'job-noevidence-3', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
-  m.evidence = false;
-  assert.equal((await m.pass()).counts.fix_submitted, 1);
 });
 
-test('a finished fix is pushed only while the branch is still at its base', async () => {
+test('a finished fix is built and kept for the owner, never pushed', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-apply-1', { checks: [check('unit')] });
   await w.pass();
@@ -590,15 +582,19 @@ test('a finished fix is pushed only while the branch is still at its base', asyn
   assert.equal(w.calls.applyFix[0].expectedSha, head);
   assert.equal(w.calls.applyFix[0].branch, 'dalan/job-apply-1');
   assert.equal(w.calls.applyFix[0].clone, '/work/widget');
-  assert.equal(applied.counts.fix_applied, 1);
-  const newHead = JSON.parse(w.record.get(`apply:${fixId}`).detail).sha;
-  assert.ok(w.record.isPushed(REPO, 1, newHead));
-  // The new head, still unchecked, is waited on and no second fix job appears.
-  w.pulls.set(REPO, [pull('job-apply-1', newHead, { checks: [{ ...check('unit'), state: 'pending' }] })]);
-  const waiting = await w.pass();
-  assert.equal(waiting.counts.waiting, 1);
-  assert.equal(w.calls.submit.length, 1);
+  assert.equal(applied.counts.fix_applied, 0);
+  assert.equal(applied.counts.needs_owner, 1);
+  const done = applied.actions.find(item => item.action === 'fix_ready');
+  assert.match(done.result, /fix ready: commit [a-f0-9]{7} .*nothing was pushed.*dalan get .*dalan apply /);
+  const detail = JSON.parse(w.record.get(`apply:${fixId}`).detail);
+  assert.equal(detail.reason, 'fix_ready'); assert.equal(detail.job, fixId); assert.match(detail.sha, /^[a-f0-9]{40}$/);
+  assert.equal(w.record.get(`apply:${fixId}`).state, 'terminal');
+  assert.equal(w.record.isPushed(REPO, 1, detail.sha), false, 'the fix commit is not a head the steward pushed');
+  assert.equal(w.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
+  // The result stays a result: later passes build nothing more and send no second fix job.
+  await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
+  assert.equal(w.calls.submit.length, 1);
 });
 
 test('a fix whose branch moved is recorded stale and the next pass decides again', async () => {
@@ -666,49 +662,40 @@ test('a check that also fails on the base branch gets no fix job', async () => {
   assert.equal(w.calls.submit.length, 1);
 });
 
-test('conflicts with the base branch get a merge job pinned to the base branch tip', async () => {
+test('a conflict with the base branch is recorded for the owner: no merge job, no commit, no push', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-conflict-1', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
   const pass = await w.pass();
-  assert.equal(pass.counts.fix_submitted, 1);
-  const sent = JSON.parse(w.calls.submit[0].payload);
-  assert.equal(sent.request_id, jobId('merge', head));
-  // The job starts from the tip of the base branch, and its brief names the branch head to bring in.
-  assert.deepEqual(sent.inputs, [{ github_repo: REPO, base_sha: w.baseTip }]);
-  assert.ok(sent.brief.startsWith(`Apply the changes of pull request https://github.com/${REPO}/pull/1 (branch dalan/job-conflict-1, head ${head}) on top of this commit, keeping the branch's intent where both sides changed the same lines.`));
-  assert.match(sent.brief, /- a\.txt/);
-  assert.equal(JSON.parse(w.record.get(fixKey(head, 'merge')).detail).expected_head, head);
-  await w.pass();
-  assert.equal(w.calls.submit.length, 1);
-  assert.equal(w.calls.mergeInputs.length, 1);
+  assert.equal(pass.counts.fix_submitted, 0); assert.equal(pass.counts.needs_owner, 1);
+  assert.deepEqual(w.calls.submit, [], 'no merge job is sent');
+  assert.equal(w.calls.applyFix.length, 0, 'no commit is built');
+  const row = w.record.get(`conflict:${REPO}#1:${head.slice(0, 12)}`);
+  assert.equal(row.state, 'terminal');
+  assert.equal(JSON.parse(row.detail).reason, 'conflict');
+  assert.match(pass.actions.find(item => item.action === 'conflict').result, /does not merge or rewrite the branch\. Fix: resolve it yourself/);
+  assert.equal(w.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
+  // Recorded once for this head, shown again each pass as needs_owner, never turned into work.
+  const again = await w.pass();
+  assert.equal(again.counts.needs_owner, 1);
+  assert.deepEqual(w.calls.submit, []);
+  assert.equal(w.record.byAction('conflict').length, 1);
+  // It comes before checks: a conflict with checks still running or failing is still only recorded.
+  const busy = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  await publishAndWatch(busy, 'job-order-1', { mergeable: 'conflicting', checks: [check('unit'), check('slow', 'pending')] });
+  await busy.pass();
+  assert.deepEqual(busy.calls.submit, []); assert.equal(busy.calls.failureBrief, 0);
 });
 
-test('a finished merge job is pushed as a merge of the branch head and the base tip, and is stale only if the head moved', async () => {
+test('a merge job from an earlier version is never applied', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(w, 'job-mergeapply-1', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
-  await w.pass();
+  const head = await publishAndWatch(w, 'job-oldmerge-1', { checks: [check('unit', 'passed')] });
   const mergeId = jobId('merge', head);
+  w.record.begin({ key: fixKey(head, 'merge'), object: `${REPO}#1`, action: 'fix_job', input: 'x' });
+  w.record.settle(fixKey(head, 'merge'), 'done', JSON.stringify({ request_id: mergeId, expected_head: head }));
   w.finishFix(mergeId, w.baseTip);
-  // The base branch moved on again since the job was submitted: that is fine, CI will check the result.
-  const applied = await w.pass();
-  assert.equal(applied.counts.fix_applied, 1);
-  const call = w.calls.applyFix[0];
-  assert.equal(call.expectedSha, head);
-  assert.equal(call.treeBase, w.baseTip);
-  assert.deepEqual(call.parents, [head, w.baseTip]);
-  assert.match(call.message, /^Merge main into dalan\/job-mergeapply-1/);
-
-  // The branch head moved before the merge was applied: stale, nothing pushed.
-  const stale = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const shead = await publishAndWatch(stale, 'job-mergestale-2', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
-  await stale.pass();
-  stale.finishFix(jobId('merge', shead), stale.baseTip);
-  const moved = sha('someone pushed after the job was sent');
-  stale.record.addPushed(REPO, 1, moved);
-  stale.pulls.set(REPO, [pull('job-mergestale-2', moved, { mergeable: 'conflicting', checks: [check('unit', 'passed')] })]);
-  const result = await stale.pass();
-  assert.equal(stale.calls.applyFix.length, 0);
-  assert.ok(result.actions.some(item => item.action === 'fix_stale'));
+  await w.pass();
+  assert.equal(w.calls.applyFix.length, 0);
+  assert.equal(JSON.parse(w.record.get(`apply:${mergeId}`).detail).reason, 'superseded');
 });
 
 test('checks that are still running are waited on', async () => {
@@ -725,7 +712,9 @@ test('the attempt budget ends in needs_owner, once', async () => {
   await w.pass();
   w.finishFix(jobId('fix', head), head);
   await w.pass();
+  // The owner applied the kept fix and adopted the pull request; the new head fails again.
   const next = JSON.parse(w.record.get(`apply:${jobId('fix', head)}`).detail).sha;
+  w.record.addPushed(REPO, 1, next);
   w.pulls.set(REPO, [pull('job-budget-1', next, { checks: [check('unit')] })]);
   const stopped = await w.pass();
   assert.equal(w.calls.submit.length, 1);
@@ -863,7 +852,7 @@ const finishNoPatch = (kind, id) => ({
   'no patch': { ...finishedJob(id), report: { outcome: 'blocked', created_at: '2026-12-14T01:00:00.000Z', workspace_evidence: {} } },
 }[kind]);
 
-test('a fix or merge job that ends without a patch hands the pull request to the owner and is not sent again', async () => {
+test('a fix job that ends without a patch hands the pull request to the owner and is not sent again', async () => {
   for (const kind of ['cancelled', 'failed', 'no patch']) {
     const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
     const head = await publishAndWatch(w, `job-nopatch-${kind.length}`, { checks: [check('unit')] });
@@ -882,16 +871,6 @@ test('a fix or merge job that ends without a patch hands the pull request to the
     assert.equal(w.calls.submit.length, 1, kind);
     assert.equal(w.calls.applyFix.length, 0);
   }
-  // A merge job is handled the same way.
-  const m = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(m, 'job-nopatch-merge', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
-  await m.pass();
-  const mergeId = jobId('merge', head);
-  m.jobs.set(mergeId, finishNoPatch('cancelled', mergeId));
-  assert.equal((await m.pass()).counts.needs_owner, 1);
-  await m.pass();
-  assert.equal(m.calls.submit.length, 1);
-  assert.equal(m.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
 });
 
 test('an apply error is final when it cannot change, capped when it might, and never hides another pull request', async () => {
@@ -918,7 +897,7 @@ test('an apply error is final when it cannot change, capped when it might, and n
   await w.pass();
   const id = jobId('fix', head);
   w.finishFix(id, head);
-  w.applyImpl = async () => { throw new Error('the push failed: network is down'); };
+  w.applyImpl = async () => { throw new Error('the clone is not reachable'); };
   for (let attempt = 1; attempt <= 4; attempt++) {
     const pass = await w.pass();
     assert.equal(pass.errors.length, 1, `attempt ${attempt}`);
@@ -937,7 +916,7 @@ test('an apply error is final when it cannot change, capped when it might, and n
   assert.equal(w.calls.applyFix.length, 5);
   assert.equal(w.calls.submit.length, 1);
 
-  // One pull request whose fix cannot be pushed does not stop the next one in the same pass.
+  // One pull request whose fix cannot be built does not stop the next one in the same pass.
   const v = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   v.addJob(finishedJob('job-two-a')); v.addJob(finishedJob('job-two-b'));
   await v.pass();
@@ -947,13 +926,13 @@ test('an apply error is final when it cannot change, capped when it might, and n
   assert.equal(v.calls.submit.length, 2);
   v.finishFix(jobId('fix', headA, 1), headA);
   v.finishFix(jobId('fix', headB, 2), headB);
-  v.applyImpl = async ({ expectedSha, beforePush }) => {
-    if (expectedSha === headA) throw new Error('the push failed');
-    const result = sha('fixed-b'); beforePush(result); return { sha: result, pushed: true };
+  v.applyImpl = async ({ expectedSha }) => {
+    if (expectedSha === headA) throw new Error('the clone is not reachable');
+    return { sha: sha('fixed-b'), ready: true };
   };
   const both = await v.pass();
   assert.equal(both.errors.length, 1);
-  assert.equal(both.counts.fix_applied, 1);
+  assert.ok(both.actions.some(item => item.action === 'fix_ready' && item.object === `${REPO}#2`));
   assert.equal(v.calls.applyFix.length, 2);
 });
 
@@ -1035,20 +1014,6 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   assert.equal(v.calls.applyFix.length, 1);
 });
 
-test('conflicts get their merge job even while checks run or fail, and before any fix job', async () => {
-  const pending = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(pending, 'job-order-1', { mergeable: 'conflicting', checks: [check('unit', 'passed'), check('slow', 'pending')] });
-  const first = await pending.pass();
-  assert.equal(first.counts.fix_submitted, 1);
-  assert.equal(JSON.parse(pending.calls.submit[0].payload).request_id, jobId('merge', head));
-  const both = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const bothHead = await publishAndWatch(both, 'job-order-2', { mergeable: 'conflicting', checks: [check('unit')] });
-  await both.pass();
-  assert.deepEqual(both.calls.submit.map(call => JSON.parse(call.payload).request_id), [jobId('merge', bothHead)]);
-  assert.equal(both.calls.failureBrief, 0);
-  assert.equal(both.calls.baseFailures.length, 0);
-});
-
 test('a base-branch failure is matched on workflow and job, and a cancelled check is not a failure', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   await publishAndWatch(w, 'job-wf-1', { checks: [check('test', 'failed', 'build')] });
@@ -1068,25 +1033,6 @@ test('a base-branch failure is matched on workflow and job, and a cancelled chec
   await c.pass();
   assert.deepEqual(c.calls.submit, []);
   assert.equal(c.record.get(`pr:${REPO}#1`).detail, 'passing');
-});
-
-test('a merge patch that drops the branch\'s changes is refused: nothing is pushed and the owner is told', async () => {
-  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(w, 'job-drop-1', { mergeable: 'conflicting', checks: [check('unit', 'passed')] });
-  await w.pass();
-  const id = jobId('merge', head);
-  w.finishFix(id, w.baseTip);
-  w.applyImpl = async () => { throw Object.assign(new Error('the merge patch drops changes to b.txt'), { local_code: 'merge_drops_changes', paths: ['b.txt'] }); };
-  const pass = await w.pass();
-  assert.deepEqual(pass.errors, []);
-  assert.equal(pass.counts.needs_owner, 1);
-  assert.equal(pass.actions.find(item => item.action === 'needs_owner').result, 'the merge patch drops changes to b.txt');
-  assert.equal(w.record.get(`apply:${id}`).state, 'terminal');
-  assert.equal(w.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
-  assert.equal(w.record.pushedFor(REPO, 1).length, 1, 'only the published head was ever recorded as pushed');
-  await w.pass();
-  assert.equal(w.calls.applyFix.length, 1);
-  assert.equal(w.calls.submit.length, 1);
 });
 
 test('a reason that depends on the policy is forgotten when the policy changes', async () => {
@@ -1165,7 +1111,7 @@ test('a read-only open refuses a symlinked directory or record, and an empty rec
   assert.equal(fs.statSync(path.join(empty, 'steward.sqlite')).size, 0);
 });
 
-test('a crash loop reaches the caps, and a refused fix shows in the record', async () => {
+test('a crash loop reaches the caps', async () => {
   // A row still in `intent` was begun by a pass that died; each new begin counts it.
   const dir = scratch('begin'), record = openRecord(dir);
   assert.equal(record.begin({ key: 'k', object: 'o', action: 'a', input: 'x' }).attempts, 1);
@@ -1180,26 +1126,6 @@ test('a crash loop reaches the caps, and a refused fix shows in the record', asy
   assert.equal(w.calls.materialize.length, 0);
   assert.match(pass.errors[0].message, /publish gave up after 5 interrupted attempts/);
   assert.equal(w.record.get('publish:job-crash-1').state, 'terminal');
-
-  // A fix the grant does not let the steward push is a retry row, visible in status, tried again when the grant changes.
-  const v = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
-  const head = await publishAndWatch(v, 'job-noauth-1', { checks: [check('unit')] });
-  await v.pass();
-  const id = jobId('fix', head);
-  v.finishFix(id, head);
-  let allowed = false, asked = 0;
-  v.ops.authorizeFix = () => { asked++; return allowed ? { push: true, reason: 'standing_grant' } : { push: false, reason: 'no_standing_grant' }; };
-  const refused = await v.pass();
-  assert.equal(refused.counts.waiting, 1);
-  assert.equal(v.record.get(`apply:${id}`).state, 'retry');
-  assert.equal(JSON.parse(v.record.get(`apply:${id}`).detail).reason, 'no_standing_grant');
-  assert.equal(v.record.stateCounts().retry, 1);
-  v.advance(30 * 60 * 1000);
-  await v.pass();
-  assert.equal(asked, 1);
-  allowed = true; v.grant = 'grant-2';
-  assert.equal((await v.pass()).counts.fix_applied, 1);
-  assert.equal(v.record.get(`apply:${id}`).state, 'done');
 });
 
 test('a preview, a check and a status cannot write to the record', async () => {
@@ -1266,6 +1192,67 @@ test('every open pull request is listed, then the recently closed and merged one
   assert.ok(gh.calls().slice(1).every(args => !args.at(-1).includes('statusCheckRollup')), 'decisions need no checks');
 });
 
+test('pull requests on the old name and on a content-addressed name are both found and repaired; the name is never parsed', async () => {
+  const V1 = `dalan/v1/${'c3'.repeat(20)}`, V1_UNKNOWN = `dalan/v1/${'d4'.repeat(20)}`;
+  // The listing keeps both shapes and drops a name that is neither.
+  const row = (number, name) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [] });
+  const gh = fakeGh([{ match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x')] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
+  const { listDalanPulls } = await import('../src/steward-github.mjs');
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO))).map(item => item.number).sort(), [1, 2]);
+
+  // A content-addressed branch belongs to the job the steward published it for.
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  w.materializeImpl = async ({ id }) => ({ published: true, pr_url: `https://github.com/${REPO}/pull/${w.nextPr++}`, branch: V1, verified_head_sha: sha(`head-${id}`) });
+  w.addJob(finishedJob('job-v1-1'));
+  await w.pass();
+  assert.equal(JSON.parse(w.record.get('publish:job-v1-1').detail).branch, V1);
+  const head = sha('head-job-v1-1');
+  w.pulls.set(REPO, [{ ...pull('x', head, { checks: [check('unit')] }), head: V1 }]);
+  const pass = await w.pass();
+  assert.equal(pass.counts.fix_submitted, 1);
+  assert.equal(JSON.parse(w.calls.submit[0].payload).request_id, jobId('fix', head));
+  // Merged, it is decided for the same job.
+  w.pulls.set(REPO, [{ ...pull('x', head, { merged: true, state: 'merged' }), head: V1 }]);
+  await w.pass();
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1]]), [['job-v1-1', 'applied']]);
+
+  // A branch no record names belongs to no known job, and is left alone; the bridge's record can still name it.
+  const u = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  u.pulls.set(REPO, [{ ...pull('x', sha('u'), { checks: [check('unit')] }), head: V1_UNKNOWN }]);
+  assert.deepEqual((await u.pass()).actions, []);
+  assert.deepEqual(u.calls.submit, []);
+  u.owned.add('job-known-1'); u.record.addPushed(REPO, 1, sha('u'));
+  u.ops.requestIdForBranch = (branch, repo) => (branch === V1_UNKNOWN && repo === REPO ? 'job-known-1' : null);
+  assert.equal((await u.pass()).counts.fix_submitted, 1);
+
+  // A legacy name still names its job on its own.
+  const l = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  await publishAndWatch(l, 'job-legacy-1', { checks: [check('unit')] });
+  assert.equal((await l.pass()).counts.fix_submitted, 1);
+});
+
+test('a grant that allows the branch and no draft publishes a branch the steward has nothing to watch on', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  w.materializeImpl = async ({ id }) => ({ published: true, pr_url: null, branch: `dalan/v1/${'e5'.repeat(20)}`, verified_head_sha: sha(`head-${id}`) });
+  w.addJob(finishedJob('job-branchonly-1'));
+  const pass = await w.pass();
+  assert.equal(pass.counts.published, 1);
+  assert.match(pass.actions[0].result, /published branch dalan\/v1\/e5.* \(no pull request: the grant does not allow a draft\)/);
+  const detail = JSON.parse(w.record.get('publish:job-branchonly-1').detail);
+  assert.equal(w.record.get('publish:job-branchonly-1').state, 'done'); assert.equal(detail.url, null); assert.equal(detail.pr, null);
+  await w.pass();
+  assert.equal(w.calls.materialize.length, 1, 'published once');
+  // The same through the real publication step: a standing grant without draft returns a branch and the steward settles it.
+  assert.equal(w.record.isPushed(REPO, 1, sha('head-job-branchonly-1')), false);
+});
+
+test('the steward has no way to write to a branch: no push, force, merge, rebase or delete anywhere in its code', () => {
+  for (const file of ['steward.mjs', 'steward-git.mjs', 'steward-cli.mjs', 'steward-github.mjs']) {
+    const text = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8').split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n');
+    assert.doesNotMatch(text, /['"`]push['"`]|force-with-lease|['"`]--force|send-pack|['"`]rebase['"`]|['"`]merge['"`](?!-)|--delete|['"`]branch['"`], ?['"`]-[dD]|pr', 'merge|reopen|edit/, file);
+  }
+});
+
 test('base failures are keyed by workflow and job', async () => {
   const gh = fakeGh([
     { match: ['list'], stdout: [{ databaseId: 11, workflowName: 'build', conclusion: 'failure', createdAt: '2026-12-14T02:00:00Z' }, { databaseId: 10, workflowName: 'build', conclusion: 'success', createdAt: '2026-12-13T02:00:00Z' },
@@ -1322,161 +1309,82 @@ const patchOf = (clone, change) => {
   return diff;
 };
 
-test('a sealed patch is pushed onto a branch only while the lease holds', () => {
-  const { bare, clone } = repoFixture('lease');
+// A bare remote that notes every push it receives, and a git wrapper that notes every command, so a test can prove nothing is written.
+function watchedRemote(bare, log) {
+  const hook = path.join(bare, 'hooks', 'pre-receive');
+  fs.writeFileSync(hook, `#!/bin/sh\necho push >> ${JSON.stringify(log)}\ncat >/dev/null\n`, { mode: 0o755 });
+}
+function gitLog(file) {
+  const wrapper = path.join(path.dirname(file), 'git-logged');
+  fs.writeFileSync(wrapper, `#!/bin/sh\necho "$@" >> ${JSON.stringify(file)}\nexec git "$@"\n`, { mode: 0o755 });
+  return wrapper;
+}
+
+test('a sealed patch becomes a commit kept in the clone; nothing is written to the remote', () => {
+  const { bare, clone } = repoFixture('build');
   const base = git(clone, 'rev-parse', 'HEAD');
-  git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-lease-1`);
+  for (const branch of ['dalan/job-build-1', `dalan/v1/${'ab'.repeat(20)}`]) git(clone, 'push', '-q', 'origin', `${base}:refs/heads/${branch}`);
   const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'a.txt'), 'one\ntwo\n'));
-  const worktrees = git(clone, 'worktree', 'list', '--porcelain');
-  const seen = [];
-  const input = { clone, remote: 'origin', branch: 'dalan/job-lease-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', beforePush: sha => seen.push(sha) };
-  const first = applySealedPatchToBranch(input);
-  assert.equal(first.pushed, true);
-  assert.deepEqual(seen, [first.sha]);
-  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-lease-1'), first.sha);
-  assert.equal(git(bare, 'rev-parse', `${first.sha}^`), base);
-  assert.equal(git(bare, 'show', `${first.sha}:a.txt`), 'one\ntwo');
-  assert.equal(git(bare, 'log', '-1', '--format=%an <%ae> %s', first.sha), 'Fixture Owner <owner@example.test> Fix CI');
-  assert.equal(git(clone, 'status', '--porcelain'), '');
-  assert.equal(git(clone, 'worktree', 'list', '--porcelain'), worktrees);
+  const pushes = path.join(scratch('watch'), 'pushes.log'), commands = path.join(path.dirname(pushes), 'commands.log');
+  watchedRemote(bare, pushes);
+  const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
+  try {
+    const refsBefore = git(bare, 'for-each-ref');
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000' };
+    const first = buildFixCommit(input);
+    assert.equal(first.ready, true);
+    assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
+    assert.equal(git(clone, 'rev-parse', `${first.sha}^`), base);
+    assert.equal(git(clone, 'show', `${first.sha}:a.txt`), 'one\ntwo');
+    assert.equal(git(clone, 'log', '-1', '--format=%an <%ae> %s', first.sha), 'Fixture Owner <owner@example.test> Fix CI');
+    assert.equal(git(clone, 'status', '--porcelain'), '');
+    // The remote branch is where it was, and no push reached the remote at all.
+    assert.equal(git(bare, 'for-each-ref'), refsBefore);
+    assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-build-1'), base);
+    assert.equal(fs.existsSync(pushes), false, 'the remote received no push');
+    const ran = fs.readFileSync(commands, 'utf8').split('\n').filter(Boolean);
+    assert.ok(ran.length > 5);
+    assert.ok(!ran.some(line => /(^|\s)(push|send-pack|merge|rebase)(\s|$)|--force|--delete|update-ref -d refs\/heads/.test(line.replace(/commit-tree.*/, ''))), ran.join('\n'));
+    assert.ok(ran.every(line => !/refs\/heads/.test(line) || /ls-remote|fetch/.test(line)), 'refs/heads is only read: ls-remote and fetch');
+    // The same fix again finds its kept commit.
+    assert.deepEqual(buildFixCommit(input), { sha: first.sha, already: true });
+    // A content-addressed branch is a branch too.
+    assert.equal(buildFixCommit({ ...input, branch: `dalan/v1/${'ab'.repeat(20)}` }).sha, first.sha);
+    assert.equal(fs.existsSync(pushes), false);
+  } finally { if (previous === undefined) delete process.env.DALAN_GIT; else process.env.DALAN_GIT = previous; }
+});
 
-  // The same fix again builds the same commit, finds it on the branch, and pushes nothing.
-  seen.length = 0;
-  assert.deepEqual(applySealedPatchToBranch(input), { sha: first.sha, already: true });
-  assert.deepEqual(seen, []);
-
-  // A person moves the branch: the lease refuses the push and nothing is forced.
+test('a fix for a branch that moved is stale and is not built over it', () => {
+  const { bare, clone } = repoFixture('stale');
+  const base = git(clone, 'rev-parse', 'HEAD');
+  git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-stale-1`);
+  const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'a.txt'), 'one\ntwo\n'));
   const other = scratch('other');
   git(other, 'clone', '-q', bare, '.');
   git(other, 'config', 'user.name', 'Someone'); git(other, 'config', 'user.email', 'someone@example.test');
-  git(other, 'checkout', '-q', '-b', 'edit', `origin/dalan/job-lease-1`);
+  git(other, 'checkout', '-q', '-b', 'edit', 'origin/dalan/job-stale-1');
   fs.writeFileSync(path.join(other, 'b.txt'), 'theirs\n');
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
-  git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-lease-1');
-  const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-lease-1');
-  const secondPatch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'c.txt'), 'three\n'));
-  const stale = applySealedPatchToBranch({ ...input, patchBytes: secondPatch, expectedSha: base });
-  assert.deepEqual(stale, { stale: true });
-  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-lease-1'), moved);
-
-  // The lease itself, not only the check before it, is what stops a racing push.
-  const racing = applySealedPatchToBranch({ ...input, patchBytes: secondPatch, expectedSha: moved, beforePush: () => {
-    git(other, 'commit', '-q', '--allow-empty', '-m', 'raced');
-    git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-lease-1');
-  } });
-  assert.deepEqual(racing, { stale: true });
-  assert.equal(git(bare, 'log', '-1', '--format=%s', 'refs/heads/dalan/job-lease-1'), 'raced');
+  git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
+  const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000' });
+  assert.deepEqual(result, { stale: true });
+  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });
 
-test('a sealed patch that does not apply or changes nothing is refused before any push', () => {
+test('a sealed patch that does not apply, changes nothing or carries a secret is refused', () => {
   const { bare, clone } = repoFixture('refuse');
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
   const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000' };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
-  assert.throws(() => applySealedPatchToBranch({ ...input, patchBytes: bad }), /does not apply/);
+  assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
+  assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);
+  const keyText = ['-----BEGIN', ' RSA PRIVATE KEY-----'].join('');
+  const secret = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'k.txt'), `${keyText}\nMIIEowIBAAKCAQEA\n`));
+  assert.throws(() => buildFixCommit({ ...input, patchBytes: secret }), /scan/);
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-refuse-1'), base);
-  assert.throws(() => applySealedPatchToBranch({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);
-  const secret = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'k.txt'), '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n'));
-  assert.throws(() => applySealedPatchToBranch({ ...input, patchBytes: secret }), /scan/);
-  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-refuse-1'), base);
-});
-
-function conflictFixture(name, { branchAlsoAdds = false } = {}) {
-  const { bare, clone } = repoFixture(name);
-  const branch = 'dalan/job-merge-1';
-  git(clone, 'checkout', '-q', '-b', branch);
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'branch\n');
-  if (branchAlsoAdds) fs.writeFileSync(path.join(clone, 'b.txt'), 'only on the branch\n');
-  git(clone, 'add', '-A');
-  git(clone, 'commit', '-qam', 'branch work');
-  const head = git(clone, 'rev-parse', 'HEAD');
-  git(clone, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
-  git(clone, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(clone, 'a.txt'), 'main\n');
-  git(clone, 'commit', '-qam', 'main moved');
-  git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
-  const baseTip = git(clone, 'rev-parse', 'HEAD');
-  const mergeTree = (cwd, a, b) => spawnSync('git', ['-C', cwd, 'merge-tree', '--write-tree', '--name-only', '--no-messages', a, b], { encoding: 'utf8' });
-  return { bare, clone, branch, head, baseTip, mergeTree };
-}
-
-test('a merge patch is committed with two parents, so a merge of the result with the base is clean', () => {
-  const { bare, clone, branch, head, baseTip, mergeTree } = conflictFixture('merge');
-  assert.equal(mergeTree(bare, baseTip, head).status, 1, 'the branch conflicts with the base before the fix');
-  const found = mergeInputs({ clone, remote: 'origin', base: 'main', branch });
-  assert.equal(found.baseTip, baseTip);
-  assert.deepEqual(found.paths, ['a.txt']);
-  // The worker's patch is made against the tip of the base branch and holds everything the pull request changes.
-  const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'a.txt'), 'main and branch\n'));
-  const seen = [];
-  const input = { clone, remote: 'origin', branch, expectedSha: head, treeBase: baseTip, parents: [head, baseTip], patchBytes: patch, message: 'Merge main', commitDate: '1760000000 +0000', beforePush: value => seen.push(value) };
-  const result = applySealedPatchToBranch(input);
-  assert.equal(result.pushed, true);
-  assert.deepEqual(seen, [result.sha]);
-  assert.equal(git(bare, 'rev-parse', `${result.sha}^1`), head);
-  assert.equal(git(bare, 'rev-parse', `${result.sha}^2`), baseTip);
-  assert.equal(git(bare, 'show', `${result.sha}:a.txt`), 'main and branch');
-  assert.equal(git(bare, 'rev-parse', `refs/heads/${branch}`), result.sha);
-  const after = mergeTree(bare, baseTip, result.sha);
-  assert.equal(after.status, 0, `merging into the base is clean: ${after.stdout}`);
-  // A repeat finds its own commit on the branch.
-  assert.deepEqual(applySealedPatchToBranch(input), { sha: result.sha, already: true });
-});
-
-test('a merge patch is not pushed over a branch that moved, and its parents are checked', () => {
-  const { bare, clone, branch, head, baseTip } = conflictFixture('mergestale');
-  const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'a.txt'), 'main and branch\n'));
-  const other = scratch('other');
-  git(other, 'clone', '-q', bare, '.');
-  git(other, 'config', 'user.name', 'Someone'); git(other, 'config', 'user.email', 'someone@example.test');
-  git(other, 'checkout', '-q', '-b', 'edit', `origin/${branch}`);
-  fs.writeFileSync(path.join(other, 'b.txt'), 'theirs\n');
-  git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
-  git(other, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
-  const moved = git(bare, 'rev-parse', `refs/heads/${branch}`);
-  const input = { clone, remote: 'origin', branch, expectedSha: head, treeBase: baseTip, parents: [head, baseTip], patchBytes: patch, message: 'Merge main', commitDate: '1760000000 +0000' };
-  assert.deepEqual(applySealedPatchToBranch(input), { stale: true });
-  assert.equal(git(bare, 'rev-parse', `refs/heads/${branch}`), moved);
-  assert.throws(() => applySealedPatchToBranch({ ...input, parents: [baseTip] }), /up to two parent commits/);
-  assert.throws(() => applySealedPatchToBranch({ ...input, treeBase: 'nope' }), /up to two parent commits/);
-});
-
-test('a merge patch that leaves out a change of the branch is refused before any push; a conflict resolved either way is allowed', () => {
-  const { bare, clone, branch, head, baseTip } = conflictFixture('mergedrop', { branchAlsoAdds: true });
-  const input = { clone, remote: 'origin', branch, expectedSha: head, treeBase: baseTip, parents: [head, baseTip], message: 'Merge main', commitDate: '1760000000 +0000' };
-  // Resolves the conflict in a.txt but never brings in b.txt, which the branch added and the base does not have.
-  const dropsB = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'a.txt'), 'main and branch\n'));
-  const seen = [];
-  assert.throws(() => applySealedPatchToBranch({ ...input, patchBytes: dropsB, beforePush: value => seen.push(value) }),
-    error => error.local_code === 'merge_drops_changes' && /^the merge patch drops changes to b\.txt$/.test(error.message) && error.paths.join() === 'b.txt');
-  assert.deepEqual(seen, [], 'it never got as far as the push');
-  assert.equal(git(bare, 'rev-parse', `refs/heads/${branch}`), head);
-  // The conflicting file may end as the base has it (a choice for that file); the other change must still come in.
-  const keepsBaseForA = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'b.txt'), 'only on the branch\n'));
-  const ok = applySealedPatchToBranch({ ...input, patchBytes: keepsBaseForA });
-  assert.equal(ok.pushed, true);
-  assert.equal(git(bare, 'show', `${ok.sha}:a.txt`), 'main');
-  assert.equal(git(bare, 'show', `${ok.sha}:b.txt`), 'only on the branch');
-});
-
-test('a merge is refused when the merge base cannot be found, not let through unchecked', () => {
-  const { bare, clone } = repoFixture('nobase');
-  const baseTip = git(clone, 'rev-parse', 'HEAD');
-  // A branch with its own history: it shares no commit with the base branch.
-  git(clone, 'checkout', '-q', '--orphan', 'unrelated');
-  fs.writeFileSync(path.join(clone, 'z.txt'), 'unrelated\n');
-  git(clone, 'add', 'z.txt'); git(clone, 'commit', '-qm', 'unrelated root');
-  const head = git(clone, 'rev-parse', 'HEAD');
-  git(clone, 'push', '-q', 'origin', `${head}:refs/heads/dalan/job-orphan-1`);
-  git(clone, 'checkout', '-q', 'main');
-  const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'z.txt'), 'unrelated\n'));
-  const seen = [];
-  assert.throws(() => applySealedPatchToBranch({ clone, remote: 'origin', branch: 'dalan/job-orphan-1', expectedSha: head, treeBase: baseTip, parents: [head, baseTip], patchBytes: patch,
-    message: 'Merge main', commitDate: '1760000000 +0000', beforePush: value => seen.push(value) }),
-  error => error.local_code === 'merge_drops_changes' && error.message === 'the merge base could not be found');
-  assert.deepEqual(seen, []);
-  assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-orphan-1'), head);
+  assert.equal(git(clone, 'for-each-ref', 'refs/dalan/fix-ready'), '', 'nothing was kept');
 });
 
 // ---------------------------------------------------------------- materialize into a named base branch
@@ -1668,7 +1576,7 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   await refuse('someone/else#1', /policy does not list/);
   await refuse(`${REPO}#99`, /does not exist/);
   w.pulls.set(REPO, [{ ...pull('x', handHead), head: 'feature/thing', number: 2 }]);
-  await refuse(`${REPO}#2`, /not dalan\/<request id>/);
+  await refuse(`${REPO}#2`, /no Dalan publication record names/);
   w.pulls.set(REPO, [pull('job-other-home-1', handHead, { number: 3 })]);
   await refuse(`${REPO}#3`, /holds no receipt for it/);
   w.pulls.set(REPO, [pull('job-hand-1', handHead, { number: 4, state: 'closed' })]);

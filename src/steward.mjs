@@ -3,6 +3,7 @@
 // step. Every external effect has a key and an intent row written first, so a repeat pass cannot repeat it.
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { sha256 } from './steward-record.mjs';
+import { legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -18,7 +19,7 @@ const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
 // An apply that cannot work however often it is tried.
-const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty', 'merge_drops_changes']);
+const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
 // Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
 const MAX_REQUEST_ID = 128;
 
@@ -50,12 +51,6 @@ export function fixBrief({ repo, pull, failures }) {
     'Make the smallest change that makes the failing checks pass. Work from the pinned base commit, which is the head of that pull request branch. Change only what the failures require and leave unrelated files alone. Run the failing checks if you can.', '',
     'Failing checks and the lines of their logs that name the error:', '', failures].join('\n');
 }
-export function mergeBrief({ repo, pull, paths }) {
-  return [`Apply the changes of pull request ${pull.url} (branch ${pull.head}, head ${pull.headSha}) on top of this commit, keeping the branch's intent where both sides changed the same lines.`, '',
-    `The pull request on ${repo} conflicts with its base branch ${pull.base}, and this commit is the current tip of ${pull.base}. Produce a patch against this commit that holds all the changes of the pull request, so that a merge of your result with the branch is clean.`, '',
-    paths?.length ? `Files that conflict:\n${paths.map(path => `- ${path}`).join('\n')}` : 'The conflicting files are not known; compare the pull request branch with this commit to find them.'].join('\n');
-}
-
 export async function runStewardPass({ policy, record, ops, now = () => new Date(), dryRun = false }) {
   const actions = [], errors = [];
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
@@ -167,12 +162,27 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(id, 'publish', key, `published ${result.pr_url}${result.warnings?.length ? ` (warning: ${result.warnings.join('; ')})` : ''}`, 'published');
       return;
     }
+    if (result?.published && result.verified_head_sha) {
+      // The owner's grant allows the branch and no draft: there is no pull request for the steward to watch or repair.
+      record.settle(key, 'done', JSON.stringify({ url: null, pr: null, branch: result.branch, head: result.verified_head_sha }));
+      act(id, 'publish', key, `published branch ${result.branch} (no pull request: the grant does not allow a draft)`, 'published');
+      return;
+    }
     const reason = result?.decision?.reason ?? result?.reason ?? 'not_published';
     // The branch moved and the change no longer fits (or is already in it): there is no pull request to repair, so the owner decides.
     if (MOVED_BASE_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `${reason}: nothing was pushed; see dalan materialize ${id}`, 'needs_owner'); return; }
     if (TERMINAL_REASONS.has(reason)) { record.settle(key, 'terminal', JSON.stringify({ reason })); act(id, 'publish', key, `refused: ${reason}`); return; }
     waitRetry(key, reason);
     act(id, 'publish', key, `waiting: ${reason}`, 'waiting');
+  }
+
+  // The job a branch belongs to. A legacy branch (dalan/<request id>) names it; a content-addressed branch (dalan/v1/<hash>) is mapped
+  // through the record of what was published, never by parsing the name. A branch with no record belongs to no known job.
+  function idForBranch(branch, repo) {
+    const legacy = legacyRequestId(branch);
+    if (legacy) return legacy;
+    for (const row of record.byAction('publish')) if (row.state === 'done' && parse(row.detail).branch === branch) return row.key.slice('publish:'.length);
+    return ops.requestIdForBranch?.(branch, repo) ?? null;
   }
 
   // ---- 2. Repair failing pull requests ----
@@ -184,8 +194,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   }
 
   async function repairOne(repo, entry, pull) {
-    const id = pull.head.slice('dalan/'.length), obj = `${repo}#${pull.number}`;
-    if (pull.state !== 'open' || pull.merged) return;
+    const id = idForBranch(pull.head, repo), obj = `${repo}#${pull.number}`;
+    if (!id || pull.state !== 'open' || pull.merged) return;
     if (!(await owned(id))) return;
     const state = value => write(() => record.note(`pr:${obj}`, obj, 'pr_state', value));
     // 1. A commit Dalan did not publish or push means a person took the branch.
@@ -222,6 +232,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         continue;
       }
       if (applied?.state === 'retry' && !retryDue(applied)) { act(obj, 'apply_fix', applyKey, 'waiting_to_retry', 'waiting'); running = held = true; continue; }
+      // A merge job from an earlier version is not used: the steward never builds a merge.
+      if (job.key.startsWith('merge:')) { write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', JSON.stringify({ reason: 'superseded' })); }); continue; }
       const got = await ops.getJob(fixId);
       const settleOld = reason => write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', JSON.stringify({ reason })); });
       if (got.status !== 'finished') {
@@ -236,23 +248,14 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         if (forThisHead) stop(applyKey, fixId, 'no_patch', `fix job ${fixId} returned no patch`); else settleOld('superseded');
         continue;
       }
-      // A fix is made against the branch head. A merge job is made against the tip of the base branch and is committed as a
-      // merge of the branch head with that tip, so it is stale only when the branch head moved; the base moving again is fine.
-      const isMerge = job.key.startsWith('merge:'), madeAgainst = isMerge ? parse(job.detail).expected_head : baseSha;
+      // A fix is made against the branch head and is stale once the branch head moved.
+      const madeAgainst = baseSha;
       if (madeAgainst !== pull.headSha) {
         if (forThisHead) stop(applyKey, fixId, 'wrong_base', `fix job ${fixId} was made for ${head7(madeAgainst)}, not for the branch head ${head7(pull.headSha)}`);
-        else { write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `${isMerge ? 'merge' : 'fix'} was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); }
+        else { write(() => { if (!record.get(applyKey)) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId }); record.settle(applyKey, 'terminal', 'fix_stale'); }); act(obj, 'fix_stale', applyKey, `fix was made for ${head7(madeAgainst)}, the branch is at ${currentHead}`); }
         continue;
       }
       if (dryRun) { act(obj, 'apply_fix', applyKey, 'would_apply'); running = true; continue; }
-      const authority = ops.authorizeFix(got, repo);
-      if (!authority.push) {
-        // Written down, so it shows in `dalan steward status` and is tried again when the grant changes or after an hour.
-        if (!applied) record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: fixId });
-        waitRetry(applyKey, authority.reason);
-        act(obj, 'apply_fix', applyKey, `waiting: ${authority.reason}`, 'waiting');
-        running = held = true; continue;
-      }
       const intent = record.begin({ key: applyKey, object: obj, action: 'apply_fix', input: art.sha256 ?? fixId });
       if (intent.attempts > MAX_APPLY_ERROR_ATTEMPTS) {
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
@@ -260,10 +263,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       }
       let outcome;
       try {
-        outcome = await ops.applyFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art,
-          message: isMerge ? `Merge ${pull.base} into ${pull.head} (${fixId})` : `Fix CI on ${pull.head} (${fixId})`,
-          ...(isMerge ? { treeBase: baseSha, parents: [pull.headSha, baseSha] } : {}),
-          beforePush: sha => record.addPushed(repo, pull.number, sha) });
+        outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
       } catch (error) {
         // One bad fix never stops the rest of this pull request. A refusal that cannot change ends here; anything else is tried
         // again, up to a cap.
@@ -279,17 +279,26 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         }
         continue;
       }
-      if (outcome.stale) { record.settle(applyKey, 'terminal', 'fix_stale'); act(obj, 'fix_stale', applyKey, 'the branch moved before the push'); state('waiting'); return; }
-      record.addPushed(repo, pull.number, outcome.sha);
-      record.settle(applyKey, 'done', JSON.stringify({ sha: outcome.sha }));
-      act(obj, 'fix_applied', applyKey, `pushed ${head7(outcome.sha)}`, 'fix_applied');
-      state('waiting_checks');
-      return;
+      if (outcome.stale) { record.settle(applyKey, 'terminal', 'fix_stale'); act(obj, 'fix_stale', applyKey, 'the branch moved before the fix was built'); state('waiting'); return; }
+      // The steward never writes to the branch. The fix stays a recorded result for the owner.
+      const readyMessage = `fix ready: commit ${head7(outcome.sha)} for ${pull.head} was built from job ${fixId} and kept in ${entry.clone}; nothing was pushed. Fix: read it with dalan get ${fixId}, then apply it with dalan apply ${fixId}`;
+      write(() => record.settle(applyKey, 'terminal', JSON.stringify({ reason: 'fix_ready', sha: outcome.sha, job: fixId, message: readyMessage })));
+      act(obj, 'fix_ready', applyKey, readyMessage, 'needs_owner');
+      stopped = stopped ?? readyMessage;
+      continue;
     }
     if (stopped) { state('needs_owner'); return; }
     if (running) { state('fix_running'); if (!held) act(obj, 'wait', `pr:${obj}`, 'a fix job is running', 'waiting'); return; }
     // 3. A conflict with the base branch comes first: checks on a conflicting head do not test what will be merged.
-    if (pull.mergeable === 'conflicting') { await submit('merge', { repo, entry, pull, obj, state }); return; }
+    // The steward does not merge or rewrite to recover: the conflict is recorded once for this head and the owner resolves it.
+    if (pull.mergeable === 'conflicting') {
+      const conflictKey = `conflict:${obj}:${currentHead}`;
+      const message = `the pull request conflicts with ${pull.base}; the steward does not merge or rewrite the branch. Fix: resolve it yourself on a checkout of ${pull.head}, or submit the work again on the current ${pull.base}`;
+      write(() => { if (!record.get(conflictKey)) { record.begin({ key: conflictKey, object: obj, action: 'conflict', input: pull.headSha }); record.settle(conflictKey, 'terminal', JSON.stringify({ reason: 'conflict', message })); } });
+      act(obj, 'conflict', conflictKey, message, 'needs_owner');
+      state('needs_owner');
+      return;
+    }
     // 4. Checks still running.
     if (pull.checks.some(check => check.state === 'pending')) { state('waiting_checks'); act(obj, 'wait', `pr:${obj}`, 'checks are running', 'waiting'); return; }
     // 5. Failed checks. A cancelled check was replaced by a newer run, so it is not a failure.
@@ -335,20 +344,14 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       act(obj, 'needs_owner', stopKey, `${used} of ${entry.repair.max_fix_attempts} fix jobs used`, 'needs_owner');
       return;
     }
-    if (dryRun) { act(obj, kind === 'fix' ? 'submit_fix' : 'submit_merge', key, 'would_submit'); return; }
+    if (dryRun) { act(obj, 'submit_fix', key, 'would_submit'); return; }
     if (!row?.payload) {
-      // A merge job is pinned to the tip of the base branch (what the branch must absorb), not to the branch head.
-      const merge = kind === 'merge' ? await ops.mergeInputs(repo, entry, pull) : null;
-      let brief;
-      if (merge) brief = mergeBrief({ repo, pull, paths: merge.paths });
-      else {
-        // A fix brief with no failure in it only gets a blocked job back. Wait for the logs; they often appear a minute later.
-        const failures = await ops.failureBrief(repo, failed);
-        if (!failures.evidence) { noEvidence(key, obj, state); return; }
-        brief = fixBrief({ repo, pull, failures: failures.text });
-      }
-      const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: merge ? merge.baseTip : pull.headSha }],
-        expected_output: kind === 'fix' ? 'A patch against the pinned base commit that fixes the problem described in the brief.' : 'A patch against the pinned base commit that holds all the changes of the pull request.',
+      // A fix brief with no failure in it only gets a blocked job back. Wait for the logs; they often appear a minute later.
+      const failures = await ops.failureBrief(repo, failed);
+      if (!failures.evidence) { noEvidence(key, obj, state); return; }
+      const brief = fixBrief({ repo, pull, failures: failures.text });
+      const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: pull.headSha }],
+        expected_output: 'A patch against the pinned base commit that fixes the problem described in the brief.',
         execution_scope: 'implementation', scope_paths: ['.'] });
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
@@ -357,7 +360,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
-    act(obj, kind === 'fix' ? 'submit_fix' : 'submit_merge', key, `submitted ${requestId}`, 'fix_submitted');
+    act(obj, 'submit_fix', key, `submitted ${requestId}`, 'fix_submitted');
   }
 
   // ---- 3. Record decisions for merged work ----
@@ -367,7 +370,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       for (const pull of await pullsOf(name)) {
         if (!pull.merged && pull.state !== 'closed') continue;
         await guard(`${name}#${pull.number}`, async () => {
-          const id = pull.head.slice('dalan/'.length), obj = `${name}#${pull.number}`;
+          const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
+          if (!id) return;
           if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
