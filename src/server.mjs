@@ -48,6 +48,11 @@ import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES 
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
+<<<<<<< HEAD
+=======
+import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
+import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.mjs';
+>>>>>>> origin/main
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength } from './destinations/index.mjs';
@@ -69,7 +74,7 @@ import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } fr
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
-import { createLentTools } from './lent-tools.mjs';
+import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
@@ -2437,6 +2442,7 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true});
     }
     dryRequested=url.pathname==='/submit-preview';
+    if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
@@ -2571,6 +2577,7 @@ const adminServer=http.createServer(async(req,res)=>{
         try { attachPrepared=await lentTools.prepareAttach(toolRegistry,body.tools,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
+      const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
@@ -2630,6 +2637,7 @@ const adminServer=http.createServer(async(req,res)=>{
           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
+            admittedNonRepoNames,
             allowPagedReadScope:workspaceEnabled&&jobExecution==='none'&&!p.protocol,
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{
@@ -2744,6 +2752,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
+        owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
       if(offerFingerprint!==null&&(req.method!=='GET'||url.searchParams.get('peek')!=='1'||!/^[a-f0-9]{64}$/.test(offerFingerprint)))
         throw new Error('offer_fingerprint requires a SHA-256 fingerprint and an owner peek');
@@ -2801,6 +2811,8 @@ const adminServer=http.createServer(async(req,res)=>{
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
     }
     if(url.pathname==='/artifact') {
+      if(serveW2ReportProjection({store,method:req.method,parameters:url.searchParams,
+        owner:req.headers['x-owner-capability'],res}))return;
       const artifactId=id(url.searchParams.get('id'),'artifact_id');
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
       if(!row) throw new Error('artifact not found');
@@ -2884,7 +2896,7 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       try {
         const action=url.pathname.slice(7);
-        if(action==='add') return json(res,200,toolRegistry.register(body.spec));
+        if(action==='add') return json(res,200,toolRegistry.registerOwner(body.spec));
         if(action==='remove') return json(res,200,toolRegistry.remove(body.name));
         if(action==='grant') { toolRegistry.grant(body.name,body.worker,body.scope); return json(res,200,{name:body.name,worker:body.worker,granted:true}); }
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }

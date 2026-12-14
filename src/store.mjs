@@ -7,7 +7,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {AdaptiveLanes} from './adaptive-lanes.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
-import {attemptRef,continuingEvent,continuingPage,setupContinuingEvents} from './continuing-events.mjs';
+import {attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
@@ -38,7 +38,12 @@ import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBound
 import {migrateJobRetention} from './job-retention.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
+<<<<<<< HEAD
 import {bindW2Return,migrateW2ReturnJournal,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+=======
+import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
+>>>>>>> origin/main
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -1276,6 +1281,10 @@ export class Store {
       // Additive registry retention rules also apply to databases already at schema 82.
       migrateLentSnapshotRetention(this.db);
       migrateW2ReturnJournal(this.db);
+<<<<<<< HEAD
+=======
+      migrateW2InboxPositions(this.db);
+>>>>>>> origin/main
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2117,10 +2126,56 @@ export class Store {
     }
     return {id:subagentId,binding};
   }
+<<<<<<< HEAD
+=======
+  readW2Admission(id,ownerToken) {
+    this.owner(id,ownerToken);
+    return readW2Admission(this.db,id);
+  }
+>>>>>>> origin/main
   readW2Inbox(id,ownerToken) {
     this.owner(id,ownerToken);
     return readW2Return(this.db,id,{at:this.nowMs()});
   }
+<<<<<<< HEAD
+=======
+  readW2Report(id,ownerToken,reference) {
+    return this.inTransaction(()=>{
+      this.owner(id,ownerToken);
+      return readW2Archive(this.db,id,reference,{at:this.nowMs(),now:()=>this.nowMs()});
+    });
+  }
+
+  // These are internal Store seams only. A future transport must authenticate the installation and harness,
+  // not pass through requester-chosen labels. No call here changes execution, delivery, or a waiter.
+  #w2InboxPosition(id,ownerToken,{installation,harness,kind=null}={}) {
+    this.owner(id,ownerToken);
+    const owner=this.db.prepare(`SELECT a.owner_hash FROM assignments a
+      JOIN w2_return_binding b USING(request_id) WHERE a.request_id=?`).get(id)?.owner_hash;
+    if(!owner)throw ownerAccessError('w2_inbox_unavailable');
+    const label=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
+    if(!label(installation)||!label(harness)||(kind!==null&&!isContinuingEventKind(kind)))
+      throw new Error('w2_inbox_invalid_binding');
+    const scope={owner,installation,stream:hash(JSON.stringify(['w2-owner-recovery-v1',id,harness])),
+      filter:kind??'*',requestId:id};
+    const positions=createW2InboxPositions({db:this.db,authorize:bound=>bound===scope,
+      readRows:(_,{after,limit})=>readContinuingW2Rows(this.db,id,{after,limit})});
+    return {positions,scope};
+  }
+
+  readW2InboxPage(id,ownerToken,binding,options) {
+    const {positions,scope}=this.#w2InboxPosition(id,ownerToken,binding);
+    return positions.read(scope,options);
+  }
+
+  acknowledgeW2InboxPage(id,ownerToken,binding,receipt) {
+    return this.inTransaction(()=>{
+      const {positions,scope}=this.#w2InboxPosition(id,ownerToken,binding);
+      return positions.acknowledge(scope,receipt);
+    });
+  }
+
+>>>>>>> origin/main
   continuingEvents(id,ownerToken,options) {
     this.owner(id,ownerToken);
     this.assertProtocolAvailable(id);
