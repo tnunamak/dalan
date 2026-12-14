@@ -240,3 +240,53 @@ test('the drain script prints one DRAIN_RESULT line for the updater', () => {
   const source = fs.readFileSync(path.join(root, 'scripts/upgrade-drain.mjs'), 'utf8');
   assert.match(source, /console\.log\(`DRAIN_RESULT \$\{JSON\.stringify\(\{phase:/);
 });
+
+// --- rollback receipt ---
+const readbackProbe = (f, state) => async () => state.back
+  ? { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old' }
+  : { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old', restart_drain: true };
+
+test('a rolled-back result carries the serving, artifact, executable and store groups read back after the restart', async t => {
+  const f = fixture(t), state = { back: false };
+  let restarts = 0;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) throw new Error('injected restart failure'); if (restarts) state.back = true; };
+  f.seams.probeService = readbackProbe(f, state);
+  f.seams.sealServiceRestart = async () => ({ phase: 'sealed', in_flight_at_start: { admitted_in_flight: 1 }, in_flight_at_seal: { admitted_in_flight: 0 } });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /injected restart failure/);
+  const r = f.result();
+  assert.equal(r.outcome, 'rolled_back');
+  assert.deepEqual(r.rollback_receipt.serving, { version: '1.0.0', schema_version: 83, issuer_generation: 'kid-old' });
+  assert.deepEqual(r.rollback_receipt.artifact, { repo: f.oldRepo, release_integrity: 'sha512-old' });
+  assert.deepEqual(r.rollback_receipt.executable, { package_version: '1.0.0', current_link: f.oldRepo });
+  assert.equal(r.rollback_receipt.store.database_restored, true);
+  assert.equal(r.rollback_receipt.store.drain.phase, 'sealed');
+});
+
+test('a rollback that restart-failed before the switch reports the database as not restored', async t => {
+  const f = fixture(t), state = { back: true };
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'stop' && f.calls.length === 1) throw new Error('injected stop failure'); };
+  f.seams.probeService = readbackProbe(f, state);
+  await assert.rejects(updateService({ home: f.home }, f.seams), /injected stop failure/);
+  const r = f.result();
+  assert.equal(r.rollback_receipt.store.database_restored, false);
+  assert.equal(r.rollback_receipt.store.drain, null);
+});
+
+test('recovery after a crash records a rollback receipt in the next result', async t => {
+  const f = fixture(t), state = { back: false };
+  let restarts = 0, failProbe = true;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) throw new Error('injected restart failure'); };
+  f.seams.probeService = async () => { if (restarts >= 1 && failProbe) throw new Error('old service down'); return { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old' }; };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback failed/);
+  assert.equal(f.result().outcome, 'rollback_failed');
+  assert.equal(f.result().rollback_receipt.serving, null, 'nothing was read back, so nothing is claimed');
+  assert.ok(f.journal(), 'the journal remains for recovery');
+  failProbe = false; f.seams.latestRelease = async () => ({ name: '@tnunamak/dalan', version: '1.0.0', dist: { integrity: 'sha512-fixture' } });
+  const next = await updateService({ home: f.home }, f.seams);
+  assert.equal(next.outcome, 'up_to_date');
+  const r = f.result();
+  assert.deepEqual(r.rollback_receipt.serving, { version: '1.0.0', schema_version: 83, issuer_generation: 'kid-old' });
+  assert.equal(r.rollback_receipt.store.database_restored, true);
+  assert.equal(r.rollback_receipt.executable.package_version, '1.0.0');
+  assert.equal(f.journal(), null);
+});

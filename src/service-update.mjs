@@ -332,7 +332,19 @@ export function recoverService({ home }) {
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } finally { release(); }
 }
-async function recover(home, control, probe, healthTimeoutMs) {
+// What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
+function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain }) {
+  let packageVersion = null, currentLink = null;
+  try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
+  try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
+  return {
+    serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
+    artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
+    executable: { package_version: packageVersion, current_link: currentLink },
+    store: { database_restored: !!databaseRestored, drain: drain ?? null },
+  };
+}
+async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
   const journal = readJournal(home);
   if (!journal) return;
   const { tx } = journal, oldReceipt = tx.oldReceipt;
@@ -341,6 +353,7 @@ async function recover(home, control, probe, healthTimeoutMs) {
     await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
+    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
     validateSnapshot(tx);
     // The old release is about to serve again: the fence must name it before it starts.
@@ -349,6 +362,7 @@ async function recover(home, control, probe, healthTimeoutMs) {
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
+    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
   }
   discardJournal(home, tx);
 }
@@ -397,7 +411,7 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}) };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -446,8 +460,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');
   let result, attempted, recoveryWarning, phase = 'recover';
+  const crashRecovery = {};
   try {
-    recoveryWarning = await recover(home, control, probe, healthTimeoutMs);
+    recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
@@ -578,20 +593,23 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError;
+      let rollbackError, databaseRestored = false, readback;
       try {
         if (tx.phase === 'switched') validateSnapshot(tx);
         await control(receipt, 'stop');
         // The old release is about to serve again: the fence must name it before it starts.
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') restoreFiles(home, tx);
+        databaseRestored = tx.phase === 'switched';
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
+        readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; throw e; }
+      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
+      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain });
       throw error;
     }
     return result;
@@ -604,6 +622,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   } finally {
     try {
       if (result) {
+        if (crashRecovery.receipt && !result.rollback_receipt) result.rollback_receipt = crashRecovery.receipt;
         if (recoveryWarning) result.cleanup_warning = [recoveryWarning, result.cleanup_warning].filter(Boolean).join('; ');
         recordResult(resultFile, result, startedAtMs);
       }
@@ -622,7 +641,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
