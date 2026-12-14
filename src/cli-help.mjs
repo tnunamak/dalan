@@ -1,6 +1,7 @@
 // Help text and command lookup for the `dalan` CLI. Its only I/O is reading the package version for docs links, so `bin/dalan.mjs` can answer help
 // requests before it loads the rest of the CLI.
 import { docsUrl } from './docs-url.mjs';
+import { requesterClientIds } from './requester-client-profile.mjs';
 
 // Order matters: it is the order of the help screens. `group` is where a command shows on the short screen;
 // commands without a group only appear under `dalan help --all`, and internal maintenance commands only under
@@ -23,9 +24,11 @@ export const COMMANDS = [
       '  --home DIR          bridge home; otherwise DALAN_HOME if set (defaults by mode below)',
       '  --port N            bridge port (default: the home\'s previous port, else 8799 or the next free port)', '  --callback PATTERN  local mode only: allow one more OAuth callback pattern; repeatable', '',
       'Example: dalan try', 'Use the Home this run prints for follow-up commands. With no --home or DALAN_HOME, local mode uses ~/.local/share/dalan-trial, a temporary public trial creates a new home, and a saved stable route uses ~/.local/share/dalan-hosted. A home is reused only at the same public address. --port is the local bridge port, never the public port.', `In local mode, connect your own worker and review its first result: ${docsUrl('README.md', 'connect-your-own-worker')}`] },
-  { name: 'setup', group: 'start', summary: 'Choose the route for public runs', usage: 'dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME]',
+  { name: 'setup', group: 'start', summary: 'Choose a public route, or set up a local agent client', usage: 'dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write] [--path FILE] [--command DALAN] [--home DIR]]',
     detail: ['Asks Gozar which routes can serve Dalan, shows what it returned, and saves your choice. It does not move a trial\'s client connection or install a background service; a new address needs a new client sign-in.',
-      'With --route NAME, asks Gozar for the route with that name. Afterwards `dalan try --public` uses the saved route.', 'With --client gemini-cli, prints a local stdio configuration fragment without touching any settings or route.', '', 'Example: dalan setup'] },
+      'With --route NAME, asks Gozar for the route with that name. Afterwards `dalan try --public` uses the saved route.', `With --client NAME (${requesterClientIds().join(', ')}), prints the MCP entry that registers \`dalan mcp\` with that agent on this computer, without reading or changing any settings or route.`,
+      'Add --write to merge only the dalan entry into the client\'s own settings file, keeping every other server and setting. A file that is not plain JSON is refused and left as it is; Codex CLI uses TOML, so its entry is print-only. Running it again changes nothing.',
+      '  --path FILE         with --write, merge into this file instead of the client\'s default one', '  --command DALAN     absolute path to the dalan program, when the client cannot find it on its PATH', '  --home DIR          absolute path of the running bridge home, for a trial or a bridge you started by hand', `Limits and features of each client: ${docsUrl('docs/clients/README.md')}`, '', 'Example: dalan setup', 'Example: dalan setup --client cursor --write'] },
   { name: 'service', group: 'operator', summary: 'Install, update or inspect a long-running bridge service', usage: 'dalan service install|migrate-workers|update|auto-update|status [options]',
     detail: ['Install the bridge as a background service that starts on its own, and publish it through a Gozar route.', '',
       'Install: dalan service install --worker NAME [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update] [--write-units-only]',
@@ -110,10 +113,13 @@ export const COMMANDS = [
     detail: ['Applies the patch from a finished job to a directory (default: the current directory) and records the decision "applied" for you, after the patch is written.', 'There is no need to accept the job first.', 'If the write fails, the files are put back and the job stays not applied. If the process dies before the bridge confirms, `dalan get` shows the apply as uncertain; run apply again to resolve it. If the checkout was left partly changed, the error names the files and the recovery steps; "dalan apply ID --release" gives up the uncertain apply on purpose and touches no file.'] },
   { name: 'mcp', group: 'everyday', summary: 'Serve local requester tools over MCP stdio', usage: 'dalan mcp [--client NAME]',
     detail: [
-      'Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex).',
+      'Runs a local MCP server on standard input and output for an agent on this computer (Claude Code, Codex, Cursor, Gemini CLI and others).',
       'Job tools: dalan_submit, dalan_forecast, dalan_jobs, dalan_cancel, dalan_accept, dalan_correct, dalan_wait, dalan_result, dalan_questions, dalan_answer, dalan_status.',
       'Continuing work: dalan_work_offer, dalan_work_recover, dalan_work_artifact, dalan_work_follow, dalan_work_correct, dalan_work_questions, dalan_work_answer, dalan_work_withdraw.',
+      'Messaging: dalan_note adds a note to a job you submitted; dalan_tell queues a worker message; dalan_untell withdraws an unacknowledged message.',
       'Delegation: dalan_delegate (requires the MCP Tasks extension).',
+      `--client NAME (${requesterClientIds().join(', ')}) selects the local client profile. Print its configuration with dalan setup --client NAME.`,
+      'With an explicit client profile, Tasks stay off unless the profile supports negotiation and the client requests the Tasks extension.',
       'The gemini-cli client profile uses ordinary tools for job results and questions, without Tasks.',
       'The server uses the same local admin socket access as the CLI.',
       'Only protocol messages go to standard output; logs go to standard error. See docs/local-agent-mcp.md.',
