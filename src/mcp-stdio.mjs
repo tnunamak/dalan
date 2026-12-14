@@ -32,6 +32,7 @@ import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
 import { returnRoute as sessionReturnRoute, currentSession } from './wake.mjs';
 import { newSessionNotice } from './work-recovery.mjs';
+import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
@@ -508,7 +509,7 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
@@ -935,7 +936,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record']),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1023,7 +1024,7 @@ export async function localRequesterWork(name,args) {
 const tasks = createTaskRoute({
   // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
   // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
-  submit: args => submitJob({ ...args, return_to: 'none' }, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
+  submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--native-tasks']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
 });
 

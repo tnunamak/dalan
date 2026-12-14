@@ -315,7 +315,7 @@ try {
     const hints=human.stderr.trim().split('\n');assert.equal(hints.length,1);assert(hints[0].length<=800);
     // The hint names the CLI as this test runs it: node and the path of bin/dalan.mjs, which is not on PATH here.
     const cliRun=`node '${new URL('../bin/dalan.mjs',import.meta.url).pathname}'`;
-    assert.equal(hints[0].split('. List your jobs')[0],`Next: send your worker the job, then run: ${cliRun} wait ${id} (check it any time with: ${cliRun} get ${id})`);assert(!hints[0].includes('no waiter'));
+    assert.equal(hints[0].split('. List your jobs')[0].split('. No wake is registered')[0],`Next: send your worker the job, then run: ${cliRun} wait ${id} (check it any time with: ${cliRun} get ${id})`);assert(!hints[0].includes('no waiter'));
     if(bound) assert(hints[0].includes('inbox --producer '+bound));else assert(!hints[0].includes('inbox --producer'));
     const conflict=await recoverySubmit(JSON.stringify({...body,brief:body.brief+' changed'}),['--json','--producer-thread',other]);
     assert.notEqual(conflict.code,0);noLeak(conflict);assert.equal(await readFile(receiptFile,'utf8'),bytes);

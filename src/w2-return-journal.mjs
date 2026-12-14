@@ -1,13 +1,24 @@
 import {createHash} from 'node:crypto';
 import {exactOwnerArtifact,normalizeW2Horizon,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
 import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
+import {ORDINARY_RETENTION_DAYS} from './ordinary-retention.mjs';
+
+// v3 W2.1: every admitted job seals a return record. v1 offers exactly these two; receiver_actuated has no v1 record.
+export const W2_RETURN_MODES=Object.freeze(['inbox_only','native_followed']);
+export const W2_DEFAULT_RETURN_MODE='inbox_only';
+// v3 W2.2: the metadata/result-receipt floor, 30 days after terminal settlement, stated at submit. Same number as the
+// ordinary-retention floor; one definition.
+export const W2_DEFAULT_RETENTION_SECONDS=ORDINARY_RETENTION_DAYS*86400;
+export const W2_EXPIRY_NOTICE_LEAD_MS=Object.freeze({'7d':7*86400000,'24h':86400000});
 
 export function migrateW2ReturnJournal(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS w2_return_binding(
       request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
       seconds INTEGER NOT NULL CHECK(seconds BETWEEN 1 AND 2592000),
-      minimum_seconds INTEGER NOT NULL CHECK(minimum_seconds>=seconds));
+      minimum_seconds INTEGER NOT NULL CHECK(minimum_seconds>=seconds),
+      mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed')),
+      explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1)));
     CREATE TABLE IF NOT EXISTS w2_return_terminal(
       request_id TEXT PRIMARY KEY REFERENCES w2_return_binding(request_id) ON DELETE CASCADE,
       receipt_id TEXT, outcome TEXT NOT NULL, occurred_ms INTEGER NOT NULL,
@@ -15,6 +26,11 @@ export function migrateW2ReturnJournal(db) {
       CHECK((artifact_id IS NULL AND artifact_size IS NULL AND artifact_sha256 IS NULL AND expires_ms IS NULL)
         OR (artifact_id IS NOT NULL AND artifact_size IS NOT NULL AND artifact_sha256 IS NOT NULL AND expires_ms IS NOT NULL)));
   `);
+  db.exec('CREATE INDEX IF NOT EXISTS w2_return_terminal_occurred ON w2_return_terminal(occurred_ms)');
+  // A table created before the return record existed gains its columns here; existing rows are the opt-in ones.
+  const have=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_return_binding')").all().map(c=>c.name));
+  if(!have.has('mode'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed'))");
+  if(!have.has('explicit'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1))');
   migrateW2ReturnImmutability(db);
 }
 
@@ -36,7 +52,7 @@ function migrateW2ReturnImmutability(db) {
 }
 
 const assertTransaction=db=>{if(!db.isTransaction)throw new Error('w2_transaction_required');};
-const bindingFor=(db,id)=>db.prepare('SELECT seconds,minimum_seconds FROM w2_return_binding WHERE request_id=?').get(id);
+const bindingFor=(db,id)=>db.prepare('SELECT seconds,minimum_seconds,mode,explicit FROM w2_return_binding WHERE request_id=?').get(id);
 
 const epochMs=at=>Number.isSafeInteger(at)&&at>=0&&at<=8_640_000_000_000_000;
 const ordinaryCancellationTime=stamp=>{
@@ -64,15 +80,37 @@ function witnessedCutoff(row) {
   return bound!==null&&row.expires_ms===bound?bound:null;
 }
 
-export function bindW2Return(db,id,horizon) {
+/** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). */
+export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true}={}) {
   if(!horizon)return;
   assertTransaction(db);
-  db.prepare('INSERT INTO w2_return_binding VALUES(?,?,?)').run(id,horizon.seconds,horizon.minimum_seconds);
+  if(!W2_RETURN_MODES.includes(mode))throw new Error('w2_return_mode_unsupported');
+  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit) VALUES(?,?,?,?,?)')
+    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0);
+}
+
+/** One plain sentence for a submit receipt: nobody is woken, and the result still waits. */
+export function w2ReturnStatement(record) {
+  if(!record||!Number.isSafeInteger(record.retention_seconds))return null;
+  const days=Math.round(record.retention_seconds/86400);
+  return `No wake is registered by this submit; the result waits in your inbox (dalan inbox, dalan get) for at least ${days} day${days===1?'':'s'} after the job finishes.`;
+}
+
+export const defaultW2Horizon=()=>({kind:'owner-report',seconds:W2_DEFAULT_RETENTION_SECONDS,minimum_seconds:W2_DEFAULT_RETENTION_SECONDS});
+
+/** What a submit tells the requester about where the result waits and for how long. */
+export function w2ReturnRecord(db,id) {
+  const b=db.prepare('SELECT seconds,mode FROM w2_return_binding WHERE request_id=?').get(id);
+  return b?{mode:b.mode,retention_seconds:b.seconds,retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
 }
 
 export function w2ReturnIntent(identity,horizon) {
   return horizon?{assignment:identity,w2_return:horizon}:identity;
 }
+
+// The report's own pointer, for a promised archive whose bytes cannot be verified now.
+const referencedArtifact=ref=>ref&&typeof ref.artifact_id==='string'&&Number.isSafeInteger(ref.size)&&ref.size>0&&
+  typeof ref.sha256==='string'&&/^[0-9a-f]{64}$/.test(ref.sha256)?{id:ref.artifact_id,size:ref.size,sha256:ref.sha256}:null;
 
 export function recordW2Lifecycle(db,id,type) {
   if((type!=='completed'&&type!=='cancelled')||!bindingFor(db,id))return;
@@ -83,9 +121,11 @@ export function recordW2Lifecycle(db,id,type) {
     recordW2Terminal(db,{requestId:id,receiptId:null,outcome:'cancelled',archive:null,at});
     return;
   }
-  const report=db.prepare('SELECT receipt_id,outcome,workspace_evidence,created_at FROM reports WHERE request_id=? AND late=0').get(id);
+  // Only the archive pointer is read: a finished report's evidence can be large, and every finish now runs this.
+  const report=db.prepare(`SELECT receipt_id,outcome,CASE WHEN json_valid(workspace_evidence) THEN json_extract(workspace_evidence,'$.owner_report_artifact') END AS archive,created_at
+    FROM reports WHERE request_id=? AND late=0`).get(id);
   if(!report)throw new Error('w2_missing_terminal_report');
-  const archive=report.workspace_evidence?JSON.parse(report.workspace_evidence).owner_report_artifact:null;
+  const archive=report.archive?JSON.parse(report.archive):null;
   recordW2Terminal(db,{requestId:id,receiptId:report.receipt_id,outcome:report.outcome,archive,at:Date.parse(report.created_at)});
 }
 
@@ -104,15 +144,21 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
   }
 
   let row=null, expires=null;
-  if(outcome==='completed') {
+  // A default-sealed binding covers every ordinary job. Most make no byte promise (no owner-report archive: metadata only,
+  // stated as such), and a promised archive whose bytes do not verify is recorded, not thrown, so one broken file never
+  // leaves an ordinary job unfinishable: the read side then reports the typed unavailable (broken recovery contract) state.
+  const lenient=binding.explicit===0;
+  if(outcome==='completed'&&!(lenient&&!archive)) {
     expires=acceptedCutoff(at,binding);
     if(expires===null)throw new Error('invalid w2 accepted lifetime');
     row=exactOwnerArtifact(db,requestId,archive);
-    if(!readVerifiedOwnerBytes(row,reader))throw new Error('w2_artifact_unavailable');
+    const verified=readVerifiedOwnerBytes(row,reader);
+    if(!verified&&!lenient)throw new Error('w2_artifact_unavailable');
+    if(!verified) {row=referencedArtifact(archive);if(!row)expires=null;}
     // This is the same transaction in which the report artifact first becomes visible. Never extend a committed
     // reference or race asynchronous unlink of an already-expired row. No shorter W2 promise shortens legacy retention.
     const minimum=new Date(expires).toISOString();
-    db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
+    if(verified)db.prepare(`UPDATE artifacts SET retention_until=CASE WHEN retention_until<? THEN ? ELSE retention_until END
                 WHERE id=? AND request_id=?`).run(minimum,minimum,row.id,requestId);
   }
   db.prepare('INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)')
@@ -120,8 +166,10 @@ export function recordW2Terminal(db,{requestId,receiptId,outcome,archive,at,read
 }
 
 // Both read surfaces use the same authoritative non-late report in their first SQLite snapshot.
+// Only the archive pointer is read back from the evidence, never the whole (possibly large) blob.
 const ORIGINAL_REPORT_WITNESS=`r.receipt_id AS original_receipt_id,r.outcome AS original_outcome,
-    r.created_at AS original_created_at,r.workspace_evidence AS original_workspace_evidence`;
+    r.created_at AS original_created_at,
+    CASE WHEN json_valid(r.workspace_evidence) THEN json_object('owner_report_artifact',json_extract(r.workspace_evidence,'$.owner_report_artifact')) ELSE r.workspace_evidence END AS original_workspace_evidence`;
 const ORIGINAL_REPORT_JOIN='LEFT JOIN reports r ON r.request_id=a.request_id AND r.late=0';
 
 const OWNER_COMMAND_WITNESS='c.key_digest,c.receipt';
@@ -131,6 +179,8 @@ const OWNER_COMMAND_JOIN='LEFT JOIN owner_submit_commands c ON c.request_id=a.re
 // The existing private admission endpoint also requires its derived key. Older keyed admin submits
 // can have a caller-selected key; their stored receipt still witnesses the original accepted lifetime.
 function matchesOriginalAdmission(row,id,{requireDerivedKey=false}={}) {
+  // A default binding was sealed by the admission transaction itself; there is no separate command to witness.
+  if(row?.explicit===0)return true;
   if(!row||typeof row.receipt!=='string'||row.receipt.length>65_536||
     typeof row.key_digest!=='string'||!/^[0-9a-f]{64}$/u.test(row.key_digest))return false;
   try {
@@ -157,6 +207,8 @@ function matchesOriginalTerminal(row) {
   // Require the original pointer, not merely any artifact that happens to be owned by this request.
   try {
     const ref=JSON.parse(row.original_workspace_evidence)?.owner_report_artifact;
+    // A default-sealed job whose report carried no archive made no byte promise: metadata only.
+    if(row.artifact_id===null)return row.explicit===0&&(ref===null||ref===undefined);
     return ref?.kind==='owner-report'&&typeof row.artifact_id==='string'&&ref.artifact_id===row.artifact_id&&
       ref.size===row.artifact_size&&ref.sha256===row.artifact_sha256;
   } catch {return false;}
@@ -166,7 +218,7 @@ function matchesOriginalTerminal(row) {
 export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
   // separate reads would look like a missing receipt even though it committed with the terminal state.
-  const row=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+  const row=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,b.explicit,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_binding b JOIN assignments a ON a.request_id=b.request_id
     LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE b.request_id=?`).get(id);
@@ -209,7 +261,7 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
-  const terminal=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+  const terminal=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,b.explicit,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
     JOIN assignments a ON a.request_id=t.request_id AND a.status='finished' ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
@@ -226,9 +278,36 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
 /** The initial owner command receipt is the admission witness, not job status, report state or retained horizon alone. */
 export function readW2Admission(db,id) {
   const missing={state:'unverified'};
-  const row=db.prepare(`SELECT b.seconds,b.minimum_seconds,${OWNER_COMMAND_WITNESS}
+  const row=db.prepare(`SELECT b.seconds,b.minimum_seconds,b.explicit,${OWNER_COMMAND_WITNESS}
     FROM assignments a JOIN w2_return_binding b ON b.request_id=a.request_id ${OWNER_COMMAND_JOIN}
     WHERE a.request_id=?`).get(id);
   if(!matchesOriginalAdmission(row,id,{requireDerivedKey:true}))return missing;
   return {state:'admitted',horizon:{kind:'owner-report',seconds:row.seconds,minimum_seconds:row.minimum_seconds}};
+}
+
+/**
+ * v3 W2.2: before a stored result reaches the end of its kept-until time, tell the owner once at 7 days and once at 24 hours,
+ * if the consumer has not taken it in. The notice is a typed event in the job's continuing feed; it never claims delivery.
+ * A sweep that first sees a result inside the last 24 hours records only the 24-hour notice. Runs inside the maintenance
+ * transaction. Returns the notices appended.
+ */
+export function appendW2ExpiryNotices(db,nowMs,{limit=500}={}) {
+  assertTransaction(db);
+  if(!epochMs(nowMs))throw new Error('invalid clock');
+  const rows=db.prepare(`SELECT t.request_id AS id,b.seconds,t.occurred_ms FROM w2_return_terminal t
+    JOIN w2_return_binding b ON b.request_id=t.request_id JOIN assignments a ON a.request_id=t.request_id
+    WHERE t.occurred_ms>? AND t.outcome<>'cancelled'
+      AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=t.request_id AND c.consumer=a.consumer)
+    ORDER BY t.occurred_ms LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,limit);
+  const append=db.prepare(`INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason)
+    VALUES(?,NULL,NULL,'result_expiring',?,'live',?)`);
+  const at=new Date(nowMs).toISOString();
+  let appended=0;
+  for(const row of rows) {
+    const remaining=row.occurred_ms+row.seconds*1000-nowMs;
+    if(remaining<=0)continue;
+    const window=remaining<=W2_EXPIRY_NOTICE_LEAD_MS['24h']?'24h':remaining<=W2_EXPIRY_NOTICE_LEAD_MS['7d']?'7d':null;
+    if(window&&append.run(row.id,at,window).changes===1)appended++;
+  }
+  return appended;
 }

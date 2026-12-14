@@ -762,7 +762,7 @@ test('an isolated schema-82 fixture adds W2 on reopen without reenqueuing legacy
   store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(w2);
   const beforeRead=deliveries();
   const expected={state:'gap',reason:'terminal_journal_missing',
-    horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds}};
+    horizon:{kind:'owner-report',seconds:frozen.seconds,minimum_seconds:frozen.minimum_seconds},mode:'inbox_only'};
   assert.throws(()=>store.readW2Inbox(w2,foreign),/invalid owner capability/u);
   assert.deepEqual(store.readW2Inbox(w2,owner),expected);
   assert.deepEqual(store.continuingEvents(w2,owner,{after:0,limit:30}).w2_return,expected);

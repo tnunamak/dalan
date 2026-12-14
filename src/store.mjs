@@ -52,7 +52,7 @@ import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
-import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,w2ReturnIntent} from './w2-return-journal.mjs';
+import {bindW2Return,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
@@ -2273,8 +2273,9 @@ export class Store {
     if(stop.length) unsettled.push(`${stop.length} check sandbox(es) not proven stopped`);
     if(unsettled.length) throw new Error(`replacement_prior_effects_unknown: ${priorId} has unsettled effects (${unsettled.join('; ')}). Reconcile first, then send the correction again.`);
   }
-  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Horizon=null) {
+  checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Horizon=null,returnRequest=null) {
     identity=w2ReturnIntent(identity,w2Horizon);
+    const wantMode=this.returnModeOf(returnRequest,w2Horizon);
     validateSubmitKey(commandKey);
     const m=normalizeMeta(meta);
     const {deliveryValue}=deliveryColumns(deliveryOrThreadId);
@@ -2361,12 +2362,38 @@ export class Store {
       const receipt=JSON.parse(command.receipt);
       delete receipt.offer_fingerprint; // Private recovery evidence, not part of the submit reply.
       if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
-      return {...receipt,duplicate:true,...(approval?{destination_approval:approval}:{})};
+      return {...receipt,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
     }
     if(command) throw new Error('EXISTS: command_key required to retry this assignment');
     if ((previous?.target_id??null)!==targetId || (previousRevision?.prior_id??null)!==priorId || (previousFollow?.prior_id??null)!==followsId || (targetWorker!==undefined&&old.target_worker!==targetWorker) || (execution!==null&&old.execution!==execution) || (requiredCapabilities!==null&&old.required_capabilities!==JSON.stringify(requiredCapabilities)) || old.payload_hash!==payloadHash || old.delivery!==deliveryValue || old.environment_id!==(environmentId??'') || old.owner_hash!==ownerHash || !!old.review!==!!review || old.priority!==priority || metaFields.some(k=>old[k]!=null&&m[k]!=null&&canonicalMetaValue(k,old[k])!==canonicalMetaValue(k,m[k]))) throw new Error('request_id conflict');
-    return {request_id:payload.request_id,status:old.status,duplicate:true,...(approval?{destination_approval:approval}:{})};
+    return {request_id:payload.request_id,status:old.status,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
   }
+  // v3 W2.1: the return record is sealed in the admission transaction. A request names a mode only to refuse a different one:
+  // a script that names nothing gets the safe default (or, on a replay, the one already sealed). v1 has no receiver_actuated
+  // record, and native_followed is only the exclusive native compatibility of the MCP Tasks route.
+  returnModeOf(request,w2Horizon=null) {
+    const mode=request?.mode;
+    if(mode===undefined||mode===null)return null;
+    const refuse=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
+    if(mode==='receiver_actuated')throw refuse('return_mode_unsupported','receiver_actuated has no v1 return record; this job returns to the inbox (inbox_only)');
+    if(!W2_RETURN_MODES.includes(mode))throw refuse('return_mode_invalid',`return mode must be one of ${W2_RETURN_MODES.join(', ')}`);
+    if(mode==='native_followed'&&request.route!=='mcp-tasks')throw refuse('return_mode_requires_native_tasks','native_followed is only for a job admitted through the MCP Tasks route');
+    if(mode==='native_followed'&&w2Horizon)throw refuse('return_mode_conflict','the opt-in W2 return is inbox_only');
+    return mode;
+  }
+  // What a submit tells the requester: where the result waits and for how long. Absent for a job admitted before this existed.
+  returnRecordFields(id) {
+    const record=w2ReturnRecord(this.db,id);
+    return record?{return_record:record}:{};
+  }
+  // A replay returns the same job and mode and never downgrades it (or upgrades a job that never had one).
+  replayReturnRecord(id,wantMode) {
+    const record=w2ReturnRecord(this.db,id);
+    if(wantMode!==null&&record?.mode!==wantMode)
+      throw Object.assign(new Error(`return_mode_conflict: this job's return record is ${record?.mode??'absent'}; a replay cannot change it`),{code:'return_mode_conflict'});
+    return record?{return_record:record}:{};
+  }
+
   // identity: the assignment as the submitter sent it, when the stored payload differs (scope narrowing); a retry then still matches.
   relationshipForSubmission(worker,relationshipId=null) {
     const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(worker??'dot');
@@ -2420,9 +2447,16 @@ export class Store {
     this.owner(id,ownerToken);
     return readW2Admission(this.db,id);
   }
+  // Maintenance tick: the 7-day and 24-hour owner notices before a stored result's kept-until time (once each).
+  sweepW2ExpiryNotices() { return this.inTransaction(()=>appendW2ExpiryNotices(this.db,this.nowMs())); }
+  // The journal's projection plus the sealed mode, so the owner sees where this job's result waits.
+  w2Projection(id) {
+    const projected=readW2Return(this.db,id,{at:this.nowMs(),now:()=>this.nowMs()});
+    return projected?{...projected,mode:w2ReturnRecord(this.db,id)?.mode??W2_DEFAULT_RETURN_MODE}:null;
+  }
   readW2Inbox(id,ownerToken) {
     this.owner(id,ownerToken);
-    return readW2Return(this.db,id,{at:this.nowMs(),now:()=>this.nowMs()});
+    return this.w2Projection(id);
   }
   readW2Report(id,ownerToken,reference) {
     return this.inTransaction(()=>{
@@ -2475,7 +2509,7 @@ export class Store {
     this.owner(id,ownerToken);
     this.assertProtocolAvailable(id);
     const page=continuingPage(this.db,id,options);
-    const w2=readW2Return(this.db,id,{at:this.nowMs(),now:()=>this.nowMs()});
+    const w2=this.w2Projection(id);
     const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
     return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
       offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events',...(w2?{w2_return:w2}:{})};
@@ -2509,7 +2543,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,requesterRoute=null) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,requesterRoute=null,returnRequest=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2526,7 +2560,7 @@ export class Store {
     if(w2Horizon&&(!commandKey||payload.execution_scope!=='read-only'||payload.paged_read_scope||protocol||
        inheritedOwnerHash||subagentOptions?.id!==undefined||deliveryAdapter!=='none'))
       throw new Error('w2_inbox_only_requires_keyed_ordinary_read_only');
-    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2Horizon);
+    const retry=this.checkRetry(payload,deliveryOrThreadId,environmentId,ownerToken,review,priority,meta,identity,targetWorker,execution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,callerWaiting,w2Horizon,returnRequest);
     if(retry) return subagent?{...retry,subagent_id:subagent.id}:retry;
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
@@ -2589,7 +2623,10 @@ export class Store {
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
     recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
     if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
-    bindW2Return(this.db,id,w2Horizon);
+    // Every admitted job gets a return record in this same transaction: inbox_only unless the MCP Tasks route marked it native.
+    // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.
+    if(w2Horizon)bindW2Return(this.db,id,w2Horizon);
+    else if(!protocol)bindW2Return(this.db,id,defaultW2Horizon(),{mode:this.returnModeOf(returnRequest)??W2_DEFAULT_RETURN_MODE,explicit:false});
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
@@ -2650,7 +2687,7 @@ export class Store {
       if(callerWaiting===true&&priority==='normal'&&!protocol&&!inheritedOwnerHash) this.reserveAdmissionLane(id,targetWorker??'dot');
       for (const sub of this.activeSubscriptions()) this.submitWake(id,sub);
     }
-    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...(w2Horizon?{w2_return:{state:'pending',horizon:w2Horizon}}:{}),...this.destinationFields(id)};
+    const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...(w2Horizon?{w2_return:{state:'pending',horizon:w2Horizon}}:{}),...this.returnRecordFields(id),...this.destinationFields(id)};
     if(commandKey!==null) {
       const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       const storedReceipt=subagent&&subagentOptions.offerFingerprint?

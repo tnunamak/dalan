@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired'];
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring'];
 // artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
 // Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
@@ -16,6 +16,8 @@ const mapped=(row,id)=>{
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
+  // A result still unread this long before its kept-until time. reason holds the window; nothing here says it was delivered.
+  if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d'};
   return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind,...(row.kind==='queued'&&row.reason===OVERLAP_REASON?{overlap:true}:{})};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
@@ -29,6 +31,7 @@ export function setupContinuingEvents(db){
       source TEXT NOT NULL, reason TEXT, lifecycle_id INTEGER UNIQUE
     );
     CREATE INDEX IF NOT EXISTS continuing_events_by_request ON continuing_events(request_id,seq);
+    CREATE UNIQUE INDEX IF NOT EXISTS continuing_events_expiry_once ON continuing_events(request_id,reason) WHERE kind='result_expiring';
     CREATE TABLE IF NOT EXISTS continuing_question_declines(
       request_id TEXT NOT NULL, question_id TEXT NOT NULL, epoch INTEGER NOT NULL, decided_at TEXT NOT NULL,
       PRIMARY KEY(request_id,question_id),

@@ -113,6 +113,9 @@ export function reasonsFromError(error) {
   if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
       fix:'Use named checks authorized by the repository owner verification plan.'}];
+  if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
+    return [{verdict:'reject',code:error.code,field:'return_mode',message,
+      fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];
   if(error?.code==='context_too_large'||message==='context_too_large')
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   const out = [];

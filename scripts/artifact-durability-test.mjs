@@ -74,7 +74,10 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   const gone=ws.saveArtifact(id,claim.claim_id,'check-output',Buffer.from('unreferenced bytes'));
   const dir=path.dirname(store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(kept.artifact_id).path);
   store.finish(id,claim.claim_id,'completed','done','ok','sub-a',{artifacts:[]},'dot');
-  store.db.prepare("INSERT INTO w2_return_binding VALUES(?,?,?)").run(id,3600,3600);
+  // Admission and finish already sealed a default record; this fixture replaces it with an explicit promise on the artifact.
+  store.db.exec('DROP TRIGGER IF EXISTS w2_return_terminal_no_direct_delete;DROP TRIGGER IF EXISTS w2_return_terminal_no_update;DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
+  store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(id);store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
+  store.db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES(?,?,?)").run(id,3600,3600);
   store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,Date.now()+HOUR);
   store.db.prepare("UPDATE artifacts SET retention_until='2020-01-01T00:00:00.000Z' WHERE request_id=?").run(id);
   const fresh=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_freshstaging1-0123abcd`);

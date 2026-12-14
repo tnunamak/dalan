@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
+import {W2_RETURN_MODES} from './w2-return-journal.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -23,13 +24,15 @@ function validArtifact(a) {
   return exact(a,['state','kind','artifact_id','size','sha256','expires_at'])&&a.kind==='owner-report'&&
     shortId(a.artifact_id)&&positive(a.size)&&typeof a.sha256==='string'&&/^[a-f0-9]{64}$/.test(a.sha256)&&iso(a.expires_at);
 }
+// The Store adds the sealed return mode to a projection; the journal's own shapes stay as they were.
+const withMode=(w,fields)=>exact(w,fields)||exact(w,[...fields,'mode'])&&W2_RETURN_MODES.includes(w.mode);
 function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
   if(!validHorizon(w?.horizon))return false;
-  if(w.state==='pending')return exact(w,['state','horizon']);
-  if(w.state==='gap')return exact(w,['state','reason','horizon'])&&
+  if(w.state==='pending')return withMode(w,['state','horizon']);
+  if(w.state==='gap')return withMode(w,['state','reason','horizon'])&&
     ['terminal_journal_missing','terminal_journal_conflict'].includes(w.reason);
-  return w.state==='terminal'&&exact(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
+  return w.state==='terminal'&&withMode(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
     w.event_sequence===1&&shortId(w.outcome)&&(w.receipt_id===null||shortId(w.receipt_id))&&
     iso(w.occurred_at)&&validArtifact(w.artifact);
 }

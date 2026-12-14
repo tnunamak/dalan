@@ -141,6 +141,8 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
     store.submit(...args);
   }
   submit(job,owner);submit(next,other);submit(legacy,owner,false);
+  // Every admission now seals a return record; a job admitted before that is a fixture with its binding removed.
+  store.db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(legacy);
 
   const first={installation:'install-1',harness:'fixture-harness',kind:'result_accepted'};
   const second={...first,installation:'install-2'}, otherHarness={...first,harness:'second-harness'};
