@@ -122,8 +122,15 @@ function readLocalDepartureObservation(value,round) {
   const {pickup_closed,start_recorded,start_closed_without_work}=value.counts??{};
   if(![pickup_closed,start_recorded,start_closed_without_work].every(n=>count(n)&&n<=round.count)||
     pickup_closed+start_recorded+start_closed_without_work!==round.count) return undefined;
+  const residue=value.residual_at_cutoff;
+  if(residue!==undefined&&residue!=='remaining_recorded'&&residue!=='none_recorded') return undefined;
   return {worker:round.worker,round_digest:round.digest,observed_at:value.observed_at,more:round.more,
+    ...(residue===undefined?{}:{residual_at_cutoff:residue}),
     counts:{pickup_closed,start_recorded,start_closed_without_work}};
+}
+function publicDepartureReceipt(receipt) {
+  // A receipt written before the residual read has no hindsight. Replays never add fresh evidence to it.
+  return {...receipt,residual_at_cutoff:receipt.residual_at_cutoff??'not_observed'};
 }
 function publicRoundReceipt({departure_observation,...receipt}) { return receipt; }
 function readLocalRoundObservations(raw) {
@@ -284,7 +291,7 @@ export class DispatchDeadlines {
       if(!round) return {status:'not_observed'};
       if(round.digest!==digest) return {status:'unverified_snapshot'};
       return round.departure_observation
-        ?{status:'local_departure_observation',qualification:'not_qualified',receipt:round.departure_observation}
+        ?{status:'local_departure_observation',qualification:'not_qualified',receipt:publicDepartureReceipt(round.departure_observation)}
         :{status:'not_observed'};
     } catch { return {status:'unverified_storage'}; }
   }
@@ -294,13 +301,17 @@ export class DispatchDeadlines {
     const {receipt:round,records}=match;
     if(round.departure_observation) {
       if(context.observedAt<round.departure_observation.observed_at) return {status:'unverified_clock'};
-      return {status:'local_departure_observation_replay',qualification:'not_qualified',receipt:round.departure_observation};
+      return {status:'local_departure_observation_replay',qualification:'not_qualified',receipt:publicDepartureReceipt(round.departure_observation)};
     }
     if(round.count===0) return {status:'local_departures_empty'};
     const {pending,unknown,...counts}=this.#localDepartureCounts(context.worker,context.observedAt,snapshot);
     if(pending||unknown) return {status:'local_departures_incomplete'};
-    // All rows in this recorded prefix have local bookkeeping outcomes; an unseen tail or effect stays unverified.
-    const receipt={worker:round.worker,round_digest:round.digest,observed_at:context.observedAt,more:round.more,counts};
+    // Recheck the exact original cutoff in this Store writer transaction. The old lookahead bit
+    // describes the original read, not what is visible now; malformed residue cannot prove emptiness.
+    const residue=this.#selectLapsedRound({...context,limit:1});
+    if(residue.status!=='local_candidates') return residue;
+    const receipt={worker:round.worker,round_digest:round.digest,observed_at:context.observedAt,more:round.more,
+      residual_at_cutoff:residue.items.length?'remaining_recorded':'none_recorded',counts};
     round.departure_observation=receipt;
     if(!this.#writeLocalRoundObservations(records)) return {status:'unverified_storage'};
     return {status:'local_departure_observation_recorded',qualification:'not_qualified',receipt};

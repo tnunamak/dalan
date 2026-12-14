@@ -637,7 +637,7 @@ test('Store commits a fully accounted local departure prefix once and preserves 
   });
   const recorded=write();
   assert.deepEqual(recorded,{status:'local_departure_observation_recorded',qualification:'not_qualified',
-    receipt:{worker:'dot',round_digest:digest,observed_at:store.stamp(),more:true,
+    receipt:{worker:'dot',round_digest:digest,observed_at:store.stamp(),more:true,residual_at_cutoff:'remaining_recorded',
       counts:{pickup_closed:1,start_recorded:1,start_closed_without_work:0}}});
   assert.deepEqual(read(),{status:'local_departure_observation',qualification:'not_qualified',receipt:recorded.receipt});
   assert.deepEqual(store.dispatchDeadlineRoundObservation('dot').receipt,noted.receipt);
@@ -700,4 +700,82 @@ test('Store withholds failed or corrupt committed local departures without mutat
   assert.deepEqual(read(),{status:'unverified_storage'});
   assert.deepEqual(write(),{status:'unverified_storage'});
   assert.equal(store.db.prepare('SELECT started_at FROM start_deadlines WHERE request_id=?').get('fixture-closed').started_at,null);
+});
+
+test('committed legacy residue sees newly indexed older rows even when the captured prefix had no tail',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  pickup('fixture-original');
+  const input=sameCandidate(select,'dot',1);
+  const captured=store.recordDispatchDeadlineRoundObservation(input);
+  assert.equal(captured.receipt.more,false);
+  start('fixture-new-older',{lapse:900});
+  store.inTransaction(()=>store.deadlines.closePickup('fixture-original','not_eligible',store.stamp()));
+  const committed=store.recordDispatchDeadlineRoundDepartures(input);
+  assert.equal(committed.status,'local_departure_observation_recorded');
+  assert.equal(committed.qualification,'not_qualified');
+  assert.equal(committed.receipt.more,false);
+  assert.equal(committed.receipt.residual_at_cutoff,'remaining_recorded');
+  assert.equal(JSON.stringify(committed).includes('fixture-new-older'),false);
+  store.inTransaction(()=>store.deadlines.started('stage-fixture-new-older',store.stamp(),'workspace_work'));
+  assert.equal(store.dispatchDeadlineRoundDepartureObservation('dot',captured.receipt.digest).receipt.residual_at_cutoff,'remaining_recorded');
+  assert.equal(store.recordDispatchDeadlineRoundDepartures(input).receipt.residual_at_cutoff,'remaining_recorded');
+});
+
+test('committed legacy residue can be empty despite an old tail and ignores later cutoffs and foreign workers',t=>{
+  const {store,pickup,start,select}=dispatchRoundFixture(t);
+  pickup('fixture-original');
+  start('fixture-removed-tail',{lapse:1300});
+  pickup('fixture-future',{lapse:3001});
+  pickup('fixture-foreign',{worker:'fixture-peer',lapse:900});
+  const input=sameCandidate(select,'dot',1);
+  const captured=store.recordDispatchDeadlineRoundObservation(input);
+  assert.equal(captured.receipt.more,true);
+  store.inTransaction(()=>{
+    store.deadlines.closePickup('fixture-original','not_eligible',store.stamp());
+    store.deadlines.started('stage-fixture-removed-tail',store.stamp(),'workspace_work');
+  });
+  const outcome=store.recordDispatchDeadlineRoundDepartures(input);
+  assert.equal(outcome.status,'local_departure_observation_recorded');
+  assert.equal(outcome.receipt.more,true);
+  assert.equal(outcome.receipt.residual_at_cutoff,'none_recorded');
+  assert.equal(outcome.qualification,'not_qualified');
+  for(const key of ['expired','settled','released','healthy','dueRoundComplete']) assert.equal(Object.hasOwn(outcome,key),false);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_deadlines WHERE closed_at IS NULL').get().n,2);
+});
+
+test('an unreadable newly indexed row cannot produce a fresh committed legacy residue',t=>{
+  const {store,pickup,select}=dispatchRoundFixture(t);
+  pickup('fixture-before-residue');
+  const input=sameCandidate(select,'dot',1);
+  const captured=store.recordDispatchDeadlineRoundObservation(input);
+  const newRow=pickup('fixture-unreadable');
+  store.db.prepare("UPDATE pickup_deadlines SET opened_at='unreadable' WHERE id=?").run(newRow);
+  store.inTransaction(()=>store.deadlines.closePickup('fixture-before-residue','not_eligible',store.stamp()));
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const original=raw();
+  assert.deepEqual(store.recordDispatchDeadlineRoundDepartures(input),{status:'unverified_storage'});
+  assert.equal(raw(),original);
+  assert.deepEqual(store.dispatchDeadlineRoundDepartureObservation('dot',captured.receipt.digest),{status:'not_observed'});
+  store.db.prepare('UPDATE pickup_deadlines SET opened_at=? WHERE id=?').run(offsetStamp(0),newRow);
+  assert.equal(store.recordDispatchDeadlineRoundDepartures(input).receipt.residual_at_cutoff,'remaining_recorded');
+});
+
+test('legacy departure receipts explicitly lack residue and are never refreshed as if newly observed',t=>{
+  const {store,start,select}=dispatchRoundFixture(t);
+  start('fixture-pre-upgrade');
+  const input=sameCandidate(select,'dot',1);
+  const captured=store.recordDispatchDeadlineRoundObservation(input);
+  store.inTransaction(()=>store.deadlines.started('stage-fixture-pre-upgrade',store.stamp(),'workspace_work'));
+  const raw=()=>store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(localRoundKey).value;
+  const put=rows=>store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(rows),localRoundKey);
+  assert.equal(store.recordDispatchDeadlineRoundDepartures(input).status,'local_departure_observation_recorded');
+  const old=JSON.parse(raw());
+  delete old[0].departure_observation.residual_at_cutoff;
+  put(old);
+  assert.equal(store.dispatchDeadlineRoundDepartureObservation('dot',captured.receipt.digest).receipt.residual_at_cutoff,'not_observed');
+  assert.equal(store.recordDispatchDeadlineRoundDepartures(input).receipt.residual_at_cutoff,'not_observed');
+  assert.equal(raw(),JSON.stringify(old));
+  old[0].departure_observation.residual_at_cutoff='authoritatively-empty';
+  put(old);
+  assert.deepEqual(store.dispatchDeadlineRoundDepartureObservation('dot',captured.receipt.digest),{status:'unverified_storage'});
 });
