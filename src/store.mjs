@@ -5813,6 +5813,21 @@ export class Store {
         {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
     } catch { return {status:'unverified_storage'}; }
   }
+  dispatchDeadlineEmptyRoundObservation(worker,digest) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    return this.deadlines.localEmptyRoundObservation(worker,digest);
+  }
+  recordDispatchDeadlineEmptyRound({worker,limit,cutoff,snapshot}={}) {
+    if(!this.deadlines.observeSettlements) return {status:'disabled'};
+    if(this.db.isTransaction) return {status:'unverified_transaction'};
+    if(!this.workers.workers.has(worker)) return {status:'unverified_scope'};
+    try {
+      return this.transaction(()=>this.deadlines.recordLocalEmptyRound(
+        {worker,limit,cutoff,observedAt:this.stamp()},snapshot));
+    } catch { return {status:'unverified_storage'}; }
+  }
   recordDispatchDeadlineRoundObservation({worker,limit,cutoff,snapshot}={}) {
     if(!this.deadlines.observeSettlements) return {status:'disabled'};
     if(this.db.isTransaction) return {status:'unverified_transaction'};

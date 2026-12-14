@@ -132,7 +132,13 @@ function publicDepartureReceipt(receipt) {
   // A receipt written before the residual read has no hindsight. Replays never add fresh evidence to it.
   return {...receipt,residual_at_cutoff:receipt.residual_at_cutoff??'not_observed'};
 }
-function publicRoundReceipt({departure_observation,...receipt}) { return receipt; }
+function readLocalEmptyObservation(value,round) {
+  if(!value||round.count!==0||round.more||value.worker!==round.worker||value.round_digest!==round.digest||
+    value.cutoff!==round.cutoff||value.basis!==round.basis||
+    !canonicalRoundStamp(value.observed_at)||value.observed_at<round.observed_at) return undefined;
+  return {worker:round.worker,round_digest:round.digest,cutoff:round.cutoff,observed_at:value.observed_at,basis:round.basis};
+}
+function publicRoundReceipt({departure_observation,empty_observation,...receipt}) { return receipt; }
 function readLocalRoundObservations(raw) {
   if(raw===undefined) return [];
   if(typeof raw!=='string'||raw.length>32_768) return undefined;
@@ -153,6 +159,10 @@ function readLocalRoundObservations(raw) {
     if(r.departure_observation!==undefined) {
       round.departure_observation=readLocalDepartureObservation(r.departure_observation,round);
       if(round.departure_observation===undefined) return undefined;
+    }
+    if(r.empty_observation!==undefined) {
+      round.empty_observation=readLocalEmptyObservation(r.empty_observation,round);
+      if(round.empty_observation===undefined) return undefined;
     }
     records.push(round);
   }
@@ -280,7 +290,7 @@ export class DispatchDeadlines {
     const counts=this.#localDepartureCounts(context.worker,context.observedAt,snapshot);
     return {status:'local_departures',qualification:'not_qualified',receipt_digest:receipt.digest,more:receipt.more,counts};
   }
-  localRoundDepartureObservation(worker,digest) {
+  #readLocalRoundEvidence(worker,digest,interpret) {
     if(!this.observeSettlements) return {status:'disabled'};
     if(this.db.isTransaction) return {status:'unverified_transaction'};
     if(typeof digest!=='string'||!roundDigestPattern.test(digest)) return {status:'unverified_snapshot'};
@@ -290,10 +300,38 @@ export class DispatchDeadlines {
       const round=records.find(row=>row.worker===worker);
       if(!round) return {status:'not_observed'};
       if(round.digest!==digest) return {status:'unverified_snapshot'};
-      return round.departure_observation
-        ?{status:'local_departure_observation',qualification:'not_qualified',receipt:publicDepartureReceipt(round.departure_observation)}
-        :{status:'not_observed'};
+      return interpret(round);
     } catch { return {status:'unverified_storage'}; }
+  }
+  localRoundDepartureObservation(worker,digest) {
+    return this.#readLocalRoundEvidence(worker,digest,round=>round.departure_observation
+      ?{status:'local_departure_observation',qualification:'not_qualified',receipt:publicDepartureReceipt(round.departure_observation)}
+      :{status:'not_observed'});
+  }
+  localEmptyRoundObservation(worker,digest) {
+    return this.#readLocalRoundEvidence(worker,digest,round=>round.empty_observation
+      ?{status:'local_empty_round_observation',qualification:'not_qualified',receipt:round.empty_observation}
+      :{status:'not_observed'});
+  }
+  recordLocalEmptyRound(context,snapshot) {
+    const match=this.#matchLocalRound(context,snapshot);
+    if(match.status!=='local_round_match') return match;
+    const {receipt:round,records}=match;
+    if(round.count!==0||round.more) return {status:'local_round_not_empty'};
+    if(round.empty_observation) {
+      if(context.observedAt<round.empty_observation.observed_at) return {status:'unverified_clock'};
+      return {status:'local_empty_round_replay',qualification:'not_qualified',receipt:round.empty_observation};
+    }
+    // An earlier empty read cannot certify a later one. Check both legacy indexes under the same writer
+    // transaction and original cutoff. Neither a fresh empty read nor its replay is settlement or authority.
+    const current=this.#selectLapsedRound({...context,limit:1});
+    if(current.status!=='local_candidates') return current;
+    if(current.items.length) return {status:'local_round_not_empty'};
+    const receipt={worker:round.worker,round_digest:round.digest,cutoff:round.cutoff,
+      observed_at:context.observedAt,basis:round.basis};
+    round.empty_observation=receipt;
+    if(!this.#writeLocalRoundObservations(records)) return {status:'unverified_storage'};
+    return {status:'local_empty_round_recorded',qualification:'not_qualified',receipt};
   }
   recordLocalRoundDepartures(context,snapshot) {
     const match=this.#matchLocalRound(context,snapshot);
