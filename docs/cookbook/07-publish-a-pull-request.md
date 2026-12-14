@@ -1,38 +1,34 @@
 # Publish a finished result as a pull request
 
-Use this when a repository job finished with a patch and you want it on GitHub as a pull request, without applying it by hand.
+Use this when a repository job returned a sealed patch and you want to open a draft on GitHub without applying it to your checkout. Find the patch under `report.workspace_evidence.patch_artifact` in `dalan get REQUEST_ID --json`.
 
-## Prerequisites
+## Preview, check both grants, then publish
 
-- The job is finished and carries a patch (check `workspace_evidence` and `patch_artifact` in `dalan get REQUEST_ID --json`).
-- The owner's standing publication policy (`materialize.json`) and the relationship's publication grant must both cover the repository. Without them, `materialize` asks for approval, which `--approve` grants for this run.
+1. **Preview first.** From the repository clone, read the decision and file list:
 
-## Preview, then publish
+   ```sh
+   dalan materialize REQUEST_ID --dir /path/to/clone --dry-run
+   ```
 
-Preview the decision and the patch files without changing anything:
+   The preview reads the job and patch but does not change your checkout, publish anything, or record a decision.
 
-```sh
-dalan materialize REQUEST_ID --dry-run
-```
+2. **Check the two grants.** The owner's `materialize.json` policy must cover this repository, and the active relationship attached to this job must independently have a publication grant for it. Stop on `no_standing_grant`, `no_work_grant`, or `relationship_ended`. See [publication setup and refusals](../features/publish-pr.md). `--approve` cannot supply or replace either grant.
 
-Then publish from a clone of the repository:
+3. **Approve this job if required.** If the preview says `per_pr_approval_required` and you want to publish this patch, run:
 
-```sh
-dalan materialize REQUEST_ID --dir /path/to/clone --approve
-```
+   ```sh
+   dalan materialize REQUEST_ID --dir /path/to/clone --approve
+   ```
 
-Dalan commits the patch at the job's base commit in a temporary worktree of that clone, pushes a new branch `dalan/REQUEST_ID` and opens a **draft** pull request. It never replaces an existing branch, never merges, and records no decision. For completed jobs that already have standing publication permission, `--standing-only` publishes without asking.
+   If the preview says `standing_grant`, the covering policy already allows publication without the per-job flag. To publish only under existing standing permission, use `--standing-only` instead. Recheck if anything changed after preview; Dalan checks the result and current authority again before publication.
 
-## Apply locally instead
+Dalan commits at the pinned base in a temporary worktree, pushes a new `dalan/REQUEST_ID` branch, and opens a **draft**. It never replaces an existing branch, merges, or records a decision on the result. A branch alone does not prove the draft was opened.
 
-To put the patch in a working directory without a pull request:
+## Apply locally or record a decision instead
 
 ```sh
 dalan apply REQUEST_ID --dir /path/to/checkout
+dalan decide REQUEST_ID accepted
 ```
 
-`apply` writes the patch and records the decision `applied` for you. A failed write puts the files back and leaves the job not applied; if the process dies before the bridge confirms, `dalan get` shows the apply as uncertain and running `apply` again resolves it.
-
-## What you see
-
-`--dry-run` prints the publication decision and the list of patch files, changing nothing. The real run prints the pushed branch and the draft pull request URL. `dalan get REQUEST_ID --json` afterwards shows the decision you recorded (`applied`, if you used `dalan apply`).
+Choose the command for what you want to do. `apply` changes the local checkout and records `applied` after the write is confirmed. `decide` records a review without changing files. Neither command publishes. If a local apply is interrupted before confirmation, check `dalan get REQUEST_ID --json` and rerun `apply` to reconcile the saved state.

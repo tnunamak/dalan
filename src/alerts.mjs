@@ -110,21 +110,24 @@ export function redactNote(text) {
 // A local log never marks a break notice sent.
 async function breakAlerts(store,send,limits) {
   store.pruneWorkerCalls();
-  store.inferBreak(limits);
-  const queued=store.hasQueuedFor(['dot']);
+  const workers=store.workers.workers;
+  if(workers.has('dot')) store.inferBreak(limits);
   for(const b of store.breakAlertsDue()) {
+    const scoped=b.id<0, named=scoped||workers.size>1;
+    const key=scoped?`alert:scoped-break:${b.worker}:${b.id}`:`alert:break:${b.id}:${b.since}`;
     if(!b.until&&!b.attention_published_at) {
-      if(!queued) {store.observeBreakAlert(b.id,null);continue;}
+      if(!store.hasQueuedFor([b.worker])) {store.observeBreakAlert(b.id,null);continue;}
       const first=b.alert_first_observed_at??store.stamp();
       if(!b.alert_first_observed_at)store.observeBreakAlert(b.id,first);
       if(store.nowMs()-Date.parse(first)<ALERT_ATTENTION_DELAY_MS||!Number.isFinite(Date.parse(first)))continue;
       // An inferred break is silence, not evidence: it is reported and holds nothing until the owner confirms it.
-      const effect=b.source==='owner'?`Re-wakes are limited to one probe every ${minutes(limits.breakProbeMs??1800000)} min; the queue stays intact.`:'Not confirmed, so nothing is held; if the worker client reports a usage limit, confirm with dalan break --reason TEXT.';
-      const published=await send('Dalan attention',`worker_break: the worker ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks.`,`alert:break:${b.id}:${b.since}:start`);
+      const worker=named?`worker ${b.worker}`:'the worker', selector=named?` --worker ${b.worker}`:'';
+      const effect=b.source==='owner'?`Re-wakes are limited to one probe every ${minutes(limits.breakProbeMs??1800000)} min; the queue stays intact.`:`Not confirmed, so nothing is held; if the worker client reports a usage limit, confirm with dalan break${selector} --reason TEXT.`;
+      const published=await send('Dalan attention',`worker_break: ${worker} ${b.source==='owner'?'is':'may be'} on a usage break since ${b.since} (${b.source}): ${redactNote(b.reason).slice(0,200)}. ${effect} Inspect with dalan breaks${selector}.`,`${key}:start`);
       if(published)store.markBreakAlert(b.id,'start');
     }
     if(b.until&&b.attention_published_at&&!b.end_alerted_at) {
-      const published=await send('Dalan recovered',`worker_break resolved: ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,`alert:break:${b.id}:${b.since}:end`);
+      const published=await send('Dalan recovered',`worker_break resolved: ${named?`worker ${b.worker} `:''}ended ${b.until} by ${b.end_source} after ${minutes(Date.parse(b.until)-Date.parse(b.since))} min`,`${key}:end`);
       if(published)store.markBreakAlert(b.id,'end');
     }
   }

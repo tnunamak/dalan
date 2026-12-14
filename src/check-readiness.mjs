@@ -2,7 +2,7 @@ import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo } from './projects.mjs';
-import { hostCheckAuthorization, narrowScope } from './host-execution-policy.mjs';
+import { hostCheckAuthorization, hostCheckRefusal, narrowScope } from './host-execution-policy.mjs';
 
 // The check sandbox ro-binds the host /usr and puts /usr/bin on PATH, so presence in /usr/bin on the host is the honest signal.
 const sandboxBinDirs = ['/usr/bin'];
@@ -82,6 +82,98 @@ export function probePrerequisites(spec, { mirror, sha, binDirs = sandboxBinDirs
   return { unmet, skipped };
 }
 
+const maxCheckObservations = 64;
+
+function pinnedFileKind(mirror, sha, file) {
+  if (!mirror) return 'unknown';
+  const read = spawnSync('git', ['--literal-pathspecs', '-C', mirror, 'ls-tree', '-z', '--full-tree', sha, '--', file],
+    { encoding: 'utf8', timeout: 1000, maxBuffer: 1024 * 1024, env: gitEnv() });
+  if (read.error || read.status !== 0) return 'unknown';
+  if (!read.stdout) return 'absent';
+  const entry = /^(10[0-7]{4}) blob [a-f0-9]{40,64}\t([^\0]+)\0$/u.exec(read.stdout);
+  return entry && (entry[1] === '100644' || entry[1] === '100755') && entry[2] === file ? 'regular' : 'unknown';
+}
+
+function observedBinary(name, dirs) {
+  let unknown = false;
+  for (const dir of dirs) {
+    const file = `${dir}/${name}`;
+    try {
+      const found = fs.lstatSync(file);
+      if (found.isSymbolicLink()) { unknown = true; continue; }
+      if (!found.isFile()) continue;
+      try { fs.accessSync(file, fs.constants.X_OK); return 'present'; }
+      catch (error) { if (error.code !== 'EACCES') unknown = true; }
+    } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') unknown = true; }
+  }
+  return unknown ? 'unknown' : 'absent';
+}
+
+/** Observation only. Read fixed host/pin metadata, never a repository-declared command. */
+export function observeHostChecks(assignment, {
+  input = assignment.inputs?.[0], execution = 'host', mirror, specs = {}, unobserved = null,
+  binDirs = sandboxBinDirs, nodeVersion = process.versions.node,
+  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind,
+} = {}) {
+  const requested = (Array.isArray(assignment.checks) ? assignment.checks.slice(0, 8) : []).map((_, i) => `named/${i + 1}`);
+  const ids = [...new Set([...requested, 'default', ...Object.keys(specs)])];
+  const repo = input?.github_repo ?? null, sha = input?.base_sha ?? null;
+  const wide = Array.isArray(assignment.scope_paths) && assignment.scope_paths.length > 0 && !narrowScope(assignment) &&
+    !assignment.paged_read_scope && !assignment.filtered_host_read && !assignment.scope_excluded?.length;
+  const pinned = new Map();
+  const fileKind = file => {
+    if (!pinned.has(file)) {
+      if (pinned.size >= 16) return 'unknown';
+      pinned.set(file, readPinned(mirror, sha, file));
+    }
+    return pinned.get(file);
+  };
+  const observation = (id, status, reason) => ({ check_id: id, status, ...(reason ? { reason } : {}) });
+  const checks = ids.slice(0, maxCheckObservations).map(id => {
+    const unknown = reason => observation(id, 'not_observed', reason);
+    if (execution === 'worker' || execution === 'none') return observation(id, 'host_unavailable', 'execution_mode');
+    if (!wide) return unknown('scope_not_observed');
+    if (unobserved) return unknown(unobserved);
+    if (execution !== 'host' || !repo || typeof sha !== 'string' || !/^[a-f0-9]{40}$/u.test(sha)) return unknown('pin_not_observed');
+    try {
+      let spec = Object.hasOwn(specs, id) ? specs[id] : null;
+      const named = requested.includes(id);
+      if (named) {
+        const permission = authorizeNamed(repo, id, null, assignment);
+        if (permission.refusal) return unknown('host_policy_not_observed');
+        spec = permission.spec;
+      }
+      if (!spec) return unknown('check_not_registered');
+      if (refuse(assignment, repo, id, spec)) return unknown('host_policy_not_observed');
+      if (spec.readiness_argv || spec.install_argv || spec.first_party_build) return unknown('setup_not_observed');
+      const p = spec.prerequisites;
+      if (!p) return unknown('prerequisites_not_declared');
+      if (named) {
+        const file = spec.test_paths?.[0];
+        if (!file || fileKind(file) !== 'regular') return unknown('named_path_not_observed');
+      }
+      const facts = (p.binaries ?? []).map(name => observedBinary(name, binDirs));
+      if (p.lockfile) {
+        const files = (p.lockfile === true ? lockfileNames : [p.lockfile]).map(fileKind);
+        facts.push(files.includes('regular') ? 'present' : files.every(kind => kind === 'absent') ? 'absent' : 'unknown');
+      }
+      if (p.runtime) {
+        const [name, need] = p.runtime.split('>=');
+        facts.push(name !== 'node' ? 'unknown' : versionAtLeast(nodeVersion, need) ? 'present' : 'absent');
+      }
+      if (facts.includes('absent')) return observation(id, 'prerequisite_absent');
+      if (!facts.length || facts.includes('unknown')) return unknown('prerequisite_not_observed');
+      return observation(id, 'prerequisites_observed');
+    } catch { return unknown('observation_unavailable'); }
+  });
+  return { repository: repo, base_sha: sha, scope: wide ? 'repository_wide' : 'not_observed',
+    execution, test_result: 'not_run', checks, omitted_checks: ids.length - checks.length };
+}
+
+function withBlockedObservation(message, assignment, options) {
+  return Object.assign(new Error(message), { host_check_observation: observeHostChecks(assignment, options) });
+}
+
 // Admission gate for a new implementation assignment. Metadata comes from the pinned base_sha, the same way availableChecksFor reads it.
 // Only the default check blocks; unmet prerequisites of other checks come back as warnings.
 // The host-prerequisite probes (binaries in /usr/bin, lockfile, runtime) exist because the bridge runs the check. With execution
@@ -94,23 +186,32 @@ export function admitImplementation(assignment, options = {}) {
     const paths = assignment.scope_paths.slice(0, 3);
     const omitted = assignment.scope_paths.length - paths.length;
     const scope = paths.join(', ') + (omitted > 0 ? `; ${omitted} more` : '');
-    throw new Error(`BLOCKED: no check can run: scope_paths (${scope}) hides the rest of the repository, and a check on the owner's host needs all of it`);
+    throw withBlockedObservation(`BLOCKED: no check can run: scope_paths (${scope}) hides the rest of the repository, and a check on the owner's host needs all of it`, assignment, { execution });
   }
   const input = assignmentInput(assignment);
-  const mirror = fs.existsSync(mirrorPath(input.github_repo,{worker})) ? mirrorPath(input.github_repo,{worker}) : prepareGithubRepo(input,{worker});
+  const cachedMirror = mirrorPath(input.github_repo,{worker});
+  const prepared = !fs.existsSync(cachedMirror);
+  const mirror = prepared ? prepareGithubRepo(input,{worker}) : cachedMirror;
   let specs;
   const invalidOwnerChecks = new Map();
   try { specs = checkSpecsAt(input.github_repo, mirror, input.base_sha, invalidOwnerChecks); }
-  catch (error) { if (execution === 'host') throw new Error(`BLOCKED: check metadata unreadable at ${input.base_sha.slice(0, 12)}: ${error.message}`); specs = {}; }
+  catch (error) {
+    if (execution === 'host') throw withBlockedObservation(`BLOCKED: check metadata unreadable at ${input.base_sha.slice(0, 12)}: ${error.message}`,
+      assignment, { input, execution, unobserved: 'check_metadata_unreadable' });
+    specs = {};
+  }
+  const observationOptions = { input, execution, mirror, specs, binDirs: probeOptions.binDirs, nodeVersion: probeOptions.nodeVersion,
+    unobserved: prepared ? 'checkout_prepared_not_observed' : null };
+  const withObservation = result => ({ ...result, host_check_observation: observeHostChecks(assignment, observationOptions) });
   let tree = null;
   const treeFiles = () => tree ??= repoFiles(mirror, input.base_sha);
   const rule = regressionTestRule(assignment, specs.default?.test_paths ?? null, treeFiles);
   if (rule) throw new Error(rule);
-  if (execution !== 'host') return { probed: [], warnings: [], skipped: [{ what: 'host check prerequisites', reason: `execution=${execution}: the bridge host runs no check for this job` }] };
+  if (execution !== 'host') return withObservation({ probed: [], warnings: [], skipped: [{ what: 'host check prerequisites', reason: `execution=${execution}: the bridge host runs no check for this job` }] });
   const defaultRefusal = hostCheckAuthorization(input.github_repo, 'default').refusal;
   const invalidDefault = invalidOwnerChecks.get('default');
   if (invalidDefault && (defaultRefusal?.startsWith('owner_check_invalid:') || assignment.checks?.length))
-    throw new Error(`BLOCKED: ${invalidDefault.reason}`);
+    throw withBlockedObservation(`BLOCKED: ${invalidDefault.reason}`, assignment, { ...observationOptions, unobserved: 'invalid_check_metadata' });
   const blocking = [], warnings = [...invalidOwnerChecks.values()].map(entry => entry.reason), skipped = [], probed = [];
   const defaultRunnable = !defaultRefusal;
   for (const [id, spec] of Object.entries(specs)) {
@@ -119,6 +220,6 @@ export function admitImplementation(assignment, options = {}) {
     skipped.push(...result.skipped);
     for (const item of result.unmet) (id === 'default' && defaultRunnable ? blocking : warnings).push(`${id}: ${item}`);
   }
-  if (blocking.length) throw new Error(`BLOCKED: check prerequisites unmet: ${blocking.join('; ')}`);
-  return { probed, warnings, skipped };
+  if (blocking.length) throw withBlockedObservation(`BLOCKED: check prerequisites unmet: ${blocking.join('; ')}`, assignment, observationOptions);
+  return withObservation({ probed, warnings, skipped });
 }

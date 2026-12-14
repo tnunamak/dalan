@@ -271,6 +271,7 @@ test('W2 inbox metadata never promises availability past verification cutoff',t=
   assert.deepEqual(project(before,NaN),{state:'unavailable'});
   assert.deepEqual(project(cutoff,cutoff+1),{state:'expired'});
 });
+<<<<<<< HEAD
 
 test('W2 inbox cannot advertise an artifact binding that changed while it verified bytes',t=>{
   const f=setup(t);
@@ -297,6 +298,8 @@ test('W2 inbox cannot advertise an artifact binding that changed while it verifi
   }
 });
 
+=======
+>>>>>>> origin/main
 test('W2 admission is proven only by the original committed owner command receipt',async t=>{
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
   const f=setup(t,{originalCommand:false});
@@ -589,6 +592,7 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     } finally { fs.default.readSync=originalRead; }
   }
   assert.equal(count(),before,'expiry still may not arm any delivery');
+<<<<<<< HEAD
   // Only the disposable artifact binding changes during these reads. The bytes it
   // opened are still valid, but retirement/rebinding makes that observation stale.
   const retire=store.db.prepare('DELETE FROM artifacts WHERE id=?');
@@ -620,6 +624,8 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     }
   }
   assert.equal(count(),before,'retirement observation did not arm any delivery');
+=======
+>>>>>>> origin/main
   clock=now+30*DAY_MS-1;
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
 

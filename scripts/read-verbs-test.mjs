@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Store } from '../src/store.mjs';
+import { DatabaseSync } from 'node:sqlite';
 
 const scratch = path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
@@ -134,7 +135,55 @@ try {
     const result=run(verb,...args); assert.notEqual(result.status,0); assert.equal(JSON.parse(result.stderr).schema_version,1); assert.equal(result.stdout,'');
   }
   assert.deepEqual(fs.readFileSync(file), before, 'read verbs must not write the database');
-  console.log('PASS read verbs: fields, filters, tied-time cursor, events, schema_version, errors, read-only database');
+  // Owner-local fixtures: a normal cancelled row is not proof; a supervisor record or
+  // owner-bound queued withdrawal must positively establish the narrower fact.
+  assert.ok(all.jobs.every(row => !Object.hasOwn(row,'compute_stop_evidence')));
+  const evidenceDB = new DatabaseSync(file);
+  try {
+    const evidenceAt = '2026-11-04T00:00:00.000Z';
+    const ids = ['host_done','host_mixed','host_running','claim_only','withdrawn','foreign','no_receipt','prior_claim','invalid_receipt'];
+    const add = evidenceDB.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,target_worker,cancelled_at)
+      VALUES(?,?,?,'','','cancelled',?,?,?,?)`);
+    for (const name of ids) {
+      const request = 'evidence_' + name;
+      add.run(request, JSON.stringify({ request_id: request }), 'fixture', evidenceAt, 'fixture-local-owner', 'alpha', evidenceAt);
+    }
+    const checks = evidenceDB.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
+      VALUES(?,?,?,?,?,?,?,?)`);
+    for (const [name,status,verified,ordinal] of [
+      ['host_done','completed',1,0],['host_done','failed',1,1],['host_mixed','completed',1,0],
+      ['host_mixed','completed',null,1],['host_running','running',1,0],
+    ]) checks.run('evidence_check_'+name+ordinal,'evidence_'+name,'fixture-claim','fixture-check','fixture-diff',status,evidenceAt,verified);
+    evidenceDB.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,worker,state) VALUES(?,?,?,?,?,?)')
+      .run('evidence_claim_only','fixture','fixture-expired-claim',evidenceAt,'alpha','abandoned');
+    const withdraw = evidenceDB.prepare('INSERT INTO offer_withdraw_receipts(request_id,key_digest,owner_digest,receipt) VALUES(?,?,?,?)');
+    for (const name of ['withdrawn','foreign','prior_claim','invalid_receipt']) {
+      const request = 'evidence_' + name;
+      const receipt = {request_id:request,status:'cancelled',cancelled:true,disposition:'withdrawn_while_queued',
+        offer_at_decision:{state:'queued',started_at:null,...(name==='prior_claim'?{previous_acceptance_at:evidenceAt}:{})}};
+      withdraw.run(request,'fixture-local-key',name==='foreign'?'foreign-owner':'fixture-local-owner',name==='invalid_receipt'?'bad':JSON.stringify(receipt));
+    }
+  } finally { evidenceDB.close(); }
+  const evidenceBytes = fs.readFileSync(file);
+  const cancelled = page('jobs','--status','cancelled');
+  const state = Object.fromEntries(cancelled.jobs.map(x=>[x.request_id,x.compute_stop_evidence]));
+  assert.deepEqual(state.evidence_host_done,{state:'verified_stopped',scope:'bridge_host'});
+  assert.deepEqual(state.evidence_withdrawn,{state:'never_started',scope:'bridge_assignment'});
+  for (const name of ['host_mixed','host_running','claim_only','foreign','no_receipt','prior_claim','invalid_receipt'])
+    assert.deepEqual(state['evidence_'+name],{state:'unverified',scope:'bridge'},name);
+  assert.ok(!JSON.stringify(cancelled).includes('fixture-local-owner'));
+  assert.ok(!JSON.stringify(cancelled).includes('fixture-local-key'));
+  const firstCancelled = page('jobs','--status','cancelled','--limit','1');
+  const nextCancelled = page('jobs','--status','cancelled','--limit','1','--cursor',firstCancelled.next_cursor);
+  assert.deepEqual([...firstCancelled.jobs,...nextCancelled.jobs],cancelled.jobs.slice(0,2));
+  assert.deepEqual(fs.readFileSync(file),evidenceBytes,'compute status must not write the store');
+  const old = new DatabaseSync(file);
+  try { old.exec('ALTER TABLE check_jobs DROP COLUMN stop_verified; DROP TABLE offer_withdraw_receipts;'); }
+  finally { old.close(); }
+  const oldEvidenceBytes=fs.readFileSync(file);
+  assert.ok(page('jobs','--status','cancelled').jobs.every(x=>x.compute_stop_evidence?.state==='unverified'));
+  assert.deepEqual(fs.readFileSync(file),oldEvidenceBytes,'compatibility read must not migrate the store');
+  console.log('PASS read verbs: fields, filters, tied-time cursor, events, schema_version, errors, read-only database and cancelled compute evidence');
 } finally {
   store?.db.close();
   fs.rmSync(home, { recursive: true, force: true });
