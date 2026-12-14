@@ -734,5 +734,8 @@
   "node --test scripts/dd5-policy-acceptance-test.mjs",
   "node scripts/owner-unseen-alerts-test.mjs",
   "node --test scripts/check-companions-binding-test.mjs",
-  "node scripts/publication-operations-test.mjs"
+  "node scripts/publication-operations-test.mjs",
+  "node --test scripts/w5-ended-grant-evidence-test.mjs",
+  "node --test scripts/w5-protocol-finish-hold-test.mjs",
+  "node scripts/webhook-retry-test.mjs"
 ]
