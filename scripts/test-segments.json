@@ -317,6 +317,7 @@
   "node scripts/execution-capability-test.mjs",
   "node scripts/adapter-qualification-test.mjs",
   "node scripts/qualification-gate-test.mjs",
+  "node scripts/comparison-analysis-test.mjs",
   "node scripts/host-stop-production-path-test.mjs",
   "node scripts/check-evidence-test.mjs",
   "node --test src/could-not-check.test.mjs",

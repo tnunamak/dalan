@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dalan.invalid/qualification/comparison/manifest.schema.json",
+  "title": "Dalan v3 comparison manifest (frozen before arms are assigned)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "frozen_at", "frozen_by", "sample_size", "cluster_rule", "attrition_rule", "max_attrition_blocks", "arms", "thresholds", "cohorts", "blocks"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "frozen_at": {"type": "string", "format": "date-time"},
+    "frozen_by": {"type": "string", "minLength": 1},
+    "sample_size": {"type": "integer", "minimum": 1, "description": "Number of blocks, fixed before enrollment."},
+    "cluster_rule": {"enum": ["requester", "incident_window", "requester_and_incident_window"], "description": "How blocks are grouped for the cluster summary."},
+    "attrition_rule": {"type": "string", "minLength": 1, "description": "What happens to a block whose arm rows go missing, fixed before enrollment."},
+    "max_attrition_blocks": {"type": "integer", "minimum": 0, "description": "Most blocks that may lack a known success in any arm before the claim stays open."},
+    "arms": {"type": "array", "prefixItems": [{"const": "candidate"}, {"const": "current"}, {"const": "simple_local"}], "minItems": 3, "maxItems": 3},
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_favorable_discordant", "alpha", "sided"],
+      "properties": {
+        "min_favorable_discordant": {"const": 5},
+        "alpha": {"const": 0.05},
+        "sided": {"const": "one"}
+      }
+    },
+    "cohorts": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+    },
+    "blocks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/block"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["block_id", "task_id", "intent", "repo", "base_sha", "starting_context", "acceptance_oracle", "use_by", "requester", "incident_window", "funding_authority", "effect_isolation", "workload_shape", "arm_order", "selection_reason", "exclusions"],
+      "properties": {
+        "block_id": {"$ref": "#/$defs/text"},
+        "task_id": {"$ref": "#/$defs/text"},
+        "intent": {"$ref": "#/$defs/text"},
+        "repo": {"$ref": "#/$defs/text"},
+        "base_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "starting_context": {"$ref": "#/$defs/text"},
+        "acceptance_oracle": {"$ref": "#/$defs/text"},
+        "use_by": {"type": "string", "format": "date-time"},
+        "requester": {"$ref": "#/$defs/text"},
+        "incident_window": {"$ref": "#/$defs/text", "description": "Attempt session / provider incident and time window label used for clustering."},
+        "funding_authority": {"$ref": "#/$defs/text"},
+        "effect_isolation": {"$ref": "#/$defs/text"},
+        "workload_shape": {"enum": ["background", "urgent_dependency", "continuing_clarification", "intermittent_worker", "restarted_requester"]},
+        "arm_order": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true, "items": {"enum": ["candidate", "current", "simple_local"]}},
+        "selection_reason": {"$ref": "#/$defs/text"},
+        "exclusions": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    }
+  }
+}

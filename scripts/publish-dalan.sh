@@ -45,6 +45,8 @@ echo "ref $ref -> $sha"
 node scripts/check-release-route-claims.mjs
 # v3 release gate: the candidate crosswalk must be present and honest.
 node scripts/check-release-crosswalk.mjs
+# Release notes may not claim usefulness or capacity without a passed fixed-task comparison (qualification/comparison).
+node scripts/check-release-progress-claims.mjs
 if ! $dry && npm view "$pkg@$version" version >/dev/null 2>&1; then
   echo "$pkg@$version is already on npm" >&2; exit 1
 fi
