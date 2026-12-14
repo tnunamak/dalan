@@ -2088,7 +2088,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
         let receipt;
         try {
-          receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
+          receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
         } catch(error) {
           if(busyDeferral&&error.code==='busy_finish_intake_fenced') return busyDeferral;
           throw error;

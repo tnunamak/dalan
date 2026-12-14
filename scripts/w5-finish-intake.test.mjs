@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { constants as sqlite } from 'node:sqlite';
 
 // Model file data and directory entries separately. No disk or host process is started.
 const root='/fixture-w5-artifacts';
@@ -74,8 +75,9 @@ const STAMP='2026-01-01T00:00:00.000Z';
 const NO_START=JSON.stringify({host:{verified:true,reason:'host_supervisor_not_started',receipt_protocol:1}});
 
 function fixture(t) {
-  const store=new Store(':memory:',{now:()=>Date.parse(STAMP)});
-  t.after(()=>store.db.close());
+  const opts={now:()=>Date.parse(STAMP)};
+  const store=new Store(':memory:',opts),session=store.db.createSession();
+  t.after(()=>{session.close();store.db.close();});
   const submit=id=>{
     const data={schema_version:1,request_id:id,brief:'Inert finish fixture',execution_scope:'implementation',
       expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}]};
@@ -106,11 +108,24 @@ function fixture(t) {
       .run(SEAL,requestId,claimId,DIFF,STAMP,claimId,b.epoch);
     return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:SEAL,kind:'patch',size:1,sha256:DIFF}};
   };
-  const finish=(options={})=>store.finish('fixture-finisher-b',b.claim_id,'completed',
-    'An offline candidate','Exact fictional result',SUBJECT,null,'dot',null,
+  const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
+    options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
     rollback=>workspace.snapshotBusyFinishInTransaction('fixture-finisher-b',b.claim_id,SUBJECT,'dot',
-      options.artifactIds??[],options.attempt??attempt,rollback));
-  return {store,a,b,add,finish,attempt,workspace,captured};
+      options.artifactIds??[],options.attempt??attempt,rollback),null,options.artifactIds??[]);
+  const upload=(id,digest)=>store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
+    created_at,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,1,?,1,?,?,?)`)
+    .run(id,'fixture-finisher-b',b.claim_id,'/fixture/'+id,digest,STAMP,b.claim_id,b.epoch);
+  const reopen=()=>{
+    // Transfer only committed changes into a fresh in-memory Store. Its startup
+    // seeds fixed keys independently, so replace only those insert conflicts.
+    const fresh=new Store(':memory:',opts);
+    t.after(()=>fresh.db.close());
+    const applied=fresh.db.applyChangeset(session.changeset(),{onConflict:kind=>kind===sqlite.SQLITE_CHANGESET_CONFLICT
+      ?sqlite.SQLITE_CHANGESET_REPLACE:sqlite.SQLITE_CHANGESET_ABORT});
+    assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
+    return fresh;
+  };
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen};
 }
 
 test('BusyVerifierDoesNotLoseOtherFinish: a proved no-start accepts while a different job is busy',t=>{
@@ -185,4 +200,44 @@ test('IntakeGateOrder: a winning owner note prevents capture in the original Sto
   assert.equal(reply.owner_notes.length,1);
   assert.equal(f.captured.length,0);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
+});
+
+test('FinishCanonicalReplayMatrix: display-only replay after restored Store keeps one original patch and receipt',t=>{
+  const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
+  f.upload(a,'a'.repeat(64));f.upload(b,'b'.repeat(64));
+  const committed=f.finish({artifactIds:[a,b]});
+  const original=f.store.get('fixture-finisher-b').report;
+  const fresh=f.reopen();
+  const loaded=fresh.get('fixture-finisher-b').report;
+  assert.equal(loaded.receipt_id,committed.receipt_id);
+  assert.equal(loaded.workspace_evidence.patch_artifact.sha256,DIFF);
+  assert.equal(Object.hasOwn(loaded.delegated_result,'_busy_finish_replay'),false);
+  for(const artifactIds of [[b,a],[a,b,a]]) {
+    const replay=f.finish({target:fresh,summary:'Regenerated display wording',artifactIds});
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.receipt_id,committed.receipt_id);
+  }
+  assert.equal(fresh.get('fixture-finisher-b').report.summary,original.summary);
+  assert.equal(fresh.get('fixture-finisher-b').report.result,original.result);
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id='fixture-finisher-b' AND kind='patch'").get().n,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment set are not a second finish',t=>{
+  const f=fixture(t),artifact='art_fixture_declared_a';
+  f.upload(artifact,'a'.repeat(64));
+  const accepted=f.finish({artifactIds:[artifact]});
+  for(const options of [{artifactIds:[]},{artifactIds:['art_fixture_other']},
+    {artifactIds:[artifact],result:'Exact fictional result\n'},
+    {artifactIds:[artifact],outcome:'blocked'}]) {
+    assert.throws(()=>f.finish(options),error=>{
+      const reply=JSON.parse(error.message);
+      return reply.error==='already_accepted'&&reply.receipt_id===accepted.receipt_id;
+    });
+  }
+  assert.throws(()=>f.finish({subject:'fictional-foreign-owner',artifactIds:[]}),error=>
+    !error.message.includes(accepted.receipt_id)&&!error.message.includes('already_accepted'));
+  assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,accepted.receipt_id);
+  assert.equal(f.captured.length,1);
 });
