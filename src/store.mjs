@@ -2136,11 +2136,15 @@ export class Store {
 
   // These are internal Store seams only. A future transport must authenticate the installation and harness,
   // not pass through requester-chosen labels. No call here changes execution, delivery, or a waiter.
-  #w2InboxPosition(id,ownerToken,{installation,harness,kind=null}={}) {
+  #w2InboxPosition(id,ownerToken,binding={}) {
     this.owner(id,ownerToken);
     const owner=this.db.prepare(`SELECT a.owner_hash FROM assignments a
       JOIN w2_return_binding b USING(request_id) WHERE a.request_id=?`).get(id)?.owner_hash;
     if(!owner)throw ownerAccessError('w2_inbox_unavailable');
+    if(!binding||typeof binding!=='object'||Array.isArray(binding)||
+      Object.keys(binding).some(key=>!['installation','harness','kind'].includes(key)))
+      throw new Error('w2_inbox_invalid_binding');
+    const {installation,harness,kind=null}=binding;
     const label=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
     if(!label(installation)||!label(harness)||(kind!==null&&!isContinuingEventKind(kind)))
       throw new Error('w2_inbox_invalid_binding');
@@ -2151,8 +2155,11 @@ export class Store {
     return {positions,scope};
   }
 
-  readW2InboxPage(id,ownerToken,binding,options) {
+  readW2InboxPage(id,ownerToken,binding,options={}) {
     const {positions,scope}=this.#w2InboxPosition(id,ownerToken,binding);
+    if(!options||typeof options!=='object'||Array.isArray(options)||
+      Object.keys(options).some(key=>key!=='limit'))
+      throw new Error('w2_inbox_invalid_options');
     return positions.read(scope,options);
   }
 
