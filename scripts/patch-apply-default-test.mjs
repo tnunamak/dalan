@@ -266,7 +266,7 @@ test('materialize will not carry a sealed time or captured draft text across a c
 // The actual materializer runs against an injected command transcript. Every result is fictional;
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
 function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
-  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges } = {}) {
+  priorTip = null, listedDraft = true, loseDraftReply = false, rawChanges, actualChanges, objectBodies = new Map(), blobFailure } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -279,7 +279,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const row = stdout => ({ status: 0, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip;
   const forgeCommands = [];
-  const gitReply = args => {
+  const gitReply = (args, input, env, encoding) => {
     commands.push(args);
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
     if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
@@ -291,9 +291,29 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
     if (args.includes('diff-tree')) {
       const changedPath = wrongChangedPath ? 'unapproved.txt' : 'item.txt';
-      if (actualChanges) return row(actualChanges(args));
+      if (actualChanges) return row(actualChanges(args, input));
       if (!args.includes('--raw')) return row(Buffer.from(changedPath + '\0'));
       return row(Buffer.from(rawChanges ?? materializeRawChange({ name: changedPath })));
+    }
+    if (args.includes('cat-file') && args.some(arg => arg === '--batch' || arg === '--batch-check')) {
+      assert.equal(encoding, 'buffer');
+      assert.equal(env?.GIT_ALLOW_PROTOCOL, '');
+      assert.equal(env?.GIT_NO_REPLACE_OBJECTS, '1');
+      assert.equal(env?.GIT_NO_LAZY_FETCH, '1');
+      const selected = input.toString().trim().split('\n');
+      if (actualChanges) return row(actualChanges(args, input));
+      const frames = selected.flatMap(oid => {
+        const body = objectBodies.get(oid) ?? (oid === preparedTestBlobOid(priorTestBlob) ? priorTestBlob : currentTestBlob);
+        if (blobFailure === 'missing') return [Buffer.from(oid + ' missing\n')];
+        const mode = blobFailure === 'wrong-type' ? 'commit' : 'blob';
+        const size = blobFailure === 'oversize' ? 16 * 1024 * 1024 + 1 : body.length;
+        const meta = Buffer.from(oid + ' ' + mode + ' ' + size + '\n');
+        if (args.includes('--batch-check')) return [meta];
+        if (blobFailure === 'truncated') return [meta, body.subarray(0, -1), Buffer.from('\n')];
+        if (blobFailure === 'wrong-bytes') return [meta, Buffer.alloc(body.length, 'q'), Buffer.from('\n')];
+        return [meta, body, Buffer.from('\n')];
+      });
+      return row(Buffer.concat(frames));
     }
     if (args.includes('fetch')) return row('');
     if (args.includes('show')) {
@@ -335,9 +355,9 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files: ['item.txt'],
     repo: 'fixture/repo', branch: 'dalan/fixture-request', title: 'Fixture patch', description: 'Fixture',
     introduction: 'Fixture', fetchBase: false, budget: {
-      remaining: () => 100, git: (_dir, args, input) => {
+      remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
-        return gitReply(args);
+        return gitReply(args, input, env, encoding);
       },
     },
     rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; },
@@ -401,14 +421,19 @@ test('materialize a fresh branch gets one draft attempt and a lost reply allows 
   assert.equal(unknown.forgeCommands.filter(args => args.includes('list')).length, 1);
 });
 
-function materializeRawChange({ oldMode = '100644', newMode = '100644', oldObject = '1'.repeat(40),
-  newObject = '2'.repeat(40), status = 'M', name = 'item.txt' } = {}) {
+const priorTestBlob = Buffer.from('fictional original notes\n');
+const currentTestBlob = Buffer.from('fictional updated notes\n');
+function preparedTestBlobOid(bytes) {
+  return createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+}
+function materializeRawChange({ oldMode = '100644', newMode = '100644', oldObject = preparedTestBlobOid(priorTestBlob),
+  newObject = preparedTestBlobOid(currentTestBlob), status = 'M', name = 'item.txt' } = {}) {
   return ':' + oldMode + ' ' + newMode + ' ' + oldObject + ' ' + newObject + ' ' + status + '\0' + name + '\0';
 }
 
 test('materialize checks exact changed-entry metadata and accepts ordinary executable-bit changes', async () => {
   for (const rawChanges of [
-    materializeRawChange({ newMode: '100755', newObject: '1'.repeat(40) }),
+    materializeRawChange({ newMode: '100755', newObject: preparedTestBlobOid(priorTestBlob) }),
     materializeRawChange({ oldMode: '000000', oldObject: '0'.repeat(40), status: 'A' }),
     materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
   ]) {
@@ -440,7 +465,7 @@ test('materialize refuses missing or inconsistent private tree evidence rather t
     materializeRawChange().replace('M\0', 'M\n\0'),
     materializeRawChange({ newMode: '000000' }),
     materializeRawChange({ newObject: '0'.repeat(40) }),
-    materializeRawChange({ newObject: '1'.repeat(40) }),
+    materializeRawChange({ newObject: preparedTestBlobOid(priorTestBlob) }),
     materializeRawChange() + materializeRawChange(),
   ]) {
     const fixture = preparedCommitProbe({ rawChanges });
@@ -449,12 +474,14 @@ test('materialize refuses missing or inconsistent private tree evidence rather t
   }
 });
 
-test('native local Git raw records preserve mode-only changes and identify a changed link', async () => {
+test('native local Git validates prepared mode-only bytes and withholds a changed link or LFS pointer', async () => {
   // Disposable object store only: no checkout hook or transport, no provider read or write.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-w3-mode-'));
-  const run = (...args) => {
+  const run = (...args) => withInput(null, args);
+  const withInput = (input, args) => {
     const result = spawnSync('git', ['-C', directory, '-c', 'core.hooksPath=/dev/null', ...args], {
-      env: { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+      ...(input ? { input } : {}),
+      env: { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' },
     });
     assert.equal(result.status, 0, result.stderr.toString());
     return result.stdout;
@@ -465,7 +492,8 @@ test('native local Git raw records preserve mode-only changes and identify a cha
     run('add', '--', 'item.txt');
     const baseTree = run('write-tree').toString().trim();
     let nativeCommandCount = 0;
-    const actualChanges = args => {
+    const actualChanges = (args, input) => {
+      if (args.includes('cat-file')) return withInput(input, args);
       nativeCommandCount++;
       return run(...args.slice(0, -2), baseTree, run('write-tree').toString().trim());
     };
@@ -477,9 +505,51 @@ test('native local Git raw records preserve mode-only changes and identify a cha
     run('add', '--', 'item.txt');
     const unsupported = preparedCommitProbe({ actualChanges });
     await assert.rejects(unsupported.run(), { publicationCode: 'content_unqualified' });
-    assert.equal(nativeCommandCount, 2);
+    fs.unlinkSync(path.join(directory, 'item.txt'));
+    fs.writeFileSync(path.join(directory, 'item.txt'), 'version https://git-lfs.github.com/spec/v1\n'
+      + 'oid sha256:' + '4'.repeat(64) + '\nsize 15\n');
+    run('add', '--', 'item.txt');
+    const pointer = preparedCommitProbe({ actualChanges });
+    await assert.rejects(pointer.run(), { publicationCode: 'content_unqualified' });
+    assert.equal(nativeCommandCount, 3);
+    assert.ok(!pointer.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
     assert.ok(!unsupported.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('materialize reads the exact prepared blobs with local-only Git, but deletion discloses no new blob', async () => {
+  const plain = preparedCommitProbe();
+  assert.equal((await plain.run()).verified_head_sha, plain.head);
+  const reads = plain.commands.filter(args => args.includes('cat-file'));
+  assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch']]);
+  const remove = preparedCommitProbe({
+    rawChanges: materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
+  });
+  await remove.run();
+  assert.ok(!remove.commands.some(args => args.includes('cat-file')));
+});
+
+test('materialize retains a sealed patch when its prepared bytes are a standard LFS pointer', async () => {
+  const pointer = Buffer.from('version https://git-lfs.github.com/spec/v1\n'
+    + 'oid sha256:' + '3'.repeat(64) + '\nsize 12\n');
+  const oid = preparedTestBlobOid(pointer);
+  const f = preparedCommitProbe({
+    rawChanges: materializeRawChange({ newObject: oid }), objectBodies: new Map([[oid, pointer]]),
+  });
+  await assert.rejects(f.run(), { publicationCode: 'content_unqualified' });
+  assert.ok(!f.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+  assert.ok(!f.forgeCommands.some(args => args.includes('create')));
+});
+
+test('materialize fails closed on unverified or overbudget prepared blob bytes', async () => {
+  for (const blobFailure of ['missing', 'wrong-type', 'oversize', 'truncated', 'wrong-bytes']) {
+    const f = preparedCommitProbe({ blobFailure });
+    await assert.rejects(f.run(), { publicationCode: 'content_unqualified' });
+    assert.ok(!f.commands.some(args => args.includes('commit') || args.includes('ls-remote') || args.includes('push')));
+    if (['missing', 'wrong-type', 'oversize'].includes(blobFailure)) {
+      assert.ok(!f.commands.some(args => args.includes('--batch')), 'unqualified metadata must stop before object bytes');
+    }
   }
 });

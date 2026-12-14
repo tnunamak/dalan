@@ -261,7 +261,7 @@ function verifyPreparedEntries(changed, files) {
   catch { throw refuse(); }
   if(records.pop()!=='' || !records.length || records.length%2!==0) throw refuse();
 
-  const allowed=new Set(files), seen=new Set();
+  const allowed=new Set(files), seen=new Set(), outgoing=new Set();
   const regular=mode=>mode==='100644' || mode==='100755';
   const zero='0'.repeat(40);
   for(let i=0;i<records.length;i+=2) {
@@ -279,7 +279,55 @@ function verifyPreparedEntries(changed, files) {
       throw publicationError('selection','materialize private index changed paths outside the sealed patch');
     }
     seen.add(name);
+    if(status!=='D') outgoing.add(newObject);
   }
+  return [...outgoing];
+}
+
+// Inspect the actual new-side blobs, not diff text or working-tree files. This
+// rejects standard LFS declarations; it is not an outgoing history/content scan.
+function verifyPreparedBlobs(worktree, objects, budget, env) {
+  if(!objects.length) return;
+  const refuse=()=>publicationError('content_unqualified','materialize needs bounded local prepared file bytes');
+  const maxBytes=16*1024*1024;
+  if(objects.length>4096) throw refuse();
+
+  const input=Buffer.from(objects.join('\n')+'\n');
+  const localRead={...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''};
+  const localBatch=option=>{
+    const result=budget.git(worktree,['cat-file',option],input,localRead,'buffer');
+    if(result.error || result.status!==0 || !Buffer.isBuffer(result.stdout)) throw refuse();
+    return result.stdout;
+  };
+  const metadata=localBatch('--batch-check').toString('latin1').split('\n');
+  if(metadata.pop()!=='' || metadata.length!==objects.length) throw refuse();
+  let total=0;
+  const sizes=metadata.map((row,i)=>{
+    const match=/^([a-f0-9]{40}) blob (0|[1-9][0-9]*)$/u.exec(row);
+    if(!match || match[1]!==objects[i]) throw refuse();
+    const size=Number(match[2]);
+    if(!Number.isSafeInteger(size) || size>maxBytes-total) throw refuse();
+    total+=size;
+    return size;
+  });
+
+  const bytes=localBatch('--batch');
+  const lfs=Buffer.from('version https://git-lfs.github.com/spec/v1');
+  let offset=0;
+  for(let i=0;i<objects.length;i++) {
+    const header=Buffer.from(metadata[i]+'\n');
+    if(!bytes.subarray(offset,offset+header.length).equals(header)) throw refuse();
+    offset+=header.length;
+    const blob=bytes.subarray(offset,offset+sizes[i]);
+    if(blob.length!==sizes[i] || bytes[offset+sizes[i]]!==10) throw refuse();
+    offset+=sizes[i]+1;
+    if(createHash('sha1').update('blob '+blob.length+'\0').update(blob).digest('hex')!==objects[i]) throw refuse();
+    if(blob.subarray(0,lfs.length).equals(lfs) &&
+       (blob.length===lfs.length || blob[lfs.length]===10 || blob[lfs.length]===13)) {
+      throw publicationError('content_unqualified','materialize cannot qualify a Git LFS pointer');
+    }
+  }
+  if(offset!==bytes.length) throw refuse();
 }
 
 async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
@@ -307,6 +355,7 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   const privateEnv=gitEnv();
   delete privateEnv.GIT_ASKPASS;
   privateEnv.GIT_TERMINAL_PROMPT='0';
+  privateEnv.GIT_NO_REPLACE_OBJECTS='1';
   const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(process.env.DALAN_GIT||'git',cwd,
     ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],label,cleanup,env);
   const legacyIdentity=()=>{
@@ -367,7 +416,8 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     const changed=budget.git(worktree,['diff-tree','-r','--raw','--no-abbrev','-z','--no-renames',
       '--ignore-submodules=none','--no-ext-diff','--no-textconv','--no-relative',baseTree,preparedTree],
       undefined,privateEnv,'buffer');
-    verifyPreparedEntries(changed,files);
+    const preparedObjects=verifyPreparedEntries(changed,files);
+    verifyPreparedBlobs(worktree,preparedObjects,budget,privateEnv);
     prepGit(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit private index with local identity',
       undefined,commitEnv);
     const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
