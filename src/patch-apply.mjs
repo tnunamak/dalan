@@ -2,6 +2,7 @@
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
+import { gitEnv } from './git-env.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -188,7 +189,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
-      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
+      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,
         repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -232,7 +233,7 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
+async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
@@ -245,6 +246,32 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     return r.stdout.trim();
   };
   const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
+  // Use the established read-only identity values of the legacy operator, not a new signer.
+  // Identity lookup does not run a hook or filter. Drop any inherited Git repository/index/config redirection.
+  const identityKeys = new Set(['GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_AUTHOR_DATE',
+    'GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_COMMITTER_DATE']);
+  const identityEnv = Object.fromEntries(Object.entries(process.env)
+    .filter(([key])=>!key.startsWith('GIT_') || identityKeys.has(key)));
+  identityEnv.GIT_TERMINAL_PROMPT='0';
+  identityEnv.GIT_NO_LAZY_FETCH='1';
+  const privateEnv=gitEnv();
+  delete privateEnv.GIT_ASKPASS;
+  privateEnv.GIT_TERMINAL_PROMPT='0';
+  const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(process.env.DALAN_GIT||'git',cwd,
+    ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],label,cleanup,env);
+  const legacyIdentity=()=>{
+    const env={...privateEnv};
+    for(const role of ['AUTHOR','COMMITTER']) {
+      const identity=prepGit(dir,['var','GIT_'+role+'_IDENT'],'read legacy local commit identity',undefined,identityEnv);
+      const parts=/^([^<>\u0000-\u001f\u007f]{1,250}) <([^<>\u0000-\u001f\u007f]{1,250})> (\d{1,16}) ([+-]\d{4})$/u.exec(identity);
+      if(!parts) throw publicationError('selection','materialize needs a bounded local commit identity');
+      const [,name,email,seconds,zone]=parts;
+      env['GIT_'+role+'_NAME']=name;
+      env['GIT_'+role+'_EMAIL']=email;
+      env['GIT_'+role+'_DATE']=seconds+' '+zone;
+    }
+    return env;
+  };
   const ghRepo = 'github.com/' + repo;
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
   // Require a real checkout, including when it is a linked worktree.
@@ -268,10 +295,39 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   let branchState, draftAttempted = false;
   try {
-    gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
-    applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
-    gitCmd(worktree,['add','-A','--','.'],'stage patch');
-    gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
+    if(createHash('sha256').update(body).digest('hex')!==sha256) {
+      throw publicationError('selection','materialize sealed patch changed during preparation');
+    }
+    const commitEnv=legacyIdentity();
+    // No checkout means no checkout filters and no unrelated worktree files to stage.
+    prepGit(dir,['worktree','add','--detach','--no-checkout',worktree,baseSha],'create no-checkout detached worktree');
+    prepGit(worktree,['read-tree',baseSha],'seed private index from pinned base');
+    const applyArgs=['-c','apply.ignoreWhitespace=no','apply','--cached','--whitespace=nowarn'];
+    for(const phase of [['--check'],[]]) {
+      const result=budget.git(worktree,[...applyArgs,...phase,'-'],body,privateEnv);
+      if(result.error || result.status!==0) {
+        throw publicationError('selection','materialize sealed patch could not be prepared in the private index');
+      }
+    }
+    const baseTree=prepGit(worktree,['rev-parse',baseSha+'^{tree}'],'read pinned base tree');
+    const preparedTree=prepGit(worktree,['write-tree'],'read prepared private index tree');
+    if(!/^[a-f0-9]{40}$/.test(baseTree) || !/^[a-f0-9]{40}$/.test(preparedTree) || preparedTree===baseTree) {
+      throw publicationError('selection','materialize private index did not produce a changed tree');
+    }
+    const changed=budget.git(worktree,['diff-tree','-r','--no-renames','--name-only','-z',baseTree,preparedTree],
+      undefined,privateEnv,'buffer');
+    const names=changed.status===0 && !changed.error ? decodePatchPathOutput(changed.stdout).split('\0') : [];
+    const allowed=new Set(files);
+    if(names.length<2 || names.pop()!=='' || names.some(name=>!name || !allowed.has(name))) {
+      throw publicationError('selection','materialize private index changed paths outside the sealed patch');
+    }
+    prepGit(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit private index with local identity',
+      undefined,commitEnv);
+    const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
+      'read exact prepared commit').split(/\s+/u);
+    if(!/^[a-f0-9]{40}$/.test(preparedHead) || parent!==baseSha || committedTree!==preparedTree || preparedExtra.length) {
+      throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
+    }
     const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
     if(tip) {
       const cols=tip.split(/\s+/);
@@ -279,17 +335,16 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
       branchState = 'observed';
       gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch',undefined,true);
       const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
-      const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
-      if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
+      if(existing!==baseSha+' '+preparedTree) throw new Error('materialize will not replace the existing branch with different content');
     }
     await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
     if (!tip) {
       branchState = 'push_unconfirmed';
-      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch',undefined,true);
+      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true);
       branchState = 'push_succeeded';
     }
-    const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
+    const expectedHead=tip ? tip.split(/\s+/)[0] : preparedHead;
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
@@ -335,11 +390,11 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     if (branchState) error.remote_effect = {branch, branch_state:branchState, draft_attempted:draftAttempted};
     throw error;
   } finally {
-    try { gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
+    try { prepGit(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
     catch {
       // A failed add or remove may leave a registration without a worktree directory.
       try {
-        const records=gitCmd(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
+        const records=prepGit(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
         if(records.split('\0').includes('worktree '+worktree)) rememberCleanup();
       } catch { rememberCleanup(); }
     }

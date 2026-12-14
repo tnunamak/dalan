@@ -216,3 +216,90 @@ test('materialize refuses inconsistent original base pins before reading patch b
   await assert.rejects(probe.run(), /one consistent pinned base/u);
   assert.deepEqual(probe.events, []);
 });
+
+// The actual materializer runs against an injected command transcript. Every result is fictional;
+// no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
+function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false } = {}) {
+  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
+  const marker = source.indexOf('function githubPushRepo(');
+  const end = source.indexOf('// git apply from a subdirectory', marker);
+  assert.ok(marker >= 0 && end > marker);
+  const base = 'a'.repeat(40), baseTree = 'b'.repeat(40), tree = 'c'.repeat(40), head = 'd'.repeat(40);
+  const body = Buffer.from('sealed fixture patch');
+  const commands = [];
+  const ref = 'refs/heads/dalan/fixture-request';
+  const seal = createHash('sha256').update(body).digest('hex');
+  const row = stdout => ({ status: 0, stdout, stderr: '' });
+  let postCheck = false, remoteHead = null;
+  const gitReply = args => {
+    commands.push(args);
+    if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
+    if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
+    if (args.includes('remote')) return row('origin');
+    if (args.includes('check-ref-format') || args.includes('worktree') || args.includes('read-tree')
+        || args.includes('apply') || args.includes('commit') || args.includes('add')) return row('');
+    if (args.includes('var')) return row('Fictional Owner <owner@example.invalid> 1700000000 +0000');
+    if (args.includes('write-tree')) return row(tree);
+    if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
+    if (args.includes('diff-tree')) return row(Buffer.from((wrongChangedPath ? 'unapproved.txt' : 'item.txt') + '\0'));
+    if (args.includes('show')) {
+      return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
+    }
+    if (args.includes('rev-parse') && args.includes('HEAD')) return row(postCheck ? 'e'.repeat(40) : head);
+    if (args.includes('ls-remote')) return row(remoteHead ? remoteHead + ' ' + ref : '');
+    if (args.includes('push')) {
+      const selected = args.at(-1).split(':', 1)[0];
+      remoteHead = selected === 'HEAD' ? (postCheck ? 'e'.repeat(40) : head) : selected;
+      return row('');
+    }
+    throw new Error('unexpected synthetic Git command: ' + args.join(' '));
+  };
+  const producer = new Function(
+    'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
+    'applyPatch', 'createHash', 'decodePatchPathOutput',
+    source.slice(marker, end) + '\nreturn materializePatch;',
+  )(
+    path, /^[a-z]+\/[a-z]+$/u,
+    (program, args) => {
+      if (program === 'fixture-git') return gitReply(args);
+      if (args.includes('view')) return row('main');
+      if (args.includes('create')) return row('https://github.com/fixture/repo/pull/1');
+      if (args.includes('api')) return row('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true');
+      throw new Error('unexpected synthetic forge command');
+    },
+    { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
+    { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
+    () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'),
+  );
+  const run = () => producer({
+    dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files: ['item.txt'],
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title: 'Fixture patch', description: 'Fixture',
+    introduction: 'Fixture', fetchBase: false, budget: {
+      remaining: () => 100, git: (_dir, args, input) => {
+        if (args.includes('apply')) assert.deepEqual(input, body);
+        return gitReply(args);
+      },
+    },
+    rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; },
+  });
+  return { run, commands, head, ref };
+}
+
+test('materialize prepares only the sealed private index and pushes the captured immutable object', async () => {
+  const fixture = preparedCommitProbe();
+  assert.equal((await fixture.run()).verified_head_sha, fixture.head);
+  assert.ok(fixture.commands.some(args => args.includes('worktree') && args.includes('--no-checkout')));
+  assert.ok(fixture.commands.some(args => args.includes('apply') && args.includes('--cached') && args.includes('--check')));
+  assert.ok(fixture.commands.some(args => args.includes('apply') && args.includes('--cached') && !args.includes('--check')));
+  assert.ok(fixture.commands.some(args => args.includes('commit') && args.includes('--no-gpg-sign')));
+  assert.ok(!fixture.commands.some(args => args.includes('old-working-tree-apply') || args.includes('-A')));
+  assert.ok(fixture.commands.filter(args => args.includes('push')).some(args => args.includes(fixture.head + ':' + fixture.ref)));
+});
+
+test('materialize rejects a changed prepared tree, parent or unapproved path before a remote write', async () => {
+  for (const change of [{ changedParent: true }, { changedTree: true }, { wrongChangedPath: true }]) {
+    const fixture = preparedCommitProbe(change);
+    await assert.rejects(fixture.run(), { publicationCode: 'selection' });
+    assert.ok(!fixture.commands.some(args => args.includes('push')));
+  }
+});
