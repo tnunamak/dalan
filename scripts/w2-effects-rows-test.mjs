@@ -156,3 +156,83 @@ test('W2a-62: a ledger table from before retired existed is upgraded in place wi
   assert.equal(db.prepare("SELECT state FROM w2_effects WHERE effect_key='k'").get().state,'reserved');
   db.prepare("UPDATE w2_effects SET state='retired' WHERE effect_key='k'").run();
 });
+
+const reject=(effects,key)=>{ assert.equal(effects.markSending(key),true); effects.transition(key,'sending','rejected_before_accept','host_refused'); };
+
+test('W2a-40: three attempts inside the window, retried only from a definite pre-accept refusal, with enforced backoff', t => {
+  const {effects,state,reserve,tx}=ledger(t);
+  const a=reserve({job:1}), key=a.effectKey;
+  reject(effects,key);
+  assert.deepEqual(tx(()=>effects.retry(key)),{ok:true,effectKey:key,attempt:2,nextAttemptMs:T0+W.RETRY_BACKOFF_BASE_MS.continue});
+  assert.equal(effects.markSending(key),false,'the backoff time is enforced by the ledger');
+  assert.equal(effects.sendRefusal(key),'retry_backoff');
+  state.now+=W.RETRY_BACKOFF_BASE_MS.continue;
+  reject(effects,key);
+  const second=tx(()=>effects.retry(key,{retryAfterMs:60*1000}));
+  assert.equal(second.attempt,3); assert.equal(second.nextAttemptMs,state.now+60*1000,'a host retry-after longer than the backoff wins');
+  state.now+=60*1000-1; assert.equal(effects.markSending(key),false); state.now+=1;
+  reject(effects,key);
+  assert.equal(effects.get(key).state,'rejected_before_accept');
+  assert.deepEqual(tx(()=>effects.retry(key)),{ok:false,reason:'retry_attempts_exhausted'},'a fourth attempt is refused');
+  assert.equal(effects.get(key).state,'rejected_before_accept');
+});
+
+test('W2a-40: even a forced reserved row cannot start a fourth attempt, and backoff is exponential and bounded', t => {
+  const {db,effects,state,reserve,tx}=ledger(t);
+  const key=reserve({job:1}).effectKey;
+  for(let i=0;i<3;i++) { effects.markSending(key); db.prepare("UPDATE w2_effects SET state='reserved',next_attempt_ms=NULL WHERE effect_key=?").run(key); }
+  assert.equal(effects.markSending(key),false); assert.equal(effects.sendRefusal(key),'retry_attempts_exhausted');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts WHERE effect_key=?').get(key).n,3);
+  assert.deepEqual([1,2,3,4,5,10].map(n=>W.retryBackoffMs(n)),[5000,10000,20000,40000,80000,W.RETRY_BACKOFF_MAX_MS]);
+  void state; void tx;
+});
+
+test('W2a-40: no retry after unknown acceptance, from any state but a definite refusal', t => {
+  const {effects,state,reserve,tx}=ledger(t);
+  const sending=reserve({job:1}); effects.markSending(sending.effectKey);
+  assert.equal(tx(()=>effects.retry(sending.effectKey)).reason,'retry_after_unknown_acceptance');
+  effects.transition(sending.effectKey,'sending','uncertain','send_unconfirmed');
+  assert.equal(tx(()=>effects.retry(sending.effectKey)).reason,'retry_after_unknown_acceptance');
+  assert.equal(reserve({job:1,revision:1}).reason,'retry_after_unknown_acceptance','a new revision is a retry too');
+  const accepted=reserve({job:2}); effects.markSending(accepted.effectKey); effects.transition(accepted.effectKey,'sending','host_accepted');
+  assert.equal(tx(()=>effects.retry(accepted.effectKey)).reason,'retry_not_after_rejection');
+  const fresh=reserve({job:3});
+  assert.equal(tx(()=>effects.retry(fresh.effectKey)).reason,'retry_not_after_rejection');
+  state.now+=W.W2_LIMITS.continue.windowMs;
+  assert.equal(tx(()=>effects.retry(sending.effectKey)).reason,'retry_after_unknown_acceptance','a lapsed window does not turn unknown into a retry');
+  assert.equal(effects.get(sending.effectKey).state,'uncertain');
+});
+
+test('W2a-40: no retry past the window, or when backoff or retry-after would land past it', t => {
+  const {effects,state,reserve,tx}=ledger(t);
+  const a=reserve({job:1}); reject(effects,a.effectKey);
+  assert.equal(tx(()=>effects.retry(a.effectKey,{retryAfterMs:W.W2_LIMITS.continue.windowMs})).reason,'retry_window_expired');
+  state.now+=W.W2_LIMITS.continue.windowMs;
+  assert.equal(tx(()=>effects.retry(a.effectKey)).reason,'retry_window_expired');
+  assert.equal(effects.get(a.effectKey).state,'rejected_before_accept');
+});
+
+test('W2a-40: one route cannot spend more than its fair share of retries', t => {
+  const {effects,state,reserve,tx}=ledger(t);
+  const keys=[1,2,3,4].map(job=>reserve({job}).effectKey);
+  for(const key of keys) reject(effects,key);
+  state.now+=W.RETRY_BACKOFF_BASE_MS.continue;
+  for(const key of keys.slice(0,W.ROUTE_RETRIES_PER_WINDOW)) {
+    assert.equal(tx(()=>effects.retry(key)).ok,true); state.now+=W.RETRY_BACKOFF_BASE_MS.continue; assert.equal(effects.markSending(key),true);
+  }
+  assert.equal(tx(()=>effects.retry(keys[3])).reason,'retry_route_limit');
+  state.now+=W.W2_LIMITS.continue.windowMs;
+});
+
+test('W2a-40: a new revision is a retry: it needs the refusal, the backoff and attempts left, and never extends the permit time', t => {
+  const {effects,state,reserve}=ledger(t);
+  const a=reserve({job:1}); reject(effects,a.effectKey);
+  assert.equal(reserve({job:1,revision:1}).reason,'retry_backoff');
+  state.now+=W.RETRY_BACKOFF_BASE_MS.continue;
+  const r1=reserve({job:1,revision:1});
+  assert.equal(r1.state,'reserved'); assert.equal(r1.expiresMs,effects.get(a.effectKey).expires_ms,'the permit time is inherited, not renewed');
+  reject(effects,r1.effectKey); state.now+=W.RETRY_BACKOFF_BASE_MS.continue*2;
+  const r2=reserve({job:1,revision:2}); assert.equal(r2.state,'reserved'); reject(effects,r2.effectKey);
+  state.now+=W.RETRY_BACKOFF_BASE_MS.continue*4;
+  assert.equal(reserve({job:1,revision:3}).reason,'retry_attempts_exhausted','attempts are counted across revisions');
+});

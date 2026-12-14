@@ -28,6 +28,15 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
 export const REPORT_TEXT_MAX_BYTES=64*1024;
 export const START_READ_MAX_BYTES=REPORT_TEXT_MAX_BYTES;
 export const REPORT_TOO_LARGE='inbox_only:report_too_large';
+/** v3:468: three delivery attempts per effect inside its window. Retry only from a definite pre-accept refusal, never after unknown acceptance. */
+export const MAX_DELIVERY_ATTEMPTS=3;
+/** v3-silent defaults (named): exponential backoff base and bound (attempt n waits base*2^(n-1), at most the bound; a host retry-after
+ *  can only lengthen it), and the per-route fair share: retries (attempt 2 or later) one binding may start inside one window. */
+export const RETRY_BACKOFF_BASE_MS=Object.freeze({continue:5*1000,attention:0});
+export const RETRY_BACKOFF_MAX_MS=2*60*1000;
+export const ROUTE_RETRIES_PER_WINDOW=3;
+/** Attention has no backoff of its own: a repeated alert is already spaced by the event that raises it. Its attempt cap and no-retry-after-unknown rules still apply. */
+export const retryBackoffMs=(attemptsMade,kind='continue')=>Math.min(RETRY_BACKOFF_MAX_MS,RETRY_BACKOFF_BASE_MS[kind]*2**Math.max(0,attemptsMade-1));
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const sha=value=>createHash('sha256').update(value).digest('hex');
@@ -53,8 +62,12 @@ export function migrateW2Effects(db) {
       cost INTEGER NOT NULL CHECK(cost>=0),
       state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired','retired')),
       reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
-      expiry_noted_ms INTEGER,
+      expiry_noted_ms INTEGER, next_attempt_ms INTEGER,
       UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    CREATE TABLE IF NOT EXISTS w2_attempts(
+      effect_key TEXT NOT NULL REFERENCES w2_effects(effect_key), n INTEGER NOT NULL CHECK(n>=1), binding_id TEXT NOT NULL,
+      started_ms INTEGER NOT NULL, PRIMARY KEY(effect_key,n));
+    CREATE INDEX IF NOT EXISTS w2_attempts_route ON w2_attempts(binding_id,started_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_window ON w2_effects(owner_ref,action_kind,reserved_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_root ON w2_effects(owner_ref,action_kind,root_ref);
     CREATE TABLE IF NOT EXISTS w2_job_chain(
@@ -95,7 +108,11 @@ export function recordJobChain(db,{requestId,parentId=null,now=Date.now()}) {
 /** A ledger table written before `retired` existed carries the old state CHECK: copy it into the current shape once. */
 function upgradeEffectsTable(db) {
   const sql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='w2_effects'").get()?.sql;
-  if(!sql||sql.includes("'retired'")) return;
+  if(!sql) return;
+  if(sql.includes("'retired'")) {
+    if(!sql.includes('next_attempt_ms')) db.exec('ALTER TABLE w2_effects ADD COLUMN next_attempt_ms INTEGER');
+    return;
+  }
   db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root; ALTER TABLE w2_effects RENAME TO w2_effects_pre_retired');
   db.exec(`CREATE TABLE w2_effects(
       effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -106,7 +123,7 @@ function upgradeEffectsTable(db) {
       cost INTEGER NOT NULL CHECK(cost>=0),
       state TEXT NOT NULL CHECK(state IN ('reserved','sending','rejected_before_accept','host_accepted','turn_started','used','uncertain','held','suppressed','expired','retired')),
       reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
-      expiry_noted_ms INTEGER,
+      expiry_noted_ms INTEGER, next_attempt_ms INTEGER,
       UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
     INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
       incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
@@ -156,6 +173,8 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
     generation:r.generation,bindingId:r.binding_id,rootRef:r.root_ref,costCharged:COUNTING_STATES.includes(r.state)?r.cost:0});
+  const attemptsOf=r=>db.prepare(`SELECT count(*) n FROM w2_attempts a JOIN w2_effects e ON e.effect_key=a.effect_key
+    WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.action_kind=?`).get(r.owner_ref,r.request_id,r.event_id,r.action_kind).n;
   const bindingFor=(owner,kind,route)=>db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? AND route=?').get(owner,kind,route);
 
   function bind({owner,kind,route,enabled,maxUnitCost}) {
@@ -171,6 +190,41 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     return bindingFor(owner,kind,route);
   }
 
+  /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
+  function capRefusal({owner,kind,binding,rootRef,now}) {
+    const limits=W2_LIMITS[kind];
+    const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
+      .get(owner,kind,...args).n;
+    const since=now-DAY_MS;
+    if(kind==='continue') {
+      if(count('root_ref=?',[rootRef])>=limits.chain) return 'inbox_only:budget_exhausted:chain';
+      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'inbox_only:budget_exhausted:binding';
+      if(count('reserved_ms>?',[since])>=limits.owner24h) return 'inbox_only:budget_exhausted:owner';
+    } else {
+      if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
+      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
+      if(count('reserved_ms>?',[since])>=limits.owner24h) return 'suppressed:attention_cap_owner';
+    }
+    return null;
+  }
+
+  /** v3:468: why a retry of this occurrence is refused now, or null. `last` is the newest effect row. With `schedule`, the backoff is
+   *  not a refusal: retry() writes it as the next attempt time instead. */
+  function retryRefusal(last,now,{schedule=false}={}) {
+    if(['sending','uncertain'].includes(last.state)) return 'retry_after_unknown_acceptance';
+    if(last.state!=='rejected_before_accept') return 'retry_not_after_rejection';
+    const made=attemptsOf(last);
+    if(made>=MAX_DELIVERY_ATTEMPTS) return 'retry_attempts_exhausted';
+    const earliest=last.updated_ms+retryBackoffMs(made,last.action_kind);
+    // The 15 minute window is the continuation's. An alert's own 24 h window is v3-silent and legacy backfilled alerts carry none.
+    if(last.action_kind==='continue'&&(now>=last.expires_ms||earliest>=last.expires_ms)) return 'retry_window_expired';
+    if(!schedule&&now<earliest) return 'retry_backoff';
+    const since=now-(last.action_kind==='continue'?W2_LIMITS.continue.windowMs:ATTENTION_WINDOW_MS);
+    const routeRetries=db.prepare('SELECT count(*) n FROM w2_attempts WHERE binding_id=? AND n>=2 AND started_ms>?').get(last.binding_id,since).n;
+    if(routeRetries>=ROUTE_RETRIES_PER_WINDOW) return 'retry_route_limit';
+    return null;
+  }
+
   function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
@@ -184,7 +238,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     // owner command that needs a recorded rejected_before_accept on the old effect. One kept exception: an alert whose last effect
     // is a definite non-send (rejected_before_accept) may go to the owner's newly selected alert route, as owner attention's
     // upgrade path already does. A continuation never switches.
-    const written=db.prepare('SELECT binding_id,state FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind=? ORDER BY revision DESC LIMIT 1')
+    const written=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind=? ORDER BY revision DESC LIMIT 1')
       .get(owner,requestId,eventId,kind);
     // v3:475: a retired occurrence keeps its dedup row and is never fresh again, on any route, revision or digest.
     if(written?.state==='retired') return {state:'refused',reason:'occurrence_retired',replayed:false};
@@ -200,13 +254,19 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       }
       return {state:'refused',reason:'occurrence_conflict',replayed:false};
     }
+    // v3:468: a new revision of an occurrence is a retry. It needs a definite pre-accept refusal before it, an unspent attempt budget
+    // and the backoff time; it never starts after unknown acceptance and never extends the permit time.
+    if(written&&!existing) {
+      const refusal=retryRefusal(written,now);
+      if(refusal) return {state:'refused',reason:refusal,replayed:false};
+    }
     // 2. default zero.
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};
     const limits=W2_LIMITS[kind];
     const rootRef=requestId===''?`condition:${eventId}`:rootOf(requestId);
     const readyRaw=kind==='continue'?readyOf(requestId,eventId):now;
     const ready=NAT(readyRaw)?readyRaw:null;
-    const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS);
+    const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
     const write=(state,reason)=>{
       const key=effectKeyOf(owner,requestId,revision,eventId,kind,binding.generation);
       db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,
@@ -227,31 +287,62 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,now});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
-      .get(owner,kind,...args).n;
-    const since=now-DAY_MS;
-    if(kind==='continue') {
-      if(count('root_ref=?',[rootRef])>=limits.chain) return write('suppressed','inbox_only:budget_exhausted:chain');
-      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return write('suppressed','inbox_only:budget_exhausted:binding');
-      if(count('reserved_ms>?',[since])>=limits.owner24h) return write('suppressed','inbox_only:budget_exhausted:owner');
-    } else {
-      if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return write('suppressed','suppressed:attention_cap_chain');
-      if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return write('suppressed','suppressed:attention_cap_binding');
-      if(count('reserved_ms>?',[since])>=limits.owner24h) return write('suppressed','suppressed:attention_cap_owner');
-    }
+    const capped=capRefusal({owner,kind,binding,rootRef,now});
+    if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);
   }
 
-  /** reserved -> sending, durable before the first invocation. False when not reserved, or when the window has passed (then expired). */
+  /** Why this effect may not start an attempt now, or null. Attempts are counted per occurrence across revisions. */
+  function sendRefusal(effectKey,now=clock()) {
+    const current=row(effectKey);
+    if(!current||current.state!=='reserved') return 'not_reserved';
+    if(now>=current.expires_ms) return 'window_expired';
+    if(attemptsOf(current)>=MAX_DELIVERY_ATTEMPTS) return 'retry_attempts_exhausted';
+    if(current.next_attempt_ms!==null&&now<current.next_attempt_ms) return 'retry_backoff';
+    return null;
+  }
+
+  /** reserved -> sending, durable before the first invocation, with the attempt recorded first (a crash between the two over-counts,
+   *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
   function markSending(effectKey) {
-    const now=clock(), current=row(effectKey);
-    if(!current||current.state!=='reserved') return false;
-    if(now>=current.expires_ms) {
+    const now=clock(), refusal=sendRefusal(effectKey,now);
+    if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
-      return false;
     }
-    return db.prepare("UPDATE w2_effects SET state='sending',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
+    if(refusal) return false;
+    const current=row(effectKey), n=attemptsOf(current)+1;
+    db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
+    const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
+    if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);
+    return moved;
+  }
+
+  /** v3:468: try an effect again after a definite pre-accept refusal (rejected_before_accept), never after unknown acceptance. The
+   *  ledger refuses a fourth attempt, an attempt past the window, a route over its fair retry share, and a retry with no cap room or
+   *  failing the reservation gates. Backoff (exponential, bounded) and the host's retry-after become next_attempt_ms; markSending
+   *  enforces it. The permit time never moves. */
+  function retry(effectKey,{retryAfterMs=0,installationId,incarnation,credential=null}={}) {
+    requireTransaction(db);
+    if(!NAT(retryAfterMs)) throw new Error('w2_retry_invalid_input');
+    const last=row(effectKey), now=clock();
+    if(!last) return {ok:false,reason:'retry_unknown_effect'};
+    const newest=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind=? ORDER BY revision DESC LIMIT 1')
+      .get(last.owner_ref,last.request_id,last.event_id,last.action_kind);
+    if(newest.effect_key!==last.effect_key) return {ok:false,reason:'retry_not_latest_revision'};
+    const refusal=retryRefusal(last,now,{schedule:true});
+    if(refusal) return {ok:false,reason:refusal};
+    const next=Math.max(now,last.updated_ms+retryBackoffMs(attemptsOf(last),last.action_kind),now+retryAfterMs);
+    if(last.action_kind==='continue'&&next>=last.expires_ms) return {ok:false,reason:'retry_window_expired'};
+    const binding=db.prepare('SELECT * FROM w2_bindings WHERE binding_id=?').get(last.binding_id);
+    if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
+    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now});
+    if(gated) return {ok:false,reason:gated.reason};
+    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now});
+    if(capped) return {ok:false,reason:capped};
+    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
+      .run(next,now,effectKey).changes===1;
+    return moved?{ok:true,effectKey,attempt:attemptsOf(last)+1,nextAttemptMs:next}:{ok:false,reason:'retry_not_after_rejection'};
   }
 
   /** v3:475 sweep, run from the bridge's maintenance tick. A reserved effect past its permit time is retired: an irreversible
@@ -315,5 +406,5 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     return out;
   }
 
-  return {bind,reserve,markSending,transition,startRead,status,retireExpired,get:row};
+  return {bind,reserve,markSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
 }
