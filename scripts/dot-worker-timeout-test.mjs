@@ -24,7 +24,7 @@ function fakeSocket(writeFileSync=()=>{}, {supportMode=false}={}) {
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
     adminRequestContext,requesterTransportFields,safeRequesterAdvice, supportMode,
-    receipt:()=>({token:'fixture-only'}), Buffer, createHash,
+    readerQuery:()=>'', receipt:()=>({token:'fixture-only'}), Buffer, createHash,
     artifactIdPattern:/^art_[-\w]{8,128}$/, fs:{writeFileSync(...args){writes+=1;writeFileSync(...args);}},
   });
   return {...helpers, writes:()=>writes, timer:()=>timer, req, start(body,{status=200,raw=false,headers={}}={}) {
