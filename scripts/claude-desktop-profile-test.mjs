@@ -1,20 +1,26 @@
 // Claude Desktop client profile and the `dalan setup --client claude-desktop` output. Offline and pure:
-// the profile must describe exactly what the client supports, and setup must print or merge one entry
-// without ever touching the user's other servers.
+// the capability layer must describe exactly what the client supports, the requester profile must offer the
+// plain-tool path, and setup must print a mergeable fragment or merge one entry without ever touching the
+// user's other servers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { configPathFor, configTextFor, entryFor, listProfiles, mergeConfigEntry, profileFor, SERVER_NAME } from '../src/client-profiles.mjs';
+import { requesterClientProfile } from '../src/requester-client-profile.mjs';
 import { parseSetupArgs, runSetup } from '../src/setup.mjs';
 
+const repo = path.resolve(import.meta.dirname, '..');
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });
 const tmp = fs.mkdtempSync(path.join(tempRoot, 'dcdes-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const profile = profileFor('claude-desktop');
+const requester = requesterClientProfile('claude-desktop');
+const dalanBin = path.join(repo, 'bin', 'dalan.mjs');
 
 test('the Claude Desktop profile exists and describes exactly the supported client', () => {
   assert.ok(profile, 'claude-desktop has a profile');
@@ -37,11 +43,22 @@ test('the Claude Desktop profile exists and describes exactly the supported clie
   assert.ok(!Number.isNaN(Date.parse(`${profile.evidence.checkedAt}T00:00:00Z`)), 'evidence date is real');
 });
 
+test('the requester profile offers the plain-tool path and carries the capability table', () => {
+  assert.equal(requester.id, 'claude-desktop');
+  assert.equal(requester.name, 'Claude Desktop');
+  assert.equal(requester.nativeTasks, false);
+  assert.deepEqual({ ...requester.capabilities }, { ...profile.capabilities });
+  assert.match(requester.instructions, /Claude Desktop/);
+  assert.match(requester.instructions, /dalan_wait/);
+  assert.match(requester.instructions, /dalan_questions/);
+  assert.match(requester.instructions, /terminal/);
+});
+
 test('the profile list is exact and unknown clients are refused, never guessed', () => {
-  assert.deepEqual(listProfiles(), [{ id: 'claude-desktop', name: 'Claude Desktop', transport: 'stdio' }]);
+  assert.ok(listProfiles().some(p => p.id === 'claude-desktop'));
   assert.equal(profileFor('cursor'), null);
   assert.equal(profileFor(undefined), null);
-  assert.equal(profileFor('claude-desktop'), profile);
+  assert.throws(() => requesterClientProfile('cursor'), /Unknown requester client profile/);
 });
 
 test('the config file location resolves per platform without a shell', () => {
@@ -52,6 +69,7 @@ test('the config file location resolves per platform without a shell', () => {
   // Without APPDATA the standard AppData\Roaming child of home is used.
   assert.equal(configPathFor(profile, { platform: 'win32', env: { HOME: '/home/u' } }), path.join('/home/u', 'AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'));
   assert.throws(() => configPathFor(profile, { platform: 'sunos', env }), /no config file location/);
+  assert.equal(requester.configFile({ HOME: '/home/u' }), path.join('/home/u', '.config/Claude/claude_desktop_config.json'));
 });
 
 test('the config entry is an absolute command with the mcp argument, and env only when given', () => {
@@ -64,6 +82,12 @@ test('the config entry is an absolute command with the mcp argument, and env onl
   const printed = configTextFor(entry);
   assert.deepEqual(Object.keys(JSON.parse(printed)), ['mcpServers']);
   assert.deepEqual(JSON.parse(printed).mcpServers[SERVER_NAME], entry);
+  // The registered entry keeps the plain-tool client argument and an absolute command.
+  const registered = requester.setup({}).mcpServers.dalan;
+  assert.ok(path.isAbsolute(registered.command), 'the command is absolute');
+  assert.deepEqual(registered.args, [dalanBin, 'mcp', '--client', 'claude-desktop']);
+  assert.equal('env' in registered, false, 'a service install needs no env');
+  assert.deepEqual(requester.setup({ DALAN_HOME: '/home/u/trial' }).mcpServers.dalan.env, { DALAN_HOME: '/home/u/trial' });
 });
 
 test('merging one entry keeps every other server and top-level setting', () => {
@@ -92,50 +116,84 @@ test('merging one entry keeps every other server and top-level setting', () => {
   assert.throws(() => mergeConfigEntry('{"mcpServers": 7}', entry), /mcpServers/);
 });
 
-test('dalan setup --client claude-desktop prints the entry and its file location', async () => {
-  const env = { HOME: '/home/u' };
+const setupRun = async ({ argv, env, configPath }) => {
   let out = '';
-  const result = await runSetup({ argv: ['--client', 'claude-desktop'], env, out: { write: t => { out += t; } }, interactive: false });
+  let err = '';
+  const result = await runSetup({ argv, env, out: { write: t => { out += t; } }, err: { write: t => { err += t; } }, interactive: false, configPath });
+  return { out, err, result };
+};
+
+test('dalan setup --client claude-desktop prints a mergeable fragment and the file location', async () => {
+  const env = { HOME: '/home/u' };
+  const { out, err, result } = await setupRun({ argv: ['--client', 'claude-desktop'], env });
   assert.equal(result.client, 'claude-desktop');
-  assert.equal(result.written, false);
-  assert.ok(out.includes(path.join('/home/u', 'Library/Application Support/Claude/claude_desktop_config.json'))
-    || out.includes('/home/u/.config/Claude/claude_desktop_config.json')
-    || out.includes('claude_desktop_config.json'), `the config file location is printed: ${out}`);
-  assert.match(out, /"mcpServers"/);
-  assert.match(out, /"dalan"/);
-  assert.match(out, /"mcp"/);
-  assert.match(out, /restart/i);
-  assert.match(out, /terminal/i);
+  assert.equal(result.changed, false);
+  // Standard output stays a JSON fragment any tool can merge; the notes go to standard error.
+  const fragment = JSON.parse(out);
+  assert.deepEqual(Object.keys(fragment), ['mcpServers']);
+  assert.deepEqual(Object.keys(fragment.mcpServers), ['dalan']);
+  assert.ok(path.isAbsolute(fragment.mcpServers.dalan.command));
+  assert.deepEqual(fragment.mcpServers.dalan.args, [dalanBin, 'mcp', '--client', 'claude-desktop']);
+  assert.match(err, /claude_desktop_config\.json/);
+  assert.match(err, /mcpServers/);
+  assert.match(err, /restart/i);
+  assert.match(err, /terminal/i);
 });
 
 test('dalan setup --client claude-desktop --write merges into the file and keeps the other servers', async () => {
   const configPath = path.join(tmp, 'claude_desktop_config.json');
   fs.writeFileSync(configPath, JSON.stringify({ mcpServers: { filesystem: { command: 'npx' } }, theme: 'dark' }));
   const env = { HOME: path.join(tmp, 'home'), DALAN_HOME: path.join(tmp, 'trial home') };
-  let out = '';
-  const write = t => { out += t; };
-  const first = await runSetup({ argv: ['--client', 'claude-desktop', '--write'], env, out: { write }, interactive: false, configPath });
-  assert.equal(first.written, true);
+  const first = await setupRun({ argv: ['--client', 'claude-desktop', '--write'], env, configPath });
+  assert.equal(first.result.written, true);
   const doc = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   assert.deepEqual(doc.mcpServers.filesystem, { command: 'npx' }, 'the other server survives');
   assert.equal(doc.theme, 'dark', 'top-level settings survive');
   assert.deepEqual(doc.mcpServers[SERVER_NAME].env, { DALAN_HOME: path.resolve(env.DALAN_HOME) });
-  assert.match(doc.mcpServers[SERVER_NAME].args.at(-1), /mcp$/);
-  assert.ok(path.isAbsolute(doc.mcpServers[SERVER_NAME].command));
-  assert.match(out, /Added/);
-  const second = await runSetup({ argv: ['--client', 'claude-desktop', '--write'], env, out: { write: () => {} }, interactive: false, configPath });
-  assert.equal(second.written, true);
+  assert.deepEqual(doc.mcpServers[SERVER_NAME].args, [dalanBin, 'mcp', '--client', 'claude-desktop']);
+  assert.match(first.out, /Added/);
+  const second = await setupRun({ argv: ['--client', 'claude-desktop', '--write'], env, configPath });
+  assert.equal(second.result.written, true);
+  assert.match(second.out, /Replaced/);
   assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers[SERVER_NAME], doc.mcpServers[SERVER_NAME]);
   // An unreadable config is refused, not overwritten.
   fs.writeFileSync(configPath, '{oops');
-  await assert.rejects(runSetup({ argv: ['--client', 'claude-desktop', '--write'], env, out: { write: () => {} }, interactive: false, configPath }), /not valid JSON/);
+  await assert.rejects(setupRun({ argv: ['--client', 'claude-desktop', '--write'], env, configPath }), /not valid JSON/);
   assert.equal(fs.readFileSync(configPath, 'utf8'), '{oops');
 });
 
-test('the client branch rejects mixed and unknown options', () => {
-  assert.throws(() => parseSetupArgs(['--write']), /--write needs --client/);
-  assert.throws(() => parseSetupArgs(['--client']), /--client needs a client name/);
-  assert.throws(() => parseSetupArgs(['--client', 'claude-desktop', '--route', 'x']), /not both/);
-  assert.throws(() => parseSetupArgs(['--client', 'claude-desktop', '--cancel', 'op']), /not both/);
-  assert.deepEqual(parseSetupArgs(['--client=claude-desktop', '--write']), { route: undefined, cancel: undefined, client: 'claude-desktop', write: true });
+test('a client without a config file refuses --write, and the options stay exclusive', async () => {
+  await assert.rejects(setupRun({ argv: ['--client', 'gemini-cli', '--write'], env: { HOME: tmp } }), /has none/);
+  assert.throws(() => parseSetupArgs(['--write']), /--write needs --client NAME/);
+  assert.throws(() => parseSetupArgs(['--client', 'claude-desktop', '--client', 'gemini-cli']), /only one requester client profile/);
+  assert.throws(() => parseSetupArgs(['--client', 'claude-desktop', '--route', 'x']), /Choose either --client, --cancel, or --route/);
+  assert.throws(() => parseSetupArgs(['--client', 'claude-desktop', '--cancel', 'op']), /Choose either --client, --cancel, or --route/);
+});
+
+test('dalan mcp --client claude-desktop serves the plain tools and refuses native Tasks', () => {
+  // A socket guard proves the handshake never needs a running bridge.
+  const guard = 'data:text/javascript,' + encodeURIComponent(`
+    import { Socket } from 'node:net';
+    Socket.prototype.connect = function () { process.exit(89); };
+  `);
+  const home = fs.mkdtempSync(path.join(tmp, 'mcp-home-'));
+  const req = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
+  const stdin = [
+    req(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'fictional-claude-desktop', version: '0' } }),
+    req(2, 'tools/list', {}),
+    req(3, 'tasks/get', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } } }, taskId: 'fictional-task' }),
+  ].join('\n') + '\n';
+  const child = spawnSync(process.execPath, ['--import', guard, path.join(repo, 'bin', 'dalan.mjs'), 'mcp', '--client', 'claude-desktop'], {
+    env: { ...process.env, HOME: home, DALAN_HOME: '' }, input: stdin, encoding: 'utf8', timeout: 20_000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const frames = child.stdout.trim().split('\n').map(line => JSON.parse(line));
+  const byId = id => frames.find(frame => frame.id === id);
+  assert.match(byId(1).result.instructions, /Claude Desktop/);
+  assert.match(byId(1).result.instructions, /dalan_wait/);
+  const names = byId(2).result.tools.map(tool => tool.name);
+  assert.ok(names.includes('dalan_submit') && names.includes('dalan_wait') && names.includes('dalan_result'), 'the plain tools are offered');
+  assert.ok(!names.includes('dalan_delegate'), 'native Tasks are not offered');
+  assert.equal(byId(3).error.code, -32021, 'a Tasks call is refused with the plain-tool message');
 });

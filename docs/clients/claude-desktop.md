@@ -28,14 +28,14 @@ The file location depends on the operating system:
 | Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
 | Linux | `~/.config/Claude/claude_desktop_config.json` (community-managed; not in Anthropic's official documentation) |
 
-The entry for Dalan looks like this. `command` must be absolute: no `~`, no `$HOME`, no shell syntax, because there is no shell to expand them.
+The entry for Dalan looks like this. `command` must be absolute: no `~`, no `$HOME`, no shell syntax, because there is no shell to expand them. The `--client claude-desktop` argument puts the server on the plain-tool path: no MCP Tasks, and the degradation notes in the server instructions.
 
 ```json
 {
   "mcpServers": {
     "dalan": {
       "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp"]
+      "args": ["/absolute/path/to/dalan/bin/dalan.mjs", "mcp", "--client", "claude-desktop"]
     }
   }
 }
@@ -46,7 +46,7 @@ For a bridge made by `dalan service install` no `env` line is needed: `dalan mcp
 ## Set it up
 
 1. Install Node 24 or newer and Dalan, and finish a bridge setup so a hosted worker is connected: the [README](../../README.md) first-job path or [Install a persistent connection](../service-setup.md). Note your worker's name.
-2. Run `dalan setup --client claude-desktop`. It prints your config file's location and the exact `dalan` entry. To have it written for you, run `dalan setup --client claude-desktop --write`: it merges the entry into your `claude_desktop_config.json` and leaves your other servers and settings untouched. A config file that is not valid JSON is refused, never overwritten. You can also merge the entry by hand following the steps above.
+2. Run `dalan setup --client claude-desktop`. It prints the exact `dalan` entry as JSON on standard output and your config file's location with the merge instructions on standard error. To have it written for you, run `dalan setup --client claude-desktop --write`: it merges the entry into your `claude_desktop_config.json` and leaves your other servers and settings untouched. A config file that is not valid JSON is refused, never overwritten. You can also merge the entry by hand following the steps above.
 3. Fully quit Claude Desktop and start it again. In a conversation, ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured path and run `dalan status --json` in your own terminal; a wrong `DALAN_HOME` is the usual cause.
 
 The agent inside Claude Desktop has no shell. Installing Dalan, checking `dalan status` and choosing a bridge home happen in your terminal; the agent will tell you which steps need one.
