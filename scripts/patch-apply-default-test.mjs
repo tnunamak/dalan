@@ -219,7 +219,8 @@ test('materialize refuses inconsistent original base pins before reading patch b
 
 // The actual materializer runs against an injected command transcript. Every result is fictional;
 // no command, remote, configuration file, credential reader, or endpoint is opened by this probe.
-function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false } = {}) {
+function preparedCommitProbe({ changedParent = false, changedTree = false, wrongChangedPath = false,
+  priorTip = null, listedDraft = true, loseDraftReply = false } = {}) {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
   const marker = source.indexOf('function githubPushRepo(');
   const end = source.indexOf('// git apply from a subdirectory', marker);
@@ -230,7 +231,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const ref = 'refs/heads/dalan/fixture-request';
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
-  let postCheck = false, remoteHead = null;
+  let postCheck = false, remoteHead = priorTip;
+  const forgeCommands = [];
   const gitReply = args => {
     commands.push(args);
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
@@ -242,7 +244,9 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     if (args.includes('write-tree')) return row(tree);
     if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
     if (args.includes('diff-tree')) return row(Buffer.from((wrongChangedPath ? 'unapproved.txt' : 'item.txt') + '\0'));
+    if (args.includes('fetch')) return row('');
     if (args.includes('show')) {
+      if (args.includes('--format=%P %T')) return row(base + ' ' + tree);
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
     }
     if (args.includes('rev-parse') && args.includes('HEAD')) return row(postCheck ? 'e'.repeat(40) : head);
@@ -262,8 +266,13 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     path, /^[a-z]+\/[a-z]+$/u,
     (program, args) => {
       if (program === 'fixture-git') return gitReply(args);
+      forgeCommands.push(args);
       if (args.includes('view')) return row('main');
-      if (args.includes('create')) return row('https://github.com/fixture/repo/pull/1');
+      if (args.includes('create')) {
+        if (loseDraftReply) return { status: 1, stdout: '', stderr: '' };
+        return row('https://github.com/fixture/repo/pull/1');
+      }
+      if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
       if (args.includes('api')) return row('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true');
       throw new Error('unexpected synthetic forge command');
     },
@@ -282,7 +291,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     },
     rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; },
   });
-  return { run, commands, head, ref };
+  return { run, commands, forgeCommands, head, ref };
 }
 
 test('materialize prepares only the sealed private index and pushes the captured immutable object', async () => {
@@ -302,4 +311,41 @@ test('materialize rejects a changed prepared tree, parent or unapproved path bef
     await assert.rejects(fixture.run(), { publicationCode: 'selection' });
     assert.ok(!fixture.commands.some(args => args.includes('push')));
   }
+});
+
+test('materialize an exact existing branch can recover an observed draft without any new write', async () => {
+  const f = preparedCommitProbe({ priorTip: 'd'.repeat(40) });
+  assert.equal((await f.run()).verified_head_sha, f.head);
+  assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
+  assert.equal(f.forgeCommands.filter(args => args.includes('create')).length, 0);
+  assert.equal(f.commands.filter(args => args.includes('push') || args.includes('fetch')).length, 0);
+});
+
+test('materialize an equivalent but different existing commit never becomes the prepared object', async () => {
+  const f = preparedCommitProbe({ priorTip: 'e'.repeat(40) });
+  await assert.rejects(f.run(), error => error.publicationCode === 'identity'
+    && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false);
+  assert.ok(!f.forgeCommands.some(args => args.includes('create') || args.includes('list') || args.includes('api')));
+  assert.ok(!f.commands.some(args => args.includes('push') || args.includes('fetch')));
+});
+
+test('materialize an existing branch without visible draft does not start another write', async () => {
+  const f = preparedCommitProbe({ priorTip: 'd'.repeat(40), listedDraft: false });
+  await assert.rejects(f.run(), error => error.publicationCode === 'draft_unconfirmed'
+    && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false);
+  assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
+  assert.ok(!f.forgeCommands.some(args => args.includes('create')));
+});
+
+test('materialize a fresh branch gets one draft attempt and a lost reply allows readback only', async () => {
+  const matched = preparedCommitProbe({ loseDraftReply: true });
+  assert.equal((await matched.run()).verified_head_sha, matched.head);
+  assert.equal(matched.forgeCommands.filter(args => args.includes('create')).length, 1);
+  assert.equal(matched.forgeCommands.filter(args => args.includes('list')).length, 1);
+
+  const unknown = preparedCommitProbe({ loseDraftReply: true, listedDraft: false });
+  await assert.rejects(unknown.run(), error => error.publicationCode === 'draft_unconfirmed'
+    && error.remote_effect?.branch_state === 'push_succeeded' && error.remote_effect.draft_attempted === true);
+  assert.equal(unknown.forgeCommands.filter(args => args.includes('create')).length, 1);
+  assert.equal(unknown.forgeCommands.filter(args => args.includes('list')).length, 1);
 });

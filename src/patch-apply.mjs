@@ -75,6 +75,7 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
   if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
+  if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed';
   return 'could not verify publication';
 }
 
@@ -333,9 +334,10 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, 
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
-      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch',undefined,true);
-      const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
-      if(existing!==baseSha+' '+preparedTree) throw new Error('materialize will not replace the existing branch with different content');
+      // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
+      if(cols[0]!==preparedHead) {
+        throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
+      }
     }
     await recheck('push');
     // Expect absence at the server, even if another publisher races this push.
@@ -344,23 +346,35 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, 
       gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true);
       branchState = 'push_succeeded';
     }
-    const expectedHead=tip ? tip.split(/\s+/)[0] : preparedHead;
+    const expectedHead=preparedHead;
+    const findDraft=cause=>{
+      let found;
+      try {
+        found=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
+          '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+      } catch(error) {
+        throw publicationError('draft_unconfirmed','draft lookup did not confirm an existing pull request',cause??error);
+      }
+      if(!found) throw publicationError('draft_unconfirmed','no prior draft pull request was confirmed',cause);
+      return found;
+    };
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
-      draftAttempted = true;
-      try {
-        pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-          '--title',title,'--body',description],'open draft pull request');
-      } catch(error) {
-        // A create call can fail after the draft was opened, and a replay can find the draft
-        // the first publication opened. Look for it before reporting failure.
+      if(tip) {
+        // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
+        pr_url=findDraft();
+      } else {
+        draftAttempted = true;
         try {
-          pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
-            '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
-        } catch { throw error; }
-        if(!pr_url) throw error;
+          pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
+            '--title',title,'--body',description],'open draft pull request');
+        } catch(error) {
+          // A lost create reply is evidence only: look up, never repeat the create.
+          pr_url=findDraft(error);
+        }
+        if(!pr_url) pr_url=findDraft();
       }
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
@@ -377,8 +391,8 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, repo, 
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
         {cause:error}),{publicationCode:error.publicationCode});
     }
-    // The existing scoped branch may have an equivalent tree under a different
-    // commit. Report its actual commit, and refuse success if the ref moved.
+    // The existing scoped branch must identify the exact prepared commit.
+    // Refuse success if its head moved before the final observation.
     const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
