@@ -280,7 +280,11 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
 const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
-const hasWaitReport = value => !!value && (Object.hasOwn(value,'receipt_id')||Object.hasOwn(value,'report_result')||value.report_summary!=null);
+const hasWaitReport = value => isRecord(value) && (Object.hasOwn(value,'receipt_id')||
+  Object.hasOwn(value,'report_result')||value.report_summary!=null||value.report!=null||value.delegated_result!=null);
+// The authenticated wait route supplies an opaque receipt. Do not synthesize one or use it as a new lookup key.
+const validWaitReceipt = receipt => typeof receipt==='string'&&receipt.length>0&&receipt.length<=128&&
+  !/[^A-Za-z0-9_-]/u.test(receipt);
 
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status', 'recent-jobs']);
 export function cliError(run, label, requestId) {
@@ -463,14 +467,17 @@ const handlers = {
     if(value===undefined) {
       // The CLI writes diagnostics to stderr. Unparsed stdout is never a diagnostic.
       const diagnostic=cliError({...run,stdout:''}, 'wait', args.request_id);
-      if(hasWaitReport(diagnostic.value)) return invalidReply();
+      if(hasWaitReport(diagnostic.value)||diagnostic.value?.status==='finished') return invalidReply();
       return asResult(diagnostic);
     }
-    if(value && (Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
+    if(!isRecord(value)||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code)
+      return invalidReply();
+    const finished=value.status==='finished', reportBearing=hasWaitReport(value);
+    if((finished||Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
       return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
-    if(!value||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code||
-      (value.status!=='finished'&&hasWaitReport(value))) return invalidReply();
-    return asResult({value,allowOwnerExact:true});
+    // The wait schema has a flat report. A nested report is not an owner-wait reply, even with a matching outer ID.
+    if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
+    return asResult({value,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
