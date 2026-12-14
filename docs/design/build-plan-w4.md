@@ -62,7 +62,7 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 ## 4. Exact immutable input and recovery horizon
 
-**Files:** existing `src/lent-snapshot.mjs`, `src/lent-tools.mjs`, `src/tool-registry.mjs`, `src/execution.mjs` and `src/server.mjs` as source anchors; new `src/w4-artifact-horizon.mjs` and `scripts/w4-r5-artifact-horizon.test.mjs`. Re-baseline cited runtime lines at the actual source pin before edits. Use a local typed reader fixture and inert regular files; no generic command, arbitrary real path, service bind or user data. Depends on Gates 1–3 and exact typed scope/retention facts. Keep any qualified adapter explicitly unavailable until its independent proof.
+**Files:** existing `src/lent-snapshot.mjs`, `src/lent-tools.mjs`, `src/tool-registry.mjs`, `src/execution.mjs` and `src/server.mjs` as source anchors; new `src/w4-artifact-horizon.mjs` and `scripts/w4-r5-artifact-horizon.test.mjs`. Cited runtime source is re-baselined as text anchors (v3 W4.3 "Gate 4 re-baseline"); `node --test scripts/w4-source-anchors.test.mjs` fails when a cited text leaves its file or a line-number anchor returns. Use a local typed reader fixture and inert regular files; no generic command, arbitrary real path, service bind or user data. Depends on Gates 1–3 and exact typed scope/retention facts. Keep any qualified adapter explicitly unavailable until its independent proof.
 
 **Invariant:** one exact generation, projection and current authority bind bytes through the original deadline plus agreed readback interval. Revocation or absence is a scoped typed refusal, never replacement bytes or proof of release. An authorized owner may retain metadata without continued access to revoked bytes.
 
