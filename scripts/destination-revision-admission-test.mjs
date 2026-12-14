@@ -603,8 +603,10 @@ function builtinFixture(t,{durable=false}={}) {
     const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',
       resource:'https://fixture.invalid/mcp',scopes:'dot-bridge.work',interaction_expires_at:Date.now()+600000};
     const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-    assert.equal(auth.reserve(pairing.code),true);
-    return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+    // The fixture plays an owner who approves exactly the facts shown; the plan digest binding itself is tested with the approval route.
+    const plan={expected:'fixture-plan',digestOf:()=>'fixture-plan'};
+    assert.equal(auth.reserve(pairing.code,plan),true);
+    return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan}),grantId,client_id};
   };
   return {f,auth,approve};
 }
