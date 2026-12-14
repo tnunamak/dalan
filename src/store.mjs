@@ -47,7 +47,7 @@ import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {DALAN_VERSION} from './contract-versions.mjs';
-import {migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
+import {migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
@@ -216,6 +216,7 @@ import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, 
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
+import { migrateW1RouteWidths, routeWidth, routeWidthsView, setRouteWidth } from './w1-route-width.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
@@ -617,6 +618,7 @@ export class Store {
     this.batchSettlements=new Map();
     this.limits=options.limits??{...defaultRedeliveryLimits};
     this.w1Discovery=options.w1Discovery??null; // test-only override of the W1 discovery window and slices per call
+    this.w1QualifiedReservationWidth=options.w1QualifiedReservationWidth??null; // fixtures modelling a qualified route (W1-03); never set by config
     this.w1PlanMemo=null; this.w1BatchMemos=new Map(); // W1.1 per-batch visibility answers (see claimBatch)
     this.w1Release=options.release??DALAN_VERSION; // the running release; a test may name another to cross the W1-19 cutover
     this.skipExpireMs=options.skipExpireMs??6*3600000;
@@ -1678,6 +1680,8 @@ export class Store {
       // W1 pool cap K, tenants C_t and seats. Additive tables; an older binary ignores them.
       migrateW1Pools(this.db,()=>this.poolWitnessDepth>0);
       recordDefaultPools(this);
+      // W1-03 owner route-width records (src/w1-route-width.mjs). Additive; an older binary ignores them.
+      migrateW1RouteWidths(this.db);
       // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
@@ -4968,7 +4972,9 @@ export class Store {
       // W1.3: a typed hold on this worker's realm and capability keeps that job out of the plan; other capabilities proceed.
       // W1.1: the plan's visibility answers are reused by this batch's own chooser checks below, so a
       // costly repository check runs once per row for the whole batch, not again at each grant.
-      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available)))).map(item=>item.request_id)
+      // W1-03 (Amendment 6): this poll's reservation is at most the route's width; an unqualified route gets one seat.
+      const width=this.reservationWidth(worker);
+      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
@@ -4976,6 +4982,7 @@ export class Store {
       const ids=unstarted===null?eligible:eligible.slice(0,unstarted);
       const slots=Array.from({length:next},(_,slot)=>{
         if(slot<ids.length)return {slot,request_id:ids[slot],status:'pending'};
+        if(slot>=width)return {slot,status:'not_granted',reason:'reservation_width'};
         if(unstarted!==null&&slot>=unstarted&&(slot<eligible.length||slot>=available&&unstarted<=available)) {
           return {slot,...(eligible[slot]?{request_id:eligible[slot]}:{}),status:'not_granted',reason:'unstarted_claim_limit'};
         }
@@ -6021,6 +6028,13 @@ export class Store {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim));
   }
+  // W1-03 (Amendment 6): fresh seats one poll may reserve for this worker's route.
+  // A fixture's qualified width wins; otherwise the owner's route-width record, otherwise width 1.
+  reservationWidth(worker) {
+    return this.w1QualifiedReservationWidth!==null?w1ReservationWidth(worker,this.w1QualifiedReservationWidth):routeWidth(this,worker).width;
+  }
+  routeWidths() { return routeWidthsView(this); }
+  setRouteWidth(worker,width,options) { return setRouteWidth(this,worker,width,options); }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
   assertPoolCapacity(id,worker,subject,capacity) { assertPoolCapacity(this,id,worker,subject,capacity); }
@@ -7613,7 +7627,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {lease_recovery:this.leaseRecoveryStatus(),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:useStateCounts(this.db,this.nowMs()),...this.allocatorStatus(),...statusEvidence(this)};
+    return {lease_recovery:this.leaseRecoveryStatus(),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:useStateCounts(this.db,this.nowMs()),...this.allocatorStatus(),route_widths:this.routeWidths(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

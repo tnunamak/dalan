@@ -1442,7 +1442,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+  const offer=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+  // W1-03 (Amendment 6): one poll reserves at most the route's width, so the advice never asks for more than a batch grants.
+  const next=Math.min(offer.next,store.reservationWidth(worker)), evidence=offer.evidence;
   return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms,unstarted_claim_limited};
 }
 function compactPickupEntry(row) {
@@ -3660,13 +3662,19 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
-    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,store.pools()); }
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths()}); }
     if(url.pathname==='/pool'&&req.method==='POST') {
       adminOperator(req);
       const pool=str(body.pool,'pool',128), generation=body.generation;
+      // W1-03: the owner's route-width record for one worker (width null returns it to width 1). src/w1-route-width.mjs.
+      if(body.op==='set_width') {
+        const width=store.setRouteWidth(pool,body.width??null,{evidence:body.evidence,expectedGeneration:generation,actor:'operator'});
+        log({kind:'route_width_configured',pool,width:width.width,source:width.source,generation:width.generation});
+        return json(res,200,width);
+      }
       const result=body.op==='set_cap'?store.setPoolCap(pool,body.cap_k??null,generation,'operator'):
         body.op==='enroll_tenant'?store.enrollTenant(pool,str(body.tenant,'tenant',128),body.cap_c??null,generation,'operator'):null;
-      if(!result) throw new Error('pool op must be set_cap or enroll_tenant');
+      if(!result) throw new Error('pool op must be set_cap, enroll_tenant or set_width');
       log({kind:'pool_configured',op:body.op,pool,generation:result.generation});
       return json(res,200,result);
     }

@@ -1,0 +1,73 @@
+// W1-03 route reservation width (v3 line 104; Amendment 6 W1-03, route-width record). A batch claim is one poll: it
+// is the path the worker `claim` tool with `next` takes (src/server.mjs -> Store.claimBatch), and list_pending's claim
+// advice reads the same width (src/server.mjs batchRoom -> Store.reservationWidth). The owner record is written through
+// the admin socket (`dalan pool set-width` -> POST /pool op set_width -> Store.setRouteWidth).
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { Store } from './store.mjs';
+import { W1_UNQUALIFIED_RESERVATION_WIDTH } from './w1-chooser.mjs';
+
+const subject = 'local-principal', worker = 'dot';
+const start = Date.parse('2026-12-14T00:00:00Z');
+
+function fixture(t, limits = {}) {
+  const root = mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-w1-width-'));
+  let now = start;
+  const store = new Store(path.join(root, 'store.db'), { now: () => now, capacity: 8, limits: { leaseMs: 3600000, laneCapacity: 8, ...limits } });
+  t.after(() => { store.db.close(); rmSync(root, { recursive: true, force: true }); });
+  for (let i = 1; i <= 8; i++) {
+    store.submit({ schema_version: 1, request_id: `job-${i}`, brief: `width ${i}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+    now += 1000;
+  }
+  let poll = 0;
+  // One poll: the same call the worker claim tool makes with next=8, granting through the single-claim path.
+  const batch = async next => {
+    const { claims, acquisition_receipt } = await store.claimBatch({ next, available: 8, worker, subject, connectionId: null, claimant: 'pool-a-run', acquisitionId: `poll-${++poll}`, leaseMs: 3600000 },
+      (id, acquisitionId, mode) => store.claim(id, 'pool-a-run', subject, 8, null, worker, acquisitionId, 3600000, null, null, mode));
+    return { granted: claims.filter(c => c.claim_id).length, slots: acquisition_receipt?.slots ?? [] };
+  };
+  const refusal = fn => { try { fn(); } catch (error) { return JSON.parse(error.message).error; } return null; };
+  return { store, batch, refusal };
+}
+
+test('a route with no record gets exactly one seat per poll, and the advice width is one', async t => {
+  const f = fixture(t);
+  assert.equal(W1_UNQUALIFIED_RESERVATION_WIDTH, 1);
+  assert.deepEqual(f.store.routeWidths().find(w => w.worker === worker), { worker, width: 1, source: 'default', generation: 0 });
+  const first = await f.batch(8);
+  assert.equal(first.granted, 1, 'an unqualified route reserves one seat per poll');
+  assert.deepEqual(first.slots.slice(1).map(s => s.reason), Array(7).fill('reservation_width'));
+  assert.equal((await f.batch(8)).granted, 1, 'the next poll reserves one more');
+  assert.equal(f.store.reservationWidth(worker), 1);
+});
+
+test('a route with a record of N gets at most N seats per poll; removing it returns to one at the next poll', async t => {
+  const f = fixture(t);
+  const set = f.store.setRouteWidth(worker, 3, { evidence: 'measured: pool-a starts 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
+  assert.deepEqual([set.width, set.source, set.generation], [3, 'record', 1]);
+  assert.equal((await f.batch(8)).granted, 3);
+  assert.equal((await f.batch(2)).granted, 2, 'the worker may ask for fewer');
+  f.store.setRouteWidth(worker, null, { expectedGeneration: 1, actor: 'operator' });
+  assert.equal(f.store.routeWidths().find(w => w.worker === worker).source, 'default');
+  assert.equal((await f.batch(8)).granted, 1);
+  const audit = f.store.db.prepare('SELECT generation,width,previous_width FROM w1_route_width_audit ORDER BY seq').all().map(r => ({ ...r }));
+  assert.deepEqual(audit, [{ generation: 1, width: 3, previous_width: null }, { generation: 2, width: null, previous_width: 3 }]);
+});
+
+test('a record above the job limit, without evidence, with a stale generation or by a worker is refused', t => {
+  const f = fixture(t, { workerMaxClaims: { dot: 4 } });
+  const write = (width, over = {}) => f.refusal(() => f.store.setRouteWidth(worker, width, { evidence: 'measured', expectedGeneration: 0, actor: 'operator', ...over }));
+  assert.equal(write(5), 'route_width_above_limit');
+  assert.equal(write(4, { evidence: ' ' }), 'route_width_evidence_required');
+  assert.equal(write(4, { actor: 'dot' }), 'config_authority_required');
+  assert.equal(write(4, { expectedGeneration: 2 }), 'generation_conflict');
+  assert.equal(write(0), 'invalid_route_width');
+  assert.equal(write(4), null);
+  assert.equal(f.store.reservationWidth(worker), 4);
+  // The history is append-only and the record is never deleted.
+  for (const sql of ['DELETE FROM w1_route_width_audit', "UPDATE w1_route_width_audit SET actor='x'", 'DELETE FROM w1_route_widths', 'UPDATE w1_route_widths SET width=8'])
+    assert.throws(() => f.store.db.exec(sql), /append-only|retained|generation/);
+});

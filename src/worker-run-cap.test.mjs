@@ -13,7 +13,7 @@ function fixture(t,{capMs=cap,persist=false}={}) {
   const root=persist?fs.mkdtempSync(path.join(os.tmpdir(),'worker-cap-')):null;
   const file=root?path.join(root,'bridge.db'):':memory:';
   const open=()=>{
-    store=new Store(file,{now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot'});
+    store=new Store(file,{w1QualifiedReservationWidth:8,now:()=>now,elapsedNow:()=>mono,bootId:'fixture-boot'}); // a qualified route: native batch slots
     store.limits.workerRunCapMs=capMs===null?{}:{[worker]:capMs};
     store.limits.workerClaimSilenceMs={[worker]:silence};
     store.limits.maxClaimExpiriesPerJob=1;

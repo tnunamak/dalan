@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+// These fixtures model a qualified route (w1QualifiedReservationWidth 8) so multi-slot batch rules stay covered; the
+// unqualified width-1 default (W1-03, Amendment 6) is tested in 'an unqualified route reserves one seat per batch poll'.
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +18,7 @@ function fixture(t,ids,config={}) {
   let now=start;
   const stores=[];
   const open=()=>{
-    const store=new Store(file,{now:()=>now,...config});
+    const store=new Store(file,{w1QualifiedReservationWidth:8,now:()=>now,...config});
     stores.push(store);
     return store;
   };
@@ -213,7 +215,7 @@ test('the original connection is required even when the sealed receipt has no li
 });
 
 function startupCreditFixture(t,ids) {
-  const store=new Store(':memory:',{now:()=>start,limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:1}});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:1}});
   t.after(()=>store.db.close());
   for(const request_id of ids) store.submit({
     schema_version:1,request_id,brief:'Ordinary startup credit fixture.',inputs:[],
@@ -286,7 +288,7 @@ test('BatchQueueEntryDoesNotReviveAfterRelease',async t=>{
     await t.test(description,async t=>{
       const a='queue_tenure_first',b='queue_tenure_peer';
       let now=start;
-      const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:3600000,laneCapacity:6,fairRequeue:true}});
+      const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>now,limits:{leaseMs:3600000,laneCapacity:6,fairRequeue:true}});
       t.after(()=>store.db.close());
       for(const request_id of [a,b]) store.submit({
         schema_version:1,request_id,brief:'Ordinary queue-tenure fixture.',inputs:[],
@@ -320,7 +322,7 @@ test('BatchQueueEntryDoesNotReviveAfterRelease',async t=>{
 
 test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
   const ids=['queue_tenure_prepare_first','queue_tenure_prepare_second'];
-  const store=new Store(':memory:',{now:()=>start});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start});
   t.after(()=>store.db.close());
   for(const request_id of ids) store.submit({
     schema_version:1,request_id,brief:'Ordinary queue-tenure prepare fixture.',inputs:[],
@@ -346,7 +348,7 @@ test('BatchQueueEntrySkipsPreparationForAlreadyStaleSlot',async t=>{
 });
 
 function passOverFixture(t,older,later,{nativeOlder=null}={}) {
-  const store=new Store(':memory:',{now:()=>start});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start});
   t.after(()=>store.db.close());
   const submit=(request_id,protocol)=>store.submit({
     schema_version:1,request_id,brief:'Ordered pass-over fixture.',inputs:[],
@@ -410,7 +412,7 @@ test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>
   const hidden=['ready_scan_hidden_1','ready_scan_hidden_2','ready_scan_hidden_3','ready_scan_hidden_4'];
   const good=['ready_scan_first','ready_scan_second','ready_scan_unused_1','ready_scan_unused_2','ready_scan_unused_3'];
   const seen=[];
-  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,repositoryOfferReady:payload=>{
     seen.push(payload.request_id);
     return !hidden.includes(payload.request_id);
   }});
@@ -429,7 +431,7 @@ test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>
 test('OrdinaryBatchReturnsNoWorkOnlyAfterExhaustingFilteredRows',async t=>{
   const queued=['ready_scan_exhausted_1','ready_scan_exhausted_2','ready_scan_exhausted_3'];
   const seen=[];
-  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:payload=>{seen.push(payload.request_id);return false;}});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,repositoryOfferReady:payload=>{seen.push(payload.request_id);return false;}});
   t.after(()=>store.db.close());
   for(const request_id of queued) store.submit({
     schema_version:1,request_id,brief:'Ordinary exhausted-scan fixture.',inputs:[],
@@ -445,7 +447,7 @@ test('OrdinaryBatchReturnsNoWorkOnlyAfterExhaustingFilteredRows',async t=>{
 test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
   const normal='scan_order_normal',background='scan_order_background',reserved='scan_order_reserved',other='scan_order_other_worker';
   const calls=[];
-  const store=new Store(':memory:',{now:()=>start,repositoryOfferReady:(payload,name)=>{
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,repositoryOfferReady:(payload,name)=>{
     calls.push([payload.request_id,name]);return true;
   }});
   t.after(()=>store.db.close());
@@ -468,7 +470,7 @@ test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
 
 function freshPrepFixture(t,ids,limits={}) {
   let now=start;
-  const store=new Store(':memory:',{now:()=>now});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>now});
   store.limits={...store.limits,...limits};
   t.after(()=>store.db.close());
   for(const request_id of ids) store.submit({
@@ -631,7 +633,7 @@ test('OrdinaryBatchReportsAWorkerCapCollisionAtCommit',async t=>{
 test('RevokedBatchConnectionDoesNotOpenAnotherPreparation',async t=>{
   const ids=['prepare_authority_first','prepare_authority_later'],connection='fixture-connection';
   let live=true;
-  const store=new Store(':memory:',{now:()=>start,connectionIsLive:id=>live&&id===connection,
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,connectionIsLive:id=>live&&id===connection,
     destinationProfile:()=>LEGACY_PROFILE});
   t.after(()=>store.db.close());
   for(const request_id of ids) store.submit({
@@ -768,7 +770,7 @@ test('BatchPreparationSkipsLocallyClosedOriginalSlotsWithoutReplacingThem',async
 // A requester hold is a queued job a waiting caller submitted (reserve_hold=1). The worker's lane for it is set aside by the
 // caller reserve. It is not an admission reservation (the 15 s reserved lane) and not a successor handoff.
 function requesterHoldFixture(t,{maxUnstartedClaims=6}={}) {
-  const store=new Store(':memory:',{now:()=>start,capacity:2,limits:{leaseMs:3600000,laneCapacity:2,maxUnstartedClaims}});
+  const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,capacity:2,limits:{leaseMs:3600000,laneCapacity:2,maxUnstartedClaims}});
   store.limits={...store.limits,workerCallerReserve:{[worker]:1}};
   t.after(()=>store.db.close());
   const payload=id=>({schema_version:1,request_id:id,brief:'Requester hold fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'});

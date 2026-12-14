@@ -36,6 +36,18 @@ export const W1_DISCOVERY_MIN_SLICE_S = 1;
 // answers scan_in_progress. 16 x 64 positions keeps a normal queue to one call.
 export const W1_DISCOVERY_SLICES_PER_CALL = 16;
 
+// Amendment 6 W1-03: the authenticated worker poll's acquisition_id plus its declared count is the v1 reservation,
+// bound to the live connection; an unqualified route has width 1 per poll. v1 has no route qualification, so every
+// poll (a batch claim, or the claim advice of list_pending) grants at most this many fresh seats. An exact-ID claim is
+// one seat by construction.
+export const W1_UNQUALIFIED_RESERVATION_WIDTH = 1;
+// A qualified route's width (an integer of at least 1), or the unqualified width. `qualified` comes only from code
+// (the Store option w1QualifiedReservationWidth, used by fixtures that model a qualified route); no config sets it.
+export function w1ReservationWidth(worker, qualified = null) {
+  const width = typeof qualified === 'number' ? qualified : qualified?.[worker];
+  return Number.isSafeInteger(width) && width >= 1 ? width : W1_UNQUALIFIED_RESERVATION_WIDTH;
+}
+
 export const w1ClassOf = row => W1_PRIORITY_CLASS[row.priority === 'background' ? 'background' : 'normal'];
 
 // W1 v3-silent (owner default): pool = the target worker; profile = target worker + execution +
