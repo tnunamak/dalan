@@ -113,3 +113,106 @@ test('snapshot and rollback preserve filesystem uncertainty', () => {
   assert.deepEqual(operations, ['remove empty directory only']);
 });
 // END inert materialize/rollback checks
+
+// Run the exact production materialize coordinator without giving it a checkout, provider,
+// credential reader, or a transport. The two modeled writer calls occur only after its rechecks.
+function materializeFenceProbe(changes = [], initial = {}) {
+  const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('export async function materialize(');
+  const end = source.indexOf('// Only a matching GitHub push URL', start);
+  assert.ok(start >= 0 && end > start);
+  const bytes = Buffer.from('synthetic sealed fixture patch');
+  const base = 'a'.repeat(40);
+  const row = {
+    request_id: 'materialize_fixture', status: 'finished', publication_authority: { eligible: true },
+    assignment: {
+      execution_scope: 'implementation', scope_paths: ['item.txt'],
+      inputs: [{ github_repo: 'fixture/repo', base_sha: base }],
+    },
+    report: {
+      receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
+      workspace_evidence: {
+        base_sha: base, diff_sha256: 'b'.repeat(64),
+        patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
+      },
+    },
+  };
+  const events = [];
+  const selected = { ...row, ...initial };
+  const materialize = new Function(
+    'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
+    'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
+    source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
+  )(
+    () => ({}),
+    (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
+    () => ({ read: fn => fn() }), 64 * 1024 * 1024,
+    {
+      mkdtempSync: () => { events.push('scratch'); return '/fixture'; },
+      realpathSync: path => path, rmSync: () => {},
+    },
+    { tmpdir: () => '/fixture-root' }, path, createHash,
+    () => ['item.txt'], assignment => file => assignment.scope_paths.includes(file),
+    async ({ recheck }) => {
+      await recheck('push');
+      events.push('existing-writer:branch');
+      await recheck('pr');
+      events.push('existing-writer:draft');
+      return { pr_url: 'fixture-result-no-provider' };
+    },
+    (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
+  );
+  let checks = 0;
+  const run = () => materialize({
+    id: selected.request_id, got: selected, grantFile: 'fixture-only',
+    download: () => { events.push('download'); return bytes; },
+    recheck: () => {
+      const current = structuredClone(selected);
+      changes[checks++]?.(current);
+      return current;
+    },
+  });
+  return { run, events, row };
+}
+
+test('materialize checks the exact sealed input at the existing branch cut, not just equal patch bytes', async () => {
+  for (const drift of [
+    row => { row.assignment.inputs[0].github_repo = 'fixture/different'; },
+    row => { row.assignment.inputs[0].base_sha = 'c'.repeat(40); },
+    row => { row.report.workspace_evidence.base_sha = 'c'.repeat(40); },
+    row => { row.report.workspace_evidence.patch_artifact.artifact_id = 'same_bytes_other_artifact'; },
+    row => { row.report.workspace_evidence.patch_artifact.size++; },
+    row => { row.report.workspace_evidence.diff_sha256 = 'd'.repeat(64); },
+    row => { row.report.receipt_id = 'another_result'; },
+    row => { row.report.result_authority = false; },
+    row => { row.cancellation_requested = true; },
+    row => { row.authority_revoked = true; },
+    row => { row.assignment.scope_paths = ['different.txt']; },
+  ]) {
+    const fixture = materializeFenceProbe([drift]);
+    await assert.rejects(fixture.run(), { publicationCode: 'selection' });
+    assert.deepEqual(fixture.events, ['scratch', 'download']);
+  }
+  const exact = materializeFenceProbe();
+  assert.equal((await exact.run()).published, true);
+  assert.deepEqual(exact.events, ['scratch', 'download', 'existing-writer:branch', 'existing-writer:draft']);
+});
+
+test('materialize checks scope again before a draft and keeps an already reached branch separate', async () => {
+  const fixture = materializeFenceProbe([() => {}, row => { row.assignment.scope_paths = ['different.txt']; }]);
+  await assert.rejects(fixture.run(), error => error.publicationCode === 'selection'
+    && /branch was pushed.*no draft pull request was opened/u.test(error.message));
+  assert.deepEqual(fixture.events, ['scratch', 'download', 'existing-writer:branch']);
+
+  const revoked = materializeFenceProbe([() => {}, row => { row.publication_authority.eligible = false; }]);
+  await assert.rejects(revoked.run(), { publicationCode: 'authority' });
+  assert.deepEqual(revoked.events, ['scratch', 'download', 'existing-writer:branch']);
+});
+
+test('materialize refuses inconsistent original base pins before reading patch bytes', async () => {
+  const row = materializeFenceProbe().row;
+  row.report.workspace_evidence.base_sha = 'f'.repeat(40);
+  const probe = materializeFenceProbe([], row);
+  await assert.rejects(probe.run(), /one consistent pinned base/u);
+  assert.deepEqual(probe.events, []);
+});
