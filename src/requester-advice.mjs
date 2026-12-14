@@ -209,10 +209,10 @@ export function nativeSelectionDisposition(error,{priorSubmitUncertain=false}={}
 }
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
-const readAdminPosts = new Set(['/submit-preview', '/owner-states', '/owner-recent-jobs']);
+const readAdminPosts = new Set(['/submit-preview', '/owner/v1/job/preview-w2', '/owner-states', '/owner-recent-jobs']);
 export function adminRequestContext(route,method,payload) {
   const url = new URL(route,'http://admin.invalid');
-  const action = url.pathname.slice(1);
+  const action=({'/owner/v1/job/submit-w2':'submit','/owner/v1/job/preview-w2':'submit-preview'})[url.pathname]??url.pathname.slice(1);
   return {action, requestId:safeId(payload?.assignment?.request_id ?? payload?.id ?? payload?.request_id ?? url.searchParams.get('id')),
     mutation: !['GET','HEAD'].includes(method) && !readAdminPosts.has(url.pathname)};
 }

@@ -67,6 +67,10 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
         if (capped) return;
         clearTimeout(timer);
         const data = Buffer.concat(chunks);
+        if(responseType==='w2-report'&&res.statusCode===200) {
+          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256'],
+            requestId:res.headers['x-dalan-w2-request'],receiptId:res.headers['x-dalan-w2-receipt']});
+        }
         if (responseType==='artifact' && res.statusCode===200) {
           return resolve({bytes:data,sha256:res.headers['x-artifact-sha256']});
         }
