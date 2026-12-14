@@ -260,6 +260,8 @@ test('a never-sent wake for a job that left the queue does not hold re-wakes shu
   f.advance(1);f.submit(gone);
   const orphan=f.list(gone)[0];
   assert.equal(orphan.state,'pending');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; this job sits in its own profile (domain) so it can be claimed while the initial job stays queued.
+  f.store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',gone);
   assert(f.store.claim(gone,'fixture-claimant',subject,6,null,'dot','fixture-acq-gone',60000,null,connection).claim_id);
   f.advance(100_000);
   f.observe(1);

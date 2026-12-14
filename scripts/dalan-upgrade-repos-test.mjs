@@ -28,11 +28,14 @@ function history(store,worker,sha) {
 }
 
 // The seed counts only jobs a worker claimed, so the upgrade fixtures also hold claimed jobs that later finished.
+// v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; a job claimed ahead of older queued jobs is put in its own profile (domain), which the repository seed does not read.
+const ownDomain=(store,id)=>store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',id);
 const known=(dbFile,...workers)=>new Store(dbFile,{workers:parseWorkers({workers:Object.fromEntries(workers.map(worker=>[worker,{}]))},{builtin:true})});
 function worked(store,worker,sha) {
  for(const [n,repo] of ['acme/one','acme/two'].entries()) {
   const id=`req_worked_${worker}_${n}`;
   store.submit(assignment(id,repo,sha),{mode:'none'},null,'fixture-owner',false,null,'normal',null,undefined,null,worker,'none');
+  ownDomain(store,id);
   store.claim(id,`${worker}-claimant`,'local-principal',4,null,worker);store.cancel(id,'fixture');
  }
 }
@@ -113,6 +116,7 @@ test('the seed includes live queued jobs, including destination-blocked work, an
   store.db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()+60000).toISOString(),'req_seed_queued');
   store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('req_seed_queued',JSON.stringify({error:'destination_changed'}));
   store.db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()-60000).toISOString(),'req_seed_expired');
+  ownDomain(store,'req_seed_claimed');ownDomain(store,'req_seed_claimed_cancelled');
   store.claim('req_seed_claimed','worker-a-claimant','local-principal',4,null,'worker-a');
   store.claim('req_seed_claimed_cancelled','worker-a-claimant','local-principal',4,null,'worker-a');store.cancel('req_seed_claimed_cancelled','fixture');
   store.cancel('req_seed_cancelled','fixture');
@@ -148,6 +152,7 @@ test('repository migration evaluates every worker against one injected instant a
    ['req_equal',fixed,'owner'],['req_past','2024-05-06T07:08:08.999Z','owner'],
    ['req_future','2024-05-06T07:08:09.001Z','owner'],['req_second_worker','2024-05-06T07:08:09.001Z','owner']
   ])store.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(time,source,id);
+  ownDomain(store,'req_expired_claimed');
   store.claim('req_expired_claimed','old-claimant','local-principal',4,null,'worker-a');
   store.db.prepare("UPDATE assignments SET status='queued',valid_until=?,valid_until_source='queue_p90' WHERE request_id=?")
    .run('2024-05-06T07:08:08.999Z','req_expired_claimed');
@@ -168,6 +173,7 @@ test('one shared worker profile seeds disjoint histories and one audit for each 
   const store=known(path.join(root,'bridge.db'),'worker-b','worker-c');
   history(store,'worker-b','a'.repeat(40));worked(store,'worker-b','a'.repeat(40));
   store.submit(assignment('req_history_worker_c','acme/third','a'.repeat(40)),{mode:'none'},null,'owner',false,null,'normal',null,undefined,null,'worker-c','none');
+  ownDomain(store,'req_history_worker_c');
   store.claim('req_history_worker_c','worker-c-claimant','local-principal',4,null,'worker-c');store.cancel('req_history_worker_c','fixture');
   seedWorkerRepos(file,store.db);store.db.close();
   const profile=loadOwnerWorkers(file);

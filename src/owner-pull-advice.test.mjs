@@ -35,8 +35,9 @@ test('the signal count sees fresh committed rows, excludes withdrawn or expired 
   const req=(id,extra={})=>({schema_version:1,request_id:id,brief:'synthetic',inputs:[],expected_output:'result',execution_scope:'read-only',...extra});
   try{
     assert.equal(store.signalPendingCount('dot'),0);
-    store.submit(req('count_recent',{valid_until:new Date(now+100).toISOString()}),{mode:'none'},null,'dot');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the claimable job is submitted first so it is the head.
     store.submit(req('count_claimable'),{mode:'none'},null,'dot');
+    store.submit(req('count_recent',{valid_until:new Date(now+100).toISOString()}),{mode:'none'},null,'dot');
     assert.equal(store.signalPendingCount('dot'),2);
     assert.equal(store.signalPendingCount('muse'),0);
     assert.equal(store.signalPendingCount('dot'),2);
