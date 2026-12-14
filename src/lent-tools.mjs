@@ -74,14 +74,22 @@ export function cutWindow(buffer, max, atEnd) {
 }
 
 // Reads one chunk of a file at a byte offset, masked, and shrinks it until `build(text)` serializes under the reply cap.
-export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino, lookahead = 0 } = {}) {
+export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino, lookahead = 0, preserveRunCursor = false } = {}) {
   let fd;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
   try {
     const stat = fs.fstatSync(fd), size = Math.max(0, stat.size - lookahead);
     // The file opened is the regular file that was checked, not something swapped in between.
     if (!stat.isFile() || (ino !== undefined && stat.ino !== ino)) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
-    if (offset >= size) return { text: '', next: size, size };
+    if (offset >= size) {
+      // A live visibility window can trail the physical end. Only a smaller
+      // regular-file snapshot proves the cursor is beyond the observed log.
+      const cursor_reconciliation = preserveRunCursor && offset > stat.size
+        ? { state: 'output_shorter_than_cursor', requested_offset: offset, observed_end_offset: stat.size }
+        : undefined;
+      return { text: '', next: preserveRunCursor ? offset : size, size,
+        ...(cursor_reconciliation ? { cursor_reconciliation } : {}) };
+    }
     let want = Math.min(maxBytes, size - offset);
     for (;;) {
       const window = readMasked(fd, offset, want, secrets);
@@ -145,10 +153,13 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const reply = text => ({ ...head, next_offset: 0, poll_after_ms: 0, chunk: text });
     // While the run is live the last bytes may be the start of a secret that is still being written: withhold them until more arrives.
     const lookahead = TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1);
-    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead) : readChunk(logOf(r), offset, secrets, reply, { lookahead });
+    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead)
+      : readChunk(logOf(r), offset, secrets, reply, { lookahead, preserveRunCursor: !r.purged_at });
     const quiet = head.last_output_age_ms ?? 0;
     const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
-    return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text), ...(TERMINAL.has(r.state) ? {} : { in_flight: true }) };
+    return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text),
+      ...(got.cursor_reconciliation ? { cursor_reconciliation: got.cursor_reconciliation } : {}),
+      ...(TERMINAL.has(r.state) ? {} : { in_flight: true }) };
   }
   // Prefer in-flight runs over recent receipts so a reclaim still sees work it should resume.
   // An exact assignment's complete run list remains available through get, then follow by run_id.
