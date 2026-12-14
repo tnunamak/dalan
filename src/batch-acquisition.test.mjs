@@ -793,3 +793,26 @@ test('A-42 HeldRequesterSlotIsGrantedBeforeFillerAndIsNotASuccessorTransfer',asy
   assert.deepEqual(replay.acquisition_receipt,got.acquisition_receipt);
   assert.equal(store.get('held_filler').status,'queued');
 });
+
+test('A-17 RequesterHoldAndServiceBoundsStayIndependent',async t=>{
+  const {store,put,putWaiting,claim,holdRow}=requesterHoldFixture(t,{maxUnstartedClaims:1});
+  put('bound_unstarted');
+  const heldUnstarted=claim('bound_unstarted','unstarted-run','queued');
+  putWaiting('bound_requester');
+  // The unstarted-claim bound refuses the slot. The refusal neither consumes nor clears the requester hold.
+  const bounded=await store.claimBatch({...options,next:1,available:1,acquisitionId:'bound-plan'},claim);
+  assert.deepEqual(bounded.claims,[]);
+  assert.deepEqual(bounded.acquisition_receipt.slots,[noGrant(0,'unstarted_claim_limit','bound_requester')]);
+  assert.deepEqual(holdRow('bound_requester'),{reserve_hold:1,status:'queued'});
+  assert.equal(store.activeCallerReserve(worker),1);
+  // The hold does not relax the bound either: a fresh plan is still refused until the claim starts.
+  const again=await store.claimBatch({...options,next:1,available:1,acquisitionId:'bound-plan-two'},claim);
+  assert.deepEqual(again.acquisition_receipt.slots,[noGrant(0,'unstarted_claim_limit','bound_requester')]);
+  // Starting the held claim lifts that bound. Service capacity is a separate bound: with none available the hold is still kept.
+  assert.equal(store.recordSuccessfulClaimWork('bound_unstarted',heldUnstarted.claim_id,subject,worker),true);
+  const full=await store.claimBatch({...options,next:1,available:0,acquisitionId:'bound-capacity'},impossible);
+  assert.deepEqual(full.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable')]);
+  assert.deepEqual(holdRow('bound_requester'),{reserve_hold:1,status:'queued'});
+  const served=await store.claimBatch({...options,next:1,available:1,acquisitionId:'bound-plan-three'},claim);
+  assert.deepEqual(served.claims.map(x=>x.request_id),['bound_requester']);
+});
