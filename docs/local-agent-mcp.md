@@ -72,23 +72,9 @@ dalan connect approve CODE --worker W --replace
 
 `--replace` ends the old connection for worker `W`. The new connection receives every queued and future job for `W`, including briefs you approved before the switch. Use it only for a code you started yourself.
 
-## Codex
+## Codex CLI
 
-Add this to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.dalan]
-command = "/path/to/dalan"
-args = ["mcp"]
-tool_timeout_sec = 340
-env = { DALAN_HOME = "/absolute/path/to/the-running-bridge-home" }
-```
-
-Omit the `env` line for a service made by `dalan service install`.
-
-Replace `/path/to/dalan` with the output of `command -v dalan`, or with `node /path/to/dalan/bin/dalan.mjs` split into `command = "node"` and `args = ["/path/to/dalan/bin/dalan.mjs", "mcp"]`.
-
-Use an absolute home path in the TOML; do not leave `$HOME` or `~` in it. Start a new client session and ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured home and run `dalan status --json` in a shell that selects the same home. For a complete submit-and-result example, follow [Send one small job and read the result](codex-to-muse.md#4-send-one-small-job-and-read-the-result), using your connected worker's name.
+Run `dalan setup --client codex-cli` to print a local stdio snippet. It does not change your configuration. See the [Codex CLI quickstart](clients/codex-cli.md) for nonoverwriting setup, plain-tool delegation and capability limits.
 
 ### Background delegation in Codex
 

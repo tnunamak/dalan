@@ -3,6 +3,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {ownerReceiptFile} from './paths.mjs';
 import {recentJobCliOptions, recentOwnedJobs, recentReceiptProofs} from './recent-requester-jobs.mjs';
@@ -246,4 +247,69 @@ test('the local requester jobs tool invokes the receipt-scoped CLI, and recovery
   assert.match(JSON.stringify(bad), /dalan_jobs.*dalan_result/);
   const badRequest=await frame('dalan_result',{request_id:'bad'});
   assert.match(JSON.stringify(badRequest), /dalan_jobs/);
+});
+
+test('Codex CLI setup prints a merge-only local profile and does not touch an existing Codex config', (t) => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-codex-setup-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const codexHome=path.join(home,'codex-fixture');
+  fs.mkdirSync(codexHome);
+  const file=path.join(codexHome,'config.toml');
+  const original='# Fictional existing entry\n[mcp_servers.other]\ncommand = "other-fixture"\n';
+  fs.writeFileSync(file,original);
+  const env={PATH:process.env.PATH,HOME:home,CODEX_HOME:codexHome,DALAN_HOME:home};
+  const launch=(...argv)=>childProcess.spawnSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'setup',...argv],{env,encoding:'utf8'});
+  const result=launch('--client','codex-cli');
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/^\[mcp_servers\.dalan\]$/m);
+  assert.match(result.stdout,/^command = "dalan"$/m);
+  assert.match(result.stdout,/^args = \["mcp"\]$/m);
+  assert.match(result.stdout,/^tool_timeout_sec = 340$/m);
+  assert.match(result.stdout,/^DALAN_MCP_CLIENT_PROFILE = "codex-cli"$/m);
+  assert.match(result.stdout,/^# .*different.*name/im);
+  assert.doesNotMatch(result.stdout,/other-fixture|bearer_token_env_var|https?:\/\//u);
+  assert.notEqual(launch('--client','fake-client').status,0);
+  assert.notEqual(launch('--client','codex-cli','--route','fixture-route').status,0);
+  assert.equal(fs.readFileSync(file,'utf8'),original);
+  // Start only the local Dalan protocol process. The fictional client writes one catalog frame, no tool invocation.
+  const catalog=childProcess.spawnSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'mcp'],{
+    env:{...env,DALAN_MCP_CLIENT_PROFILE:'codex-cli'},encoding:'utf8',timeout:5000,input:JSON.stringify({
+      jsonrpc:'2.0',id:1,method:'tools/list',params:{_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+        'io.modelcontextprotocol/clientInfo':{name:'codex-mcp-client',version:'fixture-version'},
+        'io.modelcontextprotocol/clientCapabilities':{}}},
+    })+'\n',
+  });
+  assert.equal(catalog.status,0,catalog.stderr);
+  assert.ok(JSON.parse(catalog.stdout).result.tools.some(tool=>tool.name==='dalan_wait'));
+  assert.ok(!JSON.parse(catalog.stdout).result.tools.some(tool=>tool.name==='dalan_delegate'));
+  assert.deepEqual(fs.readdirSync(home),['codex-fixture']);
+});
+
+test('explicit Codex profile uses ordinary calls until this request negotiates MCP Tasks', async () => {
+  const clientInfo={name:'codex-mcp-client',version:'fixture-version'};
+  const configured={clientProfile:'codex-cli'};
+  const frame=(method,params={},settings=configured)=>handleFrame({jsonrpc:'2.0',id:1,method,params},settings);
+  const legacy=await frame('initialize',{protocolVersion:'2025-06-18',clientInfo,capabilities:{elicitation:{}}});
+  assert.equal(legacy.result.protocolVersion,'2025-06-18');
+  assert.deepEqual(legacy.result.capabilities,{tools:{}});
+  const meta=clientCapabilities=>({'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+    'io.modelcontextprotocol/clientInfo':clientInfo,'io.modelcontextprotocol/clientCapabilities':clientCapabilities});
+  const plain={_meta:meta({elicitation:{},sampling:{},experimental:{tasks:{}}})};
+  const catalog=await frame('tools/list',plain);
+  for(const name of ['dalan_submit','dalan_wait','dalan_result','dalan_questions','dalan_answer']) {
+    assert.ok(catalog.result.tools.some(tool=>tool.name===name),name);
+  }
+  assert.ok(!catalog.result.tools.some(tool=>tool.name==='dalan_delegate'));
+  const discovery=await frame('server/discover',plain);
+  assert.equal(discovery.result.capabilities?.extensions,undefined);
+  assert.equal((await frame('tools/call',{...plain,name:'dalan_delegate'})).error.code,-32021);
+  for(const unavailable of ['resources/list','sampling/createMessage']) {
+    assert.equal((await frame(unavailable,plain)).error.code,-32601);
+  }
+  // A client name does not select a local profile or bypass per-request negotiation.
+  const unconfigured=await frame('tools/list',plain,{clientProfile:null});
+  assert.ok(unconfigured.result.tools.some(tool=>tool.name==='dalan_delegate'));
+  const tasks={_meta:meta({extensions:{'io.modelcontextprotocol/tasks':{}}})};
+  assert.ok((await frame('tools/list',tasks)).result.tools.some(tool=>tool.name==='dalan_delegate'));
+  assert.ok(Object.hasOwn((await frame('server/discover',tasks)).result.capabilities.extensions,'io.modelcontextprotocol/tasks'));
 });

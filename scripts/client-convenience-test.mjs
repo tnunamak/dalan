@@ -395,3 +395,14 @@ test('the approval view shows a curated label only for an exact validated origin
     assert.ok(!approvalFacts(other).some(([label]) => label.startsWith('Known client')), uri);
   }
 });
+
+test('Codex CLI is a documented local requester convenience, not a trusted OAuth redirect', () => {
+  const info=data.clients.find(c=>c.id==='codex-cli');
+  assert.ok(info,'official-profile listing');
+  assert.equal(info.name,'OpenAI Codex CLI');
+  assert.equal(info.evidence.runtimeTested,false);
+  assert.deepEqual(info.verifiedRedirectOrigins,[]);
+  assert.equal(info.deepLink,null);
+  assert.ok(convenience.hintsFor(info.id).some(line=>line.includes('dalan setup --client codex-cli')));
+  assert.equal(convenience.deepLinkFor(info.id,{endpoint:'https://fixture.example/mcp',name:'Fixture'}),null);
+});

@@ -101,6 +101,22 @@
         "checkedAt": "2026-11-12",
         "runtimeTested": false
       }
+    },
+    {
+      "id": "codex-cli",
+      "name": "OpenAI Codex CLI",
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMzAiIGZpbGw9IiMxMGEzN2YiLz48dGV4dCB4PSIzMiIgeT0iNDIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjMwIiBmb250LXdlaWdodD0iNzAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBmaWxsPSIjZmZmIj5DPC90ZXh0Pjwvc3ZnPg==",
+      "verifiedRedirectOrigins": [],
+      "deepLink": null,
+      "setupHints": [
+        "On the bridge computer, run dalan setup --client codex-cli to print local MCP configuration.",
+        "Merge the snippet into Codex config.toml, preserving other entries. Start a new Codex CLI session and check dalan_status."
+      ],
+      "evidence": {
+        "sourceUrl": "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+        "checkedAt": "2026-12-14",
+        "runtimeTested": false
+      }
     }
   ]
 }

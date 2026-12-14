@@ -5,6 +5,7 @@ import {
 } from './gozar-routes.mjs';
 import { cancelRouteSetup, muteableTerminal, runRouteSetup, safeRouteOutput } from './route-setup.mjs';
 import { inspectRouteSetting, writeRouteSetting } from './route-setting.mjs';
+import { localMcpClientProfile, printLocalMcpConfiguration } from './local-mcp-client-profile.mjs';
 
 export const SWITCH_NOTE = 'Next: run `dalan try --public`, then in your MCP client remove the trial connector and add the new URL it prints; a new address cannot reuse the trial sign-in.';
 export const ROUTE_ID = 'dalan-main';
@@ -14,10 +15,15 @@ export function parseSetupArgs(argv) {
   const out = { route: undefined, cancel: undefined };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
+    if (arg === '--client' || arg.startsWith('--client=')) {
+      if (out.client !== undefined) throw new Error('Specify --client once.');
+      out.client = arg === '--client' ? argv[++i] : arg.slice(9);
+      if (!out.client || out.client.startsWith('--')) throw new Error('--client needs a name (codex-cli)');
+    } else if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
-    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID]`);
+    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client codex-cli]`);
   }
+  if (out.client !== undefined && (out.cancel || out.route !== undefined)) throw new Error('--client only prints configuration; do not combine it with --route or --cancel.');
   if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
   return out;
 }
@@ -26,7 +32,13 @@ export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
   const say = safeRouteOutput(out);
-  const { route: routeName, cancel } = parseSetupArgs(argv);
+  const { route: routeName, cancel, client } = parseSetupArgs(argv);
+  if (client !== undefined) {
+    const profile = localMcpClientProfile(client);
+    if (!profile) throw new Error('Unknown local MCP requester client; use --client codex-cli.');
+    out.write(printLocalMcpConfiguration(profile));
+    return { client: profile.id, changed: false };
+  }
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');

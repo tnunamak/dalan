@@ -29,6 +29,7 @@ The table lists the common commands. Run `dalan help --all` to see every command
 |---|---|
 | `dalan status --explain` | Explains queue depth and active claims. |
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
+| `dalan setup --client codex-cli` | Prints a local MCP requester snippet without changing files. See the [Codex CLI quickstart](clients/codex-cli.md). |
 | `dalan submit --worker NAME --execution none --deliver none --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. |
 | `dalan wait REQUEST_ID` | Waits for completion, a question, a blocker, cancellation or timeout. The default timeout is 300 seconds. |
 | `dalan get REQUEST_ID --json` | Reads progress, report, artifacts and evidence; marks the result read. |
