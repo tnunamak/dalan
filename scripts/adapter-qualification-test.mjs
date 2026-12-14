@@ -118,7 +118,7 @@ try {
     assert(submitted.value,JSON.stringify(submitted));
   };
   const downgraded='qualification_adapter_downgrade', changedCatalog='qualification_catalog_downgrade', live='qualification_live_grant';
-  for(const id of [downgraded,changedCatalog,live]) await submitQueued(id);
+  for(const id of [live,downgraded,changedCatalog]) await submitQueued(id); // fair order: the claimed job is first
   const claim = request_id => adapter.mcp('W1','claim',{request_id,claimant:'qualified-fixture',acquisition_id:'qualified-claim'});
   const original=await claim(live);
   assert(original.value,JSON.stringify(original));

@@ -9,7 +9,7 @@
     "worker_host_ref": "local authenticated batch-claim-v1 registry fixture",
     "protocol": "batch-claim-v1",
     "sdk": null,
-    "catalog_fingerprint": "ff5961cd2fda41a50f87fd3a17592c2ce2f2c2bc1b26e13fd959439402996b97"
+    "catalog_fingerprint": "e776ab5275ca3bdeaa207a3c2d73be03edeca23c503eb009864025611b82885a"
   },
   "roles": [
     "worker"
