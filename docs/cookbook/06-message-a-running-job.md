@@ -1,0 +1,43 @@
+# Send a message or correction to a running job
+
+Use this when a job is already claimed and you need to steer it: add context, answer a progress note, or replace the assignment outright.
+
+## Add a note to the job
+
+An owner note goes to the job itself. The worker sees it the next time it reads the job:
+
+```sh
+dalan note REQUEST_ID "Prefer the staging database for this run." --json
+```
+
+Limits: at most 4096 UTF-8 bytes per note, 16384 bytes total per assignment. On a claimed job the note also shows under `attention` in the worker's `list_pending` until the worker reads it.
+
+## Send a message to the worker's inbox
+
+`dalan tell` sends a message to the worker itself, optionally linked to open work:
+
+```sh
+dalan tell --worker WORKER --work REQUEST_ID "Heads up: the repository moved to a new default branch."
+```
+
+The message shows in the worker's `list_pending`; the worker reads it and acknowledges it with its `ack_message` tool call. To withdraw an unread pending message:
+
+```sh
+dalan untell MESSAGE_ID --worker WORKER --json
+```
+
+## Replace the assignment: a correction
+
+When the running job's brief is wrong, queue a corrected job instead of editing the running one:
+
+```sh
+dalan correct REQUEST_ID --brief "Same task, but target the staging environment only."
+```
+
+`dalan correct` is `dalan submit --revises REQUEST_ID`. It cancels nothing: the worker still on the job is told, and the earlier job's result can no longer be accepted or applied. The correction gets its own new request ID.
+
+With MCP, `dalan_correct` does the same: pass `revises` (the earlier `request_id`) and the new `assignment`.
+
+## What you see
+
+`note` and `tell` print an acknowledgment and an ID; `untell` confirms the withdrawal. The worker's next `get` or `list_pending` shows the note or message. `correct` prints a new request ID, and `dalan status --request REQUEST_ID` shows both jobs and their states. To stop the old job entirely, `dalan cancel REQUEST_ID --reason "replaced"`.
