@@ -49,6 +49,68 @@ test('two installations advance independent owner recovery positions', t=>{
 });
 
 
+test('W2 cursor replay binds the entire acknowledged tuple without re-reading or advancing history',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  migrateW2ReturnJournal(db);
+  migrateW2InboxPositions(db);
+  const scope={owner:'owner-fixture',installation:'installation-fixture',stream:'cursor-fixture'};
+  const events=[
+    {sequence:1,kind:'notice',eventId:'metadata_1'},
+    {sequence:2,kind:'notice',eventId:'metadata_2'}
+  ];
+  let reads=0;
+  const open=()=>createW2InboxPositions({db,authorize:s=>s===scope,readRows:(_,{after,limit})=>{
+    reads++;
+    return events.filter(e=>e.sequence>after).slice(0,limit);
+  }});
+  let api=open();
+  const tx=fn=>{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){db.exec('ROLLBACK');throw error;}};
+  const acknowledge=page=>tx(()=>api.acknowledge(scope,page));
+  const stored=()=>db.prepare('SELECT after_seq,last_witness FROM w2_inbox_positions').get();
+  const evidence=api.read(scope,{limit:1});
+  assert.deepEqual(acknowledge(evidence),{position:1,replayed:false});
+  const committed=stored();
+  assert.throws(()=>acknowledge({...evidence,limit:2}),/w2_inbox_position_changed/u);
+  assert.throws(()=>acknowledge({...evidence,position:1}),/w2_inbox_snapshot_changed/u);
+  assert.throws(()=>acknowledge({...evidence,limit:0}),/w2_inbox_invalid_limit/u);
+  assert.deepEqual(stored(),committed,'different metadata never advances or rewrites the committed position');
+  events.shift(); // The previously acknowledged fixture row has already been pruned.
+  api=open();
+  const beforeReplay=reads;
+  assert.deepEqual(acknowledge(evidence),{position:1,replayed:true});
+  assert.equal(reads,beforeReplay,'an exact committed receipt remains read-free after wrapper reconstruction');
+  assert.deepEqual(stored(),committed);
+});
+
+test('a bare legacy W2 cursor witness preserves position without claiming exact echo verification',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  migrateW2ReturnJournal(db);
+  migrateW2InboxPositions(db);
+  const scope={owner:'legacy-fixture',installation:'install-fixture',stream:'legacy-cursor-fixture'};
+  const metadata=[
+    {sequence:1,kind:'notice',eventId:'legacy_1'},
+    {sequence:2,kind:'notice',eventId:'legacy_2'}
+  ];
+  const api=createW2InboxPositions({db,authorize:s=>s===scope,
+    readRows:(_,{after,limit})=>metadata.filter(e=>e.sequence>after).slice(0,limit)});
+  const tx=fn=>{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){db.exec('ROLLBACK');throw error;}};
+  const prior=api.read(scope,{limit:1});
+  db.prepare("INSERT INTO w2_inbox_positions(owner_ref,installation_ref,stream_ref,filter,after_seq,last_witness) VALUES(?,?,?,'*',?,?)")
+    .run(scope.owner,scope.installation,scope.stream,1,prior.witness);
+  const stored=()=>db.prepare('SELECT after_seq,last_witness FROM w2_inbox_positions').get();
+  assert.throws(()=>tx(()=>api.acknowledge(scope,prior)),/w2_inbox_replay_requires_fresh_read/u);
+  assert.deepEqual({...stored()},{after_seq:1,last_witness:prior.witness});
+  // Only a fresh, independently checked receipt for the next page can advance this old checkpoint.
+  const fresh=api.read(scope,{limit:1});
+  assert.equal(fresh.position,1);
+  assert.equal(fresh.through,2);
+  assert.deepEqual(tx(()=>api.acknowledge(scope,fresh)),{position:2,replayed:false});
+  assert.deepEqual(tx(()=>api.acknowledge(scope,fresh)),{position:2,replayed:true});
+  assert.equal(stored().after_seq,2);
+});
+
 test('native W2 recovery pages survive reopen without acknowledging another installation or arming delivery', async t=>{
   const {mkdtempSync,rmSync}=await import('node:fs');
   const {tmpdir}=await import('node:os');
