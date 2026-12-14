@@ -49,10 +49,12 @@ function main() {
   };
   const failure = isolationFailure(launch.expect) ?? hiddenFailure(launch.expect?.hide);
   if (failure) {
-    fs.writeSync(log, `dalan: isolation was requested but this computer did not apply it (${failure}); the command was not run. `
-      + (failure.startsWith('a publisher credential') ? 'The user service manager did not apply UnsetEnvironment.\n'
-        : failure.startsWith('the publisher credential') ? 'bwrap (' + BWRAP + ') could not cover the publisher credential folder.\n'
-        : 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n'));
+    fs.writeSync(log, failure.startsWith('the publisher credential')
+      ? 'dalan: the publisher login is installed on this computer, and bwrap (' + BWRAP + ') could not hide it from lent commands; the command was not run. '
+        + 'Install bubblewrap, or move the publisher login off this computer.\n'
+      : `dalan: isolation was requested but this computer did not apply it (${failure}); the command was not run. `
+        + (failure.startsWith('a publisher credential') ? 'The user service manager did not apply UnsetEnvironment.\n'
+          : 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n'));
     writeExit({ code: 126, signal: null, isolation_unavailable: true }); process.exit(0);
   }
   let child;
