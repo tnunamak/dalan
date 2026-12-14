@@ -10,11 +10,13 @@ import { unsupportedRuntime } from '../src/runtime-check.mjs';
 import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
-// This diagnostic must not hand off to the installed service's program.
+// These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
+const localUnitPreparation = process.argv[2] === 'service' && process.argv[3] === 'install'
+  && process.argv.slice(4).includes('--write-units-only');
 // Follow the version the service runs, so the CLI and the service never drift. Then find the recorded home without DALAN_HOME.
 let followed;
-try { followed = localReadiness ? null : followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
+try { followed = localReadiness || localUnitPreparation ? null : followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
 catch (error) {
   if (error?.code !== 'DALAN_CURRENT_UNAVAILABLE') throw error;
   process.stderr.write(`dalan: ${error.message}\n`);

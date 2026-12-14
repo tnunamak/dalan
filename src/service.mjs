@@ -26,6 +26,7 @@ import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAge
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
+const DEFAULT_INSTALL_PORT = 8789;
 const fail = message => { throw new Error(message); };
 
 function parseOrigin(value) {
@@ -481,12 +482,12 @@ async function installServiceLocked(o, seams) {
   assertRealDirectoryPath(path.dirname(o.home), { owner: true });
   assertRealDirectoryPath(o.home, { owner: true });
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
-  const saved = o.auto && o.route === undefined ? readRouteSetting(env) : null;
-  const gozarHome = saved?.gozarHome ?? gozarHomeFor(env);
+  const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
+  const gozarHome = o.writeUnitsOnly ? null : (saved?.gozarHome ?? gozarHomeFor(env));
   const external = !o.auto;
-  const pendingPath = pendingInstallPath(env, o.home);
+  const pendingPath = o.writeUnitsOnly ? null : pendingInstallPath(env, o.home);
   const persisted = o.auto ? readReceipt(o.home) : null;
-  let pending = readPendingInstall(pendingPath);
+  let pending = pendingPath === null ? null : readPendingInstall(pendingPath);
   let gozar, allocated, allocate = false;
   if (o.auto) {
     // The one-command install: reuse the port and address a previous run recorded, or pick a free port now and ask Gozar for
@@ -494,9 +495,12 @@ async function installServiceLocked(o, seams) {
     const prior = persisted;
     if (prior?.origin && prior.port) o = { ...o, origin: prior.origin, port: prior.port, target: parseTarget(prior.target) };
     else {
-      const port = pending?.port ?? await (seams.freePort ?? firstFreePort)(8789);
+      // Offline preparation proposes the ordinary default without binding a
+      // socket. Only a real install looks for an available port or route.
+      const port = o.writeUnitsOnly ? DEFAULT_INSTALL_PORT
+        : pending?.port ?? await (seams.freePort ?? firstFreePort)(DEFAULT_INSTALL_PORT);
       o = { ...o, origin: null, port, target: parseTarget(`127.0.0.1:${port}`) };
-      allocate = true;
+      allocate = !o.writeUnitsOnly;
     }
   }
   const target = parseTarget(typeof o.target === 'string' ? o.target : `${o.target?.host}:${o.target?.port}`);
@@ -554,7 +558,7 @@ async function installServiceLocked(o, seams) {
   if (o.writeUnitsOnly) {
     if (replaceLegacyUnit) fail('rerun without --write-units-only to enroll an existing service for updates');
     if (mac) for (const [filename, text] of Object.entries(files)) writeAgentFile(path.join(unitDir, filename), text); else writeUnits(unitDir, files);
-    return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null };
+    return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
   gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
   assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
@@ -892,6 +896,11 @@ export async function serviceMain(argv, seams = {}) {
     const out = seams.out ?? console.log;
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
+    if (o.writeUnitsOnly) {
+      out(`Local target: ${result.target} (not checked)`);
+      out('No service was started. No public route or connector URL was created.');
+      return result;
+    }
     out(`Public address: ${result.origin ?? o.origin ?? result.public_url}`);
     out(`Connector URL (keep private): in ${result.resource_url_file ?? path.join(result.home, 'resource-url')}`);
     if (result.route) out(`Route: ${result.route.verification?.status ?? 'unknown'}`);

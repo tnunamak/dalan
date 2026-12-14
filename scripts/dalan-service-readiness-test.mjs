@@ -11,14 +11,26 @@ import { fileURLToPath } from 'node:url';
 // refuses database opens, connection attempts or handing the command to a
 // different executable, so the assertions are not just about its output.
 const tripwires = 'data:text/javascript,' + encodeURIComponent(`
-  import { syncBuiltinESMExports } from 'node:module';
+  import { registerHooks, syncBuiltinESMExports } from 'node:module';
   import child from 'node:child_process';
   import fs from 'node:fs';
   import net from 'node:net';
+  import os from 'node:os';
   import sqlite from 'node:sqlite';
   const trip = name => { throw Error('readiness unexpectedly invoked ' + name); };
+  // The hosted uid may not have a passwd entry. Only unit generation needs
+  // the operator home to choose a stable Node path; keep it in this fixture.
+  if (process.argv[2] === 'service' && process.argv[3] === 'install' &&
+      process.argv.slice(4).includes('--write-units-only')) {
+    os.userInfo = () => ({ homedir: process.env.HOME });
+  }
   for (const operation of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) child[operation] = () => trip(operation);
   net.Socket.prototype.connect = () => trip('network or admin socket');
+  net.Server.prototype.listen = () => trip('network listener/port probe');
+  registerHooks({ resolve(specifier, context, next) {
+    if (specifier === '@tnunamak/gozar' || specifier.startsWith('@tnunamak/gozar/')) return trip('provider import');
+    return next(specifier, context);
+  } });
   sqlite.DatabaseSync = class { constructor() { trip('SQLite'); } };
   for (const operation of ['openSync', 'readFileSync']) {
     const actual = fs[operation];
@@ -49,6 +61,43 @@ const launch = (home, args = ['--readiness', '--json'], selected = home) => spaw
   process.execPath, ['--import', tripwires, cli, 'doctor', ...args],
   { encoding: 'utf8', env: { HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DALAN_HOME: selected, NO_COLOR: '1' } },
 );
+const launchUnits = (operator, args, selected='') => spawnSync(
+  process.execPath, ['--import', tripwires, cli, 'service', 'install', '--write-units-only', ...args],
+  { encoding: 'utf8', env: { HOME: operator, XDG_CONFIG_HOME: path.join(operator, '.config'), DALAN_HOME: selected, NO_COLOR: '1' } },
+);
+
+test('OwnerInstallDoesNotImportProviderOrProbe', t => {
+  const operator = makeHome(t), home = path.join(operator, 'plan-only-home');
+  const args = ['--home', home, '--worker', 'fictional-worker', '--no-auto-update'];
+  const fresh = launchUnits(operator, [...args, '--json']);
+  assert.equal(fresh.status, 0, fresh.stderr);
+  const planned = JSON.parse(fresh.stdout);
+  assert.equal(planned.started, false);
+  assert.equal(planned.route, null);
+  assert.equal(planned.port_checked, false);
+  assert.equal(planned.target, '127.0.0.1:8789');
+  assert.equal(Object.hasOwn(planned, 'resource_url_file'), false);
+  assert.equal(fs.existsSync(home), false, 'offline unit preparation creates no bridge home');
+  const unitDir = process.platform === 'darwin' ? path.join(operator, 'Library', 'LaunchAgents')
+    : path.join(operator, '.config', 'systemd', 'user');
+  assert(planned.units.length > 0);
+  assert(planned.units.every(unit => fs.lstatSync(path.join(unitDir, unit)).isFile()));
+
+  const rerun = launchUnits(operator, args);
+  assert.equal(rerun.status, 0, rerun.stderr);
+  assert.match(rerun.stdout, /Local target: 127\.0\.0\.1:8789 \(not checked\)/);
+  assert.match(rerun.stdout, /No service was started/);
+  assert.doesNotMatch(rerun.stdout, /Connector URL|Public address/);
+
+  const dummy = makeHome(t), packageHome = makeHome(t);
+  fs.mkdirSync(path.join(packageHome, 'bin'));
+  fs.writeFileSync(path.join(packageHome, 'bin', 'dalan.mjs'), 'throw Error("wrong installer version");');
+  fs.symlinkSync(packageHome, path.join(dummy, 'current'), 'dir');
+  const help = launchUnits(operator, ['--help'], dummy);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /--write-units-only/);
+});
+
 const json = (home, selected = home) => {
   const result = launch(home, undefined, selected);
   assert.equal(result.status, 0, result.stderr);
