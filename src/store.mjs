@@ -179,6 +179,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import os from 'node:os';
+import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
@@ -534,6 +535,8 @@ export class Store {
     const wallNow=options.now??Date.now;
     this.monotonicNow=options.elapsedNow??monotonicMs;
     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
+    // The raw wall clock for the trusted-time high-water. Injected clocks stay deterministic in tests.
+    this.wallClockNow=options.wallNow??(options.now?options.now:options.elapsedNow?()=>this.nowMs():Date.now);
     if(options.elapsedNow) {
       const epoch=wallNow(),elapsed=options.elapsedNow();
       this.nowMs=()=>Math.floor(epoch+(options.elapsedNow()-elapsed));
@@ -1452,6 +1455,7 @@ export class Store {
         end_source TEXT, last_probe_at TEXT
       ); CREATE UNIQUE INDEX IF NOT EXISTS scoped_worker_breaks_one_open
         ON scoped_worker_breaks(worker) WHERE until IS NULL;`);
+      this.db.exec(ALLOCATOR_HOLD_SCHEMA);
       this.db.exec(`CREATE TABLE IF NOT EXISTS pr_claim_blocks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
         pinned TEXT NOT NULL, observed TEXT NOT NULL, checked_at TEXT NOT NULL
@@ -4416,7 +4420,10 @@ export class Store {
         return {plan:previous,retry:true};
       }
       if(this.paused()) throw new Error(pausedClaimMessage);
-      const eligible=available>0?this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available))).map(item=>item.request_id):[];
+      this.assertTrustedClock();
+      // W1.3: a typed hold on this worker's realm and capability keeps that job out of the plan; other capabilities proceed.
+      const eligible=available>0?this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available))).map(item=>item.request_id)
+        .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
       const unstarted=this.ordinaryUnstartedClaimRoom(subject,worker);
@@ -4829,6 +4836,7 @@ export class Store {
     this.requireOpenWorkerRunCap(runCap);
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
+    this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)) {
       this.assertClaimGap(id,subject,worker);
@@ -5766,6 +5774,8 @@ export class Store {
   // Returns the abandoned request ids.
   sweepStaleLeases(limit=20,{handoffsOnly=false,worker=null}={}) {
     const done=[];
+    // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
+    if(!this.clockVerified({write:true})) return done;
     const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
       p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
       LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
@@ -6527,7 +6537,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...statusEvidence(this)};
+    return {...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,...this.allocatorStatus(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
@@ -6656,3 +6666,4 @@ export class Store {
     return {...workerCap,state:'known',scope,source:sub?'subscription_policy':'signal_policy',free_lanes:lanes,free_lanes_for_callers:callerLanes,lane_capacity:Math.min(laneCapacity,capacity,max??Infinity),principal:scope==='principal'?subject:undefined,lane_evidence:laneEvidence};
   }
 }
+installAllocatorHolds(Store);

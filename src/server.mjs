@@ -3288,6 +3288,12 @@ const adminServer=http.createServer(async(req,res)=>{
       const worker=submitTarget(workers,url.searchParams.get('worker')??undefined,'breaks')??'dot';
       return json(res,200,{worker_break:store.breakState(worker),breaks:worker==='dot'?store.breaks():store.scopedBreaks(worker)});
     }
+    if(url.pathname==='/allocator-holds'&&req.method==='GET') { adminOperator(req); return json(res,200,store.allocatorStatus()); }
+    if(url.pathname==='/allocator-holds'&&req.method==='POST') {
+      adminOperator(req);
+      if(body.clear!==undefined) return json(res,200,store.clearAllocatorHold(body.clear,{issuer:body.issuer,authority:body.authority}));
+      return json(res,200,store.recordAllocatorHold({pool:body.pool,realm:body.realm,capability:body.capability,issuer:body.issuer,authority:body.authority,until:body.until,provenance:body.provenance}));
+    }
     if(url.pathname==='/verify-stops'&&req.method==='POST') {
       adminOperator(req);
       const requestId=body.id===undefined?undefined:id(body.id);
@@ -3471,6 +3477,7 @@ function maintain() {
     for(const requestId of store.sweepPrClaimMismatches()) notifyStalePrCancellation(requestId);
     sweepSkipped();
     sweepStaleLeases();
+    store.expireAllocatorHolds();
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
 }
