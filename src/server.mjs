@@ -3388,8 +3388,17 @@ async function drain() {
     }
   } finally { delivering=false; }
 }
+// W4: one deadline-drain round per maintenance tick (the Store spaces rounds by its interval). It ends jobs whose
+// original settlement deadline passed and answers an attached owner waiter, as the expiry sweep does.
+function settleDeadlines() {
+  const round=store.settlement.drain();
+  if(round.status==='unverified') log({kind:'settlement_drain_error',reason:round.reason});
+  if(round.ended.length) log({kind:'settlement_deadline',count:round.ended.length,request_ids:round.ended.slice(0,20)});
+  for(const requestId of round.ended) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+}
 function maintain() {
   if(sealing())return;
+  try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
   try {
     for(const requestId of store.dueFacadeWithdrawals()) {
       try {
