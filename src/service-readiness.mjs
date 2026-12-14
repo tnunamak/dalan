@@ -45,10 +45,12 @@ export function readServiceReadiness(home) {
     if (size > maxReceiptBytes) return unusable();
     const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size)));
     if (receipt?.schema_version !== 1 || receipt.home !== home || typeof receipt.unit !== 'string' ||
-        !receipt.unit || (receipt.enrollment_pending !== undefined && typeof receipt.enrollment_pending !== 'boolean')) return unusable();
-    return receipt.enrollment_pending
-      ? report('enrollment-pending', 'installer-enrollment-pending')
-      : report('recorded', 'installer-record-present');
+        !receipt.unit || (receipt.enrollment_pending !== undefined && typeof receipt.enrollment_pending !== 'boolean') ||
+        (receipt.install_phase !== undefined && !['prepared', 'completed'].includes(receipt.install_phase))) return unusable();
+    if (receipt.enrollment_pending) return report('enrollment-pending', 'installer-enrollment-pending');
+    if (receipt.install_phase === 'prepared') return report('prepared', 'installer-install-prepared');
+    if (receipt.install_phase === 'completed') return report('completed', 'installer-install-completed');
+    return report('recorded', 'installer-record-present');
   } catch (error) {
     return error.code === 'ENOENT' ? missing() : unusable();
   } finally {
@@ -62,7 +64,9 @@ export function formatServiceReadiness(result) {
     'installer-record-missing': 'No install record was found in the selected bridge home.',
     'installer-record-unusable': 'The install record is invalid, unreadable, or not a private file for this bridge home.',
     'installer-enrollment-pending': 'The install record says enrollment is pending.',
-    'installer-record-present': 'A service install is recorded for this bridge home.',
+    'installer-install-prepared': 'Service setup was prepared, but the installer has not recorded completion.',
+    'installer-install-completed': 'The installer recorded successful setup for this bridge home.',
+    'installer-record-present': 'A legacy service install record is present without a completion milestone.',
   };
   return `${detail[result.reason]} Running state was not checked. Managed readiness is unqualified.`;
 }

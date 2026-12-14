@@ -77,6 +77,18 @@ test('DoctorReadsImmutableProjectionWithoutEffects', t => {
   assert.doesNotMatch(plain.stdout, /fixture.invalid|fixture-unit/);
 });
 
+test('DoctorReadinessSeparatesPreparedAndCompletedInstall', t => {
+  const home = makeHome(t);
+  receipt(home, { ...record(home), install_phase: 'prepared' });
+  assert.deepEqual(json(home), report('prepared', 'installer-install-prepared'));
+  receipt(home, { ...record(home), install_phase: 'completed' });
+  assert.deepEqual(json(home), report('completed', 'installer-install-completed'));
+  receipt(home, { ...record(home), install_phase: 'completed', enrollment_pending: true });
+  assert.deepEqual(json(home), report('enrollment-pending', 'installer-enrollment-pending'));
+  receipt(home, { ...record(home), install_phase: 'assume-ready' });
+  assert.deepEqual(json(home), report('unknown', 'installer-record-unusable'));
+});
+
 test('DoctorReadinessKeepsMissingAndUntrustedMetadataUnknown', t => {
   const home = makeHome(t);
   assert.deepEqual(json(home, ''), report('unknown', 'no-bridge-home'));

@@ -246,7 +246,7 @@ const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
 function installReceipt(home, configDir, o, workers) {
-  return { schema_version: 1, home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
+  return { schema_version: 1, install_phase: 'prepared', home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
     unit: unitName(home), workers: [...workers].sort(), created_at: new Date().toISOString() };
 }
 
@@ -596,7 +596,7 @@ async function installServiceLocked(o, seams) {
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, enrollment_pending: true }, null, 2)}\n`);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...previous, repo: previous.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -643,10 +643,14 @@ async function installServiceLocked(o, seams) {
   await setAutoUpdate({ home: o.home, enabled: autoUpdate }, { ...seams, env, spawn, platform });
   if (!env.DALAN_HOME) recordDefaultHome(o.home, env);
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
-  if (needsEnrollmentRestart) {
-    const enrolled = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
-    delete enrolled.enrollment_pending;
-    writeServiceReceipt(receiptFile, `${JSON.stringify(enrolled, null, 2)}\n`);
+  // Record the milestone only after the existing install finished publishing
+  // its local connector file. This receipt does not assert current readiness.
+  const installed = readReceipt(o.home, receiptFile);
+  if (!installed) fail('the service receipt is missing after installation');
+  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true) {
+    installed.install_phase = 'completed';
+    delete installed.enrollment_pending;
+    writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
   }
   // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
   const warnings = [];

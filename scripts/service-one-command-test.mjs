@@ -1,5 +1,6 @@
 // The one-command install on both systems, with fakes for launchctl, systemctl and Gozar: `service install --worker W --route R`,
 // a second run that changes nothing, the update job, the default-home pointer, the CLI following the updater, and uninstall.
+import { readServiceReadiness } from '../src/service-readiness.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -49,7 +50,11 @@ const preferred = process.env.TMPDIR ?? path.join(os.homedir(), '.tmp');
 const deepest = path.join('d1-XXXXXX', 'unknown-install', '.local/share/dalan-service/.local/share/dalan/admin.sock');
 const scratch = Buffer.byteLength(path.join(preferred, deepest)) <= 103 ? preferred : fs.realpathSync('/tmp');
 fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
-const root = fs.mkdtempSync(path.join(scratch, 'd1-'));
+// Hosted check runners may spell a disposable directory through /tmp. Use the
+// real path before passing its child to the installer's unchanged path fence.
+const canonicalScratch = fs.realpathSync(scratch);
+const root = fs.mkdtempSync(path.join(Buffer.byteLength(path.join(canonicalScratch, deepest)) <= 103
+  ? canonicalScratch : fs.realpathSync('/tmp'), 'd1-'));
 const sandbox = name => {
   const userHome = path.join(root, name);
   fs.mkdirSync(path.join(userHome, '.config'), { recursive: true, mode: 0o700 });
@@ -71,13 +76,22 @@ const fakeLaunchctl = () => {
 };
 const systemctlCalls = [];
 const spawnSystemctl = (cmd, args) => { systemctlCalls.push([cmd, ...args]); return { status: 0, stdout: args[1] === 'show' ? 'LoadState=loaded\nActiveState=inactive\n' : '', stderr: '' }; };
+const fakePlistLint = (command, args) => {
+  assert.equal(command, 'plutil');
+  assert.equal(args.length, 2);
+  assert.equal(args[0], '-lint');
+  assert.ok(args[1].startsWith(root + path.sep), 'the fake linter only reads a disposable generated plist');
+  const xml = fs.readFileSync(args[1], 'utf8');
+  const generated = xml.includes(MARKER) && xml.includes('<plist version="1.0">') && xml.trimEnd().endsWith('</plist>');
+  return { status: generated ? 0 : 1, stdout: '', stderr: '' };
+};
 const seamsFor = (name, platform, extra = {}) => {
   const box = sandbox(name), launchctl = fakeLaunchctl(), gozar = createFakeGozar({ providerIds: { cand_stable: 'qz-opaque-17' } });
   const closed = [];
   const closeRoute = gozar.closeRoute; gozar.closeRoute = async request => { closed.push(request.handle); return closeRoute(request); };
   const ensure = gozar.ensureRoute; gozar.ensureRoute = async query => { const view = await ensure(query); return { ...view, verification: { ...(view.verification ?? {}), status: 'verified', method: 'challenge' } }; };
   const seams = { env: box.env, platform, gozar, node: '/usr/bin/node', repo: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'), spawn: spawnSystemctl,
-    waitForSocket: async () => true, freePort: async () => 8789, launchd: { spawn: launchctl.spawn, uid: 501, env: box.env }, consent: async () => true, ...extra };
+    waitForSocket: async () => true, freePort: async () => 8789, launchd: { spawn: launchctl.spawn, plistSpawn: fakePlistLint, uid: 501, env: box.env }, consent: async () => true, ...extra };
   return { ...box, launchctl, gozar, closed, seams };
 };
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
@@ -428,6 +442,17 @@ try {
       assert.ok(pin, 'the route was allocated');
       const kept = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
       assert.deepEqual(kept.route_handle, pin.view.handle, 'the receipt holds the handle of the allocated route');
+      assert.equal(kept.install_phase, 'prepared', 'an interrupted install must not publish a completion milestone');
+      assert.equal(readServiceReadiness(home).installation, 'prepared');
+      const resumed = await installService(options(box), box.seams);
+      assert.equal(resumed.started, true);
+      const complete = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
+      assert.equal(complete.install_phase, 'completed', 'successful retry records completion after the original preparation');
+      assert.deepEqual(complete.route_handle, pin.view.handle, 'recovery retains the single original route record');
+      const observation = readServiceReadiness(home);
+      assert.equal(observation.installation, 'completed');
+      assert.equal(observation.runtime, 'not-checked');
+      assert.equal(observation.managed_readiness, 'unqualified');
       await uninstallService({ home, confirmRouteStop: async () => true }, box.seams);
       assert.deepEqual(box.closed, [pin.view.handle], 'uninstall releases the route the failed install allocated');
     }
