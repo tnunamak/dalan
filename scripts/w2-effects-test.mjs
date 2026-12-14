@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict';
+import {createHash,createPrivateKey,randomBytes,sign} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {test} from 'node:test';
+import {ALLOWED_TRANSITIONS,DAY_MS,W2_LIMITS,createW2Effects,migrateW2Effects,w2EffectFence,w2Gates} from '../src/w2-effects.mjs';
+import {ISOLATION,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,pairInstallation,depairInstallation} from '../src/w2-installation.mjs';
+import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
+
+const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
+const digest=text=>createHash('sha256').update(text).digest('hex');
+function ledger(t,{gates={check:()=>null},ready=()=>T0,root=id=>id}={}) {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2Effects(db);
+  const state={now:T0};
+  const effects=createW2Effects({db,clock:()=>state.now,rootOf:root,readyOf:ready,gates});
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:10});
+  let n=0;
+  const reserve=(over={})=>tx(()=>effects.reserve({owner:'o',requestId:`job-${over.job??++n}`,revision:0,eventId:`ev-${over.job??n}`,kind:'continue',
+    route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1,...over}));
+  return {db,effects,state,tx,reserve};
+}
+
+test('no binding is no write; a disabled binding is the same (default zero)', t => {
+  const {db,effects,tx}=ledger(t);
+  const r=tx(()=>effects.reserve({owner:'o',requestId:'job-x',eventId:'ev-x',kind:'continue',route:'resume:claude:none',caller:'receiver',bodyDigest:digest('b'),cost:1}));
+  assert.deepEqual([r.state,r.reason],['inbox_only','inbox_only:no_binding']);
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:false,maxUnitCost:10});
+  const d=tx(()=>effects.reserve({owner:'o',requestId:'job-y',eventId:'ev-y',kind:'continue',route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1}));
+  assert.equal(d.state,'inbox_only');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+test('reserve outside a transaction throws', t => {
+  const {effects}=ledger(t);
+  assert.throws(()=>effects.reserve({owner:'o',requestId:'j',eventId:'e',kind:'continue',route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1}),/w2_transaction_required/);
+});
+
+test('third continue in one rooted chain is refused; the chain root comes from the Store, not the caller', t => {
+  const {reserve}=ledger(t,{root:()=>'root-job'});
+  assert.equal(reserve().state,'reserved'); assert.equal(reserve().state,'reserved');
+  const third=reserve(); assert.deepEqual([third.state,third.reason],['suppressed','inbox_only:budget_exhausted:chain']);
+});
+
+test('fifth per binding in 24 h and ninth per owner are refused; the 24 h window rolls', t => {
+  const {effects,state,reserve}=ledger(t);
+  for(let i=0;i<4;i++) assert.equal(reserve().state,'reserved');
+  const fifth=reserve(); assert.deepEqual([fifth.state,fifth.reason],['suppressed','inbox_only:budget_exhausted:binding']);
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s2',enabled:true,maxUnitCost:10});
+  for(let i=0;i<4;i++) assert.equal(reserve({route:'resume:claude:s2'}).state,'reserved');
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s3',enabled:true,maxUnitCost:10});
+  const ninth=reserve({route:'resume:claude:s3'}); assert.deepEqual([ninth.state,ninth.reason],['suppressed','inbox_only:budget_exhausted:owner']);
+  state.now+=DAY_MS+1;
+  // Window for a fresh event: readiness is the clock.
+  assert.equal(reserve({job:'late'}).state,'held','the old event is past its 15 minute window');
+});
+
+test('the window is 15 minutes from durable readiness and does not reset on reconnect', t => {
+  let ready=T0;
+  const {state,reserve}=ledger(t,{ready:()=>ready});
+  state.now=T0+W2_LIMITS.continue.windowMs-1;
+  assert.equal(reserve({job:'a'}).state,'reserved');
+  state.now=T0+W2_LIMITS.continue.windowMs;
+  const late=reserve({job:'b'}); assert.deepEqual([late.state,late.reason],['held','inbox_only:window_expired']);
+  const again=reserve({job:'b'}); assert.equal(again.replayed,true, 'a reconnect replays the same disposition'); assert.equal(again.reason,'inbox_only:window_expired');
+  ready=null;
+  const unknown=reserve({job:'c'}); assert.equal(unknown.reason,'inbox_only:not_ready');
+});
+
+test('a held or suppressed disposition never counts against a cap', t => {
+  const {reserve}=ledger(t,{ready:()=>null});
+  for(let i=0;i<10;i++) assert.equal(reserve().state,'held');
+});
+
+test('unknown or unbounded cost is inbox only', t => {
+  const {effects,reserve}=ledger(t);
+  assert.equal(reserve({cost:11}).reason,'inbox_only:cost_unbounded');
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:0});
+  assert.equal(reserve({cost:0}).reason,'inbox_only:cost_unbounded');
+});
+
+test('a replay of the same effect is counted once; the same root with another digest or generation is refused', t => {
+  const {db,effects,reserve}=ledger(t);
+  const first=reserve({job:1}), replay=reserve({job:1});
+  assert.equal(replay.replayed,true); assert.equal(replay.effectKey,first.effectKey);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,1);
+  const other=reserve({job:1,bodyDigest:digest('other')}); assert.deepEqual([other.state,other.reason],['refused','occurrence_conflict']);
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:9}); // generation 2
+  assert.equal(reserve({job:1}).reason,'occurrence_conflict','generation is in the key, not the uniqueness root');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,1);
+});
+
+test('native and receiver are two callers of one reserve: only the first acquires', t => {
+  const {reserve}=ledger(t);
+  assert.equal(reserve({job:1,caller:'native'}).state,'reserved');
+  const receiver=reserve({job:1,caller:'receiver'}); assert.deepEqual([receiver.state,receiver.reason],['refused','occurrence_taken_by_other_caller']);
+  assert.equal(reserve({job:1,caller:'native'}).replayed,true);
+});
+
+test('markSending is durable before invocation; uncertain keeps its credit; rejected_before_accept releases it', t => {
+  const {effects,reserve}=ledger(t,{root:()=>'root'});
+  const a=reserve({job:1}), b=reserve({job:2});
+  assert.equal(effects.markSending(a.effectKey),true); assert.equal(effects.get(a.effectKey).state,'sending');
+  assert.equal(effects.markSending(a.effectKey),false,'only reserved can start sending');
+  assert.equal(effects.transition(a.effectKey,'sending','uncertain','host_silent'),true);
+  assert.equal(reserve({job:3}).reason,'inbox_only:budget_exhausted:chain','uncertain keeps its credit');
+  effects.markSending(b.effectKey);
+  assert.equal(effects.transition(b.effectKey,'sending','rejected_before_accept','host_said_no'),true);
+  assert.equal(reserve({job:5}).state,'reserved','an authoritative pre-accept negative releases the credit');
+});
+
+test('a reservation past its window cannot start sending and becomes expired', t => {
+  const {effects,state,reserve}=ledger(t);
+  const c=reserve({job:4}); state.now+=W2_LIMITS.continue.windowMs;
+  assert.equal(effects.markSending(c.effectKey),false); assert.equal(effects.get(c.effectKey).state,'expired');
+});
+
+test('refused transitions throw; no edge leaves uncertain to a retry', t => {
+  const {effects,reserve}=ledger(t);
+  const a=reserve({job:1});
+  assert.throws(()=>effects.transition(a.effectKey,'reserved','used'),/w2_effect_transition_refused/);
+  assert.throws(()=>effects.transition(a.effectKey,'uncertain','reserved'),/w2_effect_transition_refused/);
+  assert.throws(()=>effects.transition(a.effectKey,'uncertain','sending'),/w2_effect_transition_refused/);
+  assert.equal(effects.transition(a.effectKey,'sending','host_accepted'),false,'compare-and-set: not in that state');
+  for(const [from,to] of Object.entries(ALLOWED_TRANSITIONS).flatMap(([f,ts])=>ts.map(x=>[f,x]))) assert.doesNotThrow(()=>effects.transition('none',from,to));
+});
+
+test('attention: 3rd in a chain, 7th per binding and 13th per owner are suppressed with typed reasons', t => {
+  const {effects,state,tx}=ledger(t);
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread-a',enabled:true,maxUnitCost:0});
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread-b',enabled:true,maxUnitCost:0});
+  let n=0;
+  const alert=(route,requestId)=>tx(()=>effects.reserve({owner:'o',requestId,eventId:`alert-${++n}`,kind:'attention',route,caller:'receiver',bodyDigest:digest('x'),cost:0}));
+  assert.equal(alert('t3:thread-a','chain-1').state,'reserved'); assert.equal(alert('t3:thread-a','chain-1').state,'reserved');
+  assert.equal(alert('t3:thread-a','chain-1').reason,'suppressed:attention_cap_chain');
+  for(let i=0;i<4;i++) assert.equal(alert('t3:thread-a',`chain-b${i}`).state,'reserved');
+  assert.equal(alert('t3:thread-a','chain-new').reason,'suppressed:attention_cap_binding');
+  for(let i=0;i<6;i++) assert.equal(alert('t3:thread-b',`chain-c${i}`).state,'reserved');
+  assert.equal(alert('t3:thread-b','chain-last').reason,'suppressed:attention_cap_binding');
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread-c',enabled:true,maxUnitCost:0});
+  assert.equal(alert('t3:thread-c','chain-owner').reason,'suppressed:attention_cap_owner');
+  // job-less alerts root on the condition key and do not touch the continuation counters
+  assert.equal(effects.status('o',state.now).continue.owner_24h.used,0);
+  state.now+=DAY_MS+1; assert.equal(alert('t3:thread-b','chain-after').state,'reserved');
+});
+
+test('real gates: policy, installation and incarnation refuse continuation with typed reasons; attention only honours quiet hours', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  const state={now:T0};
+  const effects=createW2Effects({db,clock:()=>state.now,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates});
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:5});
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread',enabled:true,maxUnitCost:0});
+  let n=0;
+  const cont=(extra={})=>tx(()=>effects.reserve({owner:'o',requestId:`j${++n}`,eventId:`e${n}`,kind:'continue',route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1,...extra}));
+  const attn=()=>tx(()=>effects.reserve({owner:'o',requestId:'',eventId:`a${++n}`,kind:'attention',route:'t3:thread',caller:'receiver',bodyDigest:digest('b'),cost:0}));
+  assert.equal(cont().reason,'inbox_only:policy_missing');
+  assert.equal(attn().state,'reserved','attention is not gated on the continuation policy being sealed');
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:T0}));
+  assert.equal(cont().reason,'inbox_only:installation_missing');
+  const keys=generateReceiptKeyPair();
+  const pair=tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0,fence:w2EffectFence}));
+  const login=tx(()=>{ const nonce=randomBytes(32).toString('base64url'), {installationId,kid}=pair;
+    return authenticateInstallation(db,{installationId,incarnation:1,kid,nonce,now:T0,
+      signature:sign(null,authMessage({nonce,installationId,incarnation:1,kid}),createPrivateKey(keys.privateKeyPem)).toString('base64url')}); });
+  assert.equal(login.ok,true);
+  const good={installationId:pair.installationId,incarnation:1,credential:login.credential};
+  assert.equal(cont({...good,credential:'wrong'}).reason,'inbox_only:credential_invalid');
+  assert.equal(cont({...good,incarnation:2}).reason,'inbox_only:incarnation_superseded');
+  const ok=cont(good); assert.equal(ok.state,'reserved');
+  // quiet hours: 12:00 UTC inside [11:00,13:00)
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'11:00',end:'13:00'}],now:T0}));
+  assert.equal(cont(good).reason,'inbox_only:quiet_hours');
+  assert.equal(attn().reason,'inbox_only:quiet_hours','attention honours quiet hours');
+  // re-pair fences the unaccepted reservation and keeps a sending one counted as uncertain
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:T0}));
+  const sending=cont(good); effects.markSending(sending.effectKey);
+  const second=cont(good); assert.equal(second.state,'reserved');
+  db.prepare('UPDATE w2_effects SET installation_id=?,incarnation=1 WHERE effect_key IN (?,?,?)').run(pair.installationId,ok.effectKey,sending.effectKey,second.effectKey);
+  tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0+1,fence:w2EffectFence}));
+  assert.deepEqual([effects.get(ok.effectKey).state,effects.get(ok.effectKey).reason],['held','inbox_only:installation_fenced']);
+  assert.equal(effects.get(second.effectKey).state,'held');
+  assert.equal(effects.get(sending.effectKey).state,'uncertain');
+  tx(()=>depairInstallation(db,{installationId:pair.installationId,now:T0+2,fence:w2EffectFence}));
+});
+
+test('startRead withholds after a digest, size or authority change and never returns old bytes', t => {
+  const {effects,state,reserve}=ledger(t);
+  const a=reserve({job:1}); effects.markSending(a.effectKey); effects.transition(a.effectKey,'sending','host_accepted');
+  const bytes=Buffer.from('exact body'), good={effectKey:a.effectKey,reference:'ref',size:bytes.length,sha256:digest('exact body'),authorize:()=>({qualified:true}),loadBytes:()=>bytes};
+  assert.equal(effects.startRead(good).state,'ready');
+  assert.equal(effects.startRead({...good,loadBytes:()=>Buffer.from('changed!!!')}).reason,'reference_changed');
+  assert.equal(effects.startRead({...good,size:3}).reason,'reference_changed');
+  assert.equal(effects.startRead({...good,authorize:()=>({qualified:false})}).reason,'authority_changed');
+  assert.equal(effects.startRead({...good,loadBytes:()=>{ throw new Error('gone'); }}).reason,'reference_unavailable');
+  state.now+=W2_LIMITS.continue.windowMs;
+  assert.equal(effects.startRead(good).reason,'window_expired');
+});
+
+test('status reports counters and the last dispositions, typed reasons included', t => {
+  const {effects,state,reserve}=ledger(t,{root:()=>'root'});
+  reserve({job:1}); reserve({job:2}); reserve({job:3});
+  const s=effects.status('o',state.now);
+  assert.equal(s.continue.owner_24h.used,2); assert.equal(s.continue.owner_24h.remaining,6);
+  assert.equal(s.continue.bindings[0].remaining_24h,2);
+  assert.equal(s.recent[0].reason,'inbox_only:budget_exhausted:chain');
+});
+
+test('the Store derives the chain root and the readiness time itself', async t => {
+  const {Store}=await import('../src/store.mjs');
+  const root=mkdtempSync(join(tmpdir(),'w2-effects-store-'));
+  const store=new Store(join(root,'store.sqlite'),{now:()=>T0});
+  t.after(()=>{ store.db.close(); rmSync(root,{recursive:true,force:true}); });
+  assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('w2_effects','w2_bindings')").get().n,2);
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  const at=new Date(T0-5*MIN).toISOString();
+  store.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run('job-c','job-b',at);
+  store.db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,?,?)').run('job-b','job-a',null,at);
+  assert.equal(store.w2ChainRoot('job-c'),'job-a'); assert.equal(store.w2ChainRoot('job-a'),'job-a');
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES('n_1','resume','job-c','pending',?)").run(at);
+  assert.equal(store.w2EventReadyMs('job-c','n_1'),T0-5*MIN); assert.equal(store.w2EventReadyMs('job-c','missing'),null);
+  store.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES('job-c','completed',?,'live')").run(at);
+  const seq=store.db.prepare('SELECT max(seq) s FROM continuing_events').get().s;
+  const eventId='event_'+createHash('sha256').update(JSON.stringify(['job-c',seq])).digest('hex');
+  assert.equal(store.w2EventReadyMs('job-c',eventId),T0-5*MIN);
+  store.w2Effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:5});
+  const bodyDigest=digest('b');
+  const r=store.transaction(()=>store.w2Effects.reserve({owner:'o',requestId:'job-c',eventId:'n_1',kind:'continue',route:'resume:claude:s1',caller:'receiver',bodyDigest,cost:1,installationId:null}));
+  assert.equal(r.reason,'inbox_only:policy_missing','the real gates are wired into the Store accessor');
+  assert.equal(store.w2Effects.get(r.effectKey).root_ref,'job-a');
+  assert.equal(store.w2Effects.get(r.effectKey).ready_ms,T0-5*MIN);
+});

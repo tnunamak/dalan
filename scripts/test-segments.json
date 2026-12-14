@@ -567,7 +567,6 @@
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
   "node --test src/worker-run-cap.test.mjs",
-  "node --test scripts/w2-effect-fence-test.mjs",
   "node --test scripts/w2-inbox-question-test.mjs",
   "node --test scripts/w2-return-journal-test.mjs",
   "node --test scripts/w1-allocation-test.mjs",
@@ -654,5 +653,6 @@
   "node scripts/telemetry-leak-canary-test.mjs",
   "node --test scripts/service-update-rollback-newer-rows-test.mjs",
   "node --test scripts/destination-route-qualification-test.mjs",
-  "node --test scripts/w2-return-pins-test.mjs"
+  "node --test scripts/w2-return-pins-test.mjs",
+  "node --test scripts/w2-effects-test.mjs"
 ]

@@ -48,6 +48,7 @@ import {bindW2Return,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
+import {createW2Effects,migrateW2Effects} from './w2-effects.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -639,6 +640,32 @@ export class Store {
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
     if(options.markProfileModeSeen===true) this.markProfileModeSeen();
     if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
+  }
+  // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
+  get w2Effects() {
+    return this.w2EffectsLedger??=createW2Effects({db:this.db,clock:()=>this.nowMs(),
+      rootOf:requestId=>this.w2ChainRoot(requestId),readyOf:(requestId,eventId)=>this.w2EventReadyMs(requestId,eventId)});
+  }
+  /** The oldest ancestor of a job through follows/revises links; the job itself when it has none. */
+  w2ChainRoot(requestId) {
+    const prior=this.db.prepare('SELECT COALESCE((SELECT prior_id FROM job_follows WHERE request_id=?1),(SELECT prior_id FROM job_revisions WHERE request_id=?1)) prior_id');
+    let current=requestId;
+    for(let hops=0;hops<64;hops++) {
+      const next=prior.get(current)?.prior_id;
+      if(!next||next===requestId) break;
+      current=next;
+    }
+    return current;
+  }
+  /** Durable readiness (ms): the continuing-event row for an event id, or the notification row for a notification id. Null when unknown. */
+  w2EventReadyMs(requestId,eventId) {
+    let at=null;
+    if(/^event_[0-9a-f]{64}$/.test(eventId)) {
+      for(const {seq,at:when} of this.db.prepare('SELECT seq,at FROM continuing_events WHERE request_id=? ORDER BY seq').iterate(requestId))
+        if('event_'+hash(JSON.stringify([requestId,seq]))===eventId) { at=when; break; }
+    } else at=this.db.prepare('SELECT created_at at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.at??null;
+    const ms=at===null?NaN:Date.parse(at);
+    return Number.isFinite(ms)?ms:null;
   }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
@@ -1408,6 +1435,7 @@ export class Store {
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
+      migrateW2Effects(this.db);
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);
