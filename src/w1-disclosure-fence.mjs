@@ -8,6 +8,16 @@ const time = x => Number.isSafeInteger(x) && x>=0;
 const fields = ['id','epoch','lineage','seat','tenant','pool','profile'];
 const startWindows = Object.freeze({'fixture-fast':30_000,'fixture-slow':120_000});
 
+function qualifiesRelease(charge, proof) {
+  // The fixture witness must be later than both the exposure and any newer
+  // possible effect observation. Equal ticks do not establish ordering.
+  return sameW1FixtureAttempt(charge,proof) && proof.issuer==='fixture-observer' &&
+    ['seat','tenant','pool','profile'].every(k=>proof[k]===charge[k]) &&
+    time(proof.observedAt) && proof.observedAt>Math.max(charge.lastObservation,charge.markerAt??charge.at) &&
+    ['qualified-no-start','qualified-stopped'].includes(proof.kind) &&
+    ['none','reconciled'].includes(proof.effects);
+}
+
 export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={}}={}) {
   if (enabled!==true) return {status:'disabled'};
   const policy={enabled:retirement.enabled===true,allowance:retirement.allowance??0,
@@ -55,9 +65,7 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
       if(!x || x.accounting!=='charged') return status('retained');
       if(x.markerAt===null && proof?.kind==='unpublished') {
         x.accounting='unpublished-released';
-      } else if (sameW1FixtureAttempt(x,proof) && proof.issuer==='fixture-observer' &&
-        ['qualified-no-start','qualified-stopped'].includes(proof.kind) &&
-        ['none','reconciled'].includes(proof.effects)) {
+      } else if (qualifiesRelease(x,proof)) {
         x.stopEvidence=proof.kind;
         x.accounting='proved-released';
       } else return status('retained');

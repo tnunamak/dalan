@@ -105,7 +105,8 @@ try {
   await tool('list_files',{request_id:evidenceRequest,claim_id:evidenceClaim.claim_id});
   const checkRunId=`check_${randomUUID()}`,checkNow=new Date().toISOString(),checkOutput='fixture check output';
   withStore(store=>{
-    store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,output_preview) VALUES(?,?,?,?,?,'completed',?,?,?)")
+    // No runner was started for this completed fixture check; its stop is already known.
+    store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,output_preview,stop_verified) VALUES(?,?,?,?,?,'completed',?,?,?,1)")
       .run(checkRunId,evidenceRequest,evidenceClaim.claim_id,'fixture-check','fixture-diff',checkNow,checkNow,checkOutput);
     store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(checkRunId,evidenceRequest,evidenceClaim.claim_id,'fixture-check',0,0,'',createHash('sha256').update(checkOutput).digest('hex'),1,checkNow,'fixture-diff','check',JSON.stringify({skipped_segments:0,skipped_segment_names:[],phase:'check',trust:'bridge_verified'}));

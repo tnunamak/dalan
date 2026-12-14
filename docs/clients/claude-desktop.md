@@ -1,10 +1,10 @@
 # Use Dalan from Claude Desktop
 
-Claude Desktop can hand whole tasks to a hosted worker agent and bring the result back, the same way Claude Code and Codex do: it runs `dalan mcp` as a local stdio MCP server, and its agent submits jobs, waits for them, answers the worker's questions and reads the report with the Dalan tools. This page covers the setup, the first delegated job and what Claude Desktop does and does not support.
+On a supported local bridge host, the Claude Desktop profile starts `dalan mcp` over stdio. The agent can submit a job, answer a worker's question, and come back for the result. The profile and setup format are verified in the source; that is not an end-to-end test of an installed Desktop app.
 
 ## What Claude Desktop supports
 
-Claude Desktop is a standard MCP client, but a limited host. The `claude-desktop` row of the capability table in `src/requester-client-profile.mjs` records exactly this, and Dalan degrades cleanly wherever a feature is missing:
+The `claude-desktop` row in `src/requester-client-profile.mjs` sets the local stdio behavior below. The agent has no terminal in this setup, so any commands in this guide are for you to run:
 
 | Feature | Claude Desktop | What Dalan offers instead |
 | --- | --- | --- |
@@ -16,19 +16,34 @@ Claude Desktop is a standard MCP client, but a limited host. The `claude-desktop
 | Subagents / chaining | no | one conversation delegates one job at a time; a follow-up is a new job |
 | Agent-to-agent messaging | no | results come back through `dalan_wait` and `dalan_result` only |
 
+## Which platforms this covers
+
+The profile lists possible client settings locations. They are separate from
+where the Dalan CLI and [persistent service](../service-setup.md) can run.
+
+| OS | Claude Desktop configuration | Local Dalan boundary |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` | The Dalan service is a per-user LaunchAgent. The profile's entry is documented; an installed Desktop session was not tested. |
+| Linux | `~/.config/Claude/claude_desktop_config.json` | Dalan's service uses the systemd user manager. The Desktop path is a community convention; confirm that your app build uses it before editing. This does not establish support for a native Linux Desktop app. |
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` | This is a client config location only. The Dalan CLI refuses to run natively on Windows, so do not use this profile to launch native Dalan from Windows Desktop. |
+
+This profile uses the bridge's local Unix admin socket under the user who
+starts Desktop. The service guide's WSL instructions describe running a Linux
+bridge in WSL, not launching that bridge from Windows Claude Desktop. A
+Windows-to-WSL or remote Desktop-to-bridge setup is not established here.
+
 ## How Claude Desktop configures MCP servers
 
 Claude Desktop reads one JSON file at startup. There is no `claude mcp add` command and no shell: the entry names an absolute command path, its arguments and an optional environment, and Claude Desktop starts that command directly. After any edit you must quit Claude Desktop completely and restart it.
 
-The file location depends on the operating system:
-
-| OS | Config file |
-| --- | --- |
-| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
-| Linux | `~/.config/Claude/claude_desktop_config.json` (community-managed; not in Anthropic's official documentation) |
-
-The entry for Dalan looks like this. `command` must be absolute: no `~`, no `$HOME`, no shell syntax, because there is no shell to expand them, so `dalan setup --client claude-desktop` names this Node and this Dalan launcher by absolute path (or the path you give with `--command`). The `--client claude-desktop` argument puts the server on the plain-tool path: no MCP Tasks, and the degradation notes in the server instructions.
+By default, `dalan setup --client claude-desktop` prints this shape with the
+absolute path of the Node executable actually running Dalan and the absolute
+path of its `bin/dalan.mjs` launcher. No `~`, `$HOME`, aliases or shell syntax
+are expanded in the Desktop entry. If you use `--command`, give it an
+absolute Dalan executable that already accepts `mcp`, **not** a bare Node
+executable: that override prints just the MCP arguments, without the launcher
+script. The `--client claude-desktop` arguments select the plain-tool profile
+without MCP Tasks.
 
 ```json
 {
@@ -41,13 +56,21 @@ The entry for Dalan looks like this. `command` must be absolute: no `~`, no `$HO
 }
 ```
 
-For a bridge made by `dalan service install` no `env` line is needed: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"env": { "DALAN_HOME": "/absolute/path/to/the-trial-home" }` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
+On the supported bridge host, a bridge made by `dalan service install` normally needs no `env` line: `dalan mcp` finds the remembered service home. For a `dalan try` bridge or one you started by hand, add `"env": { "DALAN_HOME": "/absolute/path/to/the-trial-home" }` with the exact home the running bridge printed (`--home` does this for you). `dalan mcp` needs Node 24 or newer (`node --version`).
+
+### Find the executable without changing anything
+
+- **macOS or Linux:** In your own terminal on the bridge host, run `command -v node` and `command -v dalan` to check what your shell finds. Then inspect the absolute paths in the **print-only** `dalan setup --client claude-desktop` output, which is what Desktop will actually use. To check those exact files, use `test -x '/absolute/path/to/node'` and `test -r '/absolute/path/to/dalan/bin/dalan.mjs'` with the paths printed there. These checks do not start a server or edit its settings.
+- **Windows:** In PowerShell, `Get-Command -Name node.exe, dalan.cmd -CommandType Application -ErrorAction SilentlyContinue` only shows commands on PATH. To inspect a particular file, `Test-Path -LiteralPath 'C:\path\to\node.exe' -PathType Leaf` checks for its presence. Neither is a Dalan compatibility check. Do not continue with the local Desktop setup on native Windows.
 
 ## Set it up
 
+Use these steps on the supported local bridge host. On Linux, go on only if
+your Desktop build documents that it reads the matching settings file.
+
 1. Install Node 24 or newer and Dalan, and finish a bridge setup so a hosted worker is connected: the [README](../../README.md) first-job path or [Install a persistent connection](../service-setup.md). Note your worker's name.
 2. Run `dalan setup --client claude-desktop`. It prints the exact `dalan` entry as JSON, and nothing else, on standard output; the file locations are in the table above. For a `dalan try` bridge, add `--home /absolute/path/to/the-trial-home` (or run it with `DALAN_HOME` set) so the entry carries `env`. To have it written for you, run `dalan setup --client claude-desktop --write`: it merges only the `dalan` entry into your `claude_desktop_config.json`, leaves your other servers and settings untouched, changes nothing if the entry is already there, and refuses, without overwriting, a config file that is not valid JSON. `--path FILE` picks another file. You can also merge the entry by hand following the steps above.
-3. Fully quit Claude Desktop and start it again. In a conversation, ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured path and run `dalan status --json` in your own terminal; a wrong `DALAN_HOME` is the usual cause.
+3. Fully quit Claude Desktop and start it again. In a conversation, ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, check the exact executable paths first, then run `dalan status --json` in your own terminal on the bridge host. Compare the selected `DALAN_HOME` with the running bridge; don't submit a job until they match.
 
 The agent inside Claude Desktop has no shell. Installing Dalan, checking `dalan status` and choosing a bridge home happen in your terminal; the agent will tell you which steps need one.
 

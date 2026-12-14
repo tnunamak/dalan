@@ -2,30 +2,60 @@
 const denial = /auto-?review|guardian|denied|not approved|paused out of precaution/i;
 const waiting = /auto.?stop|paused out of precaution|(?:resume|confirmation|approval).*(?:required|requested|needed)|(?:waiting|wait).*(?:guardian|confirmation|approval)/i;
 
-// progress, reports and late_evidence only ever gain rows, so each status call reads only the rows added since the last one and keeps
-// the ones that look like a denial. The first call on a store starts at the newest EVIDENCE_LOOKBACK rows of each source: reading
-// every row once took 6-8 s of disk reads after each restart of a 1.4 GB bridge (8 December 2026).
+// Limit observations to the newest actual rows in each source, not a row-ID range.
+// Read an extra metadata row to distinguish a full window from omitted history.
+// Match unchanged immutable observations by exact metadata and keep only categories.
 export const EVIDENCE_LOOKBACK = 5000;
 const seen = new WeakMap();
 const SOURCES = [
-  ['progress', 'SELECT request_id,id row_id,created_at at,note text FROM progress WHERE id>? ORDER BY id', 'SELECT max(id) m FROM progress'],
-  ['report', 'SELECT request_id,rowid row_id,created_at at,summary text FROM reports WHERE rowid>? ORDER BY rowid', 'SELECT max(rowid) m FROM reports'],
-  ['late_evidence', 'SELECT request_id,rowid row_id,created_at at,summary text FROM late_evidence WHERE rowid>? ORDER BY rowid', 'SELECT max(rowid) m FROM late_evidence'],
-];
+  ['progress', 'progress', 'id', 'note'],
+  ['report', 'reports', 'rowid', 'summary'],
+  ['late_evidence', 'late_evidence', 'rowid', 'summary'],
+].map(([source, table, id, text]) => ({
+  source,
+  metadata: `SELECT ${id} row_id,request_id,created_at at FROM ${table} ORDER BY ${id} DESC LIMIT ?`,
+  classify: `SELECT ${id} row_id,request_id,created_at at,${text} text FROM ${table}
+    WHERE ${id} IN (SELECT value FROM json_each(?))`,
+}));
+const sameMetadata = (a, b) => b !== undefined && a.row_id === b.row_id && a.request_id === b.request_id && a.at === b.at;
 
-export function statusEvidence(store) {
-  let state = seen.get(store);
-  if (!state) seen.set(store, state = SOURCES.map(([source, sql, newest]) =>
-    ({ source, sql, last: Math.max(0, (store.db.prepare(newest).get().m ?? 0) - EVIDENCE_LOOKBACK), matches: [] })));
-  for (const part of state) {
-    for (const row of store.db.prepare(part.sql).all(part.last)) {
-      part.last = row.row_id;
-      if (denial.test(row.text)) part.matches.push({ request_id: row.request_id, row_id: row.row_id, at: row.at, source: part.source, text: row.text });
+export function statusEvidence(store, { maxRowsPerSource = EVIDENCE_LOOKBACK } = {}) {
+  const limit = Number.isSafeInteger(maxRowsPerSource) && maxRowsPerSource > 0
+    ? Math.min(maxRowsPerSource, EVIDENCE_LOOKBACK) : EVIDENCE_LOOKBACK;
+  const previous = seen.get(store);
+  const next = new Map();
+  const observations = [];
+  const truncated = [];
+  const unread = [];
+  for (const { source, metadata, classify } of SOURCES) {
+    const newest = store.db.prepare(metadata).all(limit + 1);
+    if (newest.length > limit) truncated.push(source);
+    const kept = newest.slice(0, limit).reverse();
+    const prior = previous?.get(source);
+    const window = new Map();
+    next.set(source, window);
+    const pending = kept.filter(row => !sameMetadata(row, prior?.get(row.row_id)));
+    const classified = new Map();
+    if (pending.length) {
+      for (const { text, ...row } of store.db.prepare(classify).all(JSON.stringify(pending.map(value => value.row_id)))) {
+        const suspected = denial.test(text);
+        classified.set(row.row_id, { ...row, source, suspected, waits: suspected && waiting.test(text) });
+      }
     }
+    let sourceUnread = false;
+    for (const row of kept) {
+      const fresh = classified.get(row.row_id);
+      const cached = prior?.get(row.row_id);
+      const observation = sameMetadata(row, fresh) ? fresh : sameMetadata(row, cached) ? cached : undefined;
+      if (observation === undefined) { sourceUnread = true; continue; }
+      window.set(row.row_id, observation);
+      if (observation.suspected) observations.push(observation);
+    }
+    if (sourceUnread) unread.push(source);
   }
-  const observations = state.flatMap(part => part.matches);
+  seen.set(store, next);
   const summarize = predicate => {
-    const matches = observations.filter(row => predicate(row.text)).sort((a, b) => b.at.localeCompare(a.at));
+    const matches = observations.filter(predicate).sort((a, b) => b.at.localeCompare(a.at));
     return {
       count: new Set(matches.map(row => row.request_id)).size,
       last_at: matches[0]?.at ?? null,
@@ -34,10 +64,25 @@ export function statusEvidence(store) {
   };
   return {
     observed_at: store.stamp(),
-    denial_suspected: summarize(text => denial.test(text)),
-    worker_reported_guardian_wait: summarize(text => denial.test(text) && waiting.test(text)),
+    denial_suspected: summarize(row => row.suspected),
+    worker_reported_guardian_wait: summarize(row => row.waits),
     worker_pause: 'unknown',
+    ...(truncated.length || unread.length ? { evidence_coverage: {
+      state: 'recent_rows', max_rows_per_source: limit, truncated_sources: truncated,
+      ...(unread.length ? { unread_sources: unread } : {}),
+    } } : {}),
   };
+}
+
+// Explain bounded counts without changing the evidence entries, old clients, or pause semantics.
+function explainEvidenceCoverage(coverage) {
+  const limit = coverage?.max_rows_per_source;
+  if (coverage?.state !== 'recent_rows' || !Number.isSafeInteger(limit) || limit < 1 || limit > EVIDENCE_LOOKBACK) return '';
+  const known = values => Array.isArray(values) ? SOURCES.map(row => row.source).filter(source => values.includes(source)) : [];
+  const omitted = known(coverage.truncated_sources);
+  const unread = known(coverage.unread_sources);
+  if (!omitted.length && !unread.length) return '';
+  return ` evidence_coverage=recent_rows(limit:${limit}${omitted.length ? `,older_omitted:${omitted.join('+')}` : ''}${unread.length ? `,unread:${unread.join('+')}` : ''})`;
 }
 
 // Calls and bytes against both windows always. The limits are estimates, not gates: name the ones reached (over_estimate).
@@ -59,5 +104,5 @@ export function explainStatus(status) {
   const normal=`${priority.normal?.queued??'unknown'}/${priority.normal?.claimed??'unknown'}`;
   const background=`${priority.background?.queued??'unknown'}/${priority.background?.claimed??'unknown'}`;
   const d=status.dispatch, dispatch=d?` dispatch=${d.state}(free:${d.free_lanes},queued:${d.queued_live},oldest:${d.oldest_unclaimed_age_ms==null?'none':`${Math.round(d.oldest_unclaimed_age_ms/60000)}m`})`:'';
-  return `observed=${status.observed_at ?? 'unknown'}${dispatch} outer=${status.claimed_outer_count ?? 'unknown'}/${status.max_claimed_outer_assignments ?? 'unknown'} last_claim_at=${lastClaim} queued=${queued}${status.queued_expired?.count>0?` queued_expired=${status.queued_expired.count}`:''}${status.unclaimed_after_reannounce?.count>0?` unclaimed=${status.unclaimed_after_reannounce.count}`:''} normal=queued/claimed(${normal}) background=queued/claimed(${background}) denial_suspected=${denialCount} denial_last_at=${denialLastAt} guardian_wait=worker_reported(${waitCount}) bridge_paused=${status.paused ?? 'unknown'} worker_pause=${status.worker_pause ?? 'unknown'}${status.worker_break?.active?` worker_break=since:${status.worker_break.since}(${status.worker_break.source})`:''}${throttleToken(status.throttle)}`;
+  return `observed=${status.observed_at ?? 'unknown'}${dispatch} outer=${status.claimed_outer_count ?? 'unknown'}/${status.max_claimed_outer_assignments ?? 'unknown'} last_claim_at=${lastClaim} queued=${queued}${status.queued_expired?.count>0?` queued_expired=${status.queued_expired.count}`:''}${status.unclaimed_after_reannounce?.count>0?` unclaimed=${status.unclaimed_after_reannounce.count}`:''} normal=queued/claimed(${normal}) background=queued/claimed(${background}) denial_suspected=${denialCount} denial_last_at=${denialLastAt} guardian_wait=worker_reported(${waitCount})${explainEvidenceCoverage(status.evidence_coverage)} bridge_paused=${status.paused ?? 'unknown'} worker_pause=${status.worker_pause ?? 'unknown'}${status.worker_break?.active?` worker_break=since:${status.worker_break.since}(${status.worker_break.source})`:''}${throttleToken(status.throttle)}`;
 }

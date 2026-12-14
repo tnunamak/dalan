@@ -115,13 +115,13 @@ Read the returned verdict and request ID. If the tool returns an error with reas
 
 Allow the job tool calls in Muse. Back in Codex, ask it to call `dalan_wait` with `{"request_id":"REQUEST_ID","timeout_seconds":120}`, then `dalan_result` with `{"request_id":"REQUEST_ID"}`.
 
-A wait can stop for a question, blocker or cancellation as well as a result. Read the state. If it reports `timeout`, the job remains open; inspect it and wait again. The local tool defaults to 120 seconds and caps each wait at 300 seconds. This route defaults to no external result delivery, so read the result here.
+A wait can stop for a question, blocker or cancellation as well as a result. Read the state. If it reports `timeout`, the job remains open; inspect it and wait again. The local tool defaults to 120 seconds and caps each wait at 1,800 seconds (the MCP client can time out earlier). This route defaults to no external result delivery, so read the result here.
 
 **Check:** `dalan_result` returns `status: "finished"` and a report containing the sentence. Read the report's outcome and content; a finished state alone does not establish success or acceptance.
 
 ## 5. Accept or reject the result
 
-The local MCP server has no decision tool. In your owner shell, replace `REQUEST_ID` and choose one command.
+Ask Codex to call `dalan_accept` with the same `request_id` and `verdict: "accept"` or `verdict: "reject"`. Or use one of the commands below in your owner shell, replacing `REQUEST_ID`.
 
 Accept a satisfactory answer:
 

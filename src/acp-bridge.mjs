@@ -711,7 +711,13 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
       } else if (remote.draft_readback === 'unconfirmed') {
         lines.push('Draft readback did not confirm the expected open draft.');
       }
-      if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+      if (remote.draft_attempted === true) {
+        lines.push('A draft pull request may already exist.');
+      } else if (remote.draft_attempted === false) {
+        lines.push('No draft creation was attempted in this run; an earlier draft is not ruled out.');
+      } else {
+        lines.push('Draft creation history for this run is unverified.');
+      }
     }
   } else if (!published && publication) {
     lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
@@ -734,7 +740,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
     return lines.join('\n');
   }
   if (remote) {
-    lines.push(`Next: Check the existing branch and any draft before retrying. ${decideHint(rid)}`);
+    lines.push(`Next: Check the existing branch and any draft before retrying. A missing readback is not permission to retry. ${decideHint(rid)}`);
     return lines.join('\n');
   }
   if (['attachment_standing_publication_forbidden','attachment_lineage_unverified'].includes(row.publication_authority?.publish_restriction)) {

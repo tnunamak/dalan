@@ -178,7 +178,7 @@ try {
   assert.deepEqual([...firstCancelled.jobs,...nextCancelled.jobs],cancelled.jobs.slice(0,2));
   assert.deepEqual(fs.readFileSync(file),evidenceBytes,'compute status must not write the store');
   const old = new DatabaseSync(file);
-  try { old.exec('ALTER TABLE check_jobs DROP COLUMN stop_verified; DROP TABLE offer_withdraw_receipts;'); }
+  try { old.exec('DROP INDEX IF EXISTS check_jobs_pending_stop; ALTER TABLE check_jobs DROP COLUMN stop_verified; DROP TABLE offer_withdraw_receipts;'); }
   finally { old.close(); }
   const oldEvidenceBytes=fs.readFileSync(file);
   assert.ok(page('jobs','--status','cancelled').jobs.every(x=>x.compute_stop_evidence?.state==='unverified'));

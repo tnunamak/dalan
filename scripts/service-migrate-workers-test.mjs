@@ -10,8 +10,7 @@ import { serviceMain } from '../src/service.mjs';
 import { migrateWorkers } from '../src/service-migrate-workers.mjs';
 import { loadWorkers, loadOwnerWorkers, inspectGrantAudit, updateWorkerRepoPolicy, workerRepoMigrationFile } from '../src/workers.mjs';
 
-fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
-const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp/dalan-service-migrate-'));
+const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dalan-service-migrate-'));
 const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
 try {
   const helpLines = [];
@@ -24,6 +23,97 @@ try {
     assert.match(help, /--json/);
   }
   assert.deepEqual(fs.readdirSync(root), [], 'help never creates a migration workspace');
+
+  // The manifest distinguishes unavailable inventory from observed emptiness on disposable sources only.
+  {
+    const source = path.join(root, 'inventory-policy.json');
+    save(source, {workers: {inventory: {repos: []}}});
+    function inventory(name, sourceDbs = []) {
+      const result = migrateWorkers({home: path.join(root, 'inventory-' + name + '-new'), sources: [source], sourceDbs});
+      const text = fs.readFileSync(result.migration_manifest, 'utf8');
+      return {result, text, report: JSON.parse(text)};
+    }
+    function createSource(name, seed) {
+      const file = path.join(root, 'inventory-' + name + '.sqlite');
+      const db = new DatabaseSync(file);
+      try { seed(db); } finally { db.close(); }
+      return file;
+    }
+    const noDb = inventory('no-db');
+    assert.equal(noDb.report.inventory_coverage?.subscriptions.status, 'no_source_database',
+      'no source database is not an observed empty inventory');
+    assert.equal(noDb.report.inventory_coverage.source_databases, 0);
+    assert.equal(noDb.report.inventory_coverage.subscriptions.rows_observed, null);
+    assert.equal(noDb.report.inventory_coverage.destination_approvals.status, 'no_source_database');
+    assert.deepEqual(noDb.report.subscriptions, []);
+    assert.deepEqual(noDb.report.destination_approvals, []);
+    assert.equal(noDb.report.authoritative, false);
+    assert.equal(noDb.result.reenrollment_required, true);
+    assert.equal(noDb.report.required_actions.length, 3);
+
+    const unrelated = createSource('unrecognized', db => db.exec('CREATE TABLE unrelated (value TEXT)'));
+    const notFound = inventory('table-not-found', [unrelated]).report.inventory_coverage;
+    assert.deepEqual(notFound.destination_approvals, {
+      status: 'table_not_found', tables_examined: 0, databases_without_table: 1, rows_observed: null,
+    });
+    assert.equal(notFound.subscriptions.status, 'table_not_found');
+
+    const currentTables = `CREATE TABLE subscriptions (worker TEXT, url TEXT, state TEXT, expires_at TEXT);
+      CREATE TABLE destination_approvals (snapshot TEXT)`;
+    const callbackParts = ['fictional-user','fictional-pass','fictional-path','fictional-query','fictional-fragment'];
+    const callback = new URL('https://inventory.invalid');
+    [callback.username, callback.password, callback.pathname, callback.search, callback.hash] = callbackParts;
+    const legacy = createSource('legacy-only', db => {
+      db.exec('CREATE TABLE subscriptions (worker TEXT, url TEXT, state TEXT)');
+      db.prepare('INSERT INTO subscriptions VALUES (?, ?, ?)').run('inventory', callback.toString(), 'active');
+      db.prepare('INSERT INTO subscriptions VALUES (?, ?, ?)').run('inventory', 'https://revoked.invalid/private', 'revoked');
+    });
+    const expired = createSource('expired-only', db => {
+      db.exec(currentTables);
+      db.prepare('INSERT INTO subscriptions VALUES (?, ?, ?, ?)').run('inventory', 'https://expired.invalid/private', 'active', '2000-01-01T00:00:00.000Z');
+    });
+    const current = createSource('current-only', db => {
+      db.exec(currentTables);
+      db.prepare('INSERT INTO subscriptions VALUES (?, ?, ?, ?)').run('inventory', 'https://inventory.invalid/current', 'active', '2099-01-01T00:00:00.000Z');
+      db.prepare('INSERT INTO destination_approvals VALUES (?)').run(JSON.stringify({worker:'inventory', destination_revision:'fictional-old-revision'}));
+    });
+    const dbs = [legacy, current, expired, unrelated];
+    const snapshots = dbs.map(file => fs.readFileSync(file));
+
+    const old = inventory('old-data', [legacy]).report;
+    assert.deepEqual(old.inventory_coverage.subscriptions, {
+      status: 'observed_rows', tables_examined: 1, databases_without_table: 0, rows_observed: 1,
+      tables_with_expiry: 0, tables_without_expiry: 1, expiry_filtered_rows: null, legacy_active_unverified_rows: 1,
+    });
+    assert.deepEqual(old.subscriptions[0].lifetime_evidence, {expiry_filtered: 0, legacy_active_unverified: 1});
+    const empty = inventory('measured-empty', [expired]).report;
+    assert.deepEqual(empty.subscriptions, []);
+    assert.equal(empty.inventory_coverage.subscriptions.status, 'observed_empty');
+    assert.equal(empty.inventory_coverage.subscriptions.rows_observed, 0);
+    assert.equal(empty.inventory_coverage.subscriptions.expiry_filtered_rows, 0);
+    assert.equal(empty.inventory_coverage.destination_approvals.status, 'observed_empty');
+
+    const combined = inventory('mixed', dbs);
+    assert.equal(combined.report.inventory_coverage.source_databases, 4);
+    assert.deepEqual(combined.report.inventory_coverage.subscriptions, {
+      status: 'partial_table_coverage', tables_examined: 3, databases_without_table: 1, rows_observed: 2,
+      tables_with_expiry: 2, tables_without_expiry: 1, expiry_filtered_rows: 1, legacy_active_unverified_rows: 1,
+    });
+    assert.deepEqual(combined.report.inventory_coverage.destination_approvals, {
+      status: 'partial_table_coverage', tables_examined: 2, databases_without_table: 2, rows_observed: 1,
+    });
+    assert.deepEqual(combined.report.subscriptions, [{
+      worker: 'inventory', callback_origin: 'https://inventory.invalid', count: 2,
+      action: 'reconnect_then_events_subscribe',
+      lifetime_evidence: {expiry_filtered: 1, legacy_active_unverified: 1},
+    }]);
+    assert.equal(combined.report.destination_approvals[0].action, 'review_new_destination_revision_on_each_new_job');
+    for (const value of [...callbackParts,'fictional-old-revision','expired.invalid','revoked.invalid', ...dbs]) {
+      assert.ok(!combined.text.includes(value), 'detached manifest must not echo private input details');
+    }
+    assert.deepEqual(dbs.map(file => fs.readFileSync(file)), snapshots, 'inventory must not write any source database');
+  }
+
   // Migration may copy only grants backed by source audit evidence, without writing there.
   const snapshot = directory => fs.readdirSync(directory, {withFileTypes: true}).sort((a,b) => a.name.localeCompare(b.name)).flatMap(entry => {
     const file = path.join(directory, entry.name), stat = fs.statSync(file);

@@ -2,6 +2,24 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.77
+
+Hosted workers no longer stall on a job that is waiting for its checks: `get` says the checks are pending and what to do next, the release instructions arrive once instead of on every reply, and jobs whose lease ran out are offered to workers again. This release also folds today's queue of owner-facing fixes: clearer status, health, update and chaining answers, safer Git ref and check selection, and installed agent guidance whose frontmatter parses.
+
+- Worker-visible `get`/`finish` contract: when a bridge check is still running for a claim, `get` now reports `checks_pending: true` with `check_run_id` and `reason: "checks_running"`, and its guidance says to poll `workspace_result` and then call `finish` with the same arguments after the check ends (`checks_pending: false` once no check is running). Previously only the deferred `finish` reply said this, so a worker polling `get` saw `claimed` with no report and no exit condition until lease expiry. The `worker_release` instructions block is now included only on the first `list_pending`/`claim`/`get` reply per worker principal and release instead of every reply, and guidance asks for one pre-finish `get` for owner notes, then `finish`.
+- A job requeued after its claim lease expired (or its run cap ended) is woken again even when its original submit wake was never delivered: the failed earlier wake is superseded by a fresh wake, and re-wake eligibility no longer requires proof of a prior delivered wake for such jobs (cadence, next-due and wake-credit limits still apply). Dispatch status now names the failing gate in `eligible_not_woken_reasons` next to `eligible_not_woken`.
+- Owners can copy a bounded status summary without jobs or credentials, and status shows which recent evidence it checked (#886, #934).
+- A health check rejects malformed replies instead of calling them healthy, and an unrecognized update journal keeps writes on hold until the update state is clear (#929, #930).
+- When the Git fallback cannot prove the requested ref, the job is refused instead of pinned to the first matching row; a requested test list that is empty, outside the approved check or missing is reported instead of silently replaced (#928, #915).
+- A delivered notice no longer removes an unread result from the inbox (#922).
+- Poll handoffs keep the earliest live run window (#729).
+- Not yet live: this release also carries building blocks from the ongoing W1–W6 design builds (#860, #862, #863, #914, #925). Apart from the opt-in W2 owner recovery inbox, they are modules and tests that the running bridge does not call yet, so they change nothing you can see. The same is true of the earlier build pull requests (#757 to #888): their descriptions read as shipped behavior, but that behavior is not wired in.
+- Versioned clients can tell when a submit was definitely not queued; latency, adoption and migration reports distinguish cancelled, custom-worker and empty-inventory cases (#937, #935, #933, #936).
+- An unreadable service CLI is reported with its exact path; `dalan` can list the worker-policy backup inputs it uses (#913, #920).
+- Installed Claude, Codex, Goose and Kiro guidance routes self-contained GitHub tasks to Dalan, and its skill frontmatter is valid YAML (#723).
+- Docs: newcomer walk-through, chaining recipes that check the predecessor's report first, desktop host boundaries, upgrade schema check against the running build, and `dalan claims` (#859, #921, #918, #919, #704).
+- The bridge database remains at schema 82. Keep a verified backup and the previous installation until post-upgrade checks pass.
+
 ## 0.9.76
 
 You can now connect Cursor, Claude Desktop, VS Code Copilot, Zed, Windsurf, OpenCode and Codex CLI to Dalan, as well as Gemini CLI, with one command per agent: `dalan setup --client NAME` prints the settings entry and `--write` adds only the Dalan entry to that agent's own settings file. Every agent has a guide and a row in one comparison page. This release also adds a cookbook of everyday tasks (delegate and wait, answer a worker's question, publish a pull request, troubleshoot), clearer help text and refusals, and a bridge that starts for any user account.

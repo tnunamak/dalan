@@ -55,7 +55,10 @@ try {
   assert.deepEqual(progress.filter(p => /^SCAN (p|m)\b/.test(p)), [], 'get() must not scan progress or its worker-message join');
   assert.deepEqual(fullScans(get.flatMap(x => x.plan)), [], 'get() scans no whole table');
   const status = plansOf(s, () => s.status({ limits, capacity: 6 }));
-  assert.deepEqual(fullScans(status.flatMap(x => x.plan)), [], `status() scans no whole table: ${JSON.stringify(fullScans(status.flatMap(x => x.plan)))}`);
+  // A newest-rows window walks the rowid index backwards and stops at its LIMIT; it is not a whole-table scan.
+  const windowed = x => /^SELECT [^;]* FROM \w+ ORDER BY (?:id|rowid) DESC LIMIT \?$/.test(x.sql.trim());
+  const statusScans = fullScans(status.filter(x => !windowed(x)).flatMap(x => x.plan));
+  assert.deepEqual(statusScans, [], `status() scans no whole table: ${JSON.stringify(statusScans)}`);
   assert(find(status, 'SELECT DISTINCT target_worker').plan.some(p => p.includes('assignments_worker_status')), 'status() reads worker names from the index');
   const indexedWorkerSearch = plan => plan.some(p => /SEARCH claims USING (?:COVERING )?INDEX claims_worker_time \(<expr>[=>]/.test(p));
   assert(indexedWorkerSearch(find(status, 'ORDER BY claimed_at DESC LIMIT 1').plan), 'status() seeks to the worker before looking for the last claim');

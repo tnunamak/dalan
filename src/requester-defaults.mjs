@@ -16,6 +16,40 @@ function run(file, args, timeout = 20000) {
   });
 }
 
+// Plan only exact advertised remote identities. Unqualified names can identify one
+// head OR one tag; hexadecimal abbreviations require the API (or an explicit named ref).
+function gitFallbackTargets(ref, pr) {
+  if (pr) return { head: `refs/pull/${pr}/head` };
+  if (ref === undefined || ref === 'HEAD') return { head: 'HEAD' };
+  if (typeof ref !== 'string') return null;
+  if (ref.startsWith('refs/heads/') && ref.length > 'refs/heads/'.length) return { head: ref };
+  if (ref.startsWith('refs/tags/') && ref.length > 'refs/tags/'.length) return { tag: ref };
+  if (ref.startsWith('refs/') || /^[a-f0-9]{4,40}$/i.test(ref)) return null;
+  return { head: `refs/heads/${ref}`, tag: `refs/tags/${ref}` };
+}
+
+function exactGitRef(stdout, { head, tag }) {
+  if (typeof stdout !== 'string') return null;
+  const peeled = tag && `${tag}^{}`;
+  const requested = new Set([head, tag, peeled].filter(Boolean));
+  const matches = new Map();
+  for (const row of stdout.split(/\r?\n/)) {
+    if (row === '') continue;
+    const fields = /^([a-f0-9]{40})\t([^\s]+)$/i.exec(row);
+    if (!fields) return null;
+    const [, sha, name] = fields;
+    if (!requested.has(name)) continue;
+    if (matches.has(name) || /^0{40}$/.test(sha)) return null;
+    matches.set(name, sha.toLowerCase());
+  }
+  const headSha = matches.get(head), tagSha = matches.get(tag), peeledSha = matches.get(peeled);
+  if ((headSha && tagSha) || (peeledSha && !tagSha)) return null;
+  // A peeled row identifies the exact tag's target, not another candidate ref.
+  // The bridge still verifies that the selected object can be used as a commit.
+  return headSha ?? peeledSha ?? tagSha ?? null;
+}
+
+
 // Resolve a branch, tag, short SHA or the default branch (ref undefined) to the
 // full pushed commit SHA. GitHub's API resolves all of these; plain git can
 // resolve only names, so it is the fallback for hosts without the gh CLI.
@@ -24,15 +58,20 @@ export async function resolveGithubCommit(repo, ref) {
   if (ref !== undefined && !REF.test(ref)) throw Object.assign(new Error('base must be a commit SHA or branch name'), { code: 'invalid_base' });
   // Hermetic tests set this so no network lookup is attempted.
   if (process.env.DALAN_TEST_NO_GITHUB === '1') throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
-  // "#123" or "pull/123" names a pull request: the work starts from its current head commit.
-  const pr = /^(?:#|pull\/)(\d{1,9})$/.exec(ref ?? '')?.[1];
+  // A PR name (short or full) denotes its current head, never its merge ref.
+  const pr = /^(?:#|pull\/)(\d{1,9})$/.exec(ref ?? '')?.[1] ??
+    /^refs\/pull\/(\d{1,9})\/head$/.exec(ref ?? '')?.[1];
   const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
   const sha = viaApi?.trim();
   if (sha && FULL_SHA.test(sha)) return sha.toLowerCase();
-  const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, pr ? `refs/pull/${pr}/head` : ref ?? 'HEAD']);
-  const line = remote?.split('\n').find(row => row.trim());
-  const found = line?.split(/\s+/)[0];
-  if (found && FULL_SHA.test(found)) return found.toLowerCase();
+  const targets = gitFallbackTargets(ref, pr);
+  if (targets) {
+    const { head, tag } = targets;
+    const patterns = [head, tag, tag && `${tag}^{}`].filter(Boolean);
+    const remote = await run('git', ['ls-remote', `https://github.com/${repo}.git`, ...patterns]);
+    const found = exactGitRef(remote, targets);
+    if (found !== null) return found;
+  }
   throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
 }
 

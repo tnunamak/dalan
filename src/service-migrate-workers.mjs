@@ -5,8 +5,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { loadCapacity } from './projects.mjs';
 import { loadEffectiveOwnerWorkers, parseWorkers, updateWorkerRepoPolicy, workerRepoMigrationFile } from './workers.mjs';
 
+// These statuses describe only the supplied databases and selected rows, never live authority.
+function tableCoverage(supplied, examined, observed) {
+  const status = supplied === 0 ? 'no_source_database'
+    : examined === 0 ? 'table_not_found'
+    : examined < supplied ? 'partial_table_coverage'
+    : observed === 0 ? 'observed_empty'
+    : 'observed_rows';
+  return {
+    status, tables_examined: examined, databases_without_table: supplied - examined,
+    rows_observed: examined > 0 ? observed : null,
+  };
+}
+
 function reenrollmentIntent(files, workers) {
   const subscriptions = [], destinationApprovals = [];
+  const asOf = new Date().toISOString();
+  let tablesWithExpiry = 0, tablesWithoutExpiry = 0, approvalTables = 0;
   for (const file of files) {
     const db = new DatabaseSync(path.resolve(file), { readOnly: true });
     try {
@@ -15,19 +30,32 @@ function reenrollmentIntent(files, workers) {
         // Never select encrypted connection/secret columns. Callback paths and queries can also contain credentials.
         const hasExpiry = db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='expires_at'").get();
         const rows = hasExpiry
-          ? db.prepare("SELECT worker,url,count(*) count FROM subscriptions WHERE state='active' AND expires_at>? GROUP BY worker,url").all(new Date().toISOString())
+          ? db.prepare("SELECT worker,url,count(*) count FROM subscriptions WHERE state='active' AND expires_at>? GROUP BY worker,url").all(asOf)
           : db.prepare("SELECT worker,url,count(*) count FROM subscriptions WHERE state='active' GROUP BY worker,url").all();
+        if (hasExpiry) tablesWithExpiry++;
+        else tablesWithoutExpiry++;
+        const evidence = hasExpiry ? 'expiry_filtered' : 'legacy_active_unverified';
         for (const row of rows) {
           if (!Object.hasOwn(workers, row.worker)) throw new Error(`subscription refers to unknown worker ${row.worker}`);
           let callbackOrigin = null;
           try { const url = new URL(row.url); if (['https:', 'http:'].includes(url.protocol)) callbackOrigin = url.origin; } catch { /* manual re-enrolment required */ }
           const old = subscriptions.find(item => item.worker === row.worker && item.callback_origin === callbackOrigin);
-          if (old) old.count += Number(row.count);
-          else subscriptions.push({ worker: row.worker, callback_origin: callbackOrigin, count: Number(row.count), action: 'reconnect_then_events_subscribe' });
+          const count = Number(row.count);
+          if (old) {
+            old.count += count;
+            old.lifetime_evidence[evidence] += count;
+          } else {
+            subscriptions.push({
+              worker: row.worker, callback_origin: callbackOrigin, count, action: 'reconnect_then_events_subscribe',
+              lifetime_evidence: { expiry_filtered: 0, legacy_active_unverified: 0, [evidence]: count },
+            });
+          }
         }
       }
       if (hasTable('destination_approvals')) {
-        for (const row of db.prepare("SELECT json_extract(snapshot,'$.worker') worker,count(*) count FROM destination_approvals GROUP BY json_extract(snapshot,'$.worker')").all()) {
+        const rows = db.prepare("SELECT json_extract(snapshot,'$.worker') worker,count(*) count FROM destination_approvals GROUP BY json_extract(snapshot,'$.worker')").all();
+        approvalTables++;
+        for (const row of rows) {
           if (!Object.hasOwn(workers, row.worker)) throw new Error(`destination approval refers to unknown worker ${row.worker}`);
           const old = destinationApprovals.find(item => item.worker === row.worker);
           if (old) old.count += Number(row.count);
@@ -36,7 +64,23 @@ function reenrollmentIntent(files, workers) {
       }
     } finally { db.close(); }
   }
-  return { subscriptions, destination_approvals: destinationApprovals };
+  const expiryFiltered = subscriptions.reduce((sum, item) => sum + item.lifetime_evidence.expiry_filtered, 0);
+  const legacyUnverified = subscriptions.reduce((sum, item) => sum + item.lifetime_evidence.legacy_active_unverified, 0);
+  const approvalRows = destinationApprovals.reduce((sum, item) => sum + item.count, 0);
+  return {
+    subscriptions, destination_approvals: destinationApprovals,
+    inventory_coverage: {
+      source_databases: files.length,
+      subscriptions: {
+        ...tableCoverage(files.length, tablesWithExpiry + tablesWithoutExpiry, expiryFiltered + legacyUnverified),
+        tables_with_expiry: tablesWithExpiry, tables_without_expiry: tablesWithoutExpiry,
+        // Passing the stored expiry filter is not a live-lifetime or re-enrolment check.
+        expiry_filtered_rows: tablesWithExpiry > 0 ? expiryFiltered : null,
+        legacy_active_unverified_rows: tablesWithoutExpiry > 0 ? legacyUnverified : null,
+      },
+      destination_approvals: tableCoverage(files.length, approvalTables, approvalRows),
+    },
+  };
 }
 
 export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers = [] }) {

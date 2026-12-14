@@ -136,7 +136,7 @@ try {
   await call('apply_patch',{request_id:selection,claim_id:selectionClaim,patch:patch('source.txt')});
   const selectArgs={request_id:selection,claim_id:selectionClaim,check_id:'tests'};
   const invalidSelection=await call('run_check',{...selectArgs,test_files:['test/missing.test.mjs']});
-  assert.match(invalidSelection.reason,/check_test_files_invalid/);
+  assert.match(invalidSelection.reason,/check_test_files_unavailable/);
   assert.equal(rows('SELECT count(*) n FROM check_jobs WHERE request_id=?',selection)[0].n,0);
   const selected=await call('run_check',{...selectArgs,test_files:['test/chosen.test.mjs']});
   assert.equal(selected.status,'completed',JSON.stringify(selected));
@@ -295,8 +295,17 @@ try {
   assert.deepEqual(rows("SELECT id FROM check_jobs WHERE request_id=? AND status='running'",g).map(row=>row.id),[gCheck]);
   const visible=await call('workspace_result',{request_id:g,claim_id:gClaim});
   assert(visible.checks.some(check=>check.check_run_id===gCheck),'the pending run is visible to the worker');
+  // get must surface the same pending check: a worker that polls get instead
+  // of workspace_result otherwise sees claimed/report null with no exit.
+  const during=await call('get',{request_id:g});
+  assert.equal(during.checks_pending,true,JSON.stringify(during));
+  assert.equal(during.check_run_id,gCheck);
+  assert.equal(during.reason,'checks_running');
+  assert.match(during.guidance,/Poll workspace_result.*finish with the same arguments/);
   fs.unlinkSync(retryFixture);
   for(let i=0;i<400&&rows("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running'",g).length;i++)await new Promise(resolve=>setTimeout(resolve,100));
+  const settled=await call('get',{request_id:g});
+  assert.equal(settled.checks_pending,false,'get stops reporting a pending check once it ends');
   await finish(g,gClaim);
   assert(reported(g),'the retried finish stores the report');
   assert.deepEqual(events(g).map(e=>e.type),['check_started','check_passed'],JSON.stringify(events(g)));

@@ -66,10 +66,10 @@ assert.equal(item10.group, 'undecided'); assert.deepEqual(item10.next, [`dalan d
 assert.equal(inboxItem(state(11)).group, 'finished_unread', 'an unread result is still finished_unread');
 assert.equal(inboxItem(state(1)), null, 'a decided result is not listed');
 db.prepare("INSERT INTO notifications(id,request_id,kind,state,created_at) VALUES('n12',?,'t3','delivered',?)").run(rid(12), new Date(t0).toISOString());
-assert.equal(inboxItem(state(12)).group, 'undecided', 'delivered to T3 and unread by the owner still needs a decision');
+assert.equal(inboxItem(state(12)).group, 'finished_unread', 'a delivered T3 notice is transport, not a read: the result stays unread');
 assert.equal(inboxItem({ ...state(10), inbox: { ...state(10).inbox, decision: undefined } }), null, 'an older bridge without the field is not asked');
 const box = buildInbox([state(10), state(11), state(12), state(1)], 'all');
-assert.deepEqual(box.counts, { finished_unread: 1, question: 0, undecided: 2, cancelled_unread: 0, held_wake: 0 });
+assert.deepEqual(box.counts, { finished_unread: 2, question: 0, undecided: 1, cancelled_unread: 0, held_wake: 0 });
 assert.match(formatInbox(box), /undecided  req_10_aaaaaaaa.*dalan decide req_10_aaaaaaaa accepted\|applied/);
 assert.ok(formatInbox(box).indexOf('finished_unread') < formatInbox(box).indexOf('undecided'));
 

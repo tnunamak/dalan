@@ -8,6 +8,7 @@ import os from 'node:os';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { explainStatus, statusEvidence } from '../src/status-evidence.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const home = await mkdtemp(path.join(os.tmpdir(), 'dalan-status-evidence-'));
@@ -16,7 +17,7 @@ const store = new Store(path.join(home, 'bridge.db'), { now: () => now });
 const socket = path.join(home, '.local/share/dot-bridge/admin.sock');
 const assignment = request_id => ({ schema_version: 1, request_id, brief: 'Check status', inputs: [], expected_output: 'Facts', execution_scope: 'read-only' });
 const runCli = args => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, ['bin/dalan.mjs', 'status', ...args], { cwd: repo, env: { ...process.env, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['bin/dalan.mjs', 'status', ...args], { cwd: repo, env: { ...process.env, HOME: home, DALAN_HOME: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', chunk => stdout += chunk);
   child.stderr.on('data', chunk => stderr += chunk);
@@ -107,7 +108,85 @@ function checkAdmissionEvidence() {
   console.log('PASS admission claim evidence: zero, below threshold, exact minimum, and no fabricated start samples');
 }
 
+function checkBoundedStatusEvidence() {
+  const db = new DatabaseSync(':memory:');
+  let textRowsRead = 0;
+  const fixture = { stamp: () => new Date(now).toISOString(), db: { prepare(sql) {
+    const statement = db.prepare(sql);
+    const counted = rows => {
+      textRowsRead += rows.filter(row => row && typeof row.text === 'string').length;
+      return rows;
+    };
+    return { all: (...args) => counted(statement.all(...args)), get: (...args) => counted([statement.get(...args)])[0] };
+  } } };
+  const read = () => statusEvidence(fixture, { maxRowsPerSource: 3 });
+  const ids = evidence => evidence.evidence.map(row => row.request_id).sort();
+  const coverage = sources => ({ state: 'recent_rows', max_rows_per_source: 3, truncated_sources: sources });
+  const prose = 'unpublished fixture prose';
+  try {
+    db.exec(`
+      CREATE TABLE progress (id INTEGER PRIMARY KEY, request_id TEXT, created_at TEXT, note TEXT);
+      CREATE TABLE reports (request_id TEXT, created_at TEXT, summary TEXT);
+      CREATE TABLE late_evidence (request_id TEXT, created_at TEXT, summary TEXT);
+      CREATE TABLE alert_cursors (name TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
+      INSERT INTO alert_cursors VALUES ('denial_progress', 77), ('denial_report', 88);
+    `);
+    const insert = {
+      progress: db.prepare('INSERT INTO progress (id,request_id,created_at,note) VALUES(?,?,?,?)'),
+      report: db.prepare('INSERT INTO reports (rowid,request_id,created_at,summary) VALUES(?,?,?,?)'),
+      late_evidence: db.prepare('INSERT INTO late_evidence (rowid,request_id,created_at,summary) VALUES(?,?,?,?)'),
+    };
+    const add = (source, row, id, text) => insert[source].run(row, id, new Date(now + row).toISOString(), `${text}. ${prose}`);
+    add('progress', 1, 'aged', 'Guardian auto-stop');
+    add('progress', 17, 'still-recent', 'Guardian approval required');
+    add('progress', 10000, 'not-denial', 'waiting for routine confirmation');
+    add('progress', 50000, 'newest', 'action denied');
+    const first = read();
+    assert.deepEqual(ids(first.denial_suspected), ['newest', 'still-recent'], 'old matches beyond the newest three actual rows must not persist');
+    assert.deepEqual(ids(first.worker_reported_guardian_wait), ['still-recent']);
+    assert.deepEqual(first.evidence_coverage, coverage(['progress']));
+    assert.equal(textRowsRead, 3, 'first read does not inspect omitted message text');
+    assert.deepEqual(read(), first);
+    assert.equal(textRowsRead, 3, 'an unchanged read must not reread retained message text');
+
+    add('progress', 50001, 'later-nonmatch', 'routine work complete');
+    const later = read();
+    assert.deepEqual(ids(later.denial_suspected), ['newest']);
+    assert.equal(later.worker_reported_guardian_wait.count, 0, 'a newer nonmatch also displaces an old observation');
+    assert.equal(textRowsRead, 4, 'incremental read only classifies the unseen row');
+
+    add('progress', 60000, 'burst-too-old', 'denied');
+    add('progress', 62000, 'shared', 'not approved');
+    add('progress', 64000, 'burst-wait', 'paused out of precaution');
+    add('progress', 66000, 'burst-clean', 'ordinary update');
+    add('report', 2, 'report-aged', 'denied');
+    add('report', 50, 'report-recent', 'auto-review noted');
+    add('report', 10000, 'report-clean', 'ordinary update');
+    add('report', 100001, 'shared', 'denied');
+    add('late_evidence', 1, 'late-aged', 'denied');
+    add('late_evidence', 18, 'late-clean', 'ordinary update');
+    add('late_evidence', 9900, 'timing-only', 'waiting for routine confirmation');
+    add('late_evidence', 11000, 'late-wait', 'Guardian approval requested');
+    const burst = read();
+    assert.equal(textRowsRead, 13, 'a burst visits at most three new texts per source');
+    assert.equal(burst.denial_suspected.count, 4, 'the same request can contribute observations but counts once');
+    assert.deepEqual(ids(burst.denial_suspected), ['burst-wait', 'late-wait', 'report-recent', 'shared', 'shared']);
+    assert.deepEqual(ids(burst.worker_reported_guardian_wait), ['burst-wait', 'late-wait']);
+    assert.deepEqual(burst.evidence_coverage, coverage(['progress', 'report', 'late_evidence']));
+    assert.equal(burst.worker_pause, 'unknown');
+    for (const row of burst.denial_suspected.evidence) assert.deepEqual(Object.keys(row).sort(), ['at', 'request_id', 'row_id', 'source']);
+    const explain = explainStatus(burst);
+    assert.match(explain, /evidence_coverage=recent_rows\(limit:3,older_omitted:progress\+report\+late_evidence\)/);
+    assert.match(explain, /worker_pause=unknown/);
+    for (const output of [JSON.stringify(burst), explain]) assert.doesNotMatch(output, /unpublished fixture prose|paused out of precaution|auto-review noted/);
+    assert.deepEqual(db.prepare('SELECT last_id FROM alert_cursors ORDER BY name').all().map(row => row.last_id), [77, 88]);
+    assert.deepEqual(read(), burst);
+    assert.equal(textRowsRead, 13, 'repeated status still does not reread text');
+  } finally { db.close(); }
+}
+
 try {
+  checkBoundedStatusEvidence();
   checkRewakeHops();
   checkAdmissionEvidence();
   await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });

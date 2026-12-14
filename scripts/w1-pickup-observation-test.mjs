@@ -54,7 +54,7 @@ test('NoticeFallbackAndRestallPreserveOneIntentPerEpisode',()=>{
   expect(transport(f,13,'ack'),'recorded');
   assert.deepEqual(run(f,13),first);
   assert.equal(f.read(exact,13).intents.length,1);
-  expect(f.record(exact,{kind:'recovered',at:14,cause:'pickup',issuer:'fixture-qualified-monitor'}),'recorded');
+  expect(f.record(exact,{kind:'recovered',at:14,cause:'pickup',episode:first.notice.episode,issuer:'fixture-qualified-monitor'}),'recorded');
   expect(run(f,20),'not-due');
   expect(eligibility(f,21,true),'recorded');
   expect(run(f,30),'not-due');
@@ -67,4 +67,46 @@ test('NoticeFallbackAndRestallPreserveOneIntentPerEpisode',()=>{
   expect(eligibility(f,33,true),'unavailable');
   expect(run(f,40),'not-due');
   assert.equal(f.read(exact,40).intents.length,2);
+});
+
+
+const recover=(f,at,episode,scope=exact)=>f.record(scope,{kind:'recovered',at,episode,cause:'pickup',issuer:'fixture-qualified-monitor'});
+
+test('StaleRecoveryCannotCloseNewPickupEpisode',()=>{
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10});
+  expect(f.begin(profile),'tracked');
+  expect(eligibility(f,1,true),'recorded');
+  const first=run(f,11);
+  expect(first,'intent');
+  expect(recover(f,12,first.notice.episode),'recorded');
+  expect(eligibility(f,20,true),'recorded');
+  const second=run(f,30);
+  expect(second,'intent');
+  assert.notEqual(second.notice.episode,first.notice.episode);
+
+  expect(recover(f,31,first.notice.episode),'unavailable');
+  expect(recover(f,31,second.notice.episode,{...exact,epoch:2}),'unavailable');
+  assert.deepEqual(run(f,31),second);
+  assert.equal(f.read(exact,31).intents.length,2);
+  expect(recover(f,32,second.notice.episode),'recorded');
+  expect(run(f,32),'not-due');
+});
+
+test('RecoveryTickCannotRearmPickupEpisode',()=>{
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10});
+  expect(f.begin(profile),'tracked');
+  expect(eligibility(f,5,true),'recorded');
+  expect(recover(f,6,1),'recorded');
+  expect(eligibility(f,6,true),'unavailable');
+  expect(run(f,16),'not-due');
+
+  expect(eligibility(f,17,true),'recorded');
+  const current=f.read(exact,17);
+  assert.deepEqual([current.episode,current.episodeStartedAt,current.recoveredAt],[2,17,6]);
+  expect(recover(f,17,current.episode),'unavailable');
+  expect(run(f,26),'not-due');
+  const notice=run(f,27);
+  expect(notice,'intent');
+  assert.equal(notice.notice.episode,2);
+  assert.equal(f.read(exact,27).intents.length,1);
 });

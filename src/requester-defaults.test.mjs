@@ -1,11 +1,118 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { completeRequest } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute } from './mcp-stdio.mjs';
 
 const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
+// Use the actual resolver source with an inert replacement for its only process-launch import.
+// Even a regression in fallback arguments cannot start gh, Git, a shell or a network connection.
+function fallbackFixture(gitRows, ghReply = null) {
+  const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8');
+  const importLine = "import { execFile } from 'node:child_process';";
+  assert.equal(source.split(importLine).length, 2);
+  const calls = [];
+  const execFile = (file, args, _options, callback) => {
+    calls.push([file, ...args]);
+    assert.ok(file === 'gh' || file === 'git');
+    const reply = file === 'gh' ? ghReply : gitRows;
+    callback(reply === null ? new Error('fixture command unavailable') : null, reply);
+  };
+  const resolve = runInNewContext(
+    source.replace(importLine, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
+    { execFile, process: { env: {} } },
+  );
+  return { calls, resolve };
+}
+
+const ALT_SHA = 'c'.repeat(40);
+const refs = (...entries) => entries.map(([sha, name]) => sha + '\t' + name).join('\n') + '\n';
+const fallbackRemote = 'https://github.com/o/r.git';
+
+test('Git fallback refuses same-name branch and tag instead of taking the first row', async () => {
+  for (const tagTip of [ALT_SHA, SHA]) {
+    const entries = [[SHA, 'refs/heads/release'], [tagTip, 'refs/tags/release']];
+    for (const order of [entries, [...entries].reverse()]) {
+      const f = fallbackFixture(refs(...order));
+      await assert.rejects(f.resolve('o/r', 'release'), { code: 'base_unresolved' });
+      assert.deepEqual(f.calls[1], ['git', 'ls-remote', fallbackRemote,
+        'refs/heads/release', 'refs/tags/release', 'refs/tags/release^{}']);
+    }
+  }
+});
+
+test('Git fallback resolves only the identified HEAD or exact branch, regardless of an unrelated first row', async () => {
+  for (const ref of [undefined, 'HEAD']) {
+    const f = fallbackFixture(refs([ALT_SHA, 'refs/heads/not-the-default'], [SHA.toUpperCase(), 'HEAD']));
+    assert.equal(await f.resolve('o/r', ref), SHA);
+    assert.deepEqual(f.calls[1], ['git', 'ls-remote', fallbackRemote, 'HEAD']);
+  }
+  for (const ref of ['release/fix', 'refs/heads/release/fix']) {
+    const f = fallbackFixture(refs([ALT_SHA, 'refs/heads/mirror/release/fix'], [SHA, 'refs/heads/release/fix']));
+    assert.equal(await f.resolve('o/r', ref), SHA);
+  }
+  const explicit = fallbackFixture(refs([ALT_SHA, 'refs/tags/topic'], [SHA, 'refs/heads/topic']));
+  assert.equal(await explicit.resolve('o/r', 'refs/heads/topic'), SHA);
+  assert.deepEqual(explicit.calls[1], ['git', 'ls-remote', fallbackRemote, 'refs/heads/topic']);
+});
+
+test('Git fallback uses the exact ordinary tag or the paired peeled target for an annotated tag', async () => {
+  for (const ref of ['release', 'refs/tags/release']) {
+    const plain = fallbackFixture(refs([SHA, 'refs/tags/release']));
+    assert.equal(await plain.resolve('o/r', ref), SHA);
+    const tagged = fallbackFixture(refs([ALT_SHA, 'refs/tags/release'], [SHA, 'refs/tags/release^{}']));
+    assert.equal(await tagged.resolve('o/r', ref), SHA);
+  }
+  const incompatibleName = fallbackFixture(refs([ALT_SHA, 'refs/heads/release'], [SHA, 'refs/tags/release']));
+  assert.equal(await incompatibleName.resolve('o/r', 'refs/tags/release'), SHA);
+  assert.deepEqual(incompatibleName.calls[1], ['git', 'ls-remote', fallbackRemote, 'refs/tags/release', 'refs/tags/release^{}']);
+});
+
+test('Git fallback resolves only the current exact pull head, never the pull merge ref', async () => {
+  for (const ref of ['#42', 'pull/42', 'refs/pull/42/head']) {
+    const f = fallbackFixture(refs([ALT_SHA, 'refs/pull/42/merge'], [SHA, 'refs/pull/42/head']));
+    assert.equal(await f.resolve('o/r', ref), SHA);
+    assert.deepEqual(f.calls, [
+      ['gh', 'api', 'repos/o/r/pulls/42', '--jq', '.head.sha'],
+      ['git', 'ls-remote', fallbackRemote, 'refs/pull/42/head'],
+    ]);
+  }
+  const mergeOnly = fallbackFixture(refs([ALT_SHA, 'refs/pull/42/merge']));
+  await assert.rejects(mergeOnly.resolve('o/r', '#42'), { code: 'base_unresolved' });
+});
+
+test('Git fallback refuses malformed, duplicate, incomplete and unrelated replies', async () => {
+  for (const [ref, response] of [
+    ['release', refs([ALT_SHA, 'refs/heads/other'])],
+    ['release', refs([SHA, 'refs/heads/release'], [SHA, 'refs/heads/release'])],
+    ['release', SHA + '\n'],
+    ['release', refs(['not-a-full-object-id', 'refs/heads/release'])],
+    ['release', refs([ALT_SHA, 'refs/tags/release^{}'])],
+    ['release', refs([SHA, 'refs/heads/release'], [ALT_SHA, 'refs/tags/release^{}'])],
+    ['release', refs([SHA, 'refs/heads/release']) + 'unparseable extra line\n'],
+    ['refs/heads/unknown', ''],
+    [undefined, refs([SHA, 'refs/heads/main'])],
+    ['deadbeef', refs([SHA, 'refs/heads/deadbeef'])],
+  ]) {
+    const f = fallbackFixture(response);
+    await assert.rejects(f.resolve('o/r', ref), { code: 'base_unresolved' });
+  }
+});
+
+test('GitHub full-SHA response remains authoritative and invalid input starts neither command', async () => {
+  const f = fallbackFixture(null, SHA.toUpperCase() + '\n');
+  assert.equal(await f.resolve('o/r', 'deadbeef'), SHA);
+  assert.deepEqual(f.calls, [['gh', 'api', 'repos/o/r/commits/deadbeef', '--jq', '.sha']]);
+  const invalid = fallbackFixture(null);
+  await assert.rejects(invalid.resolve('invalid repo', 'main'), { code: 'invalid_repo' });
+  await assert.rejects(invalid.resolve('o/r', '--danger'), { code: 'invalid_base' });
+  assert.deepEqual(invalid.calls, []);
+});
+
+
 
 test('a plain repository request gets a full commit, the whole repository and host tests', async () => {
   const { args, filled } = await completeRequest({ repo: 'o/r', assignment: { request_id: 'plain_request_01', inputs: [], execution_scope: 'implementation' } }, { resolve });

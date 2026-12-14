@@ -21,7 +21,7 @@ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
-import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { BUSY_FINISH_REPLAY, canAcceptBusyFinish, canonicalBusyFinishAttachments, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -31,7 +31,89 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
 const materializedCandidates=path.join(root,'materialized-candidates');
+function syncArtifactDirectories() {
+  for(const directory of [artifacts,root]) {
+    const fd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+    try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+  }
+}
+function workspaceArtifactIdentity(id,file) {
+  return workspaceArtifactSnapshot(id,file)?.identity??null;
+}
+function workspaceArtifactSnapshot(id,file) {
+  if(!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)||file!==path.join(artifacts,id)||
+    !fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()||
+    !fs.lstatSync(artifacts,{throwIfNoEntry:false})?.isDirectory())
+    throw new Error('artifact retirement path is not in the workspace artifact directory');
+  const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if(!info) return null;
+  return {identity:regularArtifactIdentity(info),size:info.size,modifiedNs:info.mtimeNs};
+}
+function regularArtifactIdentity(info) {
+  const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
+  if(!info.isFile()||identity.some(value=>typeof value!=='bigint'))
+    throw new Error('artifact retirement requires a regular file with an exact identity');
+  return identity.join(':');
+}
+// Verify one bounded byte stream and keep that descriptor pinned through
+// the optional durability barriers and final pathname-generation comparison.
+function inspectWorkspaceUpload(row,{sync=false,expectedIdentity=null}={}) {
+  if(!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024) throw new Error('artifact integrity failure');
+  const named=workspaceArtifactIdentity(row.id,row.path);
+  if(named===null) throw new Error('artifact integrity failure');
+  if(expectedIdentity!==null&&named!==expectedIdentity) throw new Error('artifact generation changed');
+  const fd=fs.openSync(row.path,(sync?fs.constants.O_RDWR:fs.constants.O_RDONLY)|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const observed=fs.fstatSync(fd,{bigint:true});
+    if(observed.size!==BigInt(row.size)||regularArtifactIdentity(observed)!==named)
+      throw new Error('artifact generation changed');
+    const contents=Buffer.alloc(row.size);
+    let offset=0;
+    while(offset<contents.length) {
+      const n=fs.readSync(fd,contents,offset,contents.length-offset,offset);
+      if(n===0) throw new Error('artifact integrity failure');
+      offset+=n;
+    }
+    if(sha(contents)!==row.sha256) throw new Error(sync?'artifact digest mismatch':'artifact integrity failure');
+    if(sync) {
+      fs.fsyncSync(fd);
+      syncArtifactDirectories();
+    }
+    if(regularArtifactIdentity(fs.fstatSync(fd,{bigint:true}))!==named||workspaceArtifactIdentity(row.id,row.path)!==named)
+      throw new Error('artifact generation changed');
+    return contents;
+  } finally {fs.closeSync(fd);}
+}
+
+// Keep internal finish proof off the public pending reply, including its
+// historical serialized shape. Only this bridge-created object can name it.
+const busyFinishAttempts=new WeakMap();
 const WORKSPACE_RETENTION_MS=6*3600000;
+// Logical, unsealed upload staging. Sealed artifact retention and per-file
+// limits are separate, as is cleanup of unindexed physical leftovers.
+const UPLOAD_STAGE_JOB={count:64,bytes:64*1024*1024};
+const UPLOAD_STAGE_OWNER={count:256,bytes:256*1024*1024};
+// Opaque orphan names have no trustworthy request or owner attribution.
+const ORPHAN_RETIREMENT_RESERVE={count:64,bytes:256*1024*1024};
+
+function requireUploadStageCapacity(db,requestId,principal,addedCount,addedBytes) {
+  if(!addedCount&&!addedBytes) return;
+  const job=db.prepare(`SELECT count(*) count,total(bytes) bytes FROM (
+    SELECT max(size,0) bytes FROM artifacts WHERE request_id=? AND kind='upload' AND sealed=0
+    UNION ALL SELECT byte_charge FROM workspace_upload_retirement_charges WHERE request_id=?
+  )`).get(requestId,requestId);
+  if(job.count+addedCount>UPLOAD_STAGE_JOB.count||job.bytes+addedBytes>UPLOAD_STAGE_JOB.bytes)
+    throw coded('upload_stage_limit','This job has reached its unsealed upload staging limit.');
+  const owner=db.prepare(`SELECT count(*) count,total(bytes) bytes FROM (
+    SELECT max(a.size,0) bytes
+    FROM artifacts a LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=a.id
+    LEFT JOIN claims c ON c.request_id=a.request_id AND c.claim_id=a.claim_id
+    WHERE a.kind='upload' AND a.sealed=0 AND coalesce(o.principal,c.subject)=?
+    UNION ALL SELECT byte_charge FROM workspace_upload_retirement_charges WHERE principal=?
+  )`).get(principal,principal);
+  if(owner.count+addedCount>UPLOAD_STAGE_OWNER.count||owner.bytes+addedBytes>UPLOAD_STAGE_OWNER.bytes)
+    throw coded('upload_stage_limit','This owner has reached its unsealed upload staging limit.');
+}
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
 // What a check ran: its declared test_paths, else the test files its argv names.
@@ -1188,16 +1270,54 @@ export class Workspace {
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
-    const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
+    const expiredArtifact=db.prepare(`SELECT x.id,x.path,x.request_id,x.kind,x.sealed,x.size,
+        coalesce(o.principal,c.subject) staging_principal
+      FROM artifacts x LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=x.id
+      LEFT JOIN claims c ON c.request_id=x.request_id AND c.claim_id=x.claim_id
+      WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
+      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims held USING(request_id)
+        WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
+    const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
+    const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
+      VALUES(?,?,?) ON CONFLICT DO NOTHING`);
+    const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
+      (artifact_id,path,file_identity,request_id,principal,byte_charge) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`);
+    const deleteArtifact=db.prepare('DELETE FROM artifacts WHERE id=? AND path=?');
     for(let i=0;i<artifactIds.length;i++) {
       if(i%100===0) await yieldLoop();
-      const row=expiredArtifact.get(artifactIds[i],now); if(!row) continue;
-      try{await fs.promises.unlink(row.path);}catch(e){if(e.code!=='ENOENT'){failed({artifact_id:row.id},e);continue;}}
-      db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id);summary.artifacts_removed++;
+      const id=artifactIds[i];
+      try {
+        this.store.transaction(()=>{
+          const row=expiredArtifact.get(id,now);
+          // A historical overlap may have a different generation recorded
+          // under this ID or pathname. Do not replace its charge or the current index.
+          if(!row||retiring.get(id,row.path)) return;
+          const snapshot=workspaceArtifactSnapshot(id,row.path);
+          if(!snapshot) return;
+          // Move the index and any staging charge to the exact retirement in
+          // one commit. A quarantine that may still occupy disk is not free.
+          if(retire.run(id,row.path,snapshot.identity).changes!==1) throw new Error('artifact retirement was not reserved');
+          if(row.kind==='upload'&&row.sealed===0) {
+            // Saturate only beyond the largest admission limit; there is no
+            // reason to narrow an abnormally large file into the open budget.
+            const maxCharge=UPLOAD_STAGE_OWNER.bytes+1;
+            const physical=Number(snapshot.size>BigInt(maxCharge)?BigInt(maxCharge):snapshot.size);
+            const bytes=Math.min(maxCharge,Math.max(0,row.size,physical));
+            chargeRetirement.run(id,row.path,snapshot.identity,row.request_id,row.staging_principal||null,bytes);
+          }
+          if(deleteArtifact.run(id,row.path).changes!==1) throw new Error('artifact retirement index changed');
+        });
+      } catch(error) { failed({artifact_id:id},error); }
     }
-    const orphanCutoff=Date.parse(now)-24*60*60*1000;
-    const artifactIndexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+
+    // First commit any aged unindexed generation into its own bounded
+    // reserve; send it through the same fenced cleanup as other retirements.
+    const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
+    const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
+    const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
+      (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
     let entries=[];
     try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
     catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
@@ -1207,16 +1327,42 @@ export class Workspace {
       if(!item.isFile()||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) continue;
       const file=path.join(artifacts,id);
       try {
-        // Artifact writers hold this same database write transaction from file creation to index insertion.
+        this.store.transaction(()=>{
+          if(indexed.get(id,file)||retiring.get(id,file)) return;
+          const observed=workspaceArtifactSnapshot(id,file);
+          if(!observed||observed.modifiedNs>orphanCutoff) return;
+          const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
+          // A single oversized file consumes the entire reserve. Do not
+          // count it as a small file or infer ownership from its name.
+          const size=Number(observed.size>limit?limit:observed.size);
+          if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes) return;
+          if(retire.run(id,file,observed.identity).changes!==1) throw new Error('orphan artifact retirement was not reserved');
+          chargeOrphan.run(id,file,observed.identity,size);
+        });
+      } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
+    }
+
+    const retirements=db.prepare('SELECT artifact_id,path,file_identity FROM workspace_artifact_retirements').all();
+    const stillRetired=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    const clearRetired=db.prepare('DELETE FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    for(let i=0;i<retirements.length;i++) {
+      if(i%100===0) await yieldLoop();
+      const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
+      try {
         const removed=this.store.transaction(()=>{
-          if(artifactIndexed.get(id,file)) return false;
-          const info=fs.lstatSync(file);
-          if(!info.isFile()||info.mtimeMs>orphanCutoff) return false;
-          fs.unlinkSync(file);
-          return true;
+          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)) return false;
+          const identity=workspaceArtifactIdentity(id,file);
+          // The SQLite write lock fences all bridge writers through the
+          // last identity check and unlink. A different generation is not ours.
+          if(identity!==null&&identity!==retiredIdentity) return false;
+          if(identity!==null) {
+            try {fs.unlinkSync(file);} catch(error) {if(error.code!=='ENOENT') throw error;}
+          }
+          syncArtifactDirectories();
+          return clearRetired.run(id,file,retiredIdentity).changes===1;
         });
         if(removed) summary.artifacts_removed++;
-      } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
+      } catch(error) { failed({artifact_id:id},error); }
     }
     const terminal=`SELECT w.request_id,w.path,a.payload,a.status,a.cancelled_at,r.created_at finished_at,
       w.fetched_at
@@ -1269,7 +1415,12 @@ export class Workspace {
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     const file=path.join(artifacts,id),fd=fs.openSync(file,'wx',0o600);
     onRollback(()=>fs.rmSync(file,{force:true}));
-    try {fs.writeFileSync(fd,bytes);} finally {fs.closeSync(fd);}
+    try {
+      fs.writeFileSync(fd,bytes);
+      if(kind==='patch') fs.fsyncSync(fd);
+    } finally {fs.closeSync(fd);}
+    // Sync directory entries before the caller can commit the seal.
+    if(kind==='patch') syncArtifactDirectories();
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
@@ -1771,7 +1922,12 @@ export class Workspace {
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
       const deferBusy=()=>{
         this.autoChecked.delete(attempt);
-        return {checks_pending:true,reason:'check_busy',retryable:true,...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        const reply={checks_pending:true,reason:'check_busy',retryable:true,
+          ...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        if(observed.checkRunId) busyFinishAttempts.set(reply,{
+          check_run_id:observed.checkRunId,base_sha:input.base_sha,diff_sha256:diffSha
+        });
+        return reply;
       };
       const busyAfter=async result=>{
         observed.checkRunId=result?.check_run_id??null;
@@ -1978,14 +2134,18 @@ export class Workspace {
   verifyCommittedMaterialization(requestId,reportId,candidate) {
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
-    const stillPermitted=checkId=>isCheckStillPermitted(frozen,this.store.readOwnerVerificationConfig(),checkId);
+    const canConsumeReceipts=checkIds=>{
+      const current=this.store.readOwnerVerificationConfig();
+      return checkIds.every(checkId=>isCheckStillPermitted(frozen,current,checkId));
+    };
+    const stillPermitted=checkId=>canConsumeReceipts([checkId]);
     const readTreeDigest=seal=>{
       if(seal.request_id!==requestId||seal.report_id!==reportId||seal.tree_digest!==candidate.tree_digest||
         seal.materialized_path!==candidate.materialized_path) return null;
       return recheckDelegatedCandidate(materializedCandidates,candidate).tree_digest;
     };
     return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
-      stillPermitted,readTreeDigest,
+      stillPermitted,canConsumeReceipts,readTreeDigest,
       runCheck:async ({check_id,run_id,materialized_path})=>{
         const notRun=reason=>({state:'not_run',reason});
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
@@ -2118,6 +2278,53 @@ export class Workspace {
     }).finally(()=>{ building.delete(name);active.delete(requestId); });
   }
 
+  busyFinishAttempt(pending) {
+    return busyFinishAttempts.get(pending)??null;
+  }
+
+  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback) {
+    const refuse=()=>Object.assign(coded('busy_finish_intake_fenced','The busy check is not a proved no-start for this exact finish.'),{code:'busy_finish_intake_fenced'});
+    if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
+      requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
+    })) throw refuse();
+    const byUpload=rows=>rows.filter(row=>row.kind==='upload');
+    const uploads=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
+    // The busy path must not hold the Store's write lock for unbounded attachment verification.
+    if(uploads.length>UPLOAD_STAGE_JOB.count||uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024)||
+      uploads.reduce((total,row)=>total+row.size,0)>UPLOAD_STAGE_JOB.bytes) throw refuse();
+    const unavailable=()=>coded('finish_attachment_unavailable','A declared upload could not be verified for this finish. No report was stored.');
+    const binding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
+      row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch]);
+    const pinned=new Map();
+    try {
+      for(const row of uploads) {
+        const identity=workspaceArtifactIdentity(row.id,row.path);
+        if(identity===null)throw unavailable();
+        pinned.set(row.id,{identity,binding:binding(row)});
+      }
+    } catch {throw unavailable();}
+    const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+    // Recompute after capture: if either the workspace or the saved bytes
+    // changed, the caller rolls the transaction and newly written files back.
+    if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
+      captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
+    if(pinned.size) {
+      try {
+        const current=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
+        if(current.length!==pinned.size)throw unavailable();
+        for(const row of current) {
+          const prior=pinned.get(row.id);
+          if(prior?.binding!==binding(row))throw unavailable();
+          inspectWorkspaceUpload(row,{expectedIdentity:prior.identity});
+        }
+        // All named generations must still match after the last stream was read.
+        for(const row of current)if(workspaceArtifactIdentity(row.id,row.path)!==pinned.get(row.id).identity)
+          throw unavailable();
+      } catch {throw unavailable();}
+    }
+    return {...captured,[BUSY_FINISH_REPLAY]:canonicalBusyFinishAttachments(artifactIds)};
+  }
+
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
     if(this.activeChecks.has(requestId))throw new Error('check still running');
@@ -2147,33 +2354,70 @@ export class Workspace {
     const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     let row=this.store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload'").get(requestId,id);
     const previous=row?{...row}:null;
-    const publishMutation=duplicate=>{
+    const publishMutation=(duplicate,verifiedBytes)=>{
       if(!onMutation) return;
       const native=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(row.id);
-      const actual=fs.readFileSync(native.path);
+      const actual=verifiedBytes??fs.readFileSync(native.path);
       if(actual.length!==native.size) throw new Error('artifact integrity failure');
       const result=onMutation({row:native,duplicate,offset,chunkSize:bytes.length,chunkSha256:sha(actual.subarray(offset,offset+bytes.length)),size:actual.length,sha256:sha(actual),reference:native.id});
       if(result&&typeof result.then==='function') throw new Error('async native upload callback forbidden');
     };
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
+    if(row?.sealed) {
+      if(!final||typeof expected!=='string'||expected.toLowerCase()!==row.sha256||offset+bytes.length!==row.size)
+        throw new Error('artifact sealed');
+      // A matching tail is not proof that the complete sealed artifact survived.
+      const actual=inspectWorkspaceUpload(row);
+      if(!actual.subarray(offset).equals(bytes)) throw new Error('artifact sealed');
+      publishMutation(true,actual);
+      return {artifact_id:id,offset:row.size,sealed:true,sha256:row.sha256};
+    }
+    const retiring=this.store.db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
+    const assertNotRetiring=(artifact,file)=>{
+      if(retiring.get(artifact,file)) throw coded('upload_generation_retiring','This upload name is still reserved by artifact retirement.');
+    };
     if(!row) {
       if(offset!==0) throw new Error('wrong upload offset');
+      requireUploadStageCapacity(this.store.db,requestId,subject,1,bytes.length);
       const globalId=uploadedArtifactId(requestId,claimId,id);
       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
       const file=path.join(artifacts,globalId);
+      // This write transaction also fences the cleanup writer. Only give a
+      // deterministic upload name new authority outside an existing retirement.
+      assertNotRetiring(globalId,file);
       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
         .run(globalId,requestId,claimId,'upload',file,0,new Date().toISOString(),this.retention(requestId),id,claimId,requestId);
       row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(globalId);
     }
+    if(!row.sealed) {
+      // An interrupted historical overlap must not restart a mutable upload.
+      if(previous) assertNotRetiring(row.id,row.path);
+      const owner=this.store.db.prepare('SELECT principal FROM workspace_upload_stage_owners WHERE artifact_id=?').get(row.id);
+      if(owner&&owner.principal!==subject) throw coded('upload_stage_principal_mismatch','This staged upload belongs to a different principal.');
+      if(previous&&offset===row.size) requireUploadStageCapacity(this.store.db,requestId,subject,0,bytes.length);
+      // Bind old stages only after the exact current claim check above;
+      // once bound, requeue/restart cannot move the existing owner charge.
+      if(!owner) this.store.db.prepare('INSERT INTO workspace_upload_stage_owners(artifact_id,principal) VALUES(?,?)').run(row.id,subject);
+    }
     if(!fs.existsSync(row.path)) {
       if(row.size!==0) throw new Error('upload file missing');
-      fs.writeFileSync(row.path,Buffer.alloc(0),{flag:'wx',mode:0o600});
+      const {id:allocatedId,path:allocatedPath}=row;
+      let allocatedFd;
+      // Pin the inode until the transaction decides: a replacement file
+      // cannot inherit this allocation's rollback cleanup.
+      this.store.onArtifactTransactionEnd(state=>{
+        if(allocatedFd===undefined) return;
+        try {
+          if(state!=='rolling_back') return;
+          const allocated=regularArtifactIdentity(fs.fstatSync(allocatedFd,{bigint:true}));
+          if(workspaceArtifactIdentity(allocatedId,allocatedPath)!==allocated) return;
+          fs.unlinkSync(allocatedPath);
+          syncArtifactDirectories();
+        } finally {fs.closeSync(allocatedFd);}
+      });
+      allocatedFd=fs.openSync(allocatedPath,'wx+',0o600);
     }
     const readAt=position=>{const previous=Buffer.alloc(bytes.length),fd=fs.openSync(row.path,'r');try{fs.readSync(fd,previous,0,bytes.length,position);}finally{fs.closeSync(fd);}return previous;};
-    if(row.sealed) {
-      if(final&&typeof expected==='string'&&expected.toLowerCase()===row.sha256&&offset+bytes.length===row.size&&readAt(offset).equals(bytes)) {publishMutation(true);return {artifact_id:id,offset:row.size,sealed:true,sha256:row.sha256};}
-      throw new Error('artifact sealed');
-    }
     const actual=fs.statSync(row.path).size;
     if(actual<row.size) throw new Error('upload file truncated');
     if(actual>row.size) {
@@ -2190,14 +2434,15 @@ export class Workspace {
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else throw new Error('wrong upload offset');
     const size=fs.statSync(row.path).size;
+    let verifiedBytes;
     if(final) {
       if(typeof expected!=='string'||!expected) throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
       expected=expected.toLowerCase();
-      const digest=sha(fs.readFileSync(row.path));
-      if(digest!==expected) throw new Error('artifact digest mismatch');
-      this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
+      verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
+      this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
+      this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
     }
-    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
+    publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {
       // Start only after accepted bytes (or the first nonempty seal), not a repeated or invalid upload.
       if(size>(previous?.size??0)||(final&&size>0))this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);

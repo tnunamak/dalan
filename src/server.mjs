@@ -1215,9 +1215,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,ready_queued,available,gap_wait_ms}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
-  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms};
+  return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms,unstarted_claim_limited};
 }
 function compactPickupEntry(row) {
   if(row.kind==='message') {
@@ -1260,12 +1260,13 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     request_id:reply.next_job.request_id,claim_id:reply.next_job.claim_id,lease_expires_at:reply.next_job.lease_expires_at,...runCapFields(reply.next_job),
   }]:[]);
   const reserved=handoffs.length+(name==='list_pending'?(reply.handoff_replays?.length??0):0);
-  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms}=batchRoom(principal,freeSlots,reserved);
+  const {free_lanes,ready,ready_queued,available,desired,next,evidence,gap_wait_ms,unstarted_claim_limited}=batchRoom(principal,freeSlots,reserved);
   const demand_source=freeSlots===undefined?'hosted_advice':'worker_declared';
   const [reason,next_action]=quiescing()?['quiescing',restartQuiesceText]:
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
+    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','Start or finish one of your held jobs before claiming more.']:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
@@ -1362,9 +1363,10 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
     const next=pickup.ready.find(row=>!store.handoffLapsed(row.request_id,worker));
     if(!next) return null;
     try {
+      const runCap=store.pollHandoffRunCap(worker,subject);
       const grant=await tool('claim',{request_id:next.request_id,claimant:worker,
         acquisition_id:`${HANDOFF_ACQUISITION_PREFIX}poll-${randomUUID()}`,lease_ms:store.handoffWorkingLeaseMs(worker)},
-        principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity));
+        principal,undefined,signal,null,null,Math.min(HANDOFF_START_MS,setting.idleLeaseMs??Infinity),runCap);
       return grant?.claim_id?{grant:{request_id:grant.request_id,claim_id:grant.claim_id,lease_expires_at:grant.lease_expires_at,...runCapFields(grant)}}:null;
     } catch(error) {
       log({kind:'poll_handoff_error',worker,reason:redactNote(String(error?.message??error))});
@@ -1409,9 +1411,11 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
     const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried}).next_queued??[]);
+    const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes,
+      store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
       if(signal?.aborted||store.paused()||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
-      const {free_lanes}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const free_lanes=freshRoom();
       if(free_lanes<=0) return jobs.length?{jobs}:{};
       if(store.hasQueuedFor([worker])||store.idleClaims(worker).length>0) {
         sawQueued=true;
@@ -1429,7 +1433,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
           tried.add(fresh[0].request_id);
           const job=await claim(fresh[0].request_id,slot);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
-          const left=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+          const left=freshRoom();
           if(left<=0) return jobs.length?{jobs}:{};
           fresh=pick(left);
         }
@@ -1958,9 +1962,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       const recovery=store.workerRecovery(requestId,a.claim_id,subject,worker,connectionId);
+      // A finish deferred by a running bridge check must be visible here too:
+      // otherwise get shows only status claimed/report null forever and a
+      // polling worker has no exit condition until lease expiry.
+      const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
       return {...publicWorkerGet(withAvailableChecks(row,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)};
+        checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
+          ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}), so finish is deferred and no report is stored yet. Poll workspace_result for the check, then call finish with the same arguments after it ends; do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
@@ -2007,7 +2017,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null,workerWorkspaceEnabled=false;
+        let captureEvidence=null,workerWorkspaceEnabled=false,busyIntake=null,busyDeferral=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -2046,15 +2056,23 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker);
               const busy=pending.reason==='check_busy';
-              return {request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
+              const deferral={request_id:requestId,status:'claimed',terminal:false,deferred:true,reason:busy?'check_busy':'checks_running',
                 ...(pending.check_run_id?{check_run_id:pending.check_run_id}:{}),...(busy?{retryable:true}:{}),
                 guidance:busy?'The report was not stored. The check was busy and did not run. Wait briefly, then retry finish with the same arguments.':
                   'The report was not stored. Poll workspace_result for the check, then call finish with the same arguments after it ends.',
                 ...repaired.marks};
+              // Only ordinary patch intake may proceed past a busy result.
+              // Store's finish transaction must independently verify no-start,
+              // old-effect fences and the exact candidate before storing it.
+              busyIntake=busy&&!strictJob?workspace.busyFinishAttempt(pending):null;
+              if(!busyIntake) return deferral;
+              busyDeferral=deferral;
             }
           }
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length)) {
-            captureEvidence=onRollback=>workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+            captureEvidence=onRollback=>busyIntake
+              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],busyIntake,onRollback)
+              :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
           }
           if(!pagedRead&&request.status==='claimed'&&request.assignment.execution_scope==='read-only') {
             const archiveWorkspace=workspace??new Workspace(store,false),snapshot=captureEvidence;
@@ -2081,7 +2099,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
-        const receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId);
+        let receipt;
+        try {
+          receipt=store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+        } catch(error) {
+          if(busyDeferral&&error.code==='busy_finish_intake_fenced') return busyDeferral;
+          throw error;
+        }
         traceBridge('finish',{requestId,claimId,receipt,outcome:a.outcome,session:workerSession});
         if(receipt.deferred) return {...receipt,...repaired.marks};
         if(crashAt('after_report_persistence',a.request_id)) process.exit(73);
@@ -2102,7 +2126,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               'verification_materialization_not_scheduled',store.stamp()));
           cleanupFinishedWorkspace(requestId);
         }
-        return finishReply({...receipt,...repaired.marks},{principal,requestId,claimId,signal});
+        return finishReply({...receipt,...repaired.marks,...(busyIntake&&!receipt.duplicate&&!receipt.late
+          ?{verification_state:'not_run',verification_reason:'host_busy'}:{})},{principal,requestId,claimId,signal});
       }
     case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
     case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);

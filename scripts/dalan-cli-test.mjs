@@ -36,7 +36,7 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
   assert.equal(select(),null,'a missing pointer is a bootstrap install');
   fs.symlinkSync(path.join(home,'missing'),current);
   assert.throws(()=>select(),{code:'DALAN_CURRENT_UNAVAILABLE'});
-  assert.throws(()=>select(['status']),/DALAN_NO_FOLLOW=1/,'the refusal names the escape hatch');
+  assert.throws(()=>select(['status']),/dalan doctor --readiness/,'the refusal points to read-only diagnosis, not a different binary');
   for(const argv of [['--help'],['-h'],['help'],['--version'],['-v'],['doctor'],['service','status'],['setup']])
     assert.equal(select(argv),null,`repair command runs this copy despite the broken pointer: ${argv.join(' ')}`);
   for(const argv of [

@@ -1,7 +1,10 @@
 import {attemptKey,collectWorkTiming,WORK_TIMING_TYPES} from './work-timing.mjs';
 const ms=value=>typeof value==='number'?value:Date.parse(value??'');
-const workers=['dot','muse'];
-const workerSet=new Set(workers);
+const benchmarkWorkers=['dot','muse'];
+// Match the worker profile's identity vocabulary without reading it or inferring an installed worker list.
+const namedWorker=worker=>typeof worker==='string'&&/^[a-z][a-z0-9_-]{0,31}$/.test(worker)&&worker!=='pool'&&worker!=='unknown';
+const emptyWorker=()=>({claimed_ms:0,attributed_closed_attempts:0,attributed_active_attempts:0,
+  unknown_attempt_ends:0,observed_substantive_ms:0,unknown_substantive_starts:0});
 const isProbe=id=>/^release_probe_[a-f0-9]{44}$/.test(id);
 const identity=attemptKey;
 const dayMs=86_400_000;
@@ -13,33 +16,37 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
   const end=Math.min(start+dayMs,now);
-  const output=Object.fromEntries(workers.map(w=>[w,{claimed_ms:0,attributed_closed_attempts:0,attributed_active_attempts:0,unknown_attempt_ends:0}]));
+  const output=new Map(benchmarkWorkers.map(worker=>[worker,emptyWorker()]));
+  const rowFor=worker=>{
+    if(!output.has(worker))output.set(worker,emptyWorker());
+    return output.get(worker);
+  };
   const byJob=new Map(jobs.map(j=>[j.request_id,j]));
   const active=new Map(claims.filter(c=>c.state==='active').map(c=>[identity(c),c]));
   const fleetFiller=new Set(handoffs.filter(h=>h.kind==="fleet_filler"&&typeof h.request_id==="string").map(h=>h.request_id));
   const grouped=new Map(), observed=new Map();let excluded=0,unattributed=0;
   const timing=collectWorkTiming(events);
-  for(const row of Object.values(output))Object.assign(row,{observed_substantive_ms:0,unknown_substantive_starts:0});
   const add=(groups,key,lo,hi)=>{ if(hi>lo){const list=groups.get(key)??[];list.push([lo,hi]);groups.set(key,list);} };
   for(const [requestId,attempts] of timing.byJob)for(const entry of attempts){
     const key=entry.key, begin=entry.claimed, job=byJob.get(requestId), worker=entry.worker;
-    if(!workerSet.has(worker)||begin>=end)continue;
+    if(begin>=end)continue;
     const claim=active.get(key), seenEnd=entry.end;
     if(seenEnd<=start)continue;
     if(isProbe(requestId)||job?.classification==='fleet_filler'||fleetFiller.has(requestId)){excluded++;continue;}
-    if(job?.caller_waiting!==1||!job?.owner_bound){unattributed++;continue;}
+    if(job?.caller_waiting!==1||job?.owner_bound!==true||!namedWorker(worker)){unattributed++;continue;}
     // Active time is a lease interval, not evidence someone was computing.
     // An old attempt without a known close or current active lease stays unknown.
     const lease=ms(claim?.lease_deadline_at);
     const close=Number.isFinite(seenEnd)?seenEnd:Number.isFinite(lease)?Math.min(now,lease):null;
-    if(close===null){output[worker].unknown_attempt_ends++;continue;}
+    if(close===null){rowFor(worker).unknown_attempt_ends++;continue;}
     const lo=Math.max(start,begin), hi=Math.min(end,close);
     if(hi<=lo)continue;
-    output[worker][Number.isFinite(seenEnd)?'attributed_closed_attempts':'attributed_active_attempts']++;
+    const row=rowFor(worker);
+    row[Number.isFinite(seenEnd)?'attributed_closed_attempts':'attributed_active_attempts']++;
     const groupKey=JSON.stringify([worker,requestId]);
     add(grouped,groupKey,lo,hi);
     const substantive=entry.started;
-    if(!Number.isFinite(substantive))output[worker].unknown_substantive_starts++;
+    if(!Number.isFinite(substantive))row.unknown_substantive_starts++;
     else add(observed,groupKey,Math.max(lo,substantive),hi);
   }
   for(const [groups,field] of [[grouped,'claimed_ms'],[observed,'observed_substantive_ms']])for(const [k,intervals] of groups){
@@ -47,9 +54,9 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
     intervals.sort((a,b)=>a[0]-b[0]);
     let lo=intervals[0][0],hi=intervals[0][1],total=0;
     for(const [a,b] of intervals.slice(1)){if(a>hi){total+=elapsed(lo,hi);lo=a;hi=b;}else hi=Math.max(hi,b);}
-    output[worker][field]+=total+elapsed(lo,hi);
+    output.get(worker)[field]+=total+elapsed(lo,hi);
   }
-  for(const row of Object.values(output)){
+  for(const row of output.values()){
     row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
     row.observed_substantive_slot_hours=clean(row.observed_substantive_ms/3600)/1000;
   }
@@ -70,8 +77,10 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   for(const val of unique.values()){
     const route=JSON.parse(val)[0];counts[route==='dalan'?'verified_dalan':route==='local'?'observed_local':'unknown_route']++;
   }
-  return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work',
-    workers:output,excluded_attempts:excluded,unattributed_attempts:unattributed,
+  const additional=[...output.keys()].filter(name=>!benchmarkWorkers.includes(name)).sort();
+  const workers=Object.fromEntries([...benchmarkWorkers,...additional].map(name=>[name,output.get(name)]));
+  return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work; benchmark workers always have rows, other names require observations; not worker configuration or capacity',
+    workers,excluded_attempts:excluded,unattributed_attempts:unattributed,
     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
 }
 

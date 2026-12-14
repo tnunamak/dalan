@@ -201,3 +201,18 @@ for(const principal of [firstWorker,secondWorker]) test(`${principal.worker} get
     assert.equal(refused.accepted,false);
   } finally { db.close(); }
 });
+test('worker_release is presented once per principal and release, not on every reply',()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const release=create(db);
+    assert.ok(release.pending(firstWorker),'first reply carries the release');
+    assert.equal(release.sent(firstWorker),true);
+    assert.equal(release.pending(firstWorker),null,'second reply for the same principal+release has no worker_release block');
+    assert.ok(release.pending(secondWorker),'another principal still gets its first delivery');
+    const next=create(db,{activation:'install-fixture-b'});
+    assert.notEqual(next.metadata.release_id,release.metadata.release_id);
+    assert.ok(next.pending(firstWorker),'a new release_id re-presents once');
+    next.sent(firstWorker);
+    assert.equal(next.pending(firstWorker),null);
+  }finally{db.close();}
+});

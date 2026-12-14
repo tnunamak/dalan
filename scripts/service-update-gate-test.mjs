@@ -6,6 +6,59 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { initAsFiles } from '../src/as-files.mjs';
+import { refuseDuringUpdate, updateWindowOpen } from '../src/service-update-gate.mjs';
+
+
+function assertLocalJournalGate() {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-update-gate-fixture-'));
+  const file=path.join(home,'update-transaction.json');
+  const expectedRefusal=()=>[503,{'content-type':'application/json','retry-after':'15'},
+    {error:'service_updating',retryable:true}];
+  function project() {
+    let allowed=0, code, headers, body;
+    if(updateWindowOpen(home)) {
+      refuseDuringUpdate({
+        writeHead(status,nextHeaders){code=status;headers=nextHeaders;},
+        end(text){body=JSON.parse(text);},
+      });
+    } else allowed++;
+    return {allowed,refusal:code===undefined?null:[code,headers,body]};
+  }
+  const expected=blocked=>blocked?{allowed:0,refusal:expectedRefusal()}:{allowed:1,refusal:null};
+  const cases=[
+    ['absent',undefined,false],
+    ['invalid JSON','{',true],
+    ['JSON null','null',true],
+    ['JSON array','[{"phase":"committed"}]',true],
+    ['scalar JSON','"committed"',true],
+    ['foreign shape','{"stage":"committed"}',true],
+    ['phase is not a string','{"phase":null}',true],
+    ['foreign phase','{"phase":"foreign_ready"}',true],
+    ['damaged phase spelling','{"phase":"committed "}',true],
+    ['prepared','{"phase":"prepared"}',false],
+    ['switched','{"phase":"switched"}',true],
+    ['committed','{"phase":"committed"}',false],
+  ];
+  try {
+    const observed=cases.map(([label,raw])=>{
+      if(raw!==undefined) fs.writeFileSync(file,raw,{mode:0o600});
+      return [label,project()];
+    });
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    observed.push(['journal cannot be read as a file',project()]);
+    fs.rmdirSync(file);
+    observed.push(['absent after cleanup',project()]);
+    assert.deepEqual(observed,[
+      ...cases.map(([label,,hold])=>[label,expected(hold)]),
+      ['journal cannot be read as a file',expected(true)],
+      ['absent after cleanup',expected(false)],
+    ]);
+  } finally {
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+}
+assertLocalJournalGate();
 
 // While an update window is open (journal phase 'switched'), a candidate must acknowledge no mutation on any entry:
 // public MCP/OAuth listener, admin socket, and background writers. Pause alone does not cover these paths.

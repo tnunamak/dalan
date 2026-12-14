@@ -13,18 +13,24 @@ export function inboxItem(state) {
   const v=state.inbox;
   if(!v||state.error) return null;
   const item=ownerItem(state,v), held=v.held_wake;
-  if(!held) return item;
+  // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
+  const evidence=state.status==='finished'?{
+    notice_delivered:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
+    result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
+  }:{};
+  if(!held) return item?{...item,...evidence}:item;
   const wake_held={kind:held.kind,reason:held.reason,detail:held.detail,since:held.since};
-  if(item) return {...item,wake_held};
-  return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
+  if(item) return {...item,...evidence,wake_held};
+  return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
 }
 function ownerItem(state,v) {
   const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief)};
   const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
-  if(state.status==='finished'&&!v.consumed&&!v.delivered_t3) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
-  // Read (or delivered to T3) and not decided: the inbox asks for one word. A stale expiry counts as decided; the owner may still overwrite it.
-  if(state.status==='finished'&&(v.consumed||v.delivered_t3)&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
+  // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.
+  if(state.status==='finished'&&v.consumed!==true&&!(v.delivered_t3===true&&v.decision!=null)) return {group:'finished_unread',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[get]};
+  // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
+  if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
   if(state.status!=='finished'&&state.status!=='cancelled'&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
@@ -108,7 +114,8 @@ export function formatInbox(inbox) {
   const lines=partial?[partial]:[];
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+held;
+    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}`);
