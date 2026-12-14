@@ -15,7 +15,7 @@
 | `dalan_note` | Append an owner note to a job you submitted. Pass `request_id` and `text` (at most 4096 UTF-8 bytes). Equivalent to `dalan note`; it does not answer a question. | no |
 | `dalan_tell` | Queue a worker-inbox message, like `dalan tell`. Pass `text` and optionally `worker` or `request_id` (the CLI's `--work` option). A repeated call can send another message. | no |
 | `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
-| `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. `timeout_seconds` defaults to 120 and is capped at 300. A timeout returns `status: timeout`; call again to keep waiting. | yes |
+| `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. `timeout_seconds` defaults to 120 and is capped at 1800. A timeout returns `status: timeout`; call again to keep waiting. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |

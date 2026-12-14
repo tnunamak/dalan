@@ -1,3 +1,4 @@
+# Legacy template. Edit the /ABSOLUTE/PATH placeholders before use. The supported way to run Dalan as a service is `dalan service install`; see docs/service-setup.md.
 [Unit]
 Description=Dalan bridge (MCP server)
 After=network-online.target

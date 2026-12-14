@@ -115,7 +115,7 @@ Read the returned verdict and request ID. If the tool returns an error with reas
 
 Allow the job tool calls in Muse. Back in Codex, ask it to call `dalan_wait` with `{"request_id":"REQUEST_ID","timeout_seconds":120}`, then `dalan_result` with `{"request_id":"REQUEST_ID"}`.
 
-A wait can stop for a question, blocker or cancellation as well as a result. Read the state. If it reports `timeout`, the job remains open; inspect it and wait again. The local tool defaults to 120 seconds and caps each wait at 300 seconds. This route defaults to no external result delivery, so read the result here.
+A wait can stop for a question, blocker or cancellation as well as a result. Read the state. If it reports `timeout`, the job remains open; inspect it and wait again. The local tool defaults to 120 seconds and caps each wait at 1800 seconds. This route defaults to no external result delivery, so read the result here.
 
 **Check:** `dalan_result` returns `status: "finished"` and a report containing the sentence. Read the report's outcome and content; a finished state alone does not establish success or acceptance.
 

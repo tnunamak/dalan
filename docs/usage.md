@@ -230,6 +230,25 @@ Partial check-definition example showing `argv` and `test_paths` only. This is n
 }}}}
 ```
 
+The same shape works for other languages. These partial examples match what Dalan itself detects for a Python repository with `pyproject.toml` (run with `uv`) and for a Go module with `go.mod`. They need the same owner limits and `host_budget` as above, and the binary (`uv` or `go`) must be in the host's `/usr/bin`.
+
+```json
+{"example-org/example-python-repo": {"checks": {"default": {
+  "install_argv": ["uv", "sync"],
+  "argv": ["uv", "run", "pytest"],
+  "test_paths": ["tests"]
+}}}}
+```
+
+```json
+{"example-org/example-go-repo": {"checks": {"default": {
+  "install_argv": ["go", "mod", "download"],
+  "argv": ["go", "test", "./..."]
+}}}}
+```
+
+From the release that adds `dalan checks enable OWNER/REPO`, that command writes entries like these for you.
+
 ### Checks the requester names
 
 An implementation assignment may carry `checks`: up to eight commands, each exactly `node <repo-relative .js, .mjs or .cjs path>`, for example `"checks": ["node scripts/a-test.mjs"]`. The worker sees them as `named/1` to `named/8` in `available_checks` and can run them with `run_check` until they pass.

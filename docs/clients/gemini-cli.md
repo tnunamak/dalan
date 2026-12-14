@@ -41,7 +41,7 @@ Gemini CLI runs Dalan as a local MCP requester. It can submit a job to your conn
 | Elicitation and sampling | Not relied on. The upstream client initialization examined advertises roots, not either capability. Use Dalan's question/answer tools. |
 | Resources | Gemini CLI can discover/read resources from servers that expose them. Dalan's local requester endpoint returns job results through tools, not MCP resources. |
 | Owner host tools | Not provided directly to Gemini CLI. A Dalan worker's tools, checks and permissions remain independently authorized by the bridge. |
-| Chaining and messages | Ordinary Dalan follow-up and clarification tools work by ID, subject to existing authorization. There is no agent inbox or unsolicited completion in this profile. |
+| Chaining and messages | Ordinary Dalan follow-up and clarification tools work by ID, subject to existing authorization. `dalan_note`, `dalan_tell` and `dalan_untell` send a note to a job or a message to a worker. There is no agent inbox or unsolicited completion in this profile. |
 
 Gemini CLI configures stdio with `command`, `args` and optional `env`. Its remote settings are separate: `httpUrl` for Streamable HTTP or `url` for SSE, with OAuth available for compatible remote servers. Dalan's local requester uses stdio and the existing local owner boundary; it needs no remote MCP OAuth setup. Gemini model sign-in is separate. This does not qualify Gemini CLI as a Dalan worker.
 

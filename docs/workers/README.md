@@ -26,7 +26,7 @@ On the bridge computer, open a pairing window for a worker name:
 dalan connect start --worker NAME
 ```
 
-In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL that Dalan printed when you installed it. Start the client's sign-in. Then, on the bridge computer:
+In the worker's client, add a custom MCP server (some apps call it a connector) with the private connector URL. Install prints only the path of the file that holds it (`Connector URL (keep private): in …/resource-url`). Read it on the bridge computer with `cat ~/.local/share/dalan-service/resource-url` (use the `Home:` path install printed if you chose a different home). Do not share it. Start the client's sign-in. Then, on the bridge computer:
 
 ```sh
 dalan connect pending

@@ -15,6 +15,25 @@ Use Copilot Chat as the **requester** and a separate Dalan worker to do the job.
 3. In current VS Code with the **Copilot** harness selected, open **Chat: Open Customizations > MCP Servers**. The **Global > Copilot Global** destination uses `$COPILOT_HOME/mcp-config.json` (or `~/.copilot/mcp-config.json` when unset) on the computer running the session. Open that file and **merge only the `dalan` entry** into the existing `mcpServers` object (or let `--write` do it). If a `dalan` entry exists, review it or name the new server differently rather than replacing it. The other native destination is workspace-root `.mcp.json`; keep this local requester in your private user config instead.
 4. Open Copilot Chat in **Agent** mode. Enable just the Dalan server for this test and ask for an actual `dalan_status` call. Expand its result and verify that it is the bridge and worker you intended. If nothing shows up, check the active harness, server output, and tool availability. The Dalan executable, Node, and the private bridge home/socket must all be available on that session's host. A remote workspace or container does not automatically inherit your computer's private config or socket.
 
+### Which file `--write` changes
+
+`dalan setup --client vscode-copilot --write` writes only the Copilot CLI harness file (`$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json`). It does not touch VS Code's own `mcp.json` or `.vscode/mcp.json`. If you use VS Code's own MCP file, paste this entry yourself into the `servers` object of your user `mcp.json` (Command Palette: **MCP: Open User Configuration**) or of the workspace's `.vscode/mcp.json`. Use the absolute path that `command -v dalan` prints, and drop the `env` block when you use the service's default home:
+
+```json
+{
+  "servers": {
+    "dalan": {
+      "type": "stdio",
+      "command": "/absolute/path/to/dalan",
+      "args": ["mcp", "--client", "vscode-copilot"],
+      "env": { "DALAN_HOME": "/absolute/path/from-the-bridge-Home-line" }
+    }
+  }
+}
+```
+
+The top-level key is `servers`, not `mcpServers`, and there is no `tools` field.
+
 An older VS Code session using the editor-managed **Local** harness reads its profile `mcp.json` or the workspace's `.vscode/mcp.json` instead. Its top-level key is `servers`; if maintaining one, copy the same stdio `type`, `command`, `args`, and optional `env` under that key, not the native `mcpServers` wrapper or `tools` field. VS Code's current documentation marks the Local harness deprecated. VS Code supports stdio and Streamable HTTP, with browser-mediated OAuth for remote servers where configured, but the Dalan requester recipe is **stdio only**. It uses the same local user/owner access as the Dalan CLI, without its own OAuth or bearer token. Only configure it where you would grant access to the CLI. The remote [worker endpoint](../worker-clients.md) is not a remote requester endpoint.
 
 ## Send one job and read the report
@@ -38,7 +57,7 @@ Ask Copilot to call `dalan_submit` using parameters like these. Replace `WORKER`
 
 Save the returned `request_id`. Queuing doesn't launch a worker: if the worker isn't polling, tell it to claim this exact ID, follow the brief and finish. In Copilot, call `dalan_wait` with that ID and a short `timeout_seconds` (for example 15). A timeout does not mean the job stopped; call `dalan_result` to check and wait again if needed. When finished, expand the result and read the report. If the Copilot session closes, the bridge can finish the job; reopen with the same bridge home and call `dalan_result` with the saved ID.
 
-If the worker asks a question, call `dalan_questions`, show the question to the person, then use `dalan_answer` with their answer and the unchanged IDs. Human-only questions require the operator's action. Read the [continuing requester guide](../local-agent-requester.md#work-with-a-continuing-subagent) for chaining work by handle; freeform job notes are available via `dalan note REQUEST_ID "text"` on the owner machine. Neither starts a new Copilot turn.
+If the worker asks a question, call `dalan_questions`, show the question to the person, then use `dalan_answer` with their answer and the unchanged IDs. Human-only questions require the operator's action. Read the [continuing requester guide](../local-agent-requester.md#work-with-a-continuing-subagent) for chaining work by handle; freeform job notes go through `dalan_note` (or `dalan note REQUEST_ID "text"` on the owner machine). Neither starts a new Copilot turn.
 
 ## What the profile uses
 
