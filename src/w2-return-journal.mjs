@@ -21,6 +21,11 @@ const assertTransaction=db=>{if(!db.isTransaction)throw new Error('w2_transactio
 const bindingFor=(db,id)=>db.prepare('SELECT seconds,minimum_seconds FROM w2_return_binding WHERE request_id=?').get(id);
 
 const epochMs=at=>Number.isSafeInteger(at)&&at>=0&&at<=8_640_000_000_000_000;
+const ordinaryCancellationTime=stamp=>{
+  if(typeof stamp!=='string')return null;
+  const at=Date.parse(stamp);
+  return epochMs(at)&&new Date(at).toISOString()===stamp?at:null;
+};
 
 /** A stored cutoff is a redundant witness of the accepted lifetime, not independent permission to disclose. */
 function acceptedCutoff(occurred,binding) {
@@ -51,9 +56,12 @@ export function w2ReturnIntent(identity,horizon) {
   return horizon?{assignment:identity,w2_return:horizon}:identity;
 }
 
-export function recordW2Lifecycle(db,id,type,at) {
+export function recordW2Lifecycle(db,id,type) {
   if((type!=='completed'&&type!=='cancelled')||!bindingFor(db,id))return;
   if(type==='cancelled') {
+    const assignment=db.prepare("SELECT cancelled_at FROM assignments WHERE request_id=? AND status='cancelled'").get(id);
+    const at=ordinaryCancellationTime(assignment?.cancelled_at);
+    if(at===null)throw new Error('w2_missing_cancellation_stamp');
     recordW2Terminal(db,{requestId:id,receiptId:null,outcome:'cancelled',archive:null,at});
     return;
   }
@@ -122,8 +130,8 @@ function matchesOriginalAdmission(row,id,{requireDerivedKey=false}={}) {
 function matchesOriginalTerminal(row) {
   if(!row||!epochMs(row.occurred_ms))return false;
   if(row.outcome==='cancelled')return row.assignment_status==='cancelled'&&row.original_receipt_id===null&&
-    row.receipt_id===null&&row.artifact_id===null;
-  if(row.assignment_status!=='finished'||typeof row.receipt_id!=='string'||!row.receipt_id||
+    row.receipt_id===null&&row.artifact_id===null&&ordinaryCancellationTime(row.assignment_cancelled_at)!==null;
+  if(row.assignment_status!=='finished'||row.assignment_cancelled_at!==null||typeof row.receipt_id!=='string'||!row.receipt_id||
     row.original_receipt_id!==row.receipt_id||row.original_outcome!==row.outcome||
     Date.parse(row.original_created_at)!==row.occurred_ms)return false;
   if(row.outcome!=='completed')return row.artifact_id===null;
@@ -137,10 +145,10 @@ function matchesOriginalTerminal(row) {
 }
 
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
-export function readW2Return(db,id,{at,reader}={}) {
+export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
   // separate reads would look like a missing receipt even though it committed with the terminal state.
-  const row=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+  const row=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_binding b JOIN assignments a ON a.request_id=b.request_id
     LEFT JOIN w2_return_terminal t ON t.request_id=b.request_id ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE b.request_id=?`).get(id);
@@ -160,10 +168,17 @@ export function readW2Return(db,id,{at,reader}={}) {
   const ref=row.artifact_id===null?null:{kind:'owner-report',artifact_id:row.artifact_id,size:row.artifact_size,sha256:row.artifact_sha256};
   const verified=cutoff!==null&&usableClock&&!expired&&ref!==null&&
     readVerifiedOwnerBytes(exactOwnerArtifact(db,id,ref),reader);
-  const artifact=ref===null?{state:'not_applicable'}:expired?{state:'expired'}:verified
+  // A ready descriptor is an availability claim about these exact bytes. The verification
+  // may have crossed the cutoff, and a backwards/unavailable clock cannot establish readiness.
+  const checkedAt=verified?now():null;
+  const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
+  const artifact=ref===null?{state:'not_applicable'}:(expired||verifiedTime&&checkedAt>=cutoff)?{state:'expired'}:verifiedTime
     ?{state:'ready',...ref,expires_at:new Date(cutoff).toISOString()}:{state:'unavailable'};
+  // Historical cancellation journals sampled the clock later. The ordinary durable cancellation,
+  // not that secondary sample, is the timestamp we can report without rewriting history.
+  const occurredAt=row.outcome==='cancelled'?row.assignment_cancelled_at:new Date(row.occurred_ms).toISOString();
   return {state:'terminal',horizon,event_sequence:1,outcome:row.outcome,receipt_id:row.receipt_id,
-    occurred_at:new Date(row.occurred_ms).toISOString(),artifact};
+    occurred_at:occurredAt,artifact};
 }
 
 /** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
@@ -172,7 +187,7 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
     typeof sha256!=='string'||!/^[0-9a-f]{64}$/.test(sha256))return null;
-  const terminal=db.prepare(`SELECT a.status AS assignment_status,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
+  const terminal=db.prepare(`SELECT a.status AS assignment_status,a.cancelled_at AS assignment_cancelled_at,b.seconds,b.minimum_seconds,t.*,${ORIGINAL_REPORT_WITNESS},${OWNER_COMMAND_WITNESS}
     FROM w2_return_terminal t JOIN w2_return_binding b ON b.request_id=t.request_id
     JOIN assignments a ON a.request_id=t.request_id AND a.status='finished' ${ORIGINAL_REPORT_JOIN} ${OWNER_COMMAND_JOIN}
     WHERE t.request_id=? AND t.receipt_id=? AND t.outcome='completed' AND t.artifact_id=? AND
