@@ -55,7 +55,7 @@ import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-questio
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
-import {createW2Effects,migrateW2Effects} from './w2-effects.mjs';
+import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
@@ -668,16 +668,13 @@ export class Store {
     return this.w2EffectsLedger??=createW2Effects({db:this.db,clock:()=>this.nowMs(),
       rootOf:requestId=>this.w2ChainRoot(requestId),readyOf:(requestId,eventId)=>this.w2EventReadyMs(requestId,eventId)});
   }
-  /** The oldest ancestor of a job through follows/revises links; the job itself when it has none. */
+  /** The root of a job's chain: the root recorded when it was admitted, else the link walk (jobs admitted before the record). */
   w2ChainRoot(requestId) {
-    const prior=this.db.prepare('SELECT COALESCE((SELECT prior_id FROM job_follows WHERE request_id=?1),(SELECT prior_id FROM job_revisions WHERE request_id=?1)) prior_id');
-    let current=requestId;
-    for(let hops=0;hops<64;hops++) {
-      const next=prior.get(current)?.prior_id;
-      if(!next||next===requestId) break;
-      current=next;
-    }
-    return current;
+    return this.db.prepare('SELECT root_id FROM w2_job_chain WHERE request_id=?').get(requestId)?.root_id??walkChain(this.db,requestId).root;
+  }
+  /** The immutable depth recorded at admission (0 for a first job); the link walk for jobs admitted before the record. */
+  w2ChainDepth(requestId) {
+    return this.db.prepare('SELECT depth FROM w2_job_chain WHERE request_id=?').get(requestId)?.depth??walkChain(this.db,requestId).depth;
   }
   /** Durable readiness (ms): the continuing-event row for an event id, or the notification row for a notification id. Null when unknown. */
   w2EventReadyMs(requestId,eventId) {
@@ -2613,6 +2610,7 @@ export class Store {
       }
     }
     if(follows) this.db.prepare('INSERT INTO job_follows(request_id,prior_id,at) VALUES(?,?,?)').run(id,follows.prior_id,this.stamp());
+    recordJobChain(this.db,{requestId:id,parentId:(follows??revises)?.prior_id??null,now:this.nowMs()});
     const waitingWithdrawal=this.db.prepare(`DELETE FROM facade_withdrawal_admissions WHERE request_id=? AND owner_hash=?
       RETURNING intent,due_ms,expires_ms,kept`).get(id,ownerHash);
     let status='queued';

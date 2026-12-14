@@ -68,3 +68,27 @@ test('W2a-51: a start read of report text over 64 KiB delivers no bytes, holds w
     loadBytes:()=>Buffer.alloc(W.REPORT_TEXT_MAX_BYTES+1)});
   assert.equal(liar.reason,'inbox_only:report_too_large'); assert.equal(liar.bytes,undefined);
 });
+
+test('W2a-33: the chain root follows follows, revises and after links; root and depth are fixed at admission and cannot change', async t => {
+  const {Store}=await import('../src/store.mjs');
+  const dir=mkdtempSync(join(tmpdir(),'w2-chain-')); 
+  const store=new Store(join(dir,'s.db'),{now:()=>T0});
+  t.after(()=>{ store.db.close(); rmSync(dir,{recursive:true,force:true}); });
+  const payload=id=>({schema_version:1,request_id:id,brief:`b ${id}`,inputs:[],expected_output:'one',execution_scope:'read-only'});
+  const submit=(id,{follows=null,revises=null}={})=>store.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,undefined,
+    null,'host',null,null,null,null,null,null,null,null,revises,follows);
+  const finish=id=>store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+  submit('job-aaaa'); finish('job-aaaa'); submit('job-bbbb',{follows:{prior_id:'job-aaaa',prior_token:'owner'}}); finish('job-bbbb'); submit('job-cccc',{revises:{prior_id:'job-bbbb',prior_token:'owner'}});
+  finish('job-cccc'); submit('job-dddd',{follows:{prior_id:'job-cccc',prior_token:'owner'}});
+  assert.deepEqual(['job-aaaa','job-bbbb','job-cccc','job-dddd'].map(id=>store.w2ChainRoot(id)),Array(4).fill('job-aaaa'));
+  assert.deepEqual(['job-aaaa','job-bbbb','job-cccc','job-dddd'].map(id=>store.w2ChainDepth(id)),[0,1,2,3]);
+  // An `after` follow-up that is still held is linked through held_followups.
+  store.db.prepare("INSERT INTO held_followups(request_id,prior_id,owner_hash,submit_body,pass_result,on_failure,state,created_at) VALUES(?,?,'h','{}',0,'cancel','held','now')").run('held-1','job-dddd');
+  assert.equal(store.w2ChainRoot('held-1'),'job-aaaa'); assert.equal(store.w2ChainDepth('held-1'),4);
+  // Immutable: a later link or a direct write cannot move a recorded root or depth.
+  assert.throws(()=>store.db.prepare("UPDATE w2_job_chain SET root_id='job-dddd',depth=0 WHERE request_id='job-dddd'").run(),/w2_job_chain_immutable/);
+  assert.throws(()=>store.db.prepare("DELETE FROM w2_job_chain WHERE request_id='job-dddd'").run(),/w2_job_chain_immutable/);
+  store.db.prepare('DELETE FROM job_follows WHERE request_id=?').run('job-dddd');
+  assert.equal(store.w2ChainRoot('job-dddd'),'job-aaaa','a removed link row does not turn the job into a fresh root');
+
+});

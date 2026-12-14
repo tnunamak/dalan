@@ -56,7 +56,39 @@ export function migrateW2Effects(db) {
       UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
     CREATE INDEX IF NOT EXISTS w2_effects_window ON w2_effects(owner_ref,action_kind,reserved_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_root ON w2_effects(owner_ref,action_kind,root_ref);
+    CREATE TABLE IF NOT EXISTS w2_job_chain(
+      request_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, depth INTEGER NOT NULL CHECK(depth>=0), parent_id TEXT, at_ms INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_update BEFORE UPDATE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_delete BEFORE DELETE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
   `);
+}
+
+/** Longest link walk we trust. A chain that does not end inside it is not given a root: the caller gets the job's own id,
+ *  which makes it its own root and the cap count conservative only for that one job. */
+export const MAX_CHAIN_WALK=64;
+/** The root and depth of a job by the link graph: follows and revises links, then a held `after` follow-up, each to its prior job. */
+export function walkChain(db,requestId) {
+  const tables=['job_follows','job_revisions','held_followups'].filter(name=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  if(!tables.length) return {root:requestId,depth:0};
+  const up=db.prepare(`SELECT COALESCE(${tables.map(name=>`(SELECT prior_id FROM ${name} WHERE request_id=?1)`).join(',')}) prior_id`);
+  let current=requestId, depth=0;
+  for(;depth<MAX_CHAIN_WALK;depth++) {
+    const next=up.get(current)?.prior_id;
+    if(!next||next===requestId) break;
+    current=next;
+  }
+  return {root:current,depth};
+}
+/** v3:456. Called inside the admission transaction, after the job's link row is written. Records the root and the depth once;
+ *  a stored row is immutable (trigger), so a later link change or a resumed model cannot relabel the job as a fresh root.
+ *  The parent's stored row wins over a re-walk, so a root fixed at admission stays fixed. */
+export function recordJobChain(db,{requestId,parentId=null,now=Date.now()}) {
+  requireTransaction(db);
+  const own=db.prepare('SELECT 1 FROM w2_job_chain WHERE request_id=?').get(requestId);
+  if(own) return;
+  const parent=parentId&&db.prepare('SELECT root_id,depth FROM w2_job_chain WHERE request_id=?').get(parentId);
+  const {root,depth}=parent?{root:parent.root_id,depth:parent.depth+1}:walkChain(db,requestId);
+  db.prepare('INSERT INTO w2_job_chain(request_id,root_id,depth,parent_id,at_ms) VALUES(?,?,?,?,?)').run(requestId,root,depth,parentId,now);
 }
 
 const bindingIdOf=(owner,kind,route)=>'bind_'+sha(JSON.stringify([owner,kind,route])).slice(0,32);
