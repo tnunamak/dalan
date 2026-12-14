@@ -698,5 +698,9 @@
   "node --test src/w1-retirement.test.mjs",
   "node scripts/w1-retirement-e2e.mjs",
   "node --test src/w1-exposure.test.mjs",
-  "node scripts/w2-inbox-default-test.mjs"
+  "node scripts/w2-inbox-default-test.mjs",
+  "node scripts/steward-test.mjs",
+  "node scripts/service-steward-test.mjs",
+  "node scripts/publish-moved-base-test.mjs",
+  "node scripts/publish-draft-policy-test.mjs"
 ]
