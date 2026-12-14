@@ -195,6 +195,8 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const eventRow=(await cli('get',eventCrash)).value.delivery.find(n=>n.kind==='event');
   assert(eventRow.state==='delivered'&&eventRow.attempts>=2,'event retry lost stable ID');
   log('T7 event attempt commit crash retries stable event');
+  // Every claim follows one fair queue order, so this unclaimed job must leave the queue before later claims.
+  assert((await cli('cancel',eventCrash)).value.authority_revoked,'cancel event-crash job');
 
   // A failed/ambiguous T3 response without a marker is held, not resent.
   const ambiguous=`req_${randomUUID()}`;await submit(ambiguous);
@@ -296,6 +298,8 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   fakeNow+=2*3600000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake past the window after rewakeStaleMs');
   markDelivered('req_redeliver');
   fakeNow+=1200000-90000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===0,'re-woke a stale item inside rewakeStaleMs');
+  // The fair queue order grants only the head job, so the re-wake job leaves the queue first.
+  redeliveryStore.cancel('req_redeliver');
   const claimed='req_redelivery_claimed';
   redeliveryStore.submit(payload(claimed),'thread_fake','env_fake','owner');
   markDelivered(claimed);

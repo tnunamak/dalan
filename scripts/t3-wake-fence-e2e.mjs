@@ -126,7 +126,8 @@ if(sub==='inspect'||sub==='read') {
 } else {console.error('unexpected t3code call');process.exit(9);}
 `, { mode: 0o755 });
   await mkdir(join(home, '.config/dalan'), { recursive: true, mode: 0o700 });
-  await writeFile(join(home, '.config/dalan/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10 }), { mode: 0o600 });
+  // The scenarios leave up to ten jobs claimed at once, above the default pool cap of eight seats.
+  await writeFile(join(home, '.config/dalan/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10, worker_max_claims: { dot: 10 } }), { mode: 0o600 });
   await setState('finished');
   t3Fixture = await startT3ResultFixture({ home, threadId: thread, fakeCommand: join(home, 'bin', 't3code'), messageFile: 'transcript.jsonl', authorizeTicket: () => ++tickets <= ticketLimit });
   Object.assign(env, t3Fixture.env);

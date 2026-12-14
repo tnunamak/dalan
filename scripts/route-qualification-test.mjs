@@ -11,7 +11,7 @@ import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-import {Store} from '../src/store.mjs';
+import {Store, loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
@@ -35,7 +35,8 @@ const dbFile = path.join(scratch, 'bridge.db');
 const owner = 'fixture-owner', runs = [];
 {
   const workers = parseWorkers({workers: {dot: {}, muse: {}}, default_execution: 'worker'}, {builtin: true});
-  const store = new Store(dbFile, {workers, capacity: 8, destinationProfile: () => workers});
+  // Each fixture job stays claimed, so the worker job limit must cover every pairing and scenario.
+  const store = new Store(dbFile, {workers, capacity: 64, limits: {...loadRedeliveryLimits(path.join(scratch, 'no-limits.json')), laneCapacity: 64}, destinationProfile: () => workers});
   for (const {requester, worker} of pairings(records)) {
     for (const scenario of PACKET) {
       const id = `req_${requester}_${worker}_${scenario}`.replaceAll('-', '_');
