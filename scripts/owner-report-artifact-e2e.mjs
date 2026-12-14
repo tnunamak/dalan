@@ -116,9 +116,11 @@ try {
   const cc=store.claim(capped,'offline-claimant',subject,20);
   const insert=store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)');
   store.transaction(()=>{for(let i=0;i<2100;i++)insert.run(capped,'x'.repeat(4096),store.stamp(),'dot');});
-  assert.throws(()=>store.finish(capped,cc.claim_id,'completed','summary','result',subject,null,'dot',null,
-    onRollback=>captureOwnerReportArtifact(store,workspace,{requestId:capped,claimId:cc.claim_id,outcome:'completed',summary:'summary',result:'result',onRollback})),/exceeds 8 MiB/);
-  assert.equal(store.get(capped).status,'claimed');
+  // A progress log over 8 MiB omits the optional owner archive; the finish and its exact inline result still land (b7fca2cd).
+  store.finish(capped,cc.claim_id,'completed','summary','result',subject,null,'dot',null,
+    onRollback=>{const archive=captureOwnerReportArtifact(store,workspace,{requestId:capped,claimId:cc.claim_id,outcome:'completed',summary:'summary',result:'result',onRollback});assert.equal(archive,null);return null;});
+  assert.equal(store.get(capped).status,'finished');
+  assert.equal(store.db.prepare('SELECT result FROM reports WHERE request_id=?').get(capped).result,'result');
   assert.equal(store.db.prepare('SELECT count(*) n FROM artifacts WHERE request_id=?').get(capped).n,0);
   const blocked='owner-report-blocked';store.submit({...assignment,request_id:blocked},{mode:'none'},null,'owner-capability',false);
   const bc=store.claim(blocked,'offline-claimant',subject,20);
@@ -166,7 +168,6 @@ try {
   let portServer;
   const httpOwner='http-owner-capability',httpId='owner-report-http-case';
   const httpAssignment={schema_version:1,request_id:httpId,brief:'Read-only Mac first-open research',inputs:[{revision:'pinned'}],expected_output:'owner research report',execution_scope:'read-only'};
-  const httpStore=new Store(join(data,'bridge.db'));httpStore.submit(httpAssignment,{mode:'none'},null,httpOwner,false);httpStore.db.close();
   const env={...process.env,HOME:httpRoot, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'',DOT_BRIDGE_WORKSPACE_ROOT:join(httpRoot,'workspace'),OAUTH_ISSUER:issuer};
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=https://dot-bridge.test\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=worker-subject\n`,{mode:0o600});
@@ -214,6 +215,8 @@ try {
         assert.notEqual((await admin('/artifact?id='+ref.id,'unrelated-owner')).status,200);
       }
     }
+    // Submitted after the paired jobs finish: the fair queue grants the oldest queued job of a kind first.
+    const httpStore=new Store(join(data,'bridge.db'));httpStore.submit(httpAssignment,{mode:'none'},null,httpOwner,false);httpStore.db.close();
     const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
     const part1='DELIVERABLE part 1/2\n'+('Source findings and evidence. '.repeat(120));
     const part2='DELIVERABLE part 2/2\n'+('Ranked causes, limits, and next steps. '.repeat(100))+' '+canaryToken;
