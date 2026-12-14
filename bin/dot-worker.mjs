@@ -800,15 +800,19 @@ async function main() {
         const history=readWorkerRepoHistory(path.join(path.dirname(file),'workers-audit.jsonl'),{workersFile:file});
         const grantAudit=fs.existsSync(file)?inspectGrantAudit(file):{unaudited:[],integrity_error:null},unauditedGrants=grantAudit.unaudited;
         const integrityNote=grantAudit.integrity_error?`${grantAudit.integrity_error}. ${AUDIT_INTEGRITY_HINT}`:null;
+        // The mode lives in the bridge's database: ask the running bridge, and say so when it cannot answer.
+        let modes={},modeError=null;
+        try {modes=(await request('/workers/modes','GET',null,{'x-operator-key':operator()})).modes;} catch(error) {modeError=`bridge not reachable: ${String(error?.message??error).slice(0,120)}`;}
+        const modeOf=worker=>modes[worker]??{declared_mode:null,evidenced_mode:'unknown',evidence:modeError??'the bridge has no record for this worker',since:null,unattended:false};
         const policies=names.map(worker=>{
           if(!profile.workers.has(worker)) throw new Error(`unknown worker "${worker}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
           const policy=profile.repoPolicy(worker);
           const changes=history.events.filter(event=>event.worker===worker),changeCount=history.complete?changes.length:null;
           const unaudited=unauditedGrants.find(item=>item.worker===worker)?.repos;
-          return {worker,...policy,...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
+          return {worker,...policy,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
-        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
+        if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}; wake ${policy.wake_mode.evidenced_mode}${policy.wake_mode.declared_mode?` (declared ${policy.wake_mode.declared_mode})`:''}${policy.wake_mode.unattended?'':', not unattended'}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
         else result={workers:policies};
         break;
       }

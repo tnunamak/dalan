@@ -77,6 +77,11 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
     lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
   }
+  // How each worker is woken, as the owner declared it and as the bridge saw it. Manual and unknown are never called unattended.
+  for (const [name, w] of byWorker) {
+    const mode = w.wake_mode;
+    if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
+  }
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));

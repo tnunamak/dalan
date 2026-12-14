@@ -40,6 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode } from './worker-mode.mjs';
 import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -3405,6 +3406,7 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,200,store.tell(text,body.worker===undefined&&workers.workers.has('dot')?'dot':submitTarget(workers,body.worker)??assertTarget(workers,'dot')));
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
+    if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,refreshWorkerMode(store.db,name,store.nowMs())]))}); }
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
@@ -3461,8 +3463,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/remove-client'&&req.method==='POST') return json(res,200,ops.removeClient({clientId:body.client_id}));
       if(url.pathname==='/connect/cleanup-self-check'&&req.method==='POST') return json(res,200,ops.cleanupSelfCheckClient(body.client_id));
       if(url.pathname==='/connect/start'&&req.method==='POST') {
+        const mode=parseDeclaredMode(body.mode);
         const pairing=ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})});
-        return json(res,200,{...pairing,...ownerWorkerDestinations()});
+        // The owner's statement of how this worker runs. It records a fact; it grants nothing.
+        const declared=mode===null?{}:{worker_mode:declareWorkerMode(store.db,body.worker,mode,store.nowMs())};
+        return json(res,200,{...pairing,...declared,...ownerWorkerDestinations()});
       }
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());

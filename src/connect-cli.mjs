@@ -9,7 +9,7 @@ const WAKE_POLL_SECONDS = 60;
 
 // `dalan connect ...`: the owner's side of the built-in authorization server. Every call goes through the owner Unix
 // socket with the operator key; none of it exists on the public listener.
-const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] [--preview] [--json] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
+const USAGE = 'usage: dalan connect add-client --redirect-uri URI [--name NAME] [--json] | clients [--json] | remove-client CLIENT_ID | start --worker NAME [--minutes N] [--mode push|poll|manual] | stop | reset | pending | approve CODE --worker NAME [--confirm-redirect URI] [--replace] [--preview] [--json] | complete URL --worker NAME [--replace] [--json] | list | revoke NAME | allow-callback PATTERN | signal-token [--worker NAME] [--rotate] [--json]';
 
 // Terminal-safe text: vendor-supplied strings never reach the terminal as raw bytes.
 const q = value => JSON.stringify(String(value ?? '').replace(/[\p{C}\p{Z}]+/gu, ' ').trim());
@@ -254,7 +254,7 @@ export async function connectCommand(args, { request, operator, option, json, si
   const preview = args.includes('--preview');
   if (preview && sub !== 'approve') throw new Error('--preview is only valid for connect approve');
   const flags = new Set(['--json', '--replace', '--rotate', '--preview']);
-  const valued = new Set(['--worker', '--minutes', '--redirect-uri', '--name', '--confirm-redirect']);
+  const valued = new Set(['--worker', '--minutes', '--redirect-uri', '--name', '--confirm-redirect', '--mode']);
   const positional = [];
   for (let i = 0; i < args.length; i++) {
     if (valued.has(args[i])) {
@@ -266,6 +266,7 @@ export async function connectCommand(args, { request, operator, option, json, si
     positional.push(args[i]);
   }
   if (sub !== 'add-client' && (args.includes('--redirect-uri') || args.includes('--name'))) throw new Error(`${sub} does not accept --redirect-uri or --name; ${USAGE}`);
+  if (sub !== 'start' && args.includes('--mode')) throw new Error(`${sub} does not accept --mode; ${USAGE}`);
   if (sub !== 'approve' && args.includes('--confirm-redirect')) throw new Error(`${sub} does not accept --confirm-redirect; ${USAGE}`);
   const worker = option('--worker');
   if (args.includes('--worker') && (!worker || worker.startsWith('--'))) throw new Error('--worker requires a name');
@@ -291,7 +292,9 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (!worker || positional.length) throw new Error(USAGE);
       const minutes = option('--minutes');
       if (args.includes('--minutes') && (!/^\d+$/.test(minutes ?? ''))) throw new Error('--minutes requires an integer');
-      return { result: await request('/connect/start', 'POST', { worker, ...(minutes ? { minutes: Number(minutes) } : {}) }, headers()) };
+      const mode = option('--mode');
+      if (args.includes('--mode') && !['push', 'poll', 'manual'].includes(mode)) throw new Error('--mode must be push, poll or manual');
+      return { result: await request('/connect/start', 'POST', { worker, ...(minutes ? { minutes: Number(minutes) } : {}), ...(mode ? { mode } : {}) }, headers()) };
     }
     case 'reset': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/reset', 'POST', {}, headers()) };
     case 'stop': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/stop', 'POST', {}, headers()) };
