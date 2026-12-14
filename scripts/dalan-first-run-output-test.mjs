@@ -208,7 +208,9 @@ test('plain status prints the summary; --json keeps the full status document', a
     assert.match(installed.stdout, /^Next: .*; list your jobs: dalan inbox --all$/m);
     const json = await run(['status', '--json'], fresh('status-real'), { DALAN_HOME: home });
     assert.equal(json.code, 0, json.stderr);
-    assert.deepEqual(JSON.parse(json.stdout), { ...sampleStatus, trust: { isolation: 'same_uid_operator_trusted', operation: 'owner_operated', origin_assurance: 'none', recorded: false } });
+    const { wake, ...statusDoc } = JSON.parse(json.stdout);
+    assert.equal(typeof wake?.enabled, 'boolean');
+    assert.deepEqual(statusDoc, { ...sampleStatus, trust: { isolation: 'same_uid_operator_trusted', operation: 'owner_operated', origin_assurance: 'none', recorded: false } });
     assert.match(plain.stdout, /^Origin: no remote origin recorded$/m);
     assert.match(plain.stdout, /^Isolation: same-UID, operator-trusted; not tenant-isolated \(install predates this record\)$/m);
   } finally { await bridge.close(); }
