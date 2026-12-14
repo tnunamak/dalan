@@ -834,12 +834,20 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
   const offersTasks = clientProfile?.nativeTasks !== false;
+<<<<<<< HEAD
   const instructions = clientProfile ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
+=======
+  const instructions = clientProfile?.instructions ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
+>>>>>>> origin/main
   const hasTasks = offersTasks && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
     && isRecord(capabilities.extensions[TASKS_EXTENSION]);
   const missingTasks = () => offersTasks
     ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
+<<<<<<< HEAD
     : rpcError(id, -32021, 'This Dalan requester profile uses dalan_submit, dalan_wait and dalan_result instead of native MCP Tasks');
+=======
+    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
+>>>>>>> origin/main
   try {
     if (taskMethods.has(method) && modern) {
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
@@ -847,17 +855,25 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
     switch (method) {
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
+<<<<<<< HEAD
           capabilities:{tools:{},...(offersTasks && TASKS_CAPABILITIES)},params,
+=======
+          capabilities:{tools:{},...(offersTasks?TASKS_CAPABILITIES:{})},params,
+>>>>>>> origin/main
           instructions:offersTasks ? `${instructions} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : instructions})};}
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
       case 'ping': return ok({});
+<<<<<<< HEAD
       case 'tools/list': {
         const tools = [...TOOLS, ...workTools, ...(modern && offersTasks ? [delegateTool] : [])];
         return ok(modern ? {tools,ttlMs:0,cacheScope:'private'} : {tools});
       }
+=======
+      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(offersTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+>>>>>>> origin/main
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
