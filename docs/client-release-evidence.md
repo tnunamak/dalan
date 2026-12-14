@@ -1,6 +1,6 @@
 # Client release evidence
 
-Dalan package under review: `0.9.76`.
+Dalan package under review: `0.9.77`.
 Independently observed serving release ID: `unknown`.
 
 This is a chooser for the **local requester** path: an agent uses Dalan to send work and recover its report. It does not establish that the same app can sign in, claim, and finish as an HTTP worker. See the separate [worker client guide](worker-clients.md) for that role.
