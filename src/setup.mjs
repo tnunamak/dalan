@@ -22,34 +22,33 @@ export function parseSetupArgs(argv) {
     const arg = argv[i];
     if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
-<<<<<<< HEAD
-    else if (arg === '--client') { out.client = argv[++i]; if (!out.client) throw new Error('--client needs a name'); } else if (arg.startsWith('--client=')) out.client = arg.slice(9);
+    else if (arg === '--client' || arg.startsWith('--client=')) {
+      if (out.client !== undefined) throw new Error('Choose only one requester client profile.');
+      out.client = arg === '--client' ? argv[++i] : arg.slice(9);
+      if (!out.client || out.client.startsWith('--')) throw new Error('--client needs a name for the requester client profile');
+    }
     else if (arg === '--write') out.write = true;
     else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write]]`);
   }
-  if ([out.cancel, out.route, out.client].filter(value => value !== undefined).length > 1) throw new Error('Choose exactly one of --cancel, --route or --client.');
-  if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
-=======
-    else if (arg === '--client') {
-      if (out.client !== undefined) throw new Error('Choose only one requester client profile.');
-      out.client = argv[++i];
-      if (!out.client || out.client.startsWith('--')) throw new Error('--client needs a requester client profile name');
-    }
-    else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME]`);
-  }
   if (out.cancel && out.route !== undefined) throw new Error('Choose either --cancel or --route.');
   if (out.client !== undefined && (out.route !== undefined || out.cancel !== undefined)) {
-    throw new Error('Choose either --client, --cancel, or --route.');
+    throw new Error('Choose exactly one of --client, --cancel, or --route.');
   }
->>>>>>> origin/main
+  if (out.write && out.client === undefined) throw new Error('--write needs --client NAME.');
   return out;
 }
 
 // Print or write one MCP client's settings entry. Pure of Gozar and of the bridge: it reads at
 // most the client's own settings file and writes only that file, keeping every other server.
-export function runClientSetup({ client, write = false, env = process.env, platform = process.platform, say }) {
+export function runClientSetup({ client, write = false, env = process.env, platform = process.platform, say, writeOutput = say }) {
   const profile = profileFor(String(client).toLowerCase());
-  if (!profile) throw new Error(`no setup entry for client "${client}". Known clients: ${listProfiles().map(p => p.id).join(', ')}.`);
+  if (!profile || (profile.id === 'gemini-cli' && profile.id !== client)) throw new Error(`no setup entry for client "${client}". Known clients: ${listProfiles().map(p => p.id).join(', ')}.`);
+  if (write && profile.id !== 'zed') throw new Error('--write is only supported with --client zed.');
+  if (profile.id === 'gemini-cli') {
+    // Keep the fragment pure JSON, and do not read a settings file or resolve a route.
+    writeOutput(JSON.stringify(requesterClientProfile(client).setup(env), null, 2) + '\n');
+    return { route: null, changed: false, client };
+  }
   if (profile.id !== 'zed') {
     say(`${profile.name}: ${profile.configHint}`);
     return { client: profile.id, changed: false, written: null };
@@ -80,17 +79,8 @@ export async function runSetup({
   argv = [], env = process.env, out = process.stdout, input = process.stdin, interactive = Boolean(process.stdin.isTTY), gozar, gozarHome, answers, port = DEFAULT_PORT,
 } = {}) {
   const say = safeRouteOutput(out);
-<<<<<<< HEAD
   const { route: routeName, cancel, client, write } = parseSetupArgs(argv);
-  if (client !== undefined) return runClientSetup({ client, write, env, say });
-=======
-  const { route: routeName, cancel, client } = parseSetupArgs(argv);
-  if (client !== undefined) {
-    // Print configuration without looking at any client settings or resolving a public route.
-    out.write(JSON.stringify(requesterClientProfile(client).setup(env), null, 2) + '\n');
-    return { route: null, changed: false, client };
-  }
->>>>>>> origin/main
+  if (client !== undefined) return runClientSetup({ client, write, env, say, writeOutput: text => out.write(text) });
   const found = inspectRouteSetting(env);
   if (!cancel && found.state === 'legacy') {
     say('A saved 0.6 route setting exists. It is left untouched. Moving it to Gozar is a separate, journaled step that keeps the same address; setup never rewrites it.');

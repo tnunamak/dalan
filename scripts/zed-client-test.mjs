@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { listProfiles, mergeZedSettings, profileFor, renderZedSettings, zedSettingsEntry, zedSettingsPath } from '../src/client-profiles.mjs';
-import { parseSetupArgs, runClientSetup } from '../src/setup.mjs';
+import { parseSetupArgs, runClientSetup, runSetup } from '../src/setup.mjs';
+import { requesterClientProfile } from '../src/requester-client-profile.mjs';
 import { handleFrame } from '../src/mcp-stdio.mjs';
 
 const collect = () => { const lines = []; return { lines, write: text => lines.push(String(text)), get text() { return lines.join(''); } }; };
@@ -104,6 +105,27 @@ test('the setup argument contract guards --client and --write', () => {
   const out = collect();
   assert.throws(() => runClientSetup({ client: 'nope', env: { HOME: tempHome() }, say: out.write }), /no setup entry for client "nope"/);
   assert.throws(() => runClientSetup({ client: 'nope', write: true, env: { HOME: tempHome() }, say: out.write }), /no setup entry/);
+});
+
+test('one setup path preserves Gemini JSON, keeps Zed write explicit, and does not select new MCP profiles', async () => {
+  const env = { HOME: '/fictional-client-home', DALAN_HOME: '/fictional-dalan-home' };
+  const out = collect();
+  assert.deepEqual(await runSetup({ argv: ['--client', 'gemini-cli'], env, out }), { route: null, changed: false, client: 'gemini-cli' });
+  assert.deepEqual(JSON.parse(out.text), { mcpServers: { dalan: {
+    command: 'dalan', args: ['mcp', '--client', 'gemini-cli'], env: { DALAN_HOME: path.resolve(env.DALAN_HOME) },
+  } } });
+  const zed = collect();
+  assert.equal((await runSetup({ argv: ['--client=zed'], env, out: zed })).changed, false);
+  assert.match(zed.text, /context_servers/);
+  assert.match(zed.text, /--client zed --write/);
+  for (const id of ['gemini-cli', 'codex']) {
+    const denied = collect();
+    await assert.rejects(runSetup({ argv: ['--client', id, '--write'], env, out: denied }), /--write is only supported with --client zed/);
+    assert.equal(denied.text, '');
+  }
+  assert.throws(() => parseSetupArgs(['--client=zed', '--client', 'gemini-cli']), /only one requester client profile/);
+  assert.throws(() => parseSetupArgs(['--client', '--write']), /--client needs a name/);
+  for (const id of ['zed', 'codex', 'claude-code', 'generic']) assert.throws(() => requesterClientProfile(id), /supported: gemini-cli$/);
 });
 
 test('the Zed entry and settings path helpers behave', () => {
