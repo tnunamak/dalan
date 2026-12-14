@@ -21,7 +21,7 @@ import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
-import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { BUSY_FINISH_REPLAY, canAcceptBusyFinish, canonicalBusyFinishAttachments, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
@@ -31,6 +31,27 @@ import { reverifyHostStop } from './host-stop-reverify.mjs';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
 const materializedCandidates=path.join(root,'materialized-candidates');
+function syncArtifactDirectories() {
+  for(const directory of [artifacts,root]) {
+    const fd=fs.openSync(directory,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+    try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+  }
+}
+function workspaceArtifactIdentity(id,file) {
+  if(!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)||file!==path.join(artifacts,id)||
+    !fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()||
+    !fs.lstatSync(artifacts,{throwIfNoEntry:false})?.isDirectory())
+    throw new Error('artifact retirement path is not in the workspace artifact directory');
+  const info=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if(!info) return null;
+  const identity=[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs];
+  if(!info.isFile()||identity.some(value=>typeof value!=='bigint'))
+    throw new Error('artifact retirement requires a regular file with an exact identity');
+  return identity.join(':');
+}
+// Keep internal finish proof off the public pending reply, including its
+// historical serialized shape. Only this bridge-created object can name it.
+const busyFinishAttempts=new WeakMap();
 const WORKSPACE_RETENTION_MS=6*3600000;
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
@@ -1188,16 +1209,57 @@ export class Workspace {
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
-    const expiredArtifact=db.prepare('SELECT id,path FROM artifacts WHERE id=? AND retention_until IS NOT NULL AND retention_until<=?');
+    const expiredArtifact=db.prepare(`SELECT x.id,x.path FROM artifacts x
+      WHERE x.id=? AND x.retention_until IS NOT NULL AND x.retention_until<=?
+      AND NOT EXISTS(SELECT 1 FROM assignments a JOIN claims c USING(request_id)
+        WHERE a.request_id=x.request_id AND a.status='claimed' AND c.state='active')`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
+    const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
+      VALUES(?,?,?) ON CONFLICT DO NOTHING`);
+    const deleteArtifact=db.prepare('DELETE FROM artifacts WHERE id=? AND path=?');
     for(let i=0;i<artifactIds.length;i++) {
       if(i%100===0) await yieldLoop();
-      const row=expiredArtifact.get(artifactIds[i],now); if(!row) continue;
-      try{await fs.promises.unlink(row.path);}catch(e){if(e.code!=='ENOENT'){failed({artifact_id:row.id},e);continue;}}
-      db.prepare('DELETE FROM artifacts WHERE id=?').run(row.id);summary.artifacts_removed++;
+      const id=artifactIds[i];
+      try {
+        this.store.transaction(()=>{
+          const row=expiredArtifact.get(id,now);
+          if(!row) return;
+          const identity=workspaceArtifactIdentity(id,row.path);
+          if(identity===null) return;
+          // Index removal and the retirement marker commit together. A crash
+          // may leave bytes to clean up, never a live index to removed bytes.
+          retire.run(id,row.path,identity);
+          if(deleteArtifact.run(id,row.path).changes!==1) throw new Error('artifact retirement index changed');
+        });
+      } catch(error) { failed({artifact_id:id},error); }
     }
+
+    const retirements=db.prepare('SELECT artifact_id,path,file_identity FROM workspace_artifact_retirements').all();
+    const stillRetired=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    const clearRetired=db.prepare('DELETE FROM workspace_artifact_retirements WHERE artifact_id=? AND path=? AND file_identity=?');
+    for(let i=0;i<retirements.length;i++) {
+      if(i%100===0) await yieldLoop();
+      const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
+      try {
+        const removed=this.store.transaction(()=>{
+          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)) return false;
+          const identity=workspaceArtifactIdentity(id,file);
+          // The SQLite write lock fences all bridge writers through the
+          // last identity check and unlink. A different generation is not ours.
+          if(identity!==null&&identity!==retiredIdentity) return false;
+          if(identity!==null) {
+            try {fs.unlinkSync(file);} catch(error) {if(error.code!=='ENOENT') throw error;}
+          }
+          syncArtifactDirectories();
+          return clearRetired.run(id,file,retiredIdentity).changes===1;
+        });
+        if(removed) summary.artifacts_removed++;
+      } catch(error) { failed({artifact_id:id},error); }
+    }
+
     const orphanCutoff=Date.parse(now)-24*60*60*1000;
-    const artifactIndexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     let entries=[];
     try { entries=await fs.promises.readdir(artifacts,{withFileTypes:true}); }
     catch(error) { if(error.code!=='ENOENT') failed({scope:'orphan_artifacts'},error); }
@@ -1209,7 +1271,7 @@ export class Workspace {
       try {
         // Artifact writers hold this same database write transaction from file creation to index insertion.
         const removed=this.store.transaction(()=>{
-          if(artifactIndexed.get(id,file)) return false;
+          if(indexed.get(id,file)||retiring.get(id,file)) return false;
           const info=fs.lstatSync(file);
           if(!info.isFile()||info.mtimeMs>orphanCutoff) return false;
           fs.unlinkSync(file);
@@ -1269,7 +1331,12 @@ export class Workspace {
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     const file=path.join(artifacts,id),fd=fs.openSync(file,'wx',0o600);
     onRollback(()=>fs.rmSync(file,{force:true}));
-    try {fs.writeFileSync(fd,bytes);} finally {fs.closeSync(fd);}
+    try {
+      fs.writeFileSync(fd,bytes);
+      if(kind==='patch') fs.fsyncSync(fd);
+    } finally {fs.closeSync(fd);}
+    // Sync directory entries before the caller can commit the seal.
+    if(kind==='patch') syncArtifactDirectories();
     this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
       .run(id,requestId,claimId,kind,file,bytes.length,sha(bytes),1,new Date().toISOString(),this.retention(requestId),claimId,requestId);
     return {artifact_id:id,size:bytes.length,sha256:sha(bytes),kind};
@@ -1771,7 +1838,12 @@ export class Workspace {
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
       const deferBusy=()=>{
         this.autoChecked.delete(attempt);
-        return {checks_pending:true,reason:'check_busy',retryable:true,...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        const reply={checks_pending:true,reason:'check_busy',retryable:true,
+          ...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
+        if(observed.checkRunId) busyFinishAttempts.set(reply,{
+          check_run_id:observed.checkRunId,base_sha:input.base_sha,diff_sha256:diffSha
+        });
+        return reply;
       };
       const busyAfter=async result=>{
         observed.checkRunId=result?.check_run_id??null;
@@ -2118,6 +2190,24 @@ export class Workspace {
     }).finally(()=>{ building.delete(name);active.delete(requestId); });
   }
 
+  busyFinishAttempt(pending) {
+    return busyFinishAttempts.get(pending)??null;
+  }
+
+  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback) {
+    const refuse=()=>Object.assign(coded('busy_finish_intake_fenced','The busy check is not a proved no-start for this exact finish.'),{code:'busy_finish_intake_fenced'});
+    if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
+      requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
+    })) throw refuse();
+    this.store.assertSealedArtifacts(requestId,claimId,artifactIds);
+    const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+    // Recompute after capture: if either the workspace or the saved bytes
+    // changed, the caller rolls the transaction and newly written files back.
+    if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
+      captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
+    return {...captured,[BUSY_FINISH_REPLAY]:canonicalBusyFinishAttachments(artifactIds)};
+  }
+
   snapshotInTransaction(requestId,claimId,subject,worker,onRollback) {
     if(!this.store.db.isTransaction)throw new Error('snapshot requires a caller-owned transaction');
     if(this.activeChecks.has(requestId))throw new Error('check still running');
@@ -2193,8 +2283,18 @@ export class Workspace {
     if(final) {
       if(typeof expected!=='string'||!expected) throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
       expected=expected.toLowerCase();
-      const digest=sha(fs.readFileSync(row.path));
-      if(digest!==expected) throw new Error('artifact digest mismatch');
+      let digest;
+      const fd=fs.openSync(row.path,'r+');
+      try {
+        const contents=fs.readFileSync(fd);
+        if(contents.length!==size) throw new Error('artifact integrity failure');
+        digest=sha(contents);
+        if(digest!==expected) throw new Error('artifact digest mismatch');
+        // Exact retries can reach here without an append. Flush the same
+        // file we checked and its namespace before committing the seal.
+        fs.fsyncSync(fd);
+      } finally {fs.closeSync(fd);}
+      syncArtifactDirectories();
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);

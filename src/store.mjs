@@ -45,7 +45,7 @@ import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutatio
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult } from './delegated-results-store.mjs';
+import { canonicalBusyFinishAttachments, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateBusyFinishReplay } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -551,6 +551,11 @@ export class Store {
         CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL REFERENCES assignments(request_id), subscription_id TEXT, body TEXT, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, argv TEXT, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS messages (message_id TEXT PRIMARY KEY, text TEXT NOT NULL, text_sha256 TEXT NOT NULL, preview TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, acknowledged_at TEXT);
         CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS workspace_artifact_retirements (
+          artifact_id TEXT NOT NULL, path TEXT NOT NULL, file_identity TEXT NOT NULL,
+          PRIMARY KEY(artifact_id,path,file_identity)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS workspace_artifact_retirements_path ON workspace_artifact_retirements(path);
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
@@ -4972,7 +4977,7 @@ export class Store {
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
-  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null) {
+  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
@@ -4980,7 +4985,7 @@ export class Store {
     // Preserve the worker's text; only the explicit runtime cause changes classification.
     if (!protocol && outcome==='blocked' && reportedRefusalKind(summary,result)) outcome=PROVIDER_REFUSAL;
     const rollback=[];
-    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId);
+    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId,replayArtifactIds);
     let done;
     try {
       if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
@@ -5040,14 +5045,25 @@ export class Store {
     // Preserve submitted text as an exact replay binding; the stored result remains untouched.
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
-  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null) {
+  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
     assertOrdinaryLocalAttachmentBoundary(this.db,id);
     const submittedOutcome=outcome;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
-    if(old) { if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.'); const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)}; }
+    if(old) {
+      const replay=readPrivateBusyFinishReplay(this.db,id,old.receipt_id);
+      if(replay!==undefined) {
+        const attachmentSet=canonicalBusyFinishAttachments(replayArtifactIds);
+        if(replay?.version!==1||attachmentSet===null||old.outcome!==submittedOutcome||
+          old.result!==result||replay.attachment_set!==attachmentSet) {
+          throw new Error(JSON.stringify({error:'already_accepted',message:'This finish already has a different stored result or attachment set.',
+            request_id:id,receipt_id:old.receipt_id}));
+        }
+      } else if(old.outcome!==outcome||old.summary!==summary||old.result!==result) throw new Error('contradictory report: this request already has a different stored report, which is kept; do not call finish again with other text. Call list_pending for your next job.');
+      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
+    }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
     if(a.status==='cancelled') {

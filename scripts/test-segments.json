@@ -575,5 +575,6 @@
   "node --test scripts/publication-prepared-commit-offline.test.mjs",
   "node --test scripts/publication-route-gate.test.mjs",
   "node --test scripts/w4-r5-settlement-drain.test.mjs",
-  "node --test scripts/w4-r5-clock-watchdog.test.mjs"
+  "node --test scripts/w4-r5-clock-watchdog.test.mjs",
+  "node --test scripts/w5-finish-intake.test.mjs"
 ]

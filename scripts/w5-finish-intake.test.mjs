@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { constants as sqlite } from 'node:sqlite';
+
+// Model file data and directory entries separately. No disk or host process is started.
+const root='/fixture-w5-artifacts';
+process.env.DALAN_WORKSPACE_ROOT=root;
+const { Workspace }=await import('../src/workspace.mjs');
+const folder=join(root,'artifacts'), id='art_00000000';
+const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
+
+function storage(t,cut=null) {
+  const stages=[], fds=new Map();
+  let dataWritten=false, fileSynced=false, folderSynced=false, rootSynced=false, row=false;
+  const step=(name)=>{stages.push(name);if(name===cut) throw new Error('synthetic power cut: '+name);};
+  t.mock.method(fs,'openSync',(name,flags)=>{
+    const fd=name===file?101:name===folder?102:name===root?103:0;
+    assert.notEqual(fd,0,'all storage stays in the synthetic model');
+    assert.equal(fd===101?flags==='wx':flags!=='wx',true);
+    fds.set(fd,name);return fd;
+  });
+  t.mock.method(fs,'writeFileSync',(fd,value)=>{
+    assert.equal(fds.get(fd),file); assert.deepEqual(value,bytes); step('write');dataWritten=true;
+  });
+  t.mock.method(fs,'fsyncSync',fd=>{
+    if(fd===101) {assert.equal(dataWritten,true);step('file sync');fileSynced=true;}
+    else if(fd===102) {assert.equal(fileSynced,true);step('artifact dir sync');folderSynced=true;}
+    else if(fd===103) {assert.equal(folderSynced,true);step('workspace dir sync');rootSynced=true;}
+    else assert.fail('unknown sync');
+  });
+  t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
+  t.mock.method(fs,'rmSync',name=>{assert.equal(name,file);dataWritten=false;});
+  const workspace=Object.create(Workspace.prototype);
+  workspace.retention=()=>null;
+  workspace.store={
+    db:{isTransaction:true,prepare(sql){
+      if(sql.startsWith('SELECT subject')) return {get:()=>({subject:'fixture',worker:'dot'})};
+      assert.match(sql,/^INSERT INTO artifacts/);
+      return {run:()=>{step('row commit');row=true;}};
+    }},
+    assertClaim(){},
+    get:()=>({status:'claimed'})
+  };
+  return {save:()=>{
+    const rollbacks=[];
+    try{return workspace.saveArtifactInTransaction('fixture','claim','patch',bytes,id,
+      callback=>rollbacks.push(callback));}
+    catch(error){for(const fn of rollbacks)fn();throw error;}
+  }, view:()=>({row, restartHasBytes:dataWritten&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
+}
+
+test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
+  const f=storage(t);
+  assert.equal(f.save().artifact_id,id);
+  assert.deepEqual(f.view(),{row:true,restartHasBytes:true,
+    stages:['write','file sync','artifact dir sync','workspace dir sync','row commit'],openDescriptors:0});
+});
+
+for(const cut of ['write','file sync','artifact dir sync','workspace dir sync','row commit'])
+  test('SealGcPowerCut: no sealed snapshot on '+cut+' failure',t=>{
+    const f=storage(t,cut);
+    assert.throws(()=>f.save(),new RegExp('synthetic power cut: '+cut));
+    assert.equal(f.view().row,false);
+    assert.equal(f.view().openDescriptors,0);
+  });
+
+// All check facts are inserted as fictional DB observations. Nothing launches a
+// subprocess, talks to a supervisor, reads real credentials, or opens a socket.
+const { Store }=await import('../src/store.mjs');
+const BASE='1'.repeat(40), DIFF='2'.repeat(64), SEAL='art_fixture_patch';
+const SUBJECT='fixture-subject';
+const STAMP='2026-01-01T00:00:00.000Z';
+const NO_START=JSON.stringify({host:{verified:true,reason:'host_supervisor_not_started',receipt_protocol:1}});
+
+function fixture(t) {
+  const opts={now:()=>Date.parse(STAMP)};
+  const store=new Store(':memory:',opts),session=store.db.createSession();
+  t.after(()=>{session.close();store.db.close();});
+  const submit=id=>{
+    const data={schema_version:1,request_id:id,brief:'Inert finish fixture',execution_scope:'implementation',
+      expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}]};
+    store.submit(data,{mode:'none'},null,SUBJECT,false,null,'normal',null,data,null,'dot','host');
+    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000);
+  };
+  const a=submit('fixture-verifier-a'),b=submit('fixture-finisher-b');
+  const add=(id,request,claim,status,stop,error=null,stopEvidence=null,hostInvoked=null)=>{
+    store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,
+      stop_verified,stop_evidence,delegated_finish_facts) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id,request,claim,'default',DIFF,status,STAMP,error,stop,stopEvidence,
+        hostInvoked===null?null:JSON.stringify({host_invoked:hostInvoked}));
+  };
+  add('check-a','fixture-verifier-a',a.claim_id,'running',null);
+  add('check-b','fixture-finisher-b',b.claim_id,'busy',1,'check_busy',NO_START,false);
+  const attempt={check_run_id:'check-b',base_sha:BASE,diff_sha256:DIFF};
+  const workspace=Object.create(Workspace.prototype);
+  workspace.store=store;
+  workspace.activeChecks=new Set();
+  const captured=[];
+  // Stand-in for the separately tested fsync path; the real Store transaction
+  // still controls whether these fixture bytes become an authoritative result.
+  workspace.snapshotInTransaction=(requestId,claimId,subject,worker,onRollback)=>{
+    captured.push([requestId,claimId,subject,worker]);
+    onRollback(()=>captured.pop());
+    store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
+      origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','/fixture/patch',1,?,1,?,?,?)`)
+      .run(SEAL,requestId,claimId,DIFF,STAMP,claimId,b.epoch);
+    return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:SEAL,kind:'patch',size:1,sha256:DIFF}};
+  };
+  const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
+    options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
+    rollback=>workspace.snapshotBusyFinishInTransaction('fixture-finisher-b',b.claim_id,SUBJECT,'dot',
+      options.artifactIds??[],options.attempt??attempt,rollback),null,options.artifactIds??[]);
+  const upload=(id,digest)=>store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
+    created_at,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,1,?,1,?,?,?)`)
+    .run(id,'fixture-finisher-b',b.claim_id,'/fixture/'+id,digest,STAMP,b.claim_id,b.epoch);
+  const reopen=()=>{
+    // Transfer only committed changes into a fresh in-memory Store. Its startup
+    // seeds fixed keys independently, so replace only those insert conflicts.
+    const fresh=new Store(':memory:',opts);
+    t.after(()=>fresh.db.close());
+    const applied=fresh.db.applyChangeset(session.changeset(),{onConflict:kind=>kind===sqlite.SQLITE_CHANGESET_CONFLICT
+      ?sqlite.SQLITE_CHANGESET_REPLACE:sqlite.SQLITE_CHANGESET_ABORT});
+    assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
+    return fresh;
+  };
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen};
+}
+
+test('BusyVerifierDoesNotLoseOtherFinish: a proved no-start accepts while a different job is busy',t=>{
+  const f=fixture(t);
+  const free=f.store.freeLanes(SUBJECT);
+  const receipt=f.finish();
+  assert.equal(receipt.terminal,true);
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  const accepted=f.store.get('fixture-finisher-b').report;
+  assert.equal(accepted.receipt_id,receipt.receipt_id);
+  assert.equal(accepted.workspace_evidence.base_sha,BASE);
+  assert.equal(accepted.workspace_evidence.patch_artifact.artifact_id,SEAL);
+  const sealed=f.store.db.prepare('SELECT origin_epoch,sha256 FROM artifacts WHERE id=?').get(SEAL);
+  assert.equal(sealed.origin_epoch,f.b.epoch);
+  assert.equal(sealed.sha256,DIFF);
+  assert.equal(f.store.db.prepare("SELECT status FROM check_jobs WHERE id='check-a'").get().status,'running');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM check_runs').get().n,0);
+  const fields=JSON.parse(f.store.db.prepare('SELECT fields FROM delegated_results WHERE report_id=?')
+    .get(receipt.receipt_id).fields);
+  assert.equal(fields.verification.state,'not_run');
+  assert.equal(fields.verification.reason,'host_busy');
+  assert.equal(accepted.delegated_result.verification.state,'not_run');
+  assert.equal(accepted.delegated_result.verification.reason,'host_busy');
+  const replay=f.finish();
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.receipt_id,receipt.receipt_id);
+  // Finish replay stays receipt-only; authoritative verification facts
+  // remain readable from the original committed report, not a new check.
+  assert.equal(Object.hasOwn(replay,'verification_state'),false);
+  assert.equal(f.store.get('fixture-finisher-b').report.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.captured.length,1);
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+});
+
+test('BusyVerifierDoesNotLoseOtherFinish: unknown old same-request effects keep its existing lane',t=>{
+  const f=fixture(t);
+  const free=f.store.freeLanes(SUBJECT);
+  f.add('older-b','fixture-finisher-b',f.b.claim_id,'interrupted',0);
+  assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
+  assert.equal(f.store.get('fixture-finisher-b').report,null);
+  assert.equal(f.captured.length,0);
+  assert.equal(f.store.freeLanes(SUBJECT),free);
+  f.store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='older-b'").run();
+  assert.equal(f.finish().terminal,true);
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+});
+
+test('IntakeGateOrder: stale or unknown receipts do not link a patch, and stale snapshots roll back',t=>{
+  const f=fixture(t);
+  const free=f.store.freeLanes(SUBJECT);
+  for(const attempt of [{...f.attempt,check_run_id:'check-a'},{...f.attempt,diff_sha256:'3'.repeat(64)},
+    {...f.attempt,base_sha:'4'.repeat(40)}]) {
+    assert.throws(()=>f.finish({attempt}),{code:'busy_finish_intake_fenced'});
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM artifacts').get().n,0);
+  }
+  assert.throws(()=>f.finish({artifactIds:['art_missing_input']}),/invalid sealed artifact/);
+  f.store.db.prepare("UPDATE check_jobs SET stop_evidence=NULL WHERE id='check-b'").run();
+  assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
+  f.store.db.prepare("UPDATE check_jobs SET stop_evidence=? WHERE id='check-b'").run(NO_START);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
+  assert.equal(f.store.freeLanes(SUBJECT),free);
+  assert.equal(f.captured.length,0);
+  assert.equal(f.finish().terminal,true);
+});
+
+test('IntakeGateOrder: a winning owner note prevents capture in the original Store gate',t=>{
+  const f=fixture(t);
+  f.store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text,sequence) VALUES(?,?,?,?,?)')
+    .run('note_owner_fixture','fixture-finisher-b',STAMP,'A newer fixture instruction',1);
+  const reply=f.finish();
+  assert.equal(reply.deferred,true);
+  assert.equal(reply.owner_notes.length,1);
+  assert.equal(f.captured.length,0);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports').get().n,0);
+});
+
+test('FinishCanonicalReplayMatrix: display-only replay after restored Store keeps one original patch and receipt',t=>{
+  const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
+  f.upload(a,'a'.repeat(64));f.upload(b,'b'.repeat(64));
+  const committed=f.finish({artifactIds:[a,b]});
+  const original=f.store.get('fixture-finisher-b').report;
+  const fresh=f.reopen();
+  const loaded=fresh.get('fixture-finisher-b').report;
+  assert.equal(loaded.receipt_id,committed.receipt_id);
+  assert.equal(loaded.workspace_evidence.patch_artifact.sha256,DIFF);
+  assert.equal(Object.hasOwn(loaded.delegated_result,'_busy_finish_replay'),false);
+  for(const artifactIds of [[b,a],[a,b,a]]) {
+    const replay=f.finish({target:fresh,summary:'Regenerated display wording',artifactIds});
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.receipt_id,committed.receipt_id);
+  }
+  assert.equal(fresh.get('fixture-finisher-b').report.summary,original.summary);
+  assert.equal(fresh.get('fixture-finisher-b').report.result,original.result);
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id='fixture-finisher-b' AND kind='patch'").get().n,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment set are not a second finish',t=>{
+  const f=fixture(t),artifact='art_fixture_declared_a';
+  f.upload(artifact,'a'.repeat(64));
+  const accepted=f.finish({artifactIds:[artifact]});
+  for(const options of [{artifactIds:[]},{artifactIds:['art_fixture_other']},
+    {artifactIds:[artifact],result:'Exact fictional result\n'},
+    {artifactIds:[artifact],outcome:'blocked'}]) {
+    assert.throws(()=>f.finish(options),error=>{
+      const reply=JSON.parse(error.message);
+      return reply.error==='already_accepted'&&reply.receipt_id===accepted.receipt_id;
+    });
+  }
+  assert.throws(()=>f.finish({subject:'fictional-foreign-owner',artifactIds:[]}),error=>
+    !error.message.includes(accepted.receipt_id)&&!error.message.includes('already_accepted'));
+  assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,accepted.receipt_id);
+  assert.equal(f.captured.length,1);
+});
+
+function uploadStorage(t) {
+  const {store,b,workspace}=fixture(t);
+  workspace.retention=()=>null;
+  const uploadId='art_fixture_durable_upload', fds=new Map(), events=[];
+  let nextFd=200, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
+  const step=name=>{events.push(name);if(fault===name) throw new Error('synthetic upload cut: '+name);};
+  const inside=name=>assert.ok(typeof name==='string'&&name.startsWith(folder+'/'),'only fake upload path accessed');
+  t.mock.method(fs,'existsSync',name=>{inside(name);return name===filePath&&contents!==undefined;});
+  t.mock.method(fs,'writeFileSync',(name,data,opts)=>{
+    inside(name);assert.equal(opts.flag,'wx');assert.equal(filePath,undefined);filePath=name;contents=Buffer.from(data);
+  });
+  t.mock.method(fs,'openSync',(name,mode)=>{
+    if(name===folder||name===root) assert.notEqual(typeof mode,'string');
+    else {inside(name);assert.equal(name,filePath);assert.ok(['r','r+','a'].includes(mode));}
+    const fd=nextFd++;fds.set(fd,{name,mode});return fd;
+  });
+  const readable=fd=>{
+    const opened=fds.get(fd);assert.equal(opened?.name,filePath);return opened;
+  };
+  t.mock.method(fs,'readSync',(fd,out,ofs,len,position)=>{
+    readable(fd);return contents.copy(out,ofs,position,position+len);
+  });
+  t.mock.method(fs,'readFileSync',subject=>{
+    if(typeof subject==='number') readable(subject);
+    else {inside(subject);assert.equal(subject,filePath);}
+    return Buffer.from(contents);
+  });
+  t.mock.method(fs,'writeSync',(fd,data,offset,length)=>{
+    assert.equal(readable(fd).mode,'a');
+    contents=Buffer.concat([contents,data.subarray(offset,offset+length)]);
+    return length;
+  });
+  t.mock.method(fs,'fsyncSync',fd=>{
+    const {name,mode}=fds.get(fd);
+    if(name===folder){step('artifact directory');durableDirectory=true;}
+    else if(name===root){step('workspace directory');durableRoot=true;}
+    else {
+      readable(fd);step(mode==='a'?'append bytes':'sealed bytes');
+      durableBytes=Buffer.from(contents);
+    }
+  });
+  t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
+  t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
+  const row=()=>store.db.prepare('SELECT size,sealed,sha256 FROM artifacts WHERE client_artifact_id=?').get(uploadId);
+  const upload=(offset,text,final,digest=textHash(text))=>workspace.chunk('fixture-finisher-b',
+    b.claim_id,SUBJECT,uploadId,offset,Buffer.from(text).toString('base64'),final,digest,'dot',proof=>{
+      if(!final)return;
+      assert.equal(proof.row.sealed,1);
+      step('seal publication');
+    });
+  return {upload,row,events,cut:name=>{fault=name;},openCount:()=>fds.size,
+    interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
+    restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
+}
+
+const textHash=text=>createHash('sha256').update(text).digest('hex');
+
+test('SealGcPowerCut: an exact interrupted upload is synced before the durable seal',t=>{
+  const f=uploadStorage(t);
+  assert.equal(f.upload(0,'part',false).sealed,false);
+  f.interruptedSuffix('-end');
+  const digest=textHash('part-end');
+  const receipt=f.upload(4,'-end',true,digest);
+  assert.equal(receipt.sealed,true);
+  assert.equal(f.row().sha256,digest);
+  assert.deepEqual(f.events,['append bytes','sealed bytes','artifact directory','workspace directory','seal publication']);
+  assert.equal(f.restartBytes(),'part-end');
+  assert.equal(f.openCount(),0);
+});
+
+for(const cut of ['sealed bytes','artifact directory','workspace directory','seal publication'])
+  test('SealGcPowerCut: uploaded bytes cannot gain a seal when '+cut+' fails',t=>{
+    const f=uploadStorage(t);
+    f.upload(0,'body',false);
+    f.cut(cut);
+    assert.throws(()=>f.upload(0,'body',true),new RegExp('synthetic upload cut: '+cut));
+    assert.equal(f.row().sealed,0);
+    assert.equal(f.row().sha256,null);
+    assert.equal(f.openCount(),0);
+    if(cut!=='seal publication') assert.equal(f.restartBytes(),undefined);
+  });
+
+test('SealGcPowerCut: an upload digest mismatch publishes no durable seal',t=>{
+  const f=uploadStorage(t);
+  f.upload(0,'body',false);
+  assert.throws(()=>f.upload(0,'body',true,textHash('different')),/artifact digest mismatch/);
+  assert.deepEqual(f.events,['append bytes']);
+  assert.equal(f.row().sealed,0);
+  assert.equal(f.row().sha256,null);
+  assert.equal(f.openCount(),0);
+});
+
+function retirementFixture(t) {
+  const f=fixture(t), id='art_fixture_retirement', file=join(folder,id), opens=new Set();
+  const observed=[];
+  let nextFd=301, item, failing;
+  const step=name=>{observed.push(name);if(failing===name) throw Object.assign(new Error('synthetic retirement cut: '+name),{code:'EIO'});};
+  const missing=()=>Object.assign(new Error('synthetic missing entry'),{code:'ENOENT'});
+  const identity=(generation=1,regular=true)=>({
+    dev:10n,ino:BigInt(generation),size:1n,mtimeNs:1000n,ctimeNs:2000n,mtimeMs:0,
+    isFile:()=>regular,isDirectory:()=>false,
+  });
+  t.mock.method(fs,'lstatSync',(name,opts={})=>{
+    if(name===root||name===folder)return {isDirectory:()=>true,isFile:()=>false};
+    assert.equal(name,file,'only the exact inert artifact can be accessed');
+    if(item)return item;
+    if(opts.throwIfNoEntry===false)return undefined;
+    throw missing();
+  });
+  t.mock.method(fs,'openSync',(name,flags)=>{
+    assert.ok(name===folder||name===root);assert.notEqual(typeof flags,'string');
+    const fd=nextFd++;opens.add(fd);return fd;
+  });
+  t.mock.method(fs,'closeSync',fd=>assert.equal(opens.delete(fd),true));
+  t.mock.method(fs,'fsyncSync',fd=>{assert.equal(opens.has(fd),true);step('namespace sync');});
+  const remove=name=>{assert.equal(name,file);step('unlink');if(!item)throw missing();item=undefined;};
+  t.mock.method(fs,'unlinkSync',remove);
+  t.mock.method(fs.promises,'unlink',async name=>remove(name));
+  t.mock.method(fs.promises,'readdir',async name=>{
+    assert.equal(name,folder);return item?[{name:id,isFile:item.isFile}]:[];
+  });
+  const index=(store=f.store)=>store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(id);
+  const pending=(store=f.store)=>store.db.prepare('SELECT count(*) n FROM workspace_artifact_retirements WHERE artifact_id=?').get(id).n;
+  const register=(sealed=0)=>f.store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,
+    created_at,retention_until,origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,1,?,?,?,?,?,?)`)
+    .run(id,'fixture-finisher-b',f.b.claim_id,file,sealed?'a'.repeat(64):null,sealed,STAMP,STAMP,f.b.claim_id,f.b.epoch);
+  const sweep=(store=f.store)=>{
+    const ws=Object.create(Workspace.prototype);
+    Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
+      freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepOrphanCaches:async()=>0,
+      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0});
+    return ws.sweepExpired(()=>{});
+  };
+  return {f,index,pending,sweep,register,identity,observed,cut:name=>{failing=name;},
+    item:()=>item,put:value=>{item=value;},openCount:()=>opens.size};
+}
+
+test('SealGcPowerCut: a staging hold survives expiry until the claim is terminal',async t=>{
+  const s=retirementFixture(t);
+  s.register();s.put(s.identity());
+  assert.equal((await s.sweep()).artifacts_removed,0);
+  assert.ok(s.index());assert.ok(s.item());assert.deepEqual(s.observed,[]);
+  assert.equal(s.f.finish().terminal,true);
+  assert.equal((await s.sweep()).artifacts_removed,1);
+  assert.equal(s.index(),undefined);assert.equal(s.pending(),0);assert.equal(s.item(),undefined);
+});
+
+for(const cut of ['unlink','namespace sync'])
+  test('SealGcPowerCut: a committed retirement resumes after '+cut+' fails',async t=>{
+    const s=retirementFixture(t);
+    s.register(1);s.put(s.identity());
+    assert.equal(s.f.finish().terminal,true);
+    s.cut(cut);
+    const interrupted=await s.sweep();
+    assert.equal(interrupted.artifacts_removed,0);assert.equal(interrupted.errors,1);
+    assert.equal(s.index(),undefined,'no authoritative artifact reference survives committed retirement');
+    assert.equal(s.pending(),1);assert.equal(!!s.item(),cut==='unlink');
+    const fresh=s.f.reopen();
+    s.cut(undefined);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,1);
+    assert.equal(s.index(fresh),undefined);assert.equal(s.pending(fresh),0);assert.equal(s.item(),undefined);
+    assert.equal((await s.sweep(fresh)).artifacts_removed,0);
+    assert.equal(s.openCount(),0);
+  });
+
+test('SealGcPowerCut: pending retirement does not unlink a different generation at the same name',async t=>{
+  const s=retirementFixture(t);
+  s.register(1);s.put(s.identity(1));
+  assert.equal(s.f.finish().terminal,true);
+  s.cut('unlink');await s.sweep();
+  assert.equal(s.index(),undefined);assert.equal(s.pending(),1);
+  const newer=s.identity(2);s.put(newer);s.cut(undefined);s.observed.length=0;
+  assert.equal((await s.sweep()).artifacts_removed,0);
+  assert.equal(s.pending(),1);assert.equal(s.item(),newer);assert.deepEqual(s.observed,[]);
+});
+
+test('SealGcPowerCut: absent or non-regular identities authorize no unlink',async t=>{
+  const s=retirementFixture(t);
+  s.register(1);assert.equal(s.f.finish().terminal,true);
+  for(const candidate of [undefined,s.identity(1,false)]) {
+    s.put(candidate);
+    assert.equal((await s.sweep()).artifacts_removed,0);
+    assert.ok(s.index());assert.equal(s.pending(),0);assert.deepEqual(s.observed,[]);
+  }
+});
