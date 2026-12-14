@@ -82,7 +82,7 @@ test('submit names a missing job file, bad JSON and a missing field, with what t
   const none = dalan(['submit']);
   assert.equal(none.status, 1);
   assert.match(none.stderr, /^dalan: submit needs a job: pass --file PATH, --stdin or --brief TEXT/m);
-  assert.match(none.stderr, /dalan submit --worker local --execution none --deliver none --file first-job\.json/);
+  assert.match(none.stderr, /dalan submit --worker local --execution none --consumer owner-digest --file first-job\.json/);
 
   const missing = dalan(['submit', '--file', path.join(tmp, 'nothing.json')]);
   assert.equal(missing.status, 1);

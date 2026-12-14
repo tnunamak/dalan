@@ -26,7 +26,7 @@ function cli(adapter, args, input) {
   return new Promise((resolve, reject) => {
     // Isolated HOME and environment: no inherited destination or live bridge configuration.
     const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], {
-      cwd: repo, env: { HOME: adapter.home, PATH: process.env.PATH, DALAN_LEGACY_PROFILE: '1' },
+      cwd: repo, env: { DALAN_CONSUMER: 'owner-digest', HOME: adapter.home, PATH: process.env.PATH, DALAN_LEGACY_PROFILE: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';

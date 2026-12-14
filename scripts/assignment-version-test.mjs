@@ -14,11 +14,11 @@ import { stopChild } from '../src/test-support/process.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-assert.deepEqual([...SUPPORTED_ASSIGNMENT_VERSIONS], [1]);
+assert.deepEqual([...SUPPORTED_ASSIGNMENT_VERSIONS], [1, 2]);
 assert.equal(DALAN_VERSION, pkg.version);
-const newer = assignmentVersionRefusal(2), older = assignmentVersionRefusal(0), odd = assignmentVersionRefusal('<script>');
+const newer = assignmentVersionRefusal(3), older = assignmentVersionRefusal(0), odd = assignmentVersionRefusal('<script>');
 assert.match(newer.fix, /dalan update/);
-assert.match(older.fix, /^Send schema_version 1\./);
+assert.match(older.fix, /^Send schema_version 2\./);
 assert.equal(odd.sent_version, null, 'a hostile value is never echoed');
 assert(!JSON.stringify(odd).includes('script'));
 
@@ -47,19 +47,19 @@ try {
   // Discovery before submitting.
   const status = await admin('/status', 'GET');
   assert.equal(status.status, 200);
-  assert.deepEqual(status.body.supported_assignment_versions, [1]);
+  assert.deepEqual(status.body.supported_assignment_versions, [1, 2]);
   assert.equal(status.body.version, pkg.version);
 
   // The submit route: unsupported versions get one typed refusal and nothing is stored.
-  for (const [sent, expected] of [[2, 2], [0, 0], [99, 99], ['1', null], [undefined, null]]) {
+  for (const [sent, expected] of [[3, 3], [0, 0], [99, 99], ['1', null], [undefined, null]]) {
     const reply = await submit(job(sent));
     assert.equal(reply.status, 400, JSON.stringify(reply.body));
     assert.equal(reply.body.code, 'assignment_version_unsupported');
-    assert.deepEqual(reply.body.supported_versions, [1]);
+    assert.deepEqual(reply.body.supported_versions, [1, 2]);
     assert.equal(reply.body.sent_version, expected);
     assert.equal(reply.body.dalan_version, pkg.version);
     assert.equal(reply.body.request_certainty, 'declined');
-    assert.match(reply.body.fix, expected > 1 ? /dalan update/ : /^Send schema_version 1\./);
+    assert.match(reply.body.fix, expected > 2 ? /dalan update/ : /^Send schema_version 2\./);
   }
   const ok = await submit(job(1));
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
@@ -79,16 +79,16 @@ try {
     return out;
   };
   const offer = (id, version) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { assignment: job(version, 'fixture-version-offer') } } });
-  const replies = await stdio([offer(1, 2), offer(2, 0)]);
-  for (const [reply, expected] of [[replies[0], 2], [replies[1], 0]]) {
+  const replies = await stdio([offer(1, 3), offer(2, 0)]);
+  for (const [reply, expected] of [[replies[0], 3], [replies[1], 0]]) {
     const body = reply.result.structuredContent;
     assert.equal(reply.result.isError, true);
     assert.equal(body.code, 'assignment_version_unsupported');
-    assert.deepEqual(body.supported_versions, [1]);
+    assert.deepEqual(body.supported_versions, [1, 2]);
     assert.equal(body.sent_version, expected);
     assert.equal(body.dalan_version, pkg.version);
     assert.equal(body.request_certainty, 'not_sent');
-    assert.match(body.error, expected > 1 ? /dalan update/ : /Send schema_version 1/);
+    assert.match(body.error, expected > 2 ? /dalan update/ : /Send schema_version 2/);
   }
   assert.equal(sent, 0, 'no credential read and no request sent');
   const accepted = await stdio([offer(3, 1)]);
@@ -96,7 +96,7 @@ try {
 
   const tools = (await stdio([{ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} }]))[0].result.tools;
   const offerTool = tools.find(tool => tool.name === 'dalan_work_offer');
-  assert.deepEqual(offerTool.inputSchema.properties.assignment.properties.schema_version.enum, [1]);
+  assert.deepEqual(offerTool.inputSchema.properties.assignment.properties.schema_version.enum, [1, 2]);
   console.log('assignment-version-test ok');
 } finally {
   if (service) await stopChild(service, { signal: 'SIGTERM' });

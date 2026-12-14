@@ -12,7 +12,7 @@ import { Store } from '../src/store.mjs';
 test('real CLI follows only an owned finished request and preserves the new brief',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-follows-'));
-  const env={...fixtureEnv(home),HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
+  const env={...fixtureEnv(home),DALAN_CONSUMER:'owner-digest',HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
   const server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   const closed=new Promise(resolve=>server.once('exit',resolve));
   let output='',errors='',port,call=0;

@@ -657,5 +657,6 @@
   "node --test scripts/w2-effects-test.mjs",
   "node --test scripts/stop-unproved-hold-test.mjs",
   "node --test scripts/service-uninstall-roles.test.mjs",
-  "node --test scripts/service-manifest.test.mjs"
+  "node --test scripts/service-manifest.test.mjs",
+  "node --test scripts/consumer-named-test.mjs"
 ]

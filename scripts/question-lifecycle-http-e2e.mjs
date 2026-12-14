@@ -88,7 +88,7 @@ try {
   const argv=['bin/dalan.mjs','mcp'];
   const peer=spawn(process.execPath,argv,{
     cwd:path.resolve(new URL('..',import.meta.url).pathname),
-    env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+    env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
     stdio:['pipe','pipe','ignore'],
   });
   const peerClosed=once(peer,'close');
