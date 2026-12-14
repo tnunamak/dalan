@@ -88,6 +88,7 @@ import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResourc
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
 import { retainLifecycle, controlScopeText, withCheckBusy } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
+import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
 import { projectWorkerClaim, runCapFields } from './worker-claim-projection.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
@@ -713,6 +714,14 @@ function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error:
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
 function authorize(received,expected,label) { const a=Buffer.from(received||''),b=Buffer.from(expected); if(a.length!==b.length||!timingSafeEqual(a,b)) throw new Error(`invalid ${label}`); }
+// Typed attachment refusals answer 409 with their code; anything else takes the ordinary error path.
+function attachmentReply(res,run) {
+  try { return json(res,200,run()); }
+  catch(error) {
+    if(typeof error?.code==='string'&&/^attachment_[a-z_]+$/.test(error.code)) return json(res,409,{code:error.code,error:error.code});
+    throw error;
+  }
+}
 function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-capability']); }
 // Cancel names its two non-owner outcomes instead of the generic denial: an
 // unknown job is unknown_request, and a job this home's owner credentials
@@ -2159,7 +2168,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               busyDeferral=deferral;
             }
           }
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length)) {
+          // A job bound to a local attachment always snapshots: the bridge builds its result envelope from the workspace.
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length||hasLocalAttachment(store.db,requestId))) {
             captureEvidence=onRollback=>busyIntake
               ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],busyIntake,onRollback)
               :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
@@ -2203,8 +2213,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(repaired.marks.summary_derived||repaired.marks.summary_truncated) log({kind:'finish_summary_repaired',request_id:requestId,...repaired.marks});
         // A losing/withdrawn/deferred finish never creates a materialization or
         // retains a preliminary patch. Only the already-committed report qualifies.
+        // A bound job's candidate is the input commit plus the delta; the owner verifies it, so no published-base materialization runs.
         const materializing=!receipt.duplicate&&!receipt.late&&workerWorkspaceEnabled&&
-          request?.assignment?.execution_scope==='implementation'
+          request?.assignment?.execution_scope==='implementation'&&!hasLocalAttachment(store.db,requestId)
           ? workspace.scheduleCommittedMaterialization(requestId,receipt.receipt_id):null;
         if(materializing) void materializing.catch(()=>log({kind:'materialized_candidate_unavailable',request_id:requestId}))
           .finally(()=>cleanupFinishedWorkspace(requestId));
@@ -3149,8 +3160,25 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id); adminOwner(req,requestId);
       const note=body.note===undefined||body.note===null?null:str(body.note,'note',4096);
       const actor_kind=['person','agent','policy'].includes(body.actor_kind)?body.actor_kind:undefined;
+      if(url.pathname==='/accept'&&hasLocalAttachment(store.db,requestId)) return attachmentReply(res,()=>store.acceptLocalAttachment(requestId,{
+        capability:store.localAttachmentResults?.ownerCapability(requestId),key:body.key===undefined?undefined:str(body.key,'key',128),note,via:actor_kind==='agent'?'mcp':'cli',actor_kind}));
       const expected=body.expected_result_digest===undefined||body.expected_result_digest===null?undefined:str(body.expected_result_digest,'expected_result_digest',128);
       return json(res,200,store.verdict(requestId,url.pathname==='/accept',note,{via:actor_kind==='agent'?'mcp':'cli',actor_kind,expected_result_digest:expected}));
+    }
+    // The owner's side of a job bound to a local attachment: verify on the bridge, fetch apply material, record a local apply.
+    if(['/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied'].includes(url.pathname)&&req.method==='POST') {
+      const work=id(body.work); adminOwner(req,work);
+      const results=store.localAttachmentResults;
+      if(!results) return json(res,404,{code:'local_attachment_route_unavailable',error:'local_attachment_route_unavailable'});
+      const capability=results.ownerCapability(work);
+      const evidence=()=>store.get(work).report?.workspace_evidence;
+      if(url.pathname==='/local-attachments/verify') return attachmentReply(res,()=>{
+        const proof=results.verify({work,evidence:evidence()});
+        return store.transaction(()=>results.recordVerification(proof));
+      });
+      if(url.pathname==='/local-attachments/apply-material') return attachmentReply(res,()=>results.applyMaterial({work,capability,evidence:evidence()}));
+      return attachmentReply(res,()=>store.acceptLocalAttachment(work,{capability,decision:'applied',via:'apply',
+        key:body.key===undefined?undefined:str(body.key,'key',128)}));
     }
     if(url.pathname==='/result-ack'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);

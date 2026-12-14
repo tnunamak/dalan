@@ -33,6 +33,7 @@ import { liveWaiter } from '../src/drained-owner.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 import { recentJobCliOptions, recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
+import { applyLocalAttachmentResult } from '../src/local-attachment-result-apply.mjs';
 import { readLines } from '../src/request-log.mjs';
 import { lintChecksFile, formatChecksReport } from '../src/check-lint.mjs';
 import { parseExecution, parseRequiredCapabilities, hostReadiness, hostBackend } from '../src/execution.mjs';
@@ -678,6 +679,14 @@ async function main() {
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
   switch (command) {
     case 'attachment': {
+      if(args[0]==='verify') {
+        // The owner's check of a bound job's result, on the bridge: rebuild input and output, then store a receipt.
+        const work=args[args.indexOf('--work')+1];
+        if(args.indexOf('--work')!==1||!positionalRequestId(work)||args.slice(3).some(a=>a!=='--json')) throw new Error('usage: dalan attachment verify --work ID [--json]');
+        result=await request('/local-attachments/verify','POST',{work},{'x-owner-capability':receipt(work).token});
+        if(!json) { result=`Verified ${work}: input ${result.input_tree}, output ${result.output_tree} (${result.verification_id}). Accept it with dalan accept ${work}.`; plainOutput=true; }
+        break;
+      }
       result=localAttachmentCommand(args);
       if(!json) {
         const lines=[`Local preview for ${result.repo}. Nothing sent; sending is not available.`,
@@ -1330,6 +1339,12 @@ async function main() {
         break;
       }
       const dir=path.resolve(option('--dir')??process.cwd());
+      if(got.report?.workspace_evidence?.local_attachment) {
+        // A job that used sent local changes applies only onto a checkout that still holds exactly those changes.
+        result=await applyLocalAttachmentResult({id,dir,request:(route,method,payload)=>request(route,method,payload,headers)});
+        if(!json) { result=`applied ${result.files.length} file${result.files.length===1?'':'s'} in ${result.dir}; recorded decision applied for ${id}\n${result.files.map(f=>'  '+f).join('\n')}`; plainOutput=true; }
+        break;
+      }
       // A job revised before any reservation is refused here, and again by the bridge when the apply is reserved. An open
       // reservation is not trusted from this read: it may have been released or taken over since, so every run reserves.
       if(got.revised_by&&!open) throw Object.assign(new Error(`${id} was revised by ${got.revised_by.request_id}; its patch is not applied. Apply the patch of ${got.revised_by.request_id} instead (dalan get ${got.revised_by.request_id}).`),{local_code:'stale_revision'});

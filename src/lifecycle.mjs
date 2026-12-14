@@ -2,6 +2,7 @@
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
 import {workerStarvationReport} from './worker-starvation.mjs';
+import { localAttachmentCounters } from './local-attachment-result-route.mjs';
 import { fromStoredSource, canonicalObjectiveKey, canonicalKindSql, canonicalKindLabel } from './objectives.mjs';
 import {workLatencyReport} from './work-latency-report.mjs';
 import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
@@ -418,6 +419,8 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     uncertain_deliveries:resultDeliveryMetrics(db,sinceText,until),
     objective_coverage:coverage.total?{value:Math.round(coverage.keyed/coverage.total*1000)/1000,unit:'ratio',keyed:coverage.keyed,total:coverage.total,by_source:coverage.by_source}:unknown('no assignment was submitted in the window'),
     // Pre-migration late reports and current late evidence are separate storage paths.
+    // All-time rollout counts for sends of local changes (v2 §15.4); "used" is an owner accept or apply, never a finished job.
+    local_attachments:Object.fromEntries(Object.entries(localAttachmentCounters(db)).map(([key,value])=>[key,metric(value,'count')])),
     late_evidence:metric(db.prepare('SELECT (SELECT count(*) FROM late_evidence WHERE created_at BETWEEN ? AND ?) + (SELECT count(*) FROM reports WHERE late=1 AND created_at BETWEEN ? AND ?) n').get(sinceText,until,sinceText,until).n,'count'),
     orphaned_claims:{current:metric(claimsAtCutoff.filter(c=>c.expired).length,'count'),...(unknownClaimExpiry?{expiry_unknown_at_cutoff:metric(unknownClaimExpiry,'count')}:{}),lease_expired_takeovers:metric(windowed.filter(leaseExpiryEvent).length,'count'),abandoned:metric(count('abandoned'),'count')},
     checks:{passed:metric(passed,'count'),failed:metric(failed,'count'),skipped:metric(skipped,'count'),pass_rate:ratio(passed,passed+failed+skipped,'ratio','no check passed, failed or skipped in the window'),started:metric(count('check_started'),'count')},

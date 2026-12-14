@@ -33,6 +33,7 @@ import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts
 import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
+import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -1086,6 +1087,12 @@ export class Workspace {
   // exact changed-file set (both sides of any rename, deletions, mode changes, untracked files) must lie inside `only`. Git
   // pathspecs are not used for this: they also match descendants of a path. Any other change refuses with output_paths_violation
   // instead of riding along in the patch. An output that is a symlink refuses too.
+  // A job bound to a local attachment works on a local input commit (published base plus the attachment). Every diff the
+  // workspace takes against the published base is then taken against that commit, so the worker's delta never carries the attachment.
+  deltaBase(dir,base) {
+    const row=this.store.db.prepare('SELECT * FROM workspaces WHERE path=?').get(dir);
+    return row?.input_commit&&base===row.base_sha?row.input_commit:base;
+  }
   diff(dir,base='HEAD',only=null,scope=null) {
     if(only) {
       base='HEAD';
@@ -1096,6 +1103,7 @@ export class Workspace {
       for(const file of only) {try{if(fs.lstatSync(path.join(dir,file)).isSymbolicLink()) outside.push(file);}catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR') throw error;}}
       if(outside.length) throw Object.assign(new Error(`output_paths_violation: the workspace changed files outside output_paths (${[...only].join(', ')}): ${[...new Set(outside)].sort().slice(0,10).join(', ')}. A read-only job may change only its declared output files, as regular files; remove the others.`),{outputViolation:true});
     }
+    base=this.deltaBase(dir,base);
     let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base]);
     const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base],{encoding:'buffer'})));
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
@@ -2237,7 +2245,7 @@ export class Workspace {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
-        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':input.base_sha]);
+        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha)]);
         // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
         const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
         if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
@@ -2459,7 +2467,10 @@ export class Workspace {
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request));
     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
-    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch};
+    // For a bound job the bridge, not the worker, builds the result envelope from this sealed delta.
+    const envelope=row.input_commit&&this.store.localAttachmentResults
+      ?{[LOCAL_ATTACHMENT_ENVELOPE]:this.store.localAttachmentResults.envelope({work:requestId,repoDir:row.path,delta:patch})}:{};
+    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,...envelope};
   }
   chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
     return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));

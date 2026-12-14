@@ -39,6 +39,7 @@ import {migrateResultBindings} from './result-binding.mjs';
 import {migrateLocalAttachments} from './local-attachment-authority.mjs';
 import {localAttachmentPublicationRestriction,assertOrdinaryLocalAttachmentBoundary,hasLocalAttachment} from './local-attachment-result.mjs';
 import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
+import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
@@ -1434,6 +1435,7 @@ export class Store {
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateLentSnapshotRetention(this.db);
       migrateLocalAttachmentRoute(this.db);
+      migrateLocalAttachmentVerifications(this.db);
       migrateW2ReturnJournal(this.db);
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
@@ -5725,7 +5727,8 @@ export class Store {
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
-    assertOrdinaryLocalAttachmentBoundary(this.db,id);
+    // A bound job finishes only through the bridge-built envelope below (localAttachmentResults is wired by the server).
+    if(!this.localAttachmentResults)assertOrdinaryLocalAttachmentBoundary(this.db,id);
     const submittedOutcome=outcome;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
@@ -5778,6 +5781,15 @@ export class Store {
     if(preparedMaterialization) {
       evidence={...evidence};
       delete evidence[FINISH_MATERIALIZATION];
+    }
+    if(hasLocalAttachment(this.db,id)) {
+      // The workspace snapshot built the envelope from the bridge's own checkout; a finish without one is refused.
+      const envelope=evidence?.[LOCAL_ATTACHMENT_ENVELOPE];
+      if(!envelope) assertOrdinaryLocalAttachmentBoundary(this.db,id);
+      evidence={...evidence};
+      delete evidence[LOCAL_ATTACHMENT_ENVELOPE];
+      evidence.local_attachment=this.localAttachmentResults.finish({work:id,claim_id:claim.claim_id,epoch:claim.epoch,
+        recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
     if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
@@ -6349,6 +6361,17 @@ export class Store {
   // again is a no-op. accepted and applied also write the 'accepted' event, not_useful the legacy reject event, so readers of
   // those events keep working; an owner decision also counts as the owner read.
   // The refusal is thrown after the transaction committed, so the stale row it wrote stays.
+  // The owner's verified accept (or apply record) of a job bound to a local attachment: the attachment authority settles
+  // the acceptance, then the ordinary decision is recorded in the same transaction. A same-key retry returns the settled receipt.
+  acceptLocalAttachment(id,{capability,key,decision='accepted',note=null,via='cli',actor_kind}={}) {
+    if(!['accepted','applied'].includes(decision)||!this.localAttachmentResults) assertOrdinaryLocalAttachmentBoundary(this.db,id);
+    const result=this.transaction(()=>{
+      const local_attachment=this.localAttachmentResults.accept({work:id,capability,key});
+      return {...this.recordDecision(id,decision,{note,via,actor_kind,verifiedAttachment:true}),local_attachment};
+    });
+    if(result.stale_refusal) throw staleRevisionError(result.stale_refusal);
+    return result;
+  }
   decide(id,decision,opts={}) {
     const result=this.transaction(() => this.recordDecision(id,decision,opts));
     if(result.stale_refusal) throw staleRevisionError(result.stale_refusal);
@@ -6421,8 +6444,10 @@ export class Store {
     } else if(!force&&row.attempt!==attempt) throw new Error(`superseded apply attempt for ${id}: not the current attempt`);
     return {request_id:id,state:'released'};
   }); }
-  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false,actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null}={}) {
-    if(actor==='owner'&&(decision==='accepted'||decision==='applied'))assertOrdinaryLocalAttachmentBoundary(this.db,id);
+  recordDecision(id,decision,{note=null,actor='owner',via='cli',fenced=false,actorKind=null,actor_kind=null,expectedResultDigest=null,expected_result_digest=null,verifiedAttachment=false}={}) {
+    // A bound job's accept or apply is recorded only by the verified path, after a settled attachment acceptance.
+    if(actor==='owner'&&(decision==='accepted'||decision==='applied')&&!(verifiedAttachment&&hasSettledLocalAttachmentAcceptance(this.db,id)))
+      assertOrdinaryLocalAttachmentBoundary(this.db,id);
     if(!decisionTypes.includes(decision)) throw new Error(`decision must be one of ${decisionTypes.join(', ')}`);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.status!=='finished') throw new Error('only a finished assignment can be decided');

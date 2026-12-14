@@ -201,7 +201,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     ];
   };
   const originalPin=pinResult(got);
-  const decision=materializeDecision(grant,repo,id,got.publication_authority);
+  // A result built on a sealed local attachment never reaches the forge from here, with or without --approve (v2 §15.3 D3/D15).
+  const attached=got.report?.workspace_evidence?.local_attachment?{publish_restriction:'attachment_standing_publication_forbidden'}:null;
+  const decision=materializeDecision(grant,repo,id,attached??got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
   if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
