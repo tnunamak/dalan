@@ -1,0 +1,12 @@
+{
+  "reader": "bounded_archive_read/v1",
+  "reader_sha256": "dc60cbc617fdda735496a833e0440a88388ffe3d48247070e8563474c01efdfc",
+  "corpus": "passed",
+  "cases": 19,
+  "limits": {
+    "maxEntries": 1024,
+    "maxEntryBytes": 8388608,
+    "maxReadBytes": 65536,
+    "maxNameBytes": 255
+  }
+}

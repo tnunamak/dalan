@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { canonicalGithubRepo } from './submission-policy.mjs';
+import { normalizedEntryName, sniffTar, ARCHIVE_MEDIA_TYPE } from './w4-archive-read.mjs';
 
 export const INPUT_ALIAS_PATTERN = /\[\[input:([a-z][a-z0-9_-]{0,63})\]\]/g;
 const ALIAS = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -36,14 +37,7 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const utf8 = bytes => { try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; } };
 const plainText = bytes => { const t = utf8(bytes); return t !== null && !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(t) ? t : null; };
 
-// A normalized repository-relative name: NFC, '/'-separated, no empty, '.', '..' or '.git' segment, no leading '/',
-// no backslash or control character. Names are compared exactly; a name that normalization would change is refused.
-export function normalizedEntryName(name, maxBytes = INPUT_LIMITS.maxPathBytes) {
-  if (typeof name !== 'string' || !name || Buffer.byteLength(name) > maxBytes || name !== name.normalize('NFC') ||
-      name.startsWith('/') || name.includes('\\') || /[\x00-\x1f\x7f]/.test(name) ||
-      name.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git')) return null;
-  return name;
-}
+export { normalizedEntryName };
 
 // A git diff whose every entry is a regular file (mode 100644 or 100755) under a normalized name: no symlink (120000),
 // gitlink (160000) or other mode, no rename/copy out of a name, no traversal.
@@ -72,6 +66,8 @@ export const INPUT_MEDIA_SNIFFERS = Object.freeze({
   'text/x-diff': b => { const t = plainText(b); return t === null ? null : diffConfined(t); },
   'image/png': b => b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? {} : null,
   'application/pdf': b => b.subarray(0, 5).toString('latin1') === '%PDF-' ? {} : null,
+  // Only while bounded_archive_read/v1 is qualified; every entry must be a regular file under a normalized name.
+  [ARCHIVE_MEDIA_TYPE]: sniffTar,
 });
 const sniffers = new Map(Object.entries(INPUT_MEDIA_SNIFFERS));
 export function registerInputMediaSniffer(type, sniff) { sniffers.set(type, sniff); }
@@ -235,6 +231,16 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     return { entries: declared.length };
   }
 
+  // Bytes of a recorded artifact_file entry, re-read under the same confinement and re-checked against the recorded
+  // digest, size and current generation. The single read path for anything that uses input bytes after admission.
+  function verifiedBytes(row, maxBytes = limits.maxFileBytes) {
+    const art = db.prepare('SELECT * FROM artifacts WHERE id=? AND sealed=1').get(row.artifact_id);
+    if (!art || generationOf(row.artifact_id) !== row.generation) fail('input_unverified', `Input "${row.alias}" is no longer the admitted generation.`);
+    const read = readConfinedFile(art.path, Math.max(maxBytes, row.size));
+    if (read.refused || read.bytes.length !== row.size || sha(read.bytes) !== row.sha256) fail('input_unverified', `Input "${row.alias}" bytes no longer match.`);
+    return read.bytes;
+  }
+
   // The recorded manifest for a job (owner and part-2 readers): entries in alias order and the manifest digest.
   function manifest(id) {
     const head = db.prepare('SELECT * FROM job_input_manifests WHERE request_id=?').get(id);
@@ -244,5 +250,5 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     return { manifest_sha256: head.manifest_sha256, admitted_at: head.admitted_at, entries };
   }
 
-  return { admitInTransaction, manifest, generationOf };
+  return { admitInTransaction, manifest, generationOf, verifiedBytes };
 }
