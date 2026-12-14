@@ -10,8 +10,9 @@ const preparedReports=new WeakMap();
 // New documents carry the neutral id; the original id is still accepted so documents written earlier stay valid.
 export const ownerReportFormat='dalan-owner-report';
 const ownerReportFormats=[ownerReportFormat,'dot-bridge-owner-report'];
+const invalid=()=>{throw new Error('invalid owner report artifact document');};
+const encode=doc=>JSON.stringify({format:doc.format,version:doc.version,summary:doc.summary,result:doc.result,progress:doc.progress})+'\n';
 export function prepareOwnerReportArtifact(doc) {
-  const invalid=()=>{throw new Error('invalid owner report artifact document');};
   const closed=(value,keys)=>value&&Object.getPrototypeOf(value)===Object.prototype&&
     Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
   if(!closed(doc,['format','version','summary','result','progress'])||!ownerReportFormats.includes(doc.format)||doc.version!==1||
@@ -20,7 +21,7 @@ export function prepareOwnerReportArtifact(doc) {
   // Bound the authenticated archive without applying a log preview limit to prose.
   const rawTexts=[doc.summary,doc.result,...doc.progress.flatMap(row=>[row.at,row.text])];
   if(rawTexts.reduce((n,text)=>n+Buffer.byteLength(text),0)>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
-  const encoded=Buffer.from(JSON.stringify({format:doc.format,version:doc.version,summary:doc.summary,result:doc.result,progress:doc.progress})+'\n');
+  const encoded=Buffer.from(encode(doc));
   if(encoded.length>OWNER_REPORT_ARTIFACT_LIMIT)throw new Error('owner report artifact exceeds 8 MiB');
   const prepared=Object.freeze({size:encoded.length,sha256:createHash('sha256').update(encoded).digest('hex')});
   preparedReports.set(prepared,encoded);
@@ -37,9 +38,30 @@ export function ownerReportArtifactBytes(prepared) {
 export function captureOwnerReportArtifact(store,workspace,{requestId,claimId,outcome,summary,result,onRollback}) {
   if(outcome!=='completed') return null;
   if(!store.db.isTransaction||typeof onRollback!=='function') throw new Error('owner report artifact requires finish transaction');
-  const progress=store.db.prepare('SELECT id,note,created_at FROM progress WHERE request_id=? ORDER BY id').all(requestId)
-    .map(row=>({sequence:row.id,at:row.created_at,text:row.note}));
-  const document={format:ownerReportFormat,version:1,summary,result,progress};
+  if(typeof summary!=='string'||typeof result!=='string')invalid();
+  const progress=[],document={format:ownerReportFormat,version:1,summary,result,progress};
+  if(Buffer.byteLength(summary)+Buffer.byteLength(result)>OWNER_REPORT_ARTIFACT_LIMIT)return null;
+  // Count the exact encoded document, not just the unescaped prose length.
+  // A capacity miss omits this optional archive, never a truncated copy.
+  let bytes=Buffer.byteLength(encode(document));
+  if(bytes>OWNER_REPORT_ARTIFACT_LIMIT)return null;
+  const rows=store.db.prepare(`
+    SELECT id,typeof(note) AS note_kind,typeof(created_at) AS at_kind,
+      CASE WHEN length(CAST(note AS BLOB))<=? THEN note END AS note,
+      CASE WHEN length(CAST(created_at AS BLOB))<=? THEN created_at END AS created_at
+    FROM progress WHERE request_id=? ORDER BY id
+  `).iterate(OWNER_REPORT_ARTIFACT_LIMIT,OWNER_REPORT_ARTIFACT_LIMIT,requestId);
+  for(const row of rows) {
+    if(!Number.isSafeInteger(row.id)||row.id<1||row.note_kind!=='text'||row.at_kind!=='text')invalid();
+    // An oversized individual value stays in SQLite; NULL of text type
+    // in this projection means the byte ceiling excluded it.
+    if(row.note===null||row.created_at===null)return null;
+    const entry={sequence:row.id,at:row.created_at,text:row.note};
+    if(Buffer.byteLength(entry.at)+Buffer.byteLength(entry.text)>OWNER_REPORT_ARTIFACT_LIMIT-bytes)return null;
+    bytes+=(progress.length?1:0)+Buffer.byteLength(JSON.stringify(entry));
+    if(bytes>OWNER_REPORT_ARTIFACT_LIMIT)return null;
+    progress.push(entry);
+  }
   const prepared=prepareOwnerReportArtifact(document);
   const artifactId=`art_${randomUUID()}`;
   const saved=workspace.saveArtifactInTransaction(requestId,claimId,'owner-report',prepared,artifactId,onRollback);
