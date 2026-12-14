@@ -70,3 +70,21 @@ test('jobs of another relationship are untouched, and an unknown relationship is
   assert.equal(store.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get('rel_other').ended_at, null);
   assert.throws(() => store.endRelationship('rel_missing'), /relationship/i);
 });
+
+test('revocation never depends on settling work: a job that cannot be stopped now is held and reported, the rest settle', t => {
+  const { store, submit } = fixture(t);
+  submit('job_uncertain', 'rel_ended'); submit('job_q', 'rel_ended');
+  store.claim('job_uncertain', 'native run');
+  // A result notice whose delivery is uncertain must be reconciled before the job can be cancelled.
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES('n_uncertain','result','job_uncertain','uncertain',?)").run(store.stamp());
+  assert.throws(() => store.transaction(() => store.cancelInTransaction('job_uncertain', 'probe')), /uncertain_delivery/, 'fixture: the job really cannot be cancelled now');
+  const out = store.endRelationship('rel_ended');
+  assert.ok(out.relationship.ended_at, 'the relationship is ended even though one job could not be stopped');
+  assert.equal(store.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get('rel_ended').ended_at, out.relationship.ended_at);
+  assert.deepEqual([out.cancelled, out.fenced], [1, 0]);
+  assert.deepEqual(out.held.map(h => [h.request_id, h.reason]), [['job_uncertain', 'uncertain_delivery']]);
+  assert.equal(row(store, 'job_uncertain').status, 'claimed', 'the held job is left as it was');
+  store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='n_uncertain'").run();
+  const again = store.endRelationship('rel_ended');
+  assert.deepEqual([again.cancelled, again.fenced, again.held.length], [0, 1, 0], 'ending again settles the job once its delivery is reconciled');
+});

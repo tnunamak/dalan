@@ -3377,7 +3377,14 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
       const relationshipId=str(body.relationship_id,'relationship_id',128);
-      return json(res,200,store.endRelationship(relationshipId));
+      const ended=store.endRelationship(relationshipId);
+      // The requester is already revoked; a job that could not be settled now is the owner's to act on, so tell the owner.
+      if(ended.held.length) {
+        const lines=ended.held.map(h=>`${h.request_id}: ${h.reason==='uncertain_delivery'?'reconcile its delivery, then run dalan relationships end again':h.reason==='protocol_keyed_cancel_required'?'cancel it with its keyed protocol cancel':'run dalan relationships end again'}`);
+        try { await ownerNotices.alert('Relationship ended; '+ended.held.length+' job(s) still pending',`${relationshipId} is ended and its requester can no longer submit. These jobs could not be stopped yet:\n${lines.join('\n')}`,`relationship_end_held:${relationshipId}:${ended.held.map(h=>h.request_id).join(',')}`); }
+        catch(error) { log({kind:'relationship_end_alert_failed',relationship_id:relationshipId,error:String(error?.message??error).slice(0,200)}); }
+      }
+      return json(res,200,ended);
     }
     if(url.pathname==='/grants'&&req.method==='GET') {
       adminOperator(req);

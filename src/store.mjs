@@ -4182,27 +4182,42 @@ export class Store {
     const row=this.db.prepare('SELECT r.relationship_id,r.ended_at,r.publish_grant FROM assignments a JOIN relationships r USING(relationship_id) WHERE a.request_id=?').get(id);
     return row?{relationship_id:row.relationship_id,ended:row.ended_at!==null,publish_grant:row.publish_grant===null?null:JSON.parse(row.publish_grant)}:null;
   }
-  // W6.1 revocation: ending a requester relationship also cancels its queued work and fences its claimed work, in one
-  // transaction. A claimed job is fenced by the existing cancel path: its status becomes cancelled, so the worker's next
-  // write or finish is refused and kept only as late evidence. Finished results are untouched and stay owner-readable.
-  endRelationship(relationshipId) { return this.transaction(()=>{
-    const row=this.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationshipId);
-    if(!row) throw new Error(refusalText('relationship_not_found'));
-    if(row.ended_at===null) this.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(new Date(this.nowMs()).toISOString(),relationshipId);
+  // W6.1 revocation: ending a requester relationship first ends it, in its own transaction, so revoking the requester never
+  // depends on settling its work. Then each queued job is cancelled and each claimed job fenced, one transaction per job, all
+  // with reason requester_authority_revoked: a fenced job's status becomes cancelled, so the worker's next write or finish is
+  // refused and kept only as late evidence. A job that cannot be settled now (an uncertain delivery to reconcile, or a
+  // protocol job that needs its keyed cancel) is left as it is and returned in `held` with the reason, for the owner to act
+  // on; ending again retries them. Finished results are untouched and stay owner-readable.
+  endRelationship(relationshipId) {
+    const relationship=this.transaction(()=>{
+      const row=this.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationshipId);
+      if(!row) throw new Error(refusalText('relationship_not_found'));
+      if(row.ended_at===null) this.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(new Date(this.nowMs()).toISOString(),relationshipId);
+      return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
+    });
     const reason='requester_authority_revoked';
-    let cancelled=0,fenced=0;
-    for(const {request_id,status} of this.db.prepare("SELECT request_id,status FROM assignments WHERE relationship_id=? AND status IN ('queued','claimed') ORDER BY created_at,rowid").all(relationshipId)) {
-      if(status==='queued') {
-        if(!this.cancelIfQueuedInTransaction(request_id).cancelled) continue;
-        this.db.prepare('UPDATE assignments SET cancelled_reason=? WHERE request_id=?').run(reason,request_id);
-        cancelled++;
-      } else {
-        this.cancelInTransaction(request_id,reason);
-        fenced++;
+    let cancelled=0,fenced=0;const held=[];
+    for(const {request_id} of this.db.prepare("SELECT request_id FROM assignments WHERE relationship_id=? AND status IN ('queued','claimed') ORDER BY created_at,rowid").all(relationshipId)) {
+      try {
+        const outcome=this.transaction(()=>{
+          const status=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(request_id)?.status;
+          if(status==='queued') {
+            if(!this.cancelIfQueuedInTransaction(request_id).cancelled) return null;
+            this.db.prepare('UPDATE assignments SET cancelled_reason=? WHERE request_id=?').run(reason,request_id);
+            return 'cancelled';
+          }
+          if(status!=='claimed') return null;
+          this.cancelInTransaction(request_id,reason);
+          return 'fenced';
+        });
+        if(outcome==='cancelled') cancelled++; else if(outcome==='fenced') fenced++;
+      } catch(error) {
+        held.push({request_id,reason:/uncertain_delivery/.test(error.message)?'uncertain_delivery':/protocol jobs require keyed/.test(error.message)?'protocol_keyed_cancel_required':'not_settled',
+          detail:String(error.message).slice(0,300)});
       }
     }
-    return {relationship:this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId),cancelled,fenced};
-  }); }
+    return {relationship,cancelled,fenced,held};
+  }
   setPublishGrant(relationshipId,grant) {
     const changed=this.db.prepare('UPDATE relationships SET publish_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
     if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
