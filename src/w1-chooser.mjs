@@ -93,7 +93,8 @@ export function w1ServiceOrder(rows, pointer, reservedId = null) {
 
 export const allocationOrderError = id => Object.assign(new Error(JSON.stringify({
   error: 'allocation_order', request_id: id,
-  message: `Request ${id} is not next in its queue's service order, so it was not granted and nothing was charged. Call list_pending and claim the first listed job.`,
+  // v3 line 190: names no other request. A single-job worker ("Request X is your only job") learns to wait, not to take other work.
+  message: `Request ${id} is waiting for its turn: older jobs of the same kind for this worker come first, so it was not granted and nothing was charged. It keeps its place in the queue. If ${id} is the only job you were given, wait and claim it again later. Otherwise call list_pending and claim the first listed job.`,
 })), { code: 'allocation_order' });
 export const allocationContendedError = id => Object.assign(new Error(JSON.stringify({
   error: 'allocation_contended', request_id: id,
