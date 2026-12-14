@@ -868,8 +868,11 @@ try {
   assert.match(mismatch.content[0].text, /answer_text_mismatch|different text/);
   const answeredQuestions = textOf(await call('dalan_questions', { id: requestId }));
   assert.equal(answeredQuestions.questions.find(q => q.question_id === questionId).answer, answerText);
-  await workerCall('consume_answer', { request_id: requestId, claim_id, question_id: questionId });
-  await workerCall('finish', { request_id: requestId, claim_id, outcome: 'completed', summary: 'mcp roundtrip report', result: 'mcp roundtrip report' });
+  // The question parked the asking run. This catalog has no release; the fence is the run's stop proof, so a successor
+  // claim consumes the answer and finishes.
+  const { claim_id: nextClaim } = await claimAsNext(requestId);
+  await workerCall('consume_answer', { request_id: requestId, claim_id: nextClaim, question_id: questionId });
+  await workerCall('finish', { request_id: requestId, claim_id: nextClaim, outcome: 'completed', summary: 'mcp roundtrip report', result: 'mcp roundtrip report' });
   const waited = await call('dalan_wait', { request_id: requestId, timeout_seconds: 20 });
   assert.notEqual(waited.isError, true, JSON.stringify(waited));
   assert.equal(textOf(waited).status, 'finished');
@@ -923,8 +926,9 @@ try {
   assertAck(await modernRpc('tasks/update', answer));
   assertAck(await modernRpc('tasks/update', answer));
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
-  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
-  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
+  const { claim_id: delegatedNext } = await claimAsNext(delegatedId);
+  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedNext, question_id: 'task.question' });
+  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedNext, outcome: 'completed', summary: 'native task report', result: 'native task report' });
 
   // Read the same task in another stdio process, simulating a host reconnect.
   const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';

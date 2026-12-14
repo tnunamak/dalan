@@ -177,7 +177,7 @@ test('expired-host recovery carries only the accepted checkpoint and keeps origi
   const accepted=save(old,report);
   assert.equal(save(old,report).duplicate,true);
   assert.throws(()=>save(old,note('stable-1','Changed intent')),/key_conflict/);
-  store.askQuestion(work,old.claim_id,'previous-question','Should the optional section be kept?','fixture subject');
+  // An asked question would park this run and end its grant, so recovery here is about a run that stopped renewing without asking.
   assert.ok(!store.get(work).progress.some(row=>row.note?.includes('Finished the first section')));
   const deadline=Date.parse(store.get(work).claim.lease_expires_at);
   now=deadline;
@@ -194,12 +194,11 @@ test('expired-host recovery carries only the accepted checkpoint and keeps origi
   assert.equal(recovery.checkpoint.sequence,accepted.checkpoint.sequence);
   assert.equal(recovery.checkpoint.summary,'Finished the first section; start at the second.');
   assert.equal(recovery.checkpoint.artifacts[0].availability,'owner_artifact_lookup_required');
-  assert.equal(recovery.questions[0].state,'requires_new_question');
+  assert.deepEqual(recovery.questions,[]);
   assert.equal(store.workerRecovery(work,old.claim_id,'fixture subject','dot'),null);
   assert.equal(store.workerRecovery(work,again.claim_id,'other subject','dot'),null);
   assert.throws(()=>save(old,note('detached-heartbeat','Can no longer change the recovery view')),/claim_superseded|invalid claim/);
   assert.throws(()=>store.finish(work,old.claim_id,'completed','old cook','old result','fixture subject'),/claim_superseded|invalid claim/);
-  assert.throws(()=>store.consumeAnswer(work,old.claim_id,'previous-question','fixture subject'),/claim_superseded|invalid claim/);
   assert.deepEqual(fresh(),recovery);
   store.db.prepare('DELETE FROM artifacts WHERE id=?').run(artifact_id);
   assert.equal(fresh().checkpoint.artifacts[0].availability,'retained_artifact_unavailable');

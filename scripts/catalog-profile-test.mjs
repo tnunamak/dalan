@@ -116,7 +116,7 @@ try {
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
     stable:'ae847c807e104317420373d0083159f46fe757ad1bf20b1be02dd3aa5769520b',
-    questions:'13d6af7a0ff37bdb3430d8070b5d605a7f2b86aea1a44ac0863f2a953416da41',
+    questions:'201fbb5affb708abfd6d2e97693b25b23ef515f0f5107d5fe7b97c45a1d7aa2c',
     batch:'54d07fe2eaf153e6f96e5161f4b9d0e51d9654da862a098659f39fa081b9545c',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
@@ -150,7 +150,11 @@ try {
   const grant=(await enabled.mcp('W1','claim',{request_id:id,claimant:'W1'})).value;assert(grant);
   response=await enabled.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'Q',text:'Which?'});assert(response.value);
   response=await enabled.admin('POST','/answer',{id,question_id:'Q',text:'A'},owner);assert(response.value);
-  response=await enabled.mcp('W1','consume_answer',{request_id:id,claim_id:grant.claim_id,question_id:'Q'});assert.equal(response.value.answer,'A');
+  // The question parked the asking run: it can no longer consume, release is its stop proof, and a successor claim reads the answer.
+  assert.match((await enabled.mcp('W1','consume_answer',{request_id:id,claim_id:grant.claim_id,question_id:'Q'})).error,/question_parked/);
+  response=await enabled.mcp('W1','release',{request_id:id,claim_id:grant.claim_id,epoch:grant.epoch});assert(response.value,JSON.stringify(response));
+  const nativeNext=(await enabled.mcp('W1','claim',{request_id:id,claimant:'W1'})).value;assert(nativeNext?.claim_id);
+  response=await enabled.mcp('W1','consume_answer',{request_id:id,claim_id:nativeNext.claim_id,question_id:'Q'});assert.equal(response.value.answer,'A');
   const questions=(await batch.mcp('W1','list_tools',{})).value.tools.filter(tool=>questionNames.has(tool.name));
   assert.deepEqual(questions.map(tool=>[tool.name,tool.class]),[['ask_question','write'],['consume_answer','write']]);
   for (const tool of questions) assert.match(tool.schema_hash,/^[a-f0-9]{64}$/);
@@ -180,11 +184,19 @@ try {
   assert.equal(batch.q1('SELECT count(*) n FROM job_questions WHERE request_id=?',registryId).n,0);
   const asked=await ask('W1',claim);
   assert.equal(asked.value?.question_id,'Q',JSON.stringify(asked));
-  assert.deepEqual((await ask('W1',claim)).value,asked.value);
-  assert.match((await ask('W1',{...claim,text:'Different text'})).error,/idempotency_conflict/);
-  assert.match((await consume('W1',claim)).error,/NO_ANSWER/);
+  // A lost reply to the ask is replayed from the park; the fenced run learns the question already parked.
+  const askedAgain=await ask('W1',claim);
+  assert.deepEqual(askedAgain.value,asked.value,'the keyed replay returns the original parked reply');
+  assert.match((await ask('W1',{...claim,text:'Different text'})).error,/question_parked|idempotency_conflict/);
+  // The asking run's grant ended when the question parked: it cannot consume, only release.
+  assert.match((await consume('W1',claim)).error,/question_parked/);
   response=await batch.admin('POST','/answer',{id:registryId,question_id:'Q',text:'Use option A.'},registryOwner);
   assert(response.value,JSON.stringify(response));
+  response=await batch.mcp('W1','release',{request_id:registryId,claim_id:held.claim_id,epoch:held.epoch});
+  assert(response.value,JSON.stringify(response));
+  const registryNext=(await batch.mcp('W1','claim',{request_id:registryId,claimant:'W1'})).value;
+  assert.ok(registryNext?.claim_id,JSON.stringify(registryNext));
+  claim.claim_id=registryNext.claim_id;
   const consumed=await consume('W1',claim);
   assert.equal(consumed.value?.answer,'Use option A.',JSON.stringify(consumed));
   assert.match((await consume('W2',claim)).error,/invalid claim|assignment not found/);
@@ -192,7 +204,7 @@ try {
   assert.deepEqual((await consume('W1',claim)).value,consumed.value);
   const durable=batch.q1('SELECT * FROM job_questions WHERE request_id=?',registryId);
   assert.equal(durable.subject,'W1');
-  assert.equal(durable.claim_id,held.claim_id);
+  assert.equal(durable.claim_id,held.claim_id,'the question stays bound to the run that asked it');
   assert.equal(durable.answer,'Use option A.');
   assert.ok(durable.consumed_at);
   await batch.control({op:'restart'});

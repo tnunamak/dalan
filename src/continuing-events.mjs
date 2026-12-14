@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring'];
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring','question_parked','input_ready'];
 // artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
 const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
 // Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,

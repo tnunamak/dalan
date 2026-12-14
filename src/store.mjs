@@ -62,6 +62,7 @@ import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-ef
 import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
+import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
 import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
@@ -329,6 +330,8 @@ const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_
     AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=p.request_id)
 ))`;
 const noPrClaimBlock=table=>`NOT EXISTS (SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=${table}.request_id)`;
+// A queued job is claimable unless a PR claim block holds it or its question is parked waiting for an answer.
+const claimable=table=>`${noPrClaimBlock(table)} AND NOT ${PARKED_SQL(table)}`;
 export const expiredError=(validUntil,{cancelled=false,requeue=false}={})=>`assignment_expired: its prepared inputs were valid until ${validUntil}; ${cancelled?'the bridge cancelled it and will not requeue it':requeue?'the bridge has not cancelled it; the expiry sweep will evaluate whether it can requeue it':'the bridge has not cancelled it yet and will not requeue it'}. Call list_pending, then claim another listed assignment.`;
 const denialPattern=/auto-?review|guardian|denied|not approved|paused out of precaution/i;
 export const workerGuidance='If auto-review or Guardian denies an action, stop that line of work, report BLOCKED: with the denied action, and never retry or rephrase to get around it. A denial or error about one assignment does not affect another: an error naming a different request_id (for example a finished assignment) is not a revocation of this one. An assignment with a new request_id that the owner submitted is a separate, fresh owner request, made after the owner saw the earlier outcome; it is not a retry of a denied action, so judge it on its own merits. If finish answers assignment_cancelled, the owner withdrew that request: this is not a denial and nothing to work around or retry; stop work on it and move on. Read the response to see whether bounded audit evidence was retained; output after the lease deadline is dropped. Check owner_notes on this assignment with get once before finishing; if that get shows no new owner note, finish without calling get again. Reading UI source that renders or validates a credential input field is ordinary UI work; the restriction is on revealing, copying, changing or transmitting actual secret values.';
@@ -562,6 +565,11 @@ function refuseDefaultHomeMigration(file, authorized) {
 const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
 
 export class Store {
+  // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
+  // task registers itself here, because the remote task, not a new claim, continues after the answer.
+  inClaimQuestionWorkers=new Set();
+  // The claim that asked an open parked question: its own replayed ask is answered from the park.
+  parkedClaim(id,claimId) { return !!this.db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND claim_id=? AND state IN ('parked','input_ready')").get(id,claimId); }
   constructor(file, options={}) {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
@@ -687,6 +695,8 @@ export class Store {
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       this.inputs=createInputs(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
+      // A parked question ends its job its own way (question_unanswered or input_ready_deadline); register it first.
+      registerParkSettlement(this);
       this.settlement.onJobDeadline(envelope=>this.heldJobDeadline(envelope));
       registerBatchSlots(this);
     } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
@@ -1474,9 +1484,10 @@ export class Store {
         if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_questions'").get()) {
           if(!this.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='answer_digest'").get())
             this.db.exec('ALTER TABLE job_questions ADD COLUMN answer_digest TEXT');
-          const pending=this.db.prepare('SELECT rowid AS id,answer FROM job_questions WHERE answer IS NOT NULL AND answer_digest IS NULL LIMIT 500');
+          // Bounded pages in rowid order, so each read holds at most 500 answers and the walk always moves forward.
+          const pending=this.db.prepare('SELECT rowid AS id,answer FROM job_questions WHERE rowid>? AND answer IS NOT NULL AND answer_digest IS NULL ORDER BY rowid LIMIT 500');
           const save=this.db.prepare('UPDATE job_questions SET answer_digest=? WHERE rowid=?');
-          for(let batch;(batch=pending.all()).length;) for(const row of batch) save.run(hash(row.answer),row.id);
+          for(let after=0,batch;(batch=pending.all(after)).length;after=batch.at(-1).id) for(const row of batch) save.run(hash(row.answer),row.id);
           this.db.exec(`CREATE TRIGGER IF NOT EXISTS job_question_answer_set_once
             BEFORE UPDATE OF answer,answered_at,answer_digest ON job_questions
             WHEN (OLD.answer IS NOT NULL AND NEW.answer IS NOT OLD.answer)
@@ -1505,6 +1516,7 @@ export class Store {
       migrateW2Effects(this.db);
       backfillAttentionReceipts(this.db,Date.now());
       migrateW2HostReceipt(this.db);
+      migrateQuestionParks(this.db);
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);
@@ -1911,7 +1923,7 @@ export class Store {
     const aheadRows=this.db.prepare(`SELECT request_id,created_at,
       EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked FROM assignments
       WHERE status='queued' AND target_worker=? AND request_id IS NOT ? AND request_id IS NOT ? AND ${live(now)}
-      AND ${noPrClaimBlock('assignments')}
+      AND ${claimable('assignments')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id)
       AND (${listOrder(this.workers.legacy,this.orderStamp('assignments'))}) < (?, ?, ?, CAST(? AS INTEGER))`)
       .all(worker,first,second,rankPriority,rankSkipped,rankCreated,rankRow);
@@ -1939,7 +1951,7 @@ export class Store {
     const row=this.db.prepare(`SELECT r.*,a.payload FROM admission_reservations r JOIN assignments a USING(request_id)
       WHERE r.worker=? AND a.target_worker=r.worker AND a.status='queued'
         AND r.issued_at<=? AND r.expires_at>? AND ${live(this.nowMs())}
-        AND ${noPrClaimBlock('a')}
+        AND ${claimable('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
         AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).get(worker,now,now);
     if(!row||row.boot_id!==this.leaseBootId) return null;
@@ -3040,7 +3052,7 @@ export class Store {
   admissionQueueCounts(worker,priority,callerWaiting,excludeId=null) {
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.execution,a.target_worker,a.delivery
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.request_id IS NOT ? AND ${live(this.nowMs())}
-      AND ${noPrClaimBlock('a')}
+      AND ${claimable('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker,excludeId);
     const blocked=this.destinationBlockRecheck();
@@ -3055,7 +3067,7 @@ export class Store {
   // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
   queuedRows(blocked=this.destinationBlockRecheck()) {
     // W1.1: re-wakes name work in the chooser's service order, the order claim() grants.
-    return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
+    return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker)),{fillerOpen:true});
   }
   // Break intervals [since, until or open] in ms. Owner since never reaches back before the previous break's end, so they are disjoint.
@@ -3073,7 +3085,7 @@ export class Store {
   // sending owner delivery are left out: they wait for reconcile, not for the worker. Derived only: a requeue restarts the clock.
   unclaimedAfterReannounce(limits=this.limits,worker='dot') {
     const now=this.nowMs(), windowMs=limits.rewakeWindowMs??defaultRedeliveryLimits.rewakeWindowMs, breaks=this.breakIntervals(worker);
-    const rows=this.db.prepare(`SELECT a.request_id,${queuedAt} queued_at FROM assignments a WHERE a.target_worker=? AND a.status='queued' AND ${live(now)} AND ${noPrClaimBlock('a')} ORDER BY queued_at`).all(worker).filter(r=>this.queuedAgeMs(r.queued_at,now,breaks)>=windowMs&&!this.uncertainDeliveries(r.request_id));
+    const rows=this.db.prepare(`SELECT a.request_id,${queuedAt} queued_at FROM assignments a WHERE a.target_worker=? AND a.status='queued' AND ${live(now)} AND ${claimable('a')} ORDER BY queued_at`).all(worker).filter(r=>this.queuedAgeMs(r.queued_at,now,breaks)>=windowMs&&!this.uncertainDeliveries(r.request_id));
     return {count:rows.length,oldest_age_ms:rows.length?now-Date.parse(rows[0].queued_at):null,request_ids:rows.slice(0,10).map(r=>r.request_id)};
   }
   // Honest classification of queued work after its first event 2xx. Observations only: nothing here reclaims or cancels a claim.
@@ -3103,7 +3115,7 @@ export class Store {
         WHERE n.kind='event' AND n.request_id=q.request_id AND n.state='delivered'
       ) END first_delivered_at
       FROM (SELECT request_id,created_at,skipped_at,NOT (${live(now)}) expired FROM assignments
-        WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${noPrClaimBlock('assignments')}) q
+        WHERE target_worker=? AND status='queued' AND cancelled_at IS NULL AND ${claimable('assignments')}) q
       ORDER BY q.created_at`).all(Number(!!this.workers.legacy),worker).map(row=>{
       // A queued row past its preparation's valid_until, or a protocol row past its retention, is 'expired', never alive_not_claiming: the worker cannot claim it.
       if(row.expired) return {request_id:row.request_id,class:'expired',event_2xx_age_ms:null};
@@ -3670,16 +3682,23 @@ export class Store {
     const result=[summary+'.',
       notes.length?`Last progress notes from the worker:\n${notes.join('\n')}`:'The worker sent no progress notes.',
       artifacts.length?`Artifacts the worker uploaded before its last lease expired (still stored):\n${artifacts.join('\n')}`:'The worker uploaded no artifacts.'].join('\n\n');
+    return this.systemTerminalReportInTransaction(id,old,'failed',summary,result);
+  }
+  // Ends the job as a report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
+  // completed lifecycle event, the result notification and the delegated result.
+  systemTerminalReportInTransaction(id,old,outcome,summary,result) {
+    if(!this.db.isTransaction) throw new Error('a bridge report requires a transaction');
+    const worker=old.worker??this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker??'unknown';
     const a=this.db.prepare("SELECT json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
     const receipt=`report_${randomUUID()}`, at=this.stamp(), notificationId=`evt_${randomUUID()}`;
-    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,old.claim_id,'failed',summary,result,receipt,at,0,null,old.worker);
-    this.lifecycle(id,'completed','system','outcome=failed',old);
+    this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,old.claim_id,outcome,summary,result,receipt,at,0,null,worker);
+    this.lifecycle(id,'completed','system',`outcome=${outcome}`,old);
     this.db.prepare("UPDATE assignments SET status='finished',reserve_hold=0 WHERE request_id=?").run(id);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(at,id);
     this.db.prepare("UPDATE notifications SET state='suppressed',last_error='result superseded watch' WHERE request_id=? AND kind='watch' AND state IN ('pending','failed')").run(id);
     this.suppressFinishedQuestions(id);
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,at);
-    recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at,outcome:'failed',reason:null,implementation:a?.execution_scope==='implementation',evidence:null,sealedCandidate:null,materializedCandidate:null});
+    recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at,outcome,reason:null,implementation:a?.execution_scope==='implementation',evidence:null,sealedCandidate:null,materializedCandidate:null});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId:old.claim_id,epoch:old.epoch,notificationId,at,candidate:null});
     // The server finishes what a worker's own finish would: wake a waiter, settle the verification obligation, remove the checkout.
     this.afterCommit(()=>this.onRepeatedExpiry?.(id,receipt));
@@ -3773,6 +3792,11 @@ export class Store {
       .run(request_id,claim_id,claim.epoch??null,worker,Store.clipBytes(String(tool),128),error,at,at);
     return true;
   }
+  // The grant ends now: every later check sees the same expired lease (as a voluntary release or a silence expiry does).
+  endLeaseNowInTransaction(id,claimId) {
+    this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
+      .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId);
+  }
   stopUnprovedHold(id,claimId) {
     return this.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolved_at IS NULL').get(id,claimId)??null;
   }
@@ -3827,6 +3851,7 @@ export class Store {
   }
   // The held run comes back under its own claim: it is the only run of this job, so it continues under the same epoch.
   reviveHeldClaim(c) {
+    if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
     if(this.workerRunCapEnded(c)||this.hardDeadlineReached(c)) return false;
     return this.inTransaction(()=>{
       const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(c.request_id,c.claim_id);
@@ -4345,7 +4370,11 @@ export class Store {
       .map(({delivered_at,claim_id,epoch,...note})=>({...note,receipt:delivered_at?{state:'delivered',at:delivered_at,claim_id,epoch}:ended?{state:'superseded',reason:'the job ended before a worker read this note'}:{state:'queued',since:note.at}}));
   }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
-  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>({...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{})})); }
+  questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>{
+    const park=parkFor(this.db,id,row.question_id);
+    return {...row,...(purpose==='clarification'?{}:{purpose}),...(declined_at?{disposition:'declined',decided_at:declined_at}:{}),
+      ...(park?{park:{state:park.state,respondent:park.respondent,expires_at:new Date(park.expires_ms).toISOString(),...(park.end_reason?{end_reason:park.end_reason}:{})}}:{})};
+  }); }
   ownerQuestions(id) {
     const questions=this.questions(id);
     const latest=this.db.prepare(`SELECT disposition,at FROM ordinary_question_answer_receipts
@@ -4375,6 +4404,19 @@ export class Store {
     if(!question||(question.purpose??'clarification')!=='clarification')throw questionError('NO_QUESTION','no ordinary clarification for this request');
     const old=this.db.prepare('SELECT decided_at FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
     if(old)return {request_id:id,question_id:questionId,disposition:'declined',at:old.decided_at};
+    const park=parkFor(this.db,id,questionId);
+    if(park) {
+      if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('queued','claimed')").get(id))throw questionError('TERMINAL','assignment is terminal');
+      if(question.answered_at!==null)throw questionError('ALREADY_ANSWERED','question already has an answer');
+      if(park.state!=='parked'||this.nowMs()>=park.expires_ms)throw staleQuestion();
+      const at=this.stamp(), claim={claim_id:park.claim_id,epoch:park.epoch};
+      this.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,questionId,question.epoch,at);
+      continuingEvent(this.db,id,'question_declined',at,claim,'question:decline:'+questionId);
+      this.settlement.settleObligationInTransaction('clarification',`${id}:${questionId}`,'cancelled');
+      // v3 W2.3: an explicit decline ends the parked job blocked question_declined.
+      endParkedJobInTransaction(this,park,'question_declined','declined');
+      return {request_id:id,question_id:questionId,disposition:'declined',at};
+    }
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id))throw questionError('TERMINAL','assignment is terminal');
     const claim=this.assertQuestionGrant(id,question);
     if(question.answered_at!==null)throw questionError('ALREADY_ANSWERED','question already has an answer');
@@ -4392,6 +4434,11 @@ export class Store {
   askQuestion(id,claimId,questionId,text,subject='local-principal',worker='dot',ctx=null,connectionId=null,purpose='clarification') {
     validateQuestion(questionId,text);
     if(!QUESTION_PURPOSES.includes(purpose)) throw new Error(`invalid question purpose: use ${QUESTION_PURPOSES.join(' or ')}`);
+    // A lost reply to an ask that already parked is answered again from the park: the run's claim can no longer act.
+    const parked=parkFor(this.db,id,questionId);
+    const asked=parked&&parked.claim_id===claimId&&this.db.prepare('SELECT text,purpose FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(asked&&asked.text===text&&asked.purpose===purpose&&this.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND subject=? AND worker=?').get(id,claimId,subject,worker))
+      return {recorded:true,question_id:questionId,duplicate:true,parked:{state:parked.state,question_id:questionId,expires_at:new Date(parked.expires_ms).toISOString(),next:'release'}};
     // The purpose joins the stored command only when it is not the default, so a clarification keeps its pre-existing receipt identity.
     return this.progress(id,claimId,`QUESTION: ${text}`,subject,false,worker,{questionId,text,...(purpose==='clarification'?{}:{purpose})},ctx,connectionId);
   }
@@ -4441,6 +4488,13 @@ export class Store {
     // An altered replay cannot update the prior receipt or become a new answer, even after grant loss.
     if(keyed&&this.db.prepare(`SELECT 1 FROM ordinary_question_answer_receipts
       WHERE request_id=? AND question_id=? AND key_digest=? LIMIT 1`).get(id,questionId,keyDigest))return record('conflict');
+    // An unanswered parked question takes an answer only while it waits; after its expiry or the job's end it is stale (v3 W2.3).
+    const park=parkFor(this.db,id,questionId);
+    if(park&&park.state!=='declined'&&question.answered_at===null) {
+      if(park.state!=='parked'||this.nowMs()>=park.expires_ms||!['queued','claimed'].includes(assignment.status))return record('stale');
+      this.answerQuestionInTransaction(id,questionId,text);
+      return record('answered');
+    }
     const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
     if(declined)throw questionError('ALREADY_ANSWERED','question was declined');
     if(question.answered_at!==null) {
@@ -4466,6 +4520,17 @@ export class Store {
     if(allowExactReplay&&question?.answered_at!=null&&question.answer===text&&!declined()) return {request_id:id,question_id:questionId,answered:true,answer_digest:question.answer_digest};
     if(['finished','cancelled'].includes(assignment.status)) throw questionError('TERMINAL','assignment is terminal');
     if(!question) throw questionError('NO_QUESTION','question does not exist');
+    const park=parkFor(this.db,id,questionId);
+    if(park) {
+      if(declined())throw questionError('ALREADY_ANSWERED','question was declined');
+      if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
+      if(park.state!=='parked'||this.nowMs()>=park.expires_ms) throw staleQuestion();
+      const result=answerParkedInTransaction(this,park,text,hash(text));
+      this.notifyQuestionDecision(id,questionId,{worker:question.worker,epoch:park.epoch},false);
+      // The answered job is ready again. If it already waits in the queue (the fence freed its asking run), wake the workers.
+      if(assignment.status==='queued') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
+      return result;
+    }
     const claim=this.assertQuestionGrant(id,question,{minimalAnswerError:true});
     if(declined())throw questionError('ALREADY_ANSWERED','question was declined');
     if(question.answered_at!==null) throw questionError('ALREADY_ANSWERED','question already has an answer');
@@ -4508,6 +4573,8 @@ export class Store {
     if(['finished','cancelled'].includes(assignment?.status)) throw questionError('TERMINAL','assignment is terminal');
     const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
     if(!question) throw questionError('NO_QUESTION','question does not exist');
+    const park=parkFor(this.db,id,questionId);
+    if(park) return consumeParkedInTransaction(this,park,claim);
     if(question.claim_id!==claim.claim_id||question.epoch!==claim.epoch) throw questionError('STALE_EPOCH','question belongs to an earlier grant');
     const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,questionId);
     if(question.answered_at===null&&!declined) throw questionError('NO_ANSWER','question has not been answered');
@@ -4522,19 +4589,21 @@ export class Store {
     if(['blocked','failed',PROVIDER_REFUSAL].includes(outcome)) return true;
     const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(assignment?.status==='cancelled') return true; // Preserve late evidence after cancellation.
+    if(openPark(this.db,id)?.state==='input_ready') throw questionError('QUESTION_OPEN','consume the parked answer with consume_answer before finishing');
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND consumed_at IS NULL').get(id,claimId)) throw questionError('QUESTION_OPEN','consume the current grant\'s outstanding answers before finishing');
     return true;
   }
-  retireOpenQuestionsInTransaction(id,at) {
+  // Finish and cancel supersede every open question on the request, whichever grant asked it, once each.
+  retireOpenQuestionsInTransaction(id,at,outcome='cancelled') {
     if(this.isProtocolJob(id)) return;
-    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
-    if(!claim||this.leaseExpired(claim)) return;
-    const open=this.db.prepare(`SELECT q.question_id FROM job_questions q
+    retireParksInTransaction(this,id,outcome);
+    const open=this.db.prepare(`SELECT q.question_id,q.claim_id,q.epoch FROM job_questions q
       LEFT JOIN continuing_question_declines d USING (request_id,question_id)
-      WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? AND q.answered_at IS NULL
-        AND q.consumed_at IS NULL AND d.question_id IS NULL ORDER BY q.rowid`).all(id,claim.claim_id,claim.epoch);
-    for(const {question_id} of open)
-      continuingEvent(this.db,id,'question_retired',at,claim,'question:retire:'+question_id);
+      WHERE q.request_id=? AND q.answered_at IS NULL AND q.consumed_at IS NULL AND d.question_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM continuing_events e WHERE e.request_id=q.request_id AND e.reason='question:retire:'||q.question_id)
+      ORDER BY q.rowid`).all(id);
+    for(const {question_id,claim_id,epoch} of open)
+      continuingEvent(this.db,id,'question_retired',at,{claim_id,epoch},'question:retire:'+question_id);
   }
   assertOrdinaryQuestionBudget(id) {
     // Each accepted correction or follow-up has one durable predecessor. Count
@@ -4785,7 +4854,7 @@ export class Store {
   hasQueuedFor(workerNames) {
     if(!workerNames.length) return false;
     const blocked=this.destinationBlockRecheck();
-    return this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+    return this.db.prepare(`SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
       .iterate(...workerNames).some(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
@@ -4943,7 +5012,7 @@ export class Store {
   // queue scan or a preflight. Neither admission nor expiry settlement runs here.
   ordinaryBatchOriginalReady(id) {
     return !!this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${live(this.nowMs())}
-      AND ${noPrClaimBlock('assignments')}`).get(id);
+      AND ${claimable('assignments')}`).get(id);
   }
 
   batchPlan(key) {
@@ -5163,7 +5232,7 @@ export class Store {
     const domain=w1Domain(a), {m,slices}=this.w1DiscoveryLimits();
     const {selectable,reservedId}=this.w1Selection(worker,route);
     const inDomain=`status='queued' AND target_worker=? AND execution=? AND required_capabilities IS ?
-      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}`;
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}`;
     const keys=[domain.pool,domain.execution,domain.required_capabilities];
     const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
     const requested=one.get(a.request_id,...keys);
@@ -5267,7 +5336,7 @@ export class Store {
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
     let filler=!includeDeferred&&this.activeCallerReserve(worker)>0?this.fillerRoom(worker):Infinity;
     const stream=batchReadyLimit!==null;
-    const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
+    const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
     const visible=a=>this.w1Visible(a,worker,batch);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
@@ -5430,7 +5499,8 @@ export class Store {
     // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
     if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
-    return nonterminalOutcome(id,{...claim,...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
+    const parkedAnswer=claim?.claim_id&&Number.isSafeInteger(claim.epoch)?parkedAnswerForClaim(this.db,id,claim.epoch):null;
+    return nonterminalOutcome(id,{...claim,...(parkedAnswer?{parked_answer:parkedAnswer}:{}),...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
   }
   // A racing loser that cannot take the write lock gets allocation_contended: nothing was
   // granted, charged or aged out, and its queue position is unchanged (v3 W1.1).
@@ -5452,7 +5522,7 @@ export class Store {
     if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
-    if(a.status==='queued'&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
+    if(a.status==='queued'&&!openPark(this.db,id)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
     this.assertLiveConnection(id,worker,connectionId);
@@ -5460,6 +5530,10 @@ export class Store {
     const laneScope=old?.lane_scope??this.workers.laneScope;
     const laneKey=laneScope==='subject'?subject:worker;
     const takeover=old?.state==='active';
+    // v3 W2.3: a parked job is not eligible; an answered one waits for the run that asked to stop (W1 stop proof).
+    const park=openPark(this.db,id);
+    if(park?.state==='parked') throw jobParkedRefusal(id);
+    if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredRunStopped(old)) throw parkedHolderRefusal(id,park);
     // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
     if(takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId&&
       this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
@@ -5677,7 +5751,7 @@ export class Store {
       this.advanceProtocolRevisionInTransaction(id);
       this.protocolEventInTransaction(id,expired?'expired':'abandoned',{reason},old.epoch);
     }
-    for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
+    if(openPark(this.db,id)?.state!=='parked') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
     this.updatePickupClock(old.worker);
     this.laneFreed();
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
@@ -5825,7 +5899,7 @@ export class Store {
     if(!(reserve>0)) return 0;
     const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.execution,a.target_worker
       FROM assignments a WHERE a.status='queued' AND a.target_worker=? AND a.reserve_hold=1 AND ${live(this.nowMs())}
-        AND ${noPrClaimBlock('a')}
+        AND ${claimable('a')}
         AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
         AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker);
     const blocked=this.destinationBlockRecheck();
@@ -5995,6 +6069,8 @@ export class Store {
     if(!c||c.subject!==subject||c.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
+    const parkHold=this.stopUnprovedHold(id,claimId);
+    if(parkHold?.reason===PARK_HOLD_REASON&&!release) throw runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
     if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
       if(release) return c;
@@ -6109,6 +6185,9 @@ export class Store {
         throw questionError('QUESTION_OPEN','a clarification is already awaiting an answer');
       this.db.prepare('INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose) VALUES(?,?,?,?,?,?,?,?,?)').run(id,question.questionId,claimId,claim.epoch,worker,subject,question.text,this.stamp(),question.purpose??'clarification');
     }
+    // v3 W2.3: an ordinary job parks its question and ends this run's grant (after the progress and lifecycle rows below).
+    // A relay worker (the outbound A2A adapter) keeps the remote task's question in its claim, as a protocol job does.
+    const parks=!!question&&!this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker);
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
     const text=typeof note==='string'?note.trim():'';
     const substantive=!protocol&&!handoff&&!question&&!acceptedCheckpoint&&text!==''&&!text.startsWith('dispatched_at=');
@@ -6135,7 +6214,8 @@ export class Store {
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) this.enqueueProgressBlocker(id,claimId,claim,note,question);
-    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{})};
+    const parked=parks?parkQuestionInTransaction(this,claim,question):null;
+    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{})};
   }
   enqueueProgressBlocker(id,claimId,claim,note,question) {
     if(!this.db.isTransaction) throw new Error('blocker notification requires a transaction');
@@ -6314,7 +6394,7 @@ export class Store {
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);
-    this.retireOpenQuestionsInTransaction(id,iso(recordedAt));
+    this.retireOpenQuestionsInTransaction(id,iso(recordedAt),'finished');
     this.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
     declareOrdinaryRetentionInTransaction(this,id,recordedAt);
     this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
@@ -6421,7 +6501,7 @@ export class Store {
       const released=this.db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id).changes>0;
       if(a.status==='claimed'||released) this.laneFreed();
       const at=this.stamp();
-      if(a.status==='claimed') this.retireOpenQuestionsInTransaction(id,at);
+      this.retireOpenQuestionsInTransaction(id,at);
       this.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason=? WHERE request_id=?").run(at,reason,id);
       this.deadlines.closePickup(id,'cancelled',at);
       if(a.status==='claimed') {
@@ -6585,7 +6665,7 @@ export class Store {
   // paused. Returns the cancelled request ids, with the requeued ids on the returned array's `requeued` property for the
   // request log.
   sweepExpired(limit=100) { return this.transaction(() => {
-    const at=this.stamp(), nowMs=this.nowMs(), rows=this.db.prepare(`SELECT a.request_id,a.valid_until_source,a.expiry_requeues,a.created_at,a.target_worker,${queueKindSql} kind FROM assignments a WHERE status='queued' AND ${expired(nowMs)} ORDER BY valid_until LIMIT ?`).all(limit);
+    const at=this.stamp(), nowMs=this.nowMs(), rows=this.db.prepare(`SELECT a.request_id,a.valid_until_source,a.expiry_requeues,a.created_at,a.target_worker,${queueKindSql} kind FROM assignments a WHERE status='queued' AND NOT ${OPEN_PARK_SQL('a')} AND ${expired(nowMs)} ORDER BY valid_until LIMIT ?`).all(limit);
     const cancelled=[], requeued=[];
     for(const row of rows) {
       this.deadlines.closePickup(row.request_id,'expired',at);
@@ -6712,7 +6792,10 @@ export class Store {
     if(body.question_id!==undefined) {
       const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(row.request_id,body.question_id);
       let current=false;
-      if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
+      // A parked question (v3 W2.3) stays current while its park waits for the answer, though the asking run's claim is over.
+      const park=question?parkFor(this.db,row.request_id,body.question_id):null;
+      if(park) current=question.answered_at===null&&park.state==='parked'&&park.expires_ms>this.nowMs();
+      else if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
       if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting')").run(row.id).changes===1;
       return false;
     }
@@ -7150,7 +7233,7 @@ export class Store {
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
   deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
     return this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
-      WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${noPrClaimBlock('a')}
+      WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
@@ -7344,12 +7427,12 @@ export class Store {
     // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
     try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
-    const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
+    const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
     // Status ages and names the job with the oldest submit time; the fair_requeue stamp only orders the queue.
-    const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}`).get().oldest;
+    const oldest=this.db.prepare(`SELECT min(created_at) oldest FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${claimable('assignments')}`).get().oldest;
     const lastClaim=this.claimHistoryTime('dot',true);
     const uncertain=this.db.prepare("SELECT count(*) n FROM notifications WHERE state='uncertain' AND kind IN ('t3','watch','blocker','break','event')").get().n;
     const pause=this.db.prepare('SELECT paused_at,reason FROM operator_state WHERE id=1').get();
@@ -7357,11 +7440,11 @@ export class Store {
       SELECT target_worker worker,request_id,min(created_at) OVER (PARTITION BY target_worker) oldest,
         count(*) OVER (PARTITION BY target_worker) n,
         row_number() OVER (PARTITION BY target_worker ORDER BY created_at,request_id) rank
-      FROM assignments WHERE status='queued' AND cancelled_at IS NULL ${this.workers.legacy?'AND skipped_at IS NULL':''} AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})
+      FROM assignments WHERE status='queued' AND cancelled_at IS NULL ${this.workers.legacy?'AND skipped_at IS NULL':''} AND ${live(this.nowMs())} AND ${claimable('assignments')})
       SELECT worker,n,oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
-    const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${noPrClaimBlock('assignments')} LIMIT 1`).get();
+    const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${claimable('assignments')} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
-    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')}))`).get(priority,status).n]))]));
+    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}))`).get(priority,status).n]))]));
     const throttle=this.rollingUsage(limits);
     const budget={window:'rolling_24h',calls_used:throttle.tool_calls_last_24h,calls_cap:throttle.max_tool_calls_per_24h,
       bytes_used:throttle.response_bytes_last_24h,bytes_cap:throttle.max_response_bytes_per_24h};
@@ -7382,7 +7465,7 @@ export class Store {
     const liveQueuedRows=this.queuedRows(blocked);
     for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload,a.created_at
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
-          AND ${live(statusNow)} AND ${noPrClaimBlock('a')}
+          AND ${live(statusNow)} AND ${claimable('a')}
           AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
           AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings x WHERE x.work=a.request_id)`).all()){
       if(blocked(row.request_id,row)||!this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker))continue;
@@ -7398,7 +7481,7 @@ export class Store {
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
-      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${noPrClaimBlock('assignments')})) GROUP BY status`).all(worker).filter(row=>row.count>0);
+      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')})) GROUP BY status`).all(worker).filter(row=>row.count>0);
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);

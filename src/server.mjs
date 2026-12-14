@@ -543,8 +543,12 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
       try { return await tool(name,args,context,undefined,undefined,null,registryWorkerDefinitions.find(definition=>definition.name===name)); }
       catch(error) { throw assignmentRegistryRefusal(error); }
     },
-    authorizeReplay({args,context}) {
+    authorizeReplay({tool:name,args,context}) {
       const {worker,subject,builtin,connection_id}=context;
+      // v3 W2.3: the run whose question parked can no longer act, but its lost ask reply is still answered from the park.
+      if(name==='ask_question'&&typeof args.request_id==='string'&&typeof args.claim_id==='string'&&store.parkedClaim(args.request_id,args.claim_id)&&
+        store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND claim_id=? AND subject=? AND worker=?').get(args.request_id,args.claim_id,subject,worker))
+        return [subject,builtin?(connection_id??''):null];
       try {
         const claim=store.assertClaim(args.request_id,args.claim_id,subject,worker);
         store.assertMutationConnection(args.request_id,claim,builtin?(connection_id??''):null);
@@ -811,8 +815,8 @@ const bool={type:'boolean'};
 const maxT3WaitMs=catalogProfile==='legacy-v46'?120000:90000;
 const optionsArray={type:'array',items:string,maxItems:16};
 const questionDefinitions = [
-  { name:'ask_question',description:'Ask an identified question under the current grant. The owner answers this question explicitly; ordinary notes do not answer it. Consume its answer before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
-  { name:'consume_answer',description:'Read and durably consume the identified question answer under its original current grant. Refuses unanswered or stale-epoch questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
+  { name:'ask_question',description:'Ask an identified question under the current grant. Asking ends this run on the job: the question is parked, your claim can only release, and the job returns to the queue when the owner answers. The next claim gets the answer in parked_answer and must consume it before reporting completed. Set purpose to human_decision (a choice only a human may make), authentication (a sign-in only a human can complete) or tool_permission (a permission only a human may grant) when only a human may answer; no model can answer such a question for them.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128},text:{type:'string',minLength:1,maxLength:4096},purpose:{type:'string',enum:['clarification','human_decision','authentication','tool_permission']}},['request_id','claim_id','question_id','text']) },
+  { name:'consume_answer',description:'Read and durably consume the identified question answer, once. A parked question is consumed by the next claim of the job (a later epoch), never by the run that asked. Refuses unanswered or stale questions.',inputSchema:schema({request_id:string,claim_id:string,question_id:{type:'string',minLength:1,maxLength:128}},['request_id','claim_id','question_id']) },
 ];
 // Registry-only worker tool (like the question tools): a worker saves a named continuation checkpoint under its live grant.
 // A later grant at a new epoch reads it back as recovery.checkpoint. Admission checks keep using questionDefinitions only.
@@ -1388,7 +1392,7 @@ function compactPickupEntry(row) {
 function compactClaimGrant(grant) {
   if(!grant.claim_id||grant.error) return grant;
   const fields=['request_id','claim_id','epoch','lease_ms','lease_expires_at','heartbeat_interval_ms','run_deadline_at','run_cap_deadline_at',
-    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal'];
+    'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer'];
   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
     guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
@@ -2039,7 +2043,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
-  const touchedLease=!strictJob&&name!=='release'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
+  const touchedLease=!strictJob&&name!=='release'&&!(name==='ask_question'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.parkedClaim(a.request_id,a.claim_id))&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
     ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
   if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
@@ -2210,6 +2214,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
       notifyAttachedWaiter(requestId);
+      // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
+      if(purpose!=='clarification'&&receipt?.duplicate===false)
+        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`));
       return receipt;
     }
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);

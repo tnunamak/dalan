@@ -15,7 +15,7 @@ export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
     "Use only live grants returned to this run or saved for its exact continuation. Call get with the grant, inspect owner notes and scope, and stop revoked, cancelled or expired work.",
     "Do only authorized scoped work. Use list_files and read_file for repository work, apply_patch only when edits are authorized, and workspace_result to check the workspace. Never broaden access, run offensive workflows, or start paid or external actions without required approval.",
     "Send progress after real work with the current claim ID; do not keep idle jobs alive.",
-    "If blocked, send progress with QUESTION: and what you need from the requester. Check the lease before continuing; a question does not pause it.",
+    "If blocked, ask one question with ask_question. Asking ends this run on the job: release the claim and stop. The job comes back with the answer, and the next claim reads it with consume_answer.",
     "Call finish with the result, evidence and limits. If it returns a valid already-claimed handoff, start it with that grant; otherwise repeat from list_pending. Refill only what you can start.",
   ].join("\n");
 }

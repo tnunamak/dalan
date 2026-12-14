@@ -182,6 +182,8 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
 export function bindStoreA2aWorker({store,client,route,authorizeDestination,reconcileOperation,now}){
   const worker=route?.worker;
   if(!validId(worker)||typeof authorizeDestination!=='function')fail('a2a_route_unqualified');
+  // The remote task continues after an answer, so this worker's questions stay in its claim (no park).
+  store.inClaimQuestionWorkers?.add(worker);
   return createA2aWorkerAdapter({db:store.db,client,route,reconcileOperation,now,
     authorize(ctx){
       if(ctx.worker!==worker||authorizeDestination(ctx,route)!==true)return false;

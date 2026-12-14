@@ -17,6 +17,14 @@ async function job(name) {
   const grant=(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'first',lease_ms:100})).value;assert(grant);
   return {id,cap,grant};
 }
+// The asking run releases (its stop proof); a new run claims the answered job at the next epoch.
+async function resume(id,grant,worker='W2',acquisition='resumed',subject='W1'){
+  // The protocol-v0 catalog this adapter serves has no `release` tool, so the stop proof goes through the store.
+  const store=new Store(adapter.dbFile,{now:()=>adapter.baseMs+adapter.now});
+  try {store.releaseWorkerClaim(id,grant.claim_id,grant.epoch,undefined,{subject});} finally {store.db.close();}
+  const next=(await adapter.mcp(worker,'claim',{request_id:id,claimant:worker,acquisition_id:acquisition,lease_ms:100})).value;assert(next,JSON.stringify(await adapter.mcp(worker,'claim',{request_id:id,claimant:worker,acquisition_id:acquisition+'x',lease_ms:100})));assert.equal(next.epoch,grant.epoch+1);
+  return next;
+}
 const noMutation=(id)=>JSON.stringify(['job_questions','reports','lifecycle_events','notifications'].map(table=>adapter.q(`SELECT * FROM ${table} WHERE request_id=? ORDER BY rowid`,id)));
 try {
   await adapter.init(); await adapter.reset();
@@ -33,44 +41,49 @@ try {
   assert.equal(noMutation(id),before);
   result=await adapter.admin('POST','/answer',{id,question_id:'absent',text:'missing'},cap);assert.match(result.error,/NO_QUESTION/);assert.equal(noMutation(id),before);
   result=await adapter.admin('POST','/note',{id,text:'ordinary note'},cap);assert(result.value);
-  result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/NO_ANSWER/);
-  result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'premature',result:'no answer'});assert.match(result.error,/QUESTION_OPEN/);assert.equal(adapter.q('SELECT count(*) n FROM reports WHERE request_id=?',id)[0].n,0);
+  const parkedBefore=noMutation(id);
+  result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/question_parked/);assert.equal(noMutation(id),parkedBefore);
+  result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'premature',result:'no answer'});assert.match(result.error,/question_parked/);assert.equal(adapter.q('SELECT count(*) n FROM reports WHERE request_id=?',id)[0].n,0);
   result=await adapter.admin('POST','/answer',{id,question_id:'Q',text:'Option A'},cap);assert(result.value);
   const answered=noMutation(id);result=await adapter.admin('POST','/answer',{id,question_id:'Q',text:'Option B'},cap);assert.match(result.error,/ALREADY_ANSWERED/);assert.equal(noMutation(id),answered);
-  result=await tool('W2','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded/);assert.equal(noMutation(id),answered);
+  result=await tool('W2','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded|question_parked/);assert.equal(noMutation(id),answered);
+  const resumed=await resume(id,grant);assert.equal(resumed.parked_answer.answer,'Option A');
+  result=await tool('W2','finish',id,resumed,{outcome:'completed',summary:'early',result:'not consumed'});assert.match(result.error,/QUESTION_OPEN/);assert.equal(adapter.q('SELECT count(*) n FROM reports WHERE request_id=?',id)[0].n,0);
   await adapter.control({op:'restart'});
-  result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.equal(result.value.answer,'Option A');
-  result=await adapter.mcp('W1','get',{request_id:id});assert(result.value);
-  result=await tool('W1','finish',id,grant,{outcome:'completed',summary:'done',result:'Option A'});assert.equal(typeof result.value?.receipt_id,'string');
-  const finishedBefore=noMutation(id);result=await tool('W1','consume_answer',id,grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(id),finishedBefore);
+  result=await tool('W2','consume_answer',id,resumed,{question_id:'Q'});assert.equal(result.value.answer,'Option A');
+  result=await adapter.mcp('W2','get',{request_id:id});assert(result.value);
+  result=await tool('W2','finish',id,resumed,{outcome:'completed',summary:'done',result:'Option A'});assert.equal(typeof result.value?.receipt_id,'string');
+  const finishedBefore=noMutation(id);result=await tool('W2','consume_answer',id,resumed,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(id),finishedBefore);
   console.log('PASS actual HTTP question/answer/consume, owner capability, note separation, finish guard, foreign subject and restart');
 
-  const stale=await job('question_stale');await tool('W1','ask_question',stale.id,stale.grant,{question_id:'Q',text:'old question'});
-  await adapter.control({op:'advance',to:100});
-  const next=(await adapter.mcp('W2','claim',{request_id:stale.id,claimant:'W2',acquisition_id:'second',lease_ms:100})).value;assert.equal(next.epoch,2);
-  const regrantBefore=noMutation(stale.id);result=await tool('W2','consume_answer',stale.id,next,{question_id:'Q'});assert.match(result.error,/STALE_EPOCH/);assert.equal(noMutation(stale.id),regrantBefore);
-  const staleBefore=noMutation(stale.id);result=await adapter.admin('POST','/answer',{id:stale.id,question_id:'Q',text:'late'},stale.cap);assert.equal(result.value.disposition,'stale');assert.equal(noMutation(stale.id),staleBefore);
-  result=await tool('W1','consume_answer',stale.id,stale.grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded/);assert.equal(noMutation(stale.id),staleBefore);
-  result=await tool('W2','ask_question',stale.id,next,{question_id:'CURRENT',text:'new question'});assert(result.value);
-  await adapter.admin('POST','/answer',{id:stale.id,question_id:'CURRENT',text:'current answer'},stale.cap);
-  result=await tool('W2','consume_answer',stale.id,next,{question_id:'CURRENT'});assert.equal(result.value.answer,'current answer');
-  result=await tool('W2','finish',stale.id,next,{outcome:'completed',summary:'done',result:'current answer'});assert(result.value);
-  console.log('PASS old-epoch HTTP answer/consume rejected without mutation; current epoch still finishes');
+  // A lease lapse alone keeps the parked answer valid; the old grant is fenced and only the new epoch consumes and finishes.
+  const lapse=await job('question_lapse');await tool('W1','ask_question',lapse.id,lapse.grant,{question_id:'Q',text:'lapse question'});
+  await adapter.control({op:'advance',to:adapter.now+1000});
+  result=await adapter.admin('POST','/answer',{id:lapse.id,question_id:'Q',text:'after lapse'},lapse.cap);assert.equal(result.value.answered,true);
+  const next=await resume(lapse.id,lapse.grant,'W2','second','W1');assert.equal(next.epoch,2);
+  const regrantBefore=noMutation(lapse.id);
+  result=await tool('W1','consume_answer',lapse.id,lapse.grant,{question_id:'Q'});assert.match(result.error,/invalid claim|claim_superseded|STALE_EPOCH/);assert.equal(noMutation(lapse.id),regrantBefore);
+  result=await tool('W2','consume_answer',lapse.id,next,{question_id:'Q'});assert.equal(result.value.answer,'after lapse');
+  result=await tool('W2','finish',lapse.id,next,{outcome:'completed',summary:'done',result:'after lapse'});assert(result.value);
+  console.log('PASS lapsed-lease HTTP answer stays valid; old-epoch consume rejected without mutation; current epoch finishes');
 
   const cancelled=await job('question_cancel');await tool('W1','ask_question',cancelled.id,cancelled.grant,{question_id:'Q',text:'before cancellation'});
   await adapter.admin('POST','/answer',{id:cancelled.id,question_id:'Q',text:'answer before cancellation'},cancelled.cap);
   await adapter.admin('POST','/cancel',{id:cancelled.id},cancelled.cap);const cancelBefore=noMutation(cancelled.id);
-  result=await tool('W1','consume_answer',cancelled.id,cancelled.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(cancelled.id),cancelBefore);
+  result=await tool('W1','consume_answer',cancelled.id,cancelled.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL|question_parked/);assert.equal(noMutation(cancelled.id),cancelBefore);
   result=await adapter.admin('POST','/answer',{id:cancelled.id,question_id:'Q',text:'late'},cancelled.cap);assert.match(result.error,/ALREADY_ANSWERED/);assert.equal(noMutation(cancelled.id),cancelBefore);
   console.log('PASS cancelled HTTP job cannot receive or consume an answer');
   for(const outcome of ['blocked','failed']) {
     const open=await job('open_'+outcome);await tool('W1','ask_question',open.id,open.grant,{question_id:'Q',text:'missing input'});
-    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed',result:'missing answer'});assert.ok(result.value?.receipt_id,JSON.stringify(result.value));
+    result=await tool('W1','finish',open.id,open.grant,{outcome,summary:'cannot proceed',result:'missing answer'});assert.match(result.error,/question_parked/,'the asking run cannot finish a parked question');
+    await adapter.admin('POST','/answer',{id:open.id,question_id:'Q',text:'late input'},open.cap);
+    const successor=await resume(open.id,open.grant);
+    result=await tool('W2','finish',open.id,successor,{outcome,summary:outcome==='blocked'?'reason: needs_decision, cannot proceed':'cannot proceed',result:'input not used'});assert.ok(result.value?.receipt_id,JSON.stringify(result.value));
     const audit=(await adapter.admin('GET','/questions?id='+open.id,undefined,open.cap)).value.questions[0];
-    assert.equal(audit.answer,null);assert.equal(audit.answered_at,null);assert.equal(audit.consumed_at,null);
-    const before=noMutation(open.id);result=await tool('W1','consume_answer',open.id,open.grant,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(open.id),before);
+    assert.equal(audit.answer,'late input');assert.equal(audit.consumed_at,null,'the answer is owner-visible but never consumed');
+    const before=noMutation(open.id);result=await tool('W2','consume_answer',open.id,successor,{question_id:'Q'});assert.match(result.error,/TERMINAL/);assert.equal(noMutation(open.id),before);
   }
-  console.log('PASS HTTP blocked/failed finish retains open owner-visible audit question and denies consumption');
+  console.log('PASS HTTP blocked/failed finish by the successor keeps the unconsumed answer owner-visible and denies consumption');
 
   const cliId='req_question_cli';const file=path.join(adapter.home,'assignment.json');fs.writeFileSync(file,JSON.stringify(payload(cliId)));
   const cli=args=>{const p=spawnSync(process.execPath,['bin/dot-worker.mjs',...args],{cwd:path.resolve(new URL('..',import.meta.url).pathname),env:{...process.env,HOME:adapter.home},encoding:'utf8',timeout:30000});assert.equal(p.status,0,p.stderr);return JSON.parse(p.stdout);};
@@ -79,8 +92,17 @@ try {
   await tool('W1','ask_question',cliId,cliGrant,{question_id:'CLI',text:'Owner CLI?'});
   assert.equal(cli(['questions',cliId,'--json']).questions[0].question_id,'CLI');
   assert.equal(cli(['answer',cliId,'CLI','CLI answer','--json']).answered,true);
-  assert.equal((await tool('W1','consume_answer',cliId,cliGrant,{question_id:'CLI'})).value.answer,'CLI answer');
+  const cliNext=await resume(cliId,cliGrant);
+  assert.equal((await tool('W2','consume_answer',cliId,cliNext,{question_id:'CLI'})).value.answer,'CLI answer');
   console.log('PASS actual owner CLI question listing and capability-bound answer');
+
+  // Last of the shared-bridge cases: the 73 hour jump leaves the bridge overdue, so the next block starts a fresh one.
+  const stale=await job('question_stale');await tool('W1','ask_question',stale.id,stale.grant,{question_id:'Q',text:'old question'});
+  // A lease lapse alone no longer stales an answer; only the 72 hour park limit does.
+  await adapter.control({op:'advance',to:adapter.now+73*3_600_000});
+  const staleBefore=noMutation(stale.id);result=await adapter.admin('POST','/answer',{id:stale.id,question_id:'Q',text:'late'},stale.cap);assert.equal(result.value.disposition,'stale');assert.equal(noMutation(stale.id),staleBefore);
+  result=await tool('W1','consume_answer',stale.id,stale.grant,{question_id:'Q'});assert.ok(result.error);assert.equal(noMutation(stale.id),staleBefore);
+  console.log('PASS expired-park HTTP answer is stale and consume rejected without mutation');
 
   // A fresh, isolated bridge and a plain MCP stdio client, with no native Tasks or external wake.
   await adapter.reset();
@@ -122,7 +144,8 @@ try {
     assert.equal(submitted.request_id,stdioId);
     const current=(await adapter.mcp('W1','claim',{request_id:stdioId,claimant:'stdio-fixture-worker',lease_ms:60_000})).value;
     assert.ok(current?.claim_id);
-    const workerCall=(name,extra)=>tool('W1',name,stdioId,current,extra);
+    let held=current;
+    const workerCall=(name,extra)=>tool('W1',name,stdioId,held,extra);
     assert.ok((await workerCall('ask_question',{question_id:'STDIO',text:'Choose the fictional label.'})).value);
     const waiting=await ok('dalan_wait',{request_id:stdioId,timeout_seconds:1});
     assert.equal(waiting.status,'question');
@@ -149,6 +172,8 @@ try {
     assert.equal(wakes[0].epoch,current.epoch);
     assert.deepEqual(Object.keys(JSON.parse(wakes[0].body).data).sort(),['request_id','title']);
     assert.doesNotMatch(wakes[0].body,/Fictional choice A/,'the wake does not publish the answer text');
+    held=await resume(stdioId,current,'W1','stdio-resumed','W1');
+    assert.equal(held.parked_answer.answer,response.text);
     assert.equal((await workerCall('consume_answer',{question_id:'STDIO'})).value.answer,response.text);
     assert.ok((await workerCall('progress',{note:'Fictional alias selected.'})).value);
     let record=await ok('dalan_result',{request_id:stdioId});

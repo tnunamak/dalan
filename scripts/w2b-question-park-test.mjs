@@ -1,0 +1,168 @@
+// v3 W2.3 parked questions on the real Store: a question ends the asking run's grant, the job waits out of the queue,
+// the answer makes it input_ready, a new epoch consumes the answer once, and every other end is typed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Store } from '../src/store.mjs';
+import { QUESTION_PARK_MAX_MS, clarificationsUsed } from '../src/w2-question-park.mjs';
+
+const HOUR = 3_600_000;
+const home = mkdtempSync(join(tmpdir(), 'dalan-w2b-park-'));
+test.after(() => rmSync(home, { recursive: true, force: true }));
+let n = 0;
+function open() {
+  const clock = { t: 0 };
+  const store = new Store(join(home, `p${++n}.db`), { elapsedNow: () => clock.t, capacity: 6, settlement: { intervalMs: 0 } });
+  return { store, clock };
+}
+const payload = id => ({ schema_version: 1, request_id: id, brief: `park test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
+const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
+const claim = (s, id, claimant = 'run-a') => s.claim(id, claimant, 'local-principal', 6);
+const refusal = fn => { try { fn(); } catch (error) { return error; } assert.fail('expected a refusal'); };
+const code = error => { try { return JSON.parse(error.message).error; } catch { return error.code ?? error.message; } };
+const park = (s, id) => s.db.prepare('SELECT * FROM question_parks WHERE request_id=?').get(id);
+const report = (s, id) => s.db.prepare('SELECT outcome,summary FROM reports WHERE request_id=?').get(id);
+const pendingIds = s => s.listPending('dot').filter(x => x.kind === 'assignment').map(x => x.request_id);
+const answer = (s, id, q, text, key = `k-${q}-${text}`) => s.answerQuestion(id, q, text, { key });
+const ask = (s, id, c, q, purpose) => s.askQuestion(id, c.claim_id, q, `Which option for ${q}?`, 'local-principal', 'dot', null, null, purpose);
+
+test('journey: a question parks, the answer comes back to a new run, which consumes it once and finishes', () => {
+  const { store } = open();
+  submit(store, 'j1');
+  const first = claim(store, 'j1');
+  const asked = ask(store, 'j1', first, 'q1');
+  assert.equal(asked.parked.state, 'parked');
+  assert.equal(asked.parked.next, 'release');
+  assert.equal(code(refusal(() => store.progress('j1', first.claim_id, 'still working'))), 'question_parked', 'the asking run can no longer act');
+  assert.equal(code(refusal(() => store.consumeAnswer('j1', first.claim_id, 'q1'))), 'question_parked');
+  store.releaseWorkerClaim('j1', first.claim_id, first.epoch, 'parked on q1');
+  assert.ok(!pendingIds(store).includes('j1'), 'a parked job is not listed');
+  assert.equal(code(refusal(() => claim(store, 'j1', 'run-b'))), 'job_parked');
+  assert.deepEqual(answer(store, 'j1', 'q1', 'Use option B'), { request_id: 'j1', question_id: 'q1', answered: true });
+  assert.equal(park(store, 'j1').state, 'input_ready');
+  assert.ok(pendingIds(store).includes('j1'), 'the answered job is offered again');
+  const next = claim(store, 'j1', 'run-b');
+  assert.equal(next.epoch, first.epoch + 1);
+  assert.equal(next.parked_answer.answer, 'Use option B');
+  assert.equal(code(refusal(() => store.finish('j1', next.claim_id, 'completed', 'done', 'ok'))), 'QUESTION_OPEN', 'the successor consumes before finishing');
+  const used = store.consumeAnswer('j1', next.claim_id, 'q1');
+  assert.equal(used.answer, 'Use option B');
+  assert.equal(used.duplicate, false);
+  assert.equal(store.consumeAnswer('j1', next.claim_id, 'q1').duplicate, true, 'exactly once');
+  store.finish('j1', next.claim_id, 'completed', 'done', 'ok');
+  assert.equal(report(store, 'j1').outcome, 'completed');
+  assert.equal(park(store, 'j1').state, 'consumed');
+  assert.equal(park(store, 'j1').successor_epoch, next.epoch);
+});
+
+test('park frees a fenced lane at once but cannot free unverifiable capacity', () => {
+  const lane = (store, id) => store.db.prepare("SELECT count(*) n FROM claims WHERE request_id=? AND state='active'").get(id).n;
+  // A run whose every effect passes through fenced bridge calls: the fence is its stop proof (W1), so the sweep frees the lane.
+  {
+    const { store } = open();
+    submit(store, 'fenced');
+    const first = claim(store, 'fenced');
+    ask(store, 'fenced', first, 'q1');
+    assert.deepEqual([...store.sweepStaleLeases(20)], ['fenced']);
+    assert.equal(lane(store, 'fenced'), 0, 'the asking run no longer holds a lane');
+    assert.equal(code(refusal(() => claim(store, 'fenced', 'run-b'))), 'job_parked', 'the freed job still waits for its answer');
+    answer(store, 'fenced', 'q1', 'Answer');
+    const next = claim(store, 'fenced', 'run-b');
+    assert.equal(next.epoch, first.epoch + 1);
+    assert.equal(next.parked_answer.answer, 'Answer');
+  }
+  // A run holding a write tool that acts outside the claim: nothing proves it stopped, so its lane stays charged.
+  {
+    const { store } = open();
+    store.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('fixture_publish','fixture tool','{}','write',?,?,1,?)")
+      .run(JSON.stringify({ kind: 'command' }), '0'.repeat(64), store.stamp());
+    store.db.prepare("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES('fixture_publish','dot',?,NULL,NULL)").run(store.stamp());
+    submit(store, 'cap');
+    const first = claim(store, 'cap');
+    ask(store, 'cap', first, 'q1');
+    assert.equal(lane(store, 'cap'), 1, 'the lane stays charged while the run has not proved it stopped');
+    assert.equal(store.db.prepare("SELECT reason FROM stop_unproved_holds WHERE request_id='cap' AND resolved_at IS NULL").get().reason, 'question_parked');
+    answer(store, 'cap', 'q1', 'Answer');
+    assert.equal(code(refusal(() => claim(store, 'cap', 'run-b'))), 'stop_unproved', 'no successor until the asking run stops');
+    store.sweepStaleLeases(20);
+    assert.equal(lane(store, 'cap'), 1, 'the sweep does not free the held lane');
+    store.releaseWorkerClaim('cap', first.claim_id, first.epoch);
+    assert.equal(lane(store, 'cap'), 0, 'the release is stop proof and frees the lane');
+    assert.equal(claim(store, 'cap', 'run-b').epoch, first.epoch + 1);
+  }
+});
+
+test('answer and work deadline have two honest terminal orders', () => {
+  // Order 1: the deadline passes first; the late answer is stale and keeps no body.
+  {
+    const { store, clock } = open();
+    submit(store, 'late');
+    const c = claim(store, 'late');
+    ask(store, 'late', c, 'q1');
+    store.releaseWorkerClaim('late', c.claim_id, c.epoch);
+    clock.t += QUESTION_PARK_MAX_MS + HOUR;
+    store.settlement.drain();
+    assert.equal(park(store, 'late').state, 'expired');
+    assert.match(report(store, 'late').summary, /^question_unanswered/);
+    assert.equal(report(store, 'late').outcome, 'blocked');
+    assert.equal(answer(store, 'late', 'q1', 'Too late').disposition, 'stale');
+    assert.equal(store.db.prepare("SELECT answer FROM job_questions WHERE request_id='late'").get().answer, null, 'a stale answer is not stored');
+  }
+  // Order 2: the answer is accepted, then the job deadline passes with no successor: input_ready_deadline keeps it.
+  {
+    const { store, clock } = open();
+    submit(store, 'nosucc');
+    const c = claim(store, 'nosucc');
+    ask(store, 'nosucc', c, 'q1');
+    answer(store, 'nosucc', 'q1', 'Accepted');
+    clock.t += store.settlement.config.horizonMs + HOUR;
+    store.settlement.drain();
+    assert.equal(park(store, 'nosucc').state, 'no_successor');
+    assert.match(report(store, 'nosucc').summary, /^input_ready_deadline/);
+    assert.equal(store.db.prepare("SELECT answer FROM job_questions WHERE request_id='nosucc'").get().answer, 'Accepted', 'the accepted answer is kept');
+    assert.equal(store.questions('nosucc')[0].park.state, 'no_successor', 'the answerer sees why its answer was not used');
+  }
+});
+
+test('decline ends the parked job blocked question_declined; late and conflicting answers are recorded', () => {
+  const { store } = open();
+  submit(store, 'dec');
+  const c = claim(store, 'dec');
+  ask(store, 'dec', c, 'q1');
+  store.releaseWorkerClaim('dec', c.claim_id, c.epoch);
+  store.declineContinuingQuestion('dec', 'owner', 'q1');
+  assert.equal(park(store, 'dec').state, 'declined');
+  assert.equal(report(store, 'dec').outcome, 'blocked');
+  assert.match(report(store, 'dec').summary, /^question_declined/);
+  assert.match(refusal(() => answer(store, 'dec', 'q1', 'After decline')).message, /ALREADY_ANSWERED/, 'a declined question takes no answer');
+
+  submit(store, 'conf');
+  const d = claim(store, 'conf');
+  ask(store, 'conf', d, 'q1');
+  assert.equal(answer(store, 'conf', 'q1', 'First', 'same-key').answered, true);
+  assert.equal(answer(store, 'conf', 'q1', 'Second', 'same-key').disposition, 'conflict', 'same key, different body');
+  assert.equal(answer(store, 'conf', 'q1', 'First', 'same-key').answered, true, 'exact replay');
+  const receipts = store.db.prepare("SELECT disposition FROM ordinary_question_answer_receipts WHERE request_id IN ('dec','conf') ORDER BY rowid").all().map(r => r.disposition);
+  assert.deepEqual(receipts, ['answered', 'conflict']);
+});
+
+test('human-purpose questions park for the human owner; cancel retires the park', () => {
+  const { store } = open();
+  submit(store, 'human');
+  const c = claim(store, 'human');
+  ask(store, 'human', c, 'h1', 'human_decision');
+  assert.equal(park(store, 'human').respondent, 'human_owner');
+  store.cancel('human', 'owner gave up', null, 'owner');
+  assert.equal(park(store, 'human').state, 'retired');
+  assert.equal(store.db.prepare("SELECT state,outcome FROM settlement_envelopes WHERE kind='clarification' AND request_id='human'").get().outcome, 'cancelled');
+});
+
+test('the cap of two clarifications counts the whole chain', () => {
+  const { store } = open();
+  submit(store, 'cnt');
+  const c = claim(store, 'cnt');
+  ask(store, 'cnt', c, 'q1');
+  assert.equal(clarificationsUsed(store.db, 'cnt'), 1);
+});

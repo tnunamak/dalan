@@ -639,6 +639,7 @@
   "node --test src/upgrade-snapshot.test.mjs",
   "node --test scripts/evidence-minimum-test.mjs",
   "node --test scripts/w2b-question-controls-test.mjs",
+  "node --test scripts/w2b-question-park-test.mjs",
   "node --test scripts/w2-auto-continuation-test.mjs",
   "node --test scripts/wake-on-result-test.mjs",
   "node --test scripts/wake-on-result-route-test.mjs",

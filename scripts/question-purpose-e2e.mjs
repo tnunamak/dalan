@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
+import { Store } from '../src/store.mjs';
 import { messageFor } from '../src/destinations/t3.mjs';
 import { marker } from '../src/t3.mjs';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
@@ -134,20 +135,39 @@ try {
   ok(await answer({id:c.id,question_id:'C2',text:'v1',command_key:'c-a2',expected_revision:c.revision()},{owner:c.token,operator:operatorKey}));
   assert.equal(ok(await c.consume('C2')).answer,'v1');
 
-  // ---- the same rules on a plain (non-protocol) job ----
-  const id=adapter.requestId('plain'),token=adapter.ownerToken('plain');
-  ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:{schema_version:1,request_id:id,brief:'plain question purpose',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:token}));
-  const grant=ok(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'plain'}));
-  ok(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P1',text:'Allow the push?',purpose:'human_decision'}));
-  ok(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P2',text:'Which name?'}));
-  assert.equal(ok(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P1',text:'Allow the push?',purpose:'human_decision'})).duplicate,true);
-  refused(await adapter.mcp('W1','ask_question',{request_id:id,claim_id:grant.claim_id,question_id:'P1',text:'Allow the push?'}),/KEY_CONFLICT.*purpose/);
-  const plainBefore=snapshot(id);
-  refused(await answer({id,question_id:'P1',text:'yes'},{owner:token}),/FORBIDDEN.*operator key/);
-  assert.equal(snapshot(id),plainBefore);
-  ok(await answer({id,question_id:'P1',text:'yes'},{owner:token,operator:operatorKey}));
-  ok(await answer({id,question_id:'P2',text:'dalan'},{owner:token}));
-  assert.equal(ok(await adapter.mcp('W1','consume_answer',{request_id:id,claim_id:grant.claim_id,question_id:'P1'})).answer,'yes');
+  // ---- the same rules on a plain (non-protocol) job: its question parks and ends the asking run's grant ----
+  // The protocol-v0 catalog has no `release` tool, so the asking run's stop proof goes through the store.
+  const releaseRun=(requestId,grant)=>{
+    const store=new Store(adapter.dbFile,{now:()=>adapter.baseMs+adapter.now});
+    try {store.releaseWorkerClaim(requestId,grant.claim_id,grant.epoch,undefined,{subject:'W1'});} finally {store.db.close();}
+  };
+  async function plainJob(name) {
+    const id=adapter.requestId(name),token=adapter.ownerToken(name);
+    ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:{schema_version:1,request_id:id,brief:`plain question purpose ${name}`,inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:token}));
+    return {id,token,grant:ok(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:name}))};
+  }
+  const ask=(j,questionId,text,args={})=>adapter.mcp('W1','ask_question',{request_id:j.id,claim_id:j.grant.claim_id,question_id:questionId,text,...args});
+  const plain=await plainJob('plain');
+  const parkedAsk=ok(await ask(plain,'P1','Allow the push?',{purpose:'human_decision'}));
+  assert.equal(parkedAsk.parked.state,'parked');
+  assert.equal(ok(await ask(plain,'P1','Allow the push?',{purpose:'human_decision'})).duplicate,true);
+  refused(await ask(plain,'P1','Allow the push?'),/KEY_CONFLICT.*purpose|question_parked/);
+  refused(await ask(plain,'P2','Which name?'),/question_parked/);
+  const plainBefore=snapshot(plain.id);
+  refused(await answer({id:plain.id,question_id:'P1',text:'yes'},{owner:plain.token}),/FORBIDDEN.*operator key/);
+  assert.equal(snapshot(plain.id),plainBefore);
+  ok(await answer({id:plain.id,question_id:'P1',text:'yes'},{owner:plain.token,operator:operatorKey}));
+  releaseRun(plain.id,plain.grant);
+  const plainNext=ok(await adapter.mcp('W1','claim',{request_id:plain.id,claimant:'W1',acquisition_id:'plain-next'}));
+  assert.equal(plainNext.parked_answer.answer,'yes');
+  assert.equal(ok(await adapter.mcp('W1','consume_answer',{request_id:plain.id,claim_id:plainNext.claim_id,question_id:'P1'})).answer,'yes');
+  // A clarification on a plain job parks too, and the owner capability alone answers it.
+  const plainClarify=await plainJob('plain-clarify');
+  ok(await ask(plainClarify,'P2','Which name?'));
+  ok(await answer({id:plainClarify.id,question_id:'P2',text:'dalan'},{owner:plainClarify.token}));
+  releaseRun(plainClarify.id,plainClarify.grant);
+  const clarifyNext=ok(await adapter.mcp('W1','claim',{request_id:plainClarify.id,claimant:'W1',acquisition_id:'plain-clarify-next'}));
+  assert.equal(ok(await adapter.mcp('W1','consume_answer',{request_id:plainClarify.id,claim_id:clarifyNext.claim_id,question_id:'P2'})).answer,'dalan');
 
   // Restart: the stored purpose survives and still gates the answer.
   const r=await protocolJob('restart');

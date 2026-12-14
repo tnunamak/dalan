@@ -42,17 +42,14 @@ test('old retained history is backfilled as history only; a filtered empty page 
     assert(!JSON.stringify(after).includes('Inert historical progress note'));
   }finally{store.db.close();}
 }));
-test('accepted then unstarted loss is not a start; stale attempts cannot answer',()=>fixture(file=>{
+test('accepted then unstarted loss is not a start; a lapsed lease does not make a parked answer stale',()=>fixture(file=>{
   let time=Date.now();
   const store=new Store(file,{now:()=>time});
   const job='fixture_late_attempt';
   try{
     store.submit(payload(job),none,null,owner);
     const first=store.claim(job,'cli',subject,4,undefined,'dot',undefined,5);
-    store.askQuestion(job,first.claim_id,'ask-one','Which finite fixture?',subject);
     time+=600000;
-    assert.equal(store.continuingQuestions(job,owner)[0].state,'timed_out');
-    assert.throws(()=>store.declineContinuingQuestion(job,owner,'ask-one'),/expired|earlier grant/);
     store.abandon(job,{actor:'system',reason:'lease_expired'});
     const next=store.claim(job,'cli-next',subject,4);
     const feed=store.continuingEvents(job,owner);
@@ -60,9 +57,19 @@ test('accepted then unstarted loss is not a start; stale attempts cannot answer'
     assert.equal(accepts.length,2);
     assert.notEqual(accepts[0].attempt_id,accepts[1].attempt_id);
     assert.equal(feed.events.some(e=>e.kind==='started'),false);
-    assert.equal(store.continuingQuestions(job,owner)[0].state,'superseded');
     assert.notEqual(next.claim_id,first.claim_id);
-    assert.throws(()=>store.answerQuestion(job,'ask-one','late'),/no longer open/);
+
+    // A question parks its asking attempt: the lease lapses at once, the answer is still accepted and the next attempt consumes it.
+    const parked='fixture_parked_attempt';
+    store.submit(payload(parked),none,null,owner);
+    const asker=store.claim(parked,'cli',subject,4,undefined,'dot',undefined,5);
+    store.askQuestion(parked,asker.claim_id,'ask-one','Which finite fixture?',subject);
+    time+=600000;
+    assert.equal(store.continuingQuestions(parked,owner)[0].state,'timed_out');
+    store.releaseWorkerClaim(parked,asker.claim_id,asker.epoch,undefined,{subject});
+    assert.equal(store.answerQuestion(parked,'ask-one','late but valid').answered,true);
+    const successor=store.claim(parked,'cli-next',subject,4);
+    assert.equal(store.consumeAnswer(parked,successor.claim_id,'ask-one',subject).answer,'late but valid');
   }finally{store.db.close();}
 }));
 test('answer and decline share owner and epoch fencing, exact replay and closed records',()=>fixture(file=>{
@@ -71,20 +78,27 @@ test('answer and decline share owner and epoch fencing, exact replay and closed 
   try{
     store.submit(payload(job),none,null,owner);
     const grant=store.claim(job,'cli',subject,4);
-    const ask=(q,purpose='clarification')=>store.askQuestion(job,grant.claim_id,q,'Inert question?',subject,'dot',null,null,purpose);
-    // One ordinary clarification is open at a time, so the second is asked after the first is answered.
-    ask('q-answer');ask('q-human','human_decision');
+    const ask=(g,q,purpose='clarification')=>store.askQuestion(job,g.claim_id,q,'Inert question?',subject,'dot',null,null,purpose);
+    const stop=g=>store.releaseWorkerClaim(job,g.claim_id,g.epoch,undefined,{subject});
+    // A question parks its run, so each later question is asked by the successor attempt after the answer.
+    ask(grant,'q-answer');stop(grant);
     const ans=store.answerQuestion(job,'q-answer','inert answer');
-    ask('q-decline');
+    const second=store.claim(job,'cli',subject,4);
+    store.consumeAnswer(job,second.claim_id,'q-answer',subject);
+    ask(second,'q-decline');stop(second);
     assert.deepEqual(store.answerQuestion(job,'q-answer','inert answer'),ans);
     assert.throws(()=>store.declineContinuingQuestion(job,'other','q-decline'),/invalid owner capability/);
-    assert.throws(()=>store.declineContinuingQuestion(job,owner,'q-human'),/no ordinary clarification/);
     const declined=store.declineContinuingQuestion(job,owner,'q-decline');
     assert.deepEqual(store.declineContinuingQuestion(job,owner,'q-decline'),declined);
-    assert.throws(()=>store.answerQuestion(job,'q-decline','attempted rewrite'),/declined/);
-    assert.deepEqual(store.consumeAnswer(job,grant.claim_id,'q-decline',subject),
-      {question_id:'q-decline',answer:null,duplicate:false,disposition:'declined'});
-    assert.equal(store.continuingQuestions(job,owner).find(q=>q.question_id==='q-decline').consumed,true);
+    assert.throws(()=>store.answerQuestion(job,'q-decline','attempted rewrite',{key:'rewrite'}),/declined/);
+    // A human-purpose question is not an ordinary clarification, so the continuing decline refuses it.
+    const humanJob='fixture_human_decision';
+    store.submit(payload(humanJob),none,null,owner);
+    const human=store.claim(humanJob,'cli',subject,4);
+    store.askQuestion(humanJob,human.claim_id,'q-human','Inert question?',subject,'dot',null,null,'human_decision');
+    assert.throws(()=>store.declineContinuingQuestion(humanJob,owner,'q-human'),/no ordinary clarification/);
+    assert.equal(store.questions(job).find(q=>q.question_id==='q-decline').park.state,'declined');
+    assert.equal(store.get(job).status,'finished');
     const kinds=store.continuingEvents(job,owner).events.map(e=>e.kind);
     assert.equal(kinds.filter(k=>k==='question_answered').length,1);
     assert.equal(kinds.filter(k=>k==='question_declined').length,1);

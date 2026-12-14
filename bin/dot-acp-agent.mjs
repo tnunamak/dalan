@@ -810,7 +810,8 @@ async function waitLoop(s, ctl, say, client) {
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
     const attention = r.status === 'question' || r.status === 'blocker';
-    if (attention || (row.status === 'claimed' && (r.status === 'timeout' || r.status === 'worker_break'))) {
+    // A parked question (v3 W2.3) leaves its job queued with no claim, so a queued job's open question is retried too.
+    if (attention || (['claimed', 'queued'].includes(row.status) && (r.status === 'timeout' || r.status === 'worker_break'))) {
       // A question never ends the child turn: the job is still open, so report the failure once and try again next round.
       recoverSavedAnswers = true;
       try { if(!ctl.pending.decisionAttachment?.handle)await handleQuestions(s, ctl, say, client, r); }

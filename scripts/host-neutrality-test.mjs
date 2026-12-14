@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
+import { Store } from '../src/store.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const preload = fileURLToPath(new URL('./host-neutrality-preload.mjs', import.meta.url));
@@ -102,9 +103,14 @@ async function runtime() {
       delivery:'none',owner_token:cap,
     }));
     const grant = unwrap(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'host-neutrality',lease_ms:60000}));
-    const tool = (name, extra) => adapter.mcp('W1',name,{request_id:id,claim_id:grant.claim_id,...extra});
+    let held = grant;
+    const tool = (name, extra) => adapter.mcp('W1',name,{request_id:id,claim_id:held.claim_id,...extra});
     unwrap(await tool('ask_question',{question_id:'Q',text:'Which option?'}));
     unwrap(await adapter.admin('POST','/answer',{id,question_id:'Q',text:'Option A'},cap));
+    // The question parked the job: the asking run stops (the protocol-v0 catalog has no release tool, so use the store), then a new run consumes.
+    const store = new Store(adapter.dbFile,{now:()=>adapter.baseMs+adapter.now});
+    try { store.releaseWorkerClaim(id,grant.claim_id,grant.epoch,undefined,{subject:'W1'}); } finally { store.db.close(); }
+    held = unwrap(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:'host-neutrality-resumed',lease_ms:60000}));
     assert.equal(unwrap(await tool('consume_answer',{question_id:'Q'})).answer,'Option A');
     unwrap(await tool('finish',{outcome:'completed',summary:'Host-neutral lifecycle complete',result:'Option A'}));
     assert.equal(adapter.q('SELECT status FROM assignments WHERE request_id=?',id)[0].status,'finished');

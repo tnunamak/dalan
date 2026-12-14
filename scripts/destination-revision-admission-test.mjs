@@ -1084,12 +1084,15 @@ test('question ask and answer consumption are bound to the holding connection',t
   refusal(()=>f.store.askQuestion(id,claim.claim_id,'Q1','why','subject','alpha',null,'second-connection'),'connection_not_live');
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM job_questions WHERE request_id=?').get(id).n,0);
   f.store.askQuestion(id,claim.claim_id,'Q1','why','subject','alpha',null,'fixture-connection');
+  // The question parks the asking run: it releases, the answer arrives, and the successor claim consumes it.
+  f.store.releaseWorkerClaim(id,claim.claim_id,claim.epoch,undefined,{subject:'subject',worker:'alpha',connectionId:'fixture-connection'});
   f.store.answerQuestion(id,'Q1','because');
+  const resumed=f.store.claim(id,'same','subject',100,null,'alpha','same-resumed',10,null,'fixture-connection');
   const before=mutationRows(f,id),questions=f.store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').all(id);
-  refusal(()=>f.store.consumeAnswer(id,claim.claim_id,'Q1','subject','alpha',null,'second-connection'),'connection_not_live');
+  refusal(()=>f.store.consumeAnswer(id,resumed.claim_id,'Q1','subject','alpha',null,'second-connection'),'connection_not_live');
   assert.deepEqual(mutationRows(f,id),before);
   assert.deepEqual(f.store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').all(id),questions);
-  assert.equal(f.store.consumeAnswer(id,claim.claim_id,'Q1','subject','alpha',null,'fixture-connection').answer,'because');
+  assert.equal(f.store.consumeAnswer(id,resumed.claim_id,'Q1','subject','alpha',null,'fixture-connection').answer,'because');
 });
 
 test('NULL stored connection cannot be recovered by a built-in retry',t=>{

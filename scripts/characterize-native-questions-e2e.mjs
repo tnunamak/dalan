@@ -39,6 +39,11 @@ if (process.argv[2] === '--answer-racer') {
     return store.claim(id, 'W1', 'subject-1', 100);
   };
   const ask = (id, grant) => store.askQuestion(id, grant.claim_id, 'Q', 'choose fixture', 'subject-1');
+  // The asking run's stop proof, then a new run that holds the answered job at the next epoch.
+  const resume = (id, grant, claimant = 'W1', subject = 'subject-1') => {
+    store.releaseWorkerClaim(id, grant.claim_id, grant.epoch, undefined, { subject });
+    return store.claim(id, claimant, subject, 100);
+  };
   const finish = (id, grant) => store.finish(id, grant.claim_id, 'completed', 'done', 'fixture result', 'subject-1');
   try {
     const id = 'questions-durable';
@@ -85,11 +90,18 @@ if (process.argv[2] === '--answer-racer') {
       assert.notEqual(state.job_questions[0].answered_at, null, proof);
       assert.equal(state.job_questions[0].consumed_at, null, proof);
       assert.equal(state.reports.length, 0, proof);
-      assert.throws(() => finish(id, grant), error => error.code === 'QUESTION_OPEN', proof);
-      assert.deepEqual(rows(id), state, evidence('F10 refused finish', id));
+      assert.throws(() => finish(id, grant), error => /question_parked/.test(error.message), proof);
+      assert.deepEqual(rows(id), state, evidence('F10 refused finish by the asking run', id));
     });
-    store.consumeAnswer(id, grant.claim_id, 'Q', 'subject-1');
-    finish(id, grant);
+    const next = resume(id, grant);
+    check('F10 successor must consume before finishing', id, proof => {
+      const state = rows(id);
+      assert.equal(state.job_questions[0].consumed_at, null, proof);
+      assert.throws(() => finish(id, next), error => error.code === 'QUESTION_OPEN', proof);
+      assert.deepEqual(rows(id), state, evidence('F10 refused finish by the successor', id));
+    });
+    store.consumeAnswer(id, next.claim_id, 'Q', 'subject-1');
+    finish(id, next);
     check('F10 consumed then finished', id, proof => {
       const state = rows(id);
       assert.notEqual(state.job_questions[0].consumed_at, null, proof);
@@ -128,7 +140,7 @@ if (process.argv[2] === '--answer-racer') {
         } catch (error) { reject(error); }
       });
     });
-    check('F26 owner answer while worker holds claim', raceId, proof => {
+    check('F26 owner answer while the asking run has not yet released', raceId, proof => {
       const state = rows(raceId);
       assert.deepEqual(state.claims, claimBeforeAnswer, proof);
       assert.equal(state.assignments[0].status, 'claimed', proof);
@@ -137,14 +149,15 @@ if (process.argv[2] === '--answer-racer') {
       assert.equal(state.reports.length, 0, proof);
     });
     now += 100;
-    const successor = store.claim(raceId, 'W2', 'subject-2', 100);
+    // A lease lapse does not stale the answer; the successor needs the asking run's stop proof first.
+    const successor = resume(raceId, raceGrant, 'W2', 'subject-1');
     check('F26 stale question epoch', raceId, proof => {
       const before = rows(raceId);
       assert.equal(before.claims[0].epoch, raceGrant.epoch + 1, proof);
       assert.equal(before.job_questions[0].epoch, raceGrant.epoch, proof);
-      assert.throws(() => store.consumeAnswer(raceId, successor.claim_id, 'Q', 'subject-2'),
-        error => error.code === 'STALE_EPOCH', proof);
-      assert.deepEqual(rows(raceId), before, evidence('F26 refused stale consume', raceId));
+      assert.throws(() => store.consumeAnswer(raceId, raceGrant.claim_id, 'Q', 'subject-1'), Error, proof);
+      assert.deepEqual(rows(raceId), before, evidence('F26 refused old-epoch consume', raceId));
+      assert.equal(store.consumeAnswer(raceId, successor.claim_id, 'Q', 'subject-1').answer, 'child answer', proof);
     });
     console.log(`PASS characterize ${asserted} asserted, 0 gaps`);
   } finally {

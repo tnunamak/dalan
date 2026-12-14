@@ -14,17 +14,18 @@ try {
   await a.init();await a.reset();
   const db=new DatabaseSync(a.dbFile);
   db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,?,?,?,?,?)").run('rel_fixture','["requester"]','dot','outbound_only','unknown','none',new Date().toISOString());
-  db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,created_at) VALUES('fixture','fixture','{}','read','fixture','hash',?)").run(new Date().toISOString());
+  db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,created_at) VALUES('fixture','fixture','{}','read','{}','hash',?)").run(new Date().toISOString());
   db.prepare("INSERT INTO tool_grants(tool,worker,granted_at) VALUES('fixture','dot',?)").run(new Date().toISOString());
   db.close();
   const running=a.requestId('rel_running'), cap=a.ownerToken('rel_running');
   assert((await submit(running,cap)).value);
   const claim=(await a.mcp('W1','claim',{request_id:running,claimant:'W1',acquisition_id:'first',lease_ms:60000})).value;assert(claim);
-  assert((await a.mcp('W1','ask_question',{request_id:running,claim_id:claim.claim_id,question_id:'Q',text:'Continue?'})).value);
+  // A question would park the job and end its lease (W2.3); a progress note keeps it claimed.
+  assert((await a.mcp('W1','progress',{request_id:running,claim_id:claim.claim_id,note:'Continue?'})).value);
   const expiredRequest=a.requestId('rel_expired'), expiredOwner=a.ownerToken('rel_expired');
   assert((await submit(expiredRequest,expiredOwner)).value);
   const expiredClaim=(await a.mcp('W1','claim',{request_id:expiredRequest,claimant:'W1',acquisition_id:'expired-after-restart',lease_ms:60000})).value;assert(expiredClaim);
-  assert((await a.mcp('W1','ask_question',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,question_id:'Q2',text:'Use this authority?'})).value);
+  assert((await a.mcp('W1','progress',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,note:'Use this authority?'})).value);
   const completed=a.requestId('rel_completed'), cap2=a.ownerToken('rel_completed');assert((await submit(completed,cap2)).value);
   const claim2=(await a.mcp('W1','claim',{request_id:completed,claimant:'W1',acquisition_id:'second',lease_ms:60000})).value;assert(claim2);
   assert((await a.mcp('W1','finish',{request_id:completed,claim_id:claim2.claim_id,outcome:'completed',summary:'done',result:'preserved'})).value);
@@ -40,14 +41,12 @@ try {
   const grantsBefore=retainedGrants();
   assert.deepEqual(grantsBefore.map(g=>g.enforcer),['claim_lease','owner_capability','tool_registry']);
 
-  // An expired lease refuses the worker's question read and finish, and keeps no report. Checked before the end, after a
+  // An expired lease refuses the worker's finish and keeps no report (a question would park the job instead, W2.3). Checked before the end, after a
   // restart so the lease sweep's post-start grace keeps the claim in place while the deadline is moved into the past.
   await a.control({op:'restart'});
-  assert((await a.admin('POST','/answer',{id:expiredRequest,question_id:'Q2',text:'No longer authorized'},expiredOwner)).value);
   const expireDb=new DatabaseSync(a.dbFile);
   expireDb.prepare("UPDATE claims SET lease_deadline_at='2000-01-01T00:00:00.000Z',lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?").run(expiredRequest);
   expireDb.close();
-  assert.match((await a.mcp('W1','consume_answer',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,question_id:'Q2'})).error,/lease_expired/);
   assert.match((await a.mcp('W1','finish',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,outcome:'completed',summary:'expired authority',result:'must be refused'})).error,/lease_expired/);
   assert.equal(a.q('SELECT count(*) n FROM reports WHERE request_id=?',expiredRequest)[0].n,0,'expired authority must not insert a report');
 

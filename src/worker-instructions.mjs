@@ -5,7 +5,7 @@ import path from 'node:path';
 // opencode's own prompt suggests an `execute` tool that the opencode worker recipe denies (it runs code that can
 // reach the network); a model that follows the suggestion writes the call as text and stops. This text prevents that.
 // `dalan try` and the service setup both write it next to resource-url, so one recipe path works for both.
-export const WORKER_QUESTION_GUIDANCE = 'When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question, then use consume_answer when the answer is ready. Wait for the answer before proceeding.';
+export const WORKER_QUESTION_GUIDANCE = 'When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question. Asking ends your run on that job: release the claim at once and pick other work. When the answer arrives the job comes back to the queue; whoever claims it gets the answer in the claim reply and calls consume_answer before continuing.';
 
 export const WORKER_INSTRUCTIONS = `# Dalan worker
 

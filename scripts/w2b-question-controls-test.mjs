@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {answerThroughJournal,journalPath} from '../src/answer-journal.mjs';
+import {QUESTION_PARK_MAX_MS} from '../src/w2-question-park.mjs';
 
 test('W2b-05: second ordinary clarification is refused before storage or wake',t=>{
   const store=new Store(':memory:');
@@ -21,16 +22,26 @@ test('W2b-05: second ordinary clarification is refused before storage or wake',t
   const before=notices();
   const progress=store.get(id).progress;
   assert.equal(store.askQuestion(id,claim,'first','Which first option?').duplicate,true);
-  assert.throws(()=>store.askQuestion(id,claim,'second','Which second option?'),/QUESTION_OPEN/);
+  // The first question parked this run: it cannot ask again, and nothing is stored or woken.
+  assert.throws(()=>store.askQuestion(id,claim,'second','Which second option?'),/question_parked/);
   assert.deepEqual(store.questions(id).map(row=>row.question_id),['first']);
   assert.deepEqual(notices(),before);
   assert.deepEqual(store.get(id).progress,progress);
   store.answerQuestion(id,'first','First fixture answer');
-  assert.equal(store.askQuestion(id,claim,'second','Which second option?').duplicate,false);
+  const next=resume(store,id,claim,'first');
+  assert.equal(store.askQuestion(id,next,'second','Which second option?').duplicate,false);
   assert.deepEqual(store.questions(id).filter(row=>row.answered_at===null).map(row=>row.question_id),['second']);
 });
 
 const owner='synthetic-owner';
+// The asking run releases (its stop proof), a new run claims the answered job and consumes the answer once.
+function resume(store,id,claimId,questionId){
+  const epoch=store.db.prepare('SELECT epoch FROM claims WHERE request_id=?').get(id).epoch;
+  store.releaseWorkerClaim(id,claimId,epoch);
+  const next=store.claim(id,'fixture-worker','local-principal',8).claim_id;
+  store.consumeAnswer(id,next,questionId);
+  return next;
+}
 const payload=id=>({schema_version:1,request_id:id,brief:'Synthetic fixture',inputs:[],execution_scope:'read-only'});
 function submit(store,id,{key=null,revises=null,follows=null}={}){
   const p=payload(id);
@@ -53,8 +64,8 @@ test('W2b-06: follows and revises share their root budget without storing or wak
   const root='req_j3_chain_root',follow='req_j3_chain_follow',revision='req_j3_chain_revision';
   const rootClaim=questionFixture(store,root);
   store.answerQuestion(root,'waiting','Synthetic answer');
-  store.consumeAnswer(root,rootClaim,'waiting');
-  store.finish(root,rootClaim,'completed','Done','Synthetic result');
+  const rootNext=resume(store,root,rootClaim,'waiting');
+  store.finish(root,rootNext,'completed','Done','Synthetic result');
 
   submit(store,follow,{follows:{prior_id:root,prior_token:owner}});
   const followClaim=store.claim(follow,'fixture-worker','local-principal',8).claim_id;
@@ -89,9 +100,12 @@ test('W2b-16: declining a question records an exact scoped blocker atomically',t
   assert.equal(declined.disposition,'declined');
   assert.deepEqual(store.declineContinuingQuestion(id,owner,'waiting'),declined);
   assert.equal(eventCount(store,id,'blocked'),1);
-  assert.equal(store.get(id).status,'claimed','no implicit terminal or parked state');
-  assert.equal(store.get(id).blocked_reason,'question_declined');
-  assert.equal(store.consumeAnswer(id,claim,'waiting').disposition,'declined');
+  // v3 W2.3: an explicit decline of a parked question ends the job blocked question_declined.
+  assert.equal(store.get(id).status,'finished');
+  const report=store.db.prepare('SELECT outcome,summary FROM reports WHERE request_id=?').get(id);
+  assert.equal(report.outcome,'blocked');
+  assert.match(report.summary,/^question_declined/);
+  assert.throws(()=>store.consumeAnswer(id,claim,'waiting'),/question_parked|terminal/);
 });
 
 test('W2b-10: cancel, withdrawing correction and allowed finish retire open questions exactly once',t=>{
@@ -117,13 +131,20 @@ test('W2b-10: cancel, withdrawing correction and allowed finish retire open ques
   // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the revision job stays queued ahead of `finished`, so retire it first.
   store.cancel('req_j3_question_after_revision');
 
+  // The run that asked cannot finish; a successor that finishes blocked without consuming retires the answered park.
   const claim=questionFixture(store,finished);
-  assert.throws(()=>store.finish(finished,claim,'completed','Done','Synthetic result'),{code:'QUESTION_OPEN'});
+  assert.throws(()=>store.finish(finished,claim,'completed','Done','Synthetic result'),/question_parked/);
   assert.deepEqual(retirements(finished),[]);
-  const finish=()=>store.finish(finished,claim,'blocked','reason: needs_decision, fixture missing','Synthetic blocker');
+  store.answerQuestion(finished,'waiting','Synthetic answer');
+  store.releaseWorkerClaim(finished,claim,1);
+  const next=store.claim(finished,'fixture-worker','local-principal',8).claim_id;
+  assert.throws(()=>store.finish(finished,next,'completed','Done','Synthetic result'),{code:'QUESTION_OPEN'});
+  const finish=()=>store.finish(finished,next,'blocked','reason: needs_decision, fixture missing','Synthetic blocker');
   assert.equal(finish().receipt_id,finish().receipt_id);
+  assert.equal(store.db.prepare('SELECT state,end_reason FROM question_parks WHERE request_id=?').get(finished).state,'retired');
+  assert.deepEqual(retirements(finished),[],'an answered question is not retired as open');
 
-  for(const id of [cancelled,prior,finished]){
+  for(const id of [cancelled,prior]){
     const events=retirements(id);
     assert.equal(events.length,1);
     assert.equal(events[0].question_id,'waiting');
@@ -151,8 +172,8 @@ function newQuestion(t,id,{leaseMs=100}={}){
 test('W2b-14: terminal or lease-lost answers store digests without changing job or wake state',t=>{
   for(const end of ['terminal','expired']){
     const id='req_w2b_stale_'+end, {store,grant,read,advance}=newQuestion(t,id);
-    if(end==='terminal')store.finish(id,grant.claim_id,'blocked','reason: needs_decision, fixture ended','No answer needed');
-    else advance(101);
+    if(end==='terminal')store.cancel(id);
+    else advance(QUESTION_PARK_MAX_MS+1); // the park's own deadline; a lease lapse alone no longer ends the question
     const original=read(), text='Synthetic answer after '+end, key='fixture:'+end;
     const stale={request_id:id,question_id:'Q',disposition:'stale'};
     assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),stale);
@@ -240,13 +261,13 @@ test('W2b-11: answer, timestamp and receipt digest are set once and v83 answers 
   assert.throws(()=>reopened.db.prepare('UPDATE job_questions SET answer=NULL WHERE request_id=?').run(id), /question answers are set once/);
 });
 
-test('W2b-17: both lost and replaced grants refuse with the same safe question error',t=>{
+test('W2b-17: an expired parked question refuses every late answer with the same safe question error',t=>{
   let now=1000000;
   const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:100},resumeIdleMs:0});
   t.after(()=>store.db.close());
   const id='req_w2b_private_stale_fixture';
   answerFixture(store,id);
-  now+=200;
+  now+=QUESTION_PARK_MAX_MS+200; // an expired parked question; a lease lapse alone leaves it answerable
   const attempt=()=>store.answerQuestion(id,'Q','Synthetic late answer');
   const assertStale=()=>assert.throws(attempt,err=>{
     assert.equal(err.code,'stale_question');
@@ -255,7 +276,6 @@ test('W2b-17: both lost and replaced grants refuse with the same safe question e
   });
   assertStale();
   const prior=store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id);
-  assert(store.claim(id,'replacement-worker','replacement-principal',100).claim_id);
   assertStale();
   assert.deepEqual(store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id),prior);
 });

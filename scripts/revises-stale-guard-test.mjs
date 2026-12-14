@@ -164,11 +164,14 @@ if(process.argv[2]==='--decide-child') {
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'the open question row is unchanged by the correction');
     restart();
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'and by a restart');
-    assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
+    assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='question_parked');
+    s.releaseWorkerClaim('job_c_old_0001',cGrant.claim_id,cGrant.epoch);
     s.answerQuestion('job_c_old_0001','Q1','src/a.mjs');
-    s.consumeAnswer('job_c_old_0001',cGrant.claim_id,'Q1');
+    const cNext=claim('job_c_old_0001');
+    assert.throws(()=>s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
+    s.consumeAnswer('job_c_old_0001',cNext.claim_id,'Q1');
     assert.equal(s.markNotesSeenByHolder('job_c_old_0001','local-principal'),true);
-    s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r');
+    s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r');
     stale(()=>s.decide('job_c_old_0001','accepted'));
     pass('(c)/(d) an open question survives a correction and a restart, is answered and consumed, and the finished result is then stale');
 

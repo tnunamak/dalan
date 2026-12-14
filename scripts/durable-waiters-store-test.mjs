@@ -59,15 +59,20 @@ try {
   store.owner(job,owner);store.answerQuestion(job,'q1','Fixture A');
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
-  store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
-  const deferred=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+  // The question parked the asking run: release is its stop proof, and the successor run consumes the answer.
+  store.releaseWorkerClaim(job,claim.claim_id,claim.epoch,undefined,{subject,worker:'dot'});
+  const resumed=store.claim(job,'fixture',subject,10,null,'dot','waiter-acquisition-2',10000);
+  store.consumeAnswer(job,resumed.claim_id,'q1',subject,'dot');
+  // The successor's claim already delivered the earlier note, so a fresh note is the unread one.
+  store.owner(job,owner);store.note(job,'Ordinary owner note after the successor started.');
+  const deferred=store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
   assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
   assert.equal(store.get(job).report,null);
   assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');
   store.markNotesSeen(job,subject,'dot');
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
-    store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+    store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
     waiters.materialize(a);waiters.materialize(b);
     throw Error('rollback-finish-and-inboxes');
   }),/rollback-finish-and-inboxes/);
@@ -75,7 +80,7 @@ try {
   assert.equal(store.get(job).report,null);
   assert.deepEqual(waiters.inbox(a),[]);
   const result=store.transaction(()=>{
-    const done=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+    const done=store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
     assert.equal(waiters.materialize(a).added,1);
     assert.equal(waiters.materialize(b).added,1);
     return done;

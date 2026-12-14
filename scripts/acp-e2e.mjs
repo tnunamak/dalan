@@ -352,9 +352,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     if (unsupported) {
       await waitFor(() => hints().length === 1, 'manual-answer hint');
       assert.match(hints()[0].content.text, /this client cannot ask question/);
-      // Give the wait loop another attention event, then let two follow-up waits time out.
-      await rpc('progress', { ...grant, note: 'BLOCKED: awaiting format', blocker: true });
-      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'later waits with elicitation unavailable');
+      // The parked job takes no more progress from the asking run and leaves the claimed state, so later waits print no
+      // round; let at least two follow-up waits (1 s heartbeat) time out.
+      await sleep(2500);
       assert.equal(questions().length, 1, 'method not found permits only one attempt');
       assert.equal(hints().length, 1, 'show the manual-answer hint once');
       assert.equal((await storedQuestion()).answered_at, null);
@@ -366,16 +366,20 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       assert.equal(rounds(), before, 'the first retry precedes the first later wait heartbeat');
       reject(1, -32603, 'Internal error');
       // A question the client failed to show twice is asked no more: one retry only. The hint stays shown once.
-      const afterRetry = rounds();
-      await waitFor(() => rounds() >= afterRetry + 2, 'two later waits after the failed retry');
+      // The parked job is not claimed, so later waits print no round; let at least two of them (1 s heartbeat) time out.
+      await sleep(2500);
       assert.equal(questions().length, 2, 'a second failed prompt is not retried again');
       assert.equal(hints().length, 1, 'the manual-answer hint is shown once');
       assert.equal((await storedQuestion()).answered_at, null, 'the question stays open for a manual answer');
       await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
     }
     assert.equal((await storedQuestion()).answer, 'Markdown');
-    await rpc('consume_answer', { ...grant, question_id });
-    await finish(rid, grant.claim_id, 'FORMAT RESULT');
+    // The question parked the job: the asking run is over (the fence proves it stopped), and a new run reads the answer
+    // from its claim reply.
+    const resumed = await rpc('claim', { request_id: rid, claimant: 'fake-worker' });
+    assert.equal(resumed.parked_answer?.answer, 'Markdown');
+    await rpc('consume_answer', { request_id: rid, claim_id: resumed.claim_id, question_id });
+    await finish(rid, resumed.claim_id, 'FORMAT RESULT');
     assert.equal((await prompt).result?.stopReason, 'end_turn');
     console.log(unsupported
       ? 'PASS method-not-found keeps the question open and shows one manual-answer hint across later waits'

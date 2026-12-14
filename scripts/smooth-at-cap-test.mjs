@@ -166,20 +166,21 @@ try {
   }
 
   // Review fixes.
-  { // P1: a claim waiting for the owner's answer is not silence-expired, before or after the answer; the lease alone governs it.
+  { // v3 W2.3: a question parks the job. The asking run's grant ends at once, the fence frees its lane, the job waits out
+    // of the queue however long the owner takes, and the answer makes it ready for a new run.
     const s=open('question',{workerClaimSilenceMs:{[W]:SILENCE}});
+    const parkState=()=>s.db.prepare("SELECT state FROM question_parks WHERE request_id='asking'").get().state;
     at(0);submit(s,'asking');const c=claim(s,'asking');
     s.progress('asking',c.claim_id,'which module?',SUBJECT,false,W,{questionId:'q1',text:'which module?'});
-    at(30);assert.deepEqual(s.sweepStaleLeases(),[],'an unanswered question holds the claim past the silence limit');
-    assert.equal(s.leaseExpired(s.db.prepare("SELECT * FROM claims WHERE request_id='asking'").get()),false);
-    s.answerQuestion('asking','q1','the parser');
-    at(31);assert.deepEqual(s.sweepStaleLeases(),[],'the answer is accepted, and the claim stays until the worker has consumed it');
-    at(61);assert.deepEqual(s.sweepStaleLeases(),['asking'],'the lease still governs once it ends');
+    at(30);assert.deepEqual(s.sweepStaleLeases(),['asking'],'the fence frees the asking run\'s lane');
+    assert.equal(parkState(),'parked','the job stays parked, out of the queue');
+    at(600);s.answerQuestion('asking','q1','the parser');
+    assert.equal(parkState(),'input_ready','the answer is accepted after a long wait');
     // Without a question, the same silence expires the claim.
-// v3 W1.1 (line 104): the expired job requeues at the head of its class, and an exact-ID claim cannot bypass it; cancel it first.
+    // v3 W1.1: the answered job is back at the head of its class, and an exact-ID claim cannot bypass it; cancel it first.
     s.transaction(()=>s.cancelInTransaction('asking','fixture: free the head'));
-        submit(s,'plain');at(100);claim(s,'plain');at(110);assert.deepEqual(s.sweepStaleLeases(),['plain']);
-    pass('a claim waiting on a question is not silence-expired; the answer is accepted after a long wait');
+    submit(s,'plain');at(700);claim(s,'plain');at(710);assert.deepEqual(s.sweepStaleLeases(),['plain']);
+    pass('a question parks the job; the answer is accepted after a long wait');
   }
   { // P2: a call still running is activity; a refused call does not revive a silent claim; the message names the silence.
     const s=open('inflight',{workerClaimSilenceMs:{[W]:SILENCE}});

@@ -162,7 +162,9 @@ if(sub==='inspect'||sub==='read') {
   assert(query('SELECT answer FROM job_questions WHERE request_id=?', first)[0].answer === null, 'delivery marked the question answered');
   const inbox = (await cli('inbox', '--all', '--json')).value;
   assert(inbox.items.some(i => i.request_id === first && i.group === 'question'), 'delivered but unanswered question left the inbox');
-  assert((await cli('get', first)).value.status === 'claimed', 'wake receipt changed the job status');
+  // The ask parked the job (W2.3): its run ended and it waits out of the queue. The wake must not move that park.
+  assert(query('SELECT state FROM question_parks WHERE request_id=?', first)[0]?.state === 'parked', 'wake receipt changed the parked question');
+  assert(['claimed', 'queued'].includes((await cli('get', first)).value.status), 'wake receipt changed the job status');
   log('F30: delivery is a receipt only; the question stays open in dalan inbox');
 
   // Resend with the commandId the server used: T3 replays it, so there is still one message.
@@ -339,7 +341,12 @@ if(sub==='inspect'||sub==='read') {
     assert(reopened.kind === 'wait' && reopened.state === 'pending' && tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: restart sent or lost the held wake`);
     assert(JSON.stringify(JSON.parse(query('SELECT parent_generation g FROM assignments WHERE request_id=?', held)[0].g)) === JSON.stringify({ threadId: thread, environmentId, runId: r4ThreadStates.finished.latestRun.runId, ordinal: 1 }), `${state}: generation lost across restart`);
     // F21: the result of this job also reaches an ended parent only as retained evidence.
-    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
+    // The question parked the job, so the asking run cannot finish it. The owner answers and a new run reports; the
+    // fence proves the asking run stopped, so no release is needed.
+    assert((await cli('answer', held, 'QH', 'Answer while the parent is away')).code === 0, `${state}: answer`);
+    const nextRun = await tool('claim', { request_id: held, claimant: 'dot', acquisition_id: `resume-${state}` });
+    assert(nextRun.claim_id && nextRun.parked_answer?.answer === 'Answer while the parent is away', `${state}: resumed claim ${JSON.stringify(nextRun)}`);
+    const finished = await tool('finish', { request_id: held, claim_id: nextRun.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
     assert(!finished.error, `finish: ${JSON.stringify(finished)}`);
     await waitFor(() => notices(held).some(n => n.kind === 'wait' && n.body === null && n.last_error === 'thread held: latest run interrupted'), `${state}: result held`);
     await sleep(300);
@@ -458,7 +465,7 @@ if(sub==='inspect'||sub==='read') {
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
     assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 86, 'schema version is not 86');
   } finally { reopened.db.close(); }
-  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 83');
+  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();
   console.log('t3-wake-fence e2e passed');
 } catch (error) { console.error(`FAIL ${error.stack || error}`); process.exitCode = 1; }

@@ -83,7 +83,9 @@ test('an owner answer to a held run question does not count as the run coming ba
   submit(s,'asked'); const c=claim(s,'asked','acq-q');
   s.askQuestion('asked',c.claim_id,'Q1','Which one?','local-principal');
   clock.now+=HOUR+MIN; s.sweepStaleLeases();
-  assert.match(refusal(()=>s.answerQuestion('asked','Q1','this one'))??'',/lease_expired|no longer open/);
+  // v3 W2.3: the question parked the job, so the answer is accepted for a later run; it does not revive the held run.
+  assert.equal(s.answerQuestion('asked','Q1','this one').answered,true);
+  assert.equal(hold(s,'asked').reason,'question_parked');
   assert.equal(hold(s,'asked').resolved_at,null,'the hold stays open');
   assert.equal(s.leaseExpired(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('asked')),true,'the lease is not renewed');
 });

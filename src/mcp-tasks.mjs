@@ -91,7 +91,8 @@ const terminal = row => ['finished', 'cancelled'].includes(row.status);
 // A native follow never starts a turn here and never takes a ledger permit; its submit is marked `return_to: none` by the caller
 // so the bridge arms no receiver continuation for the same events (v3:434, exclusive native compatibility).
 export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel, asResult }) {
-  const questionsFor = async row => row.claim?.state === 'active'
+  // liveClaimQuestions applies the claim rule; a parked question (v3 W2.3) is live after its asking claim has ended.
+  const questionsFor = async row => row.claim
     ? liveClaimQuestions(row, checkRead(await readQuestions(row.request_id)).questions) : [];
 
   return {
