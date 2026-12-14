@@ -205,6 +205,9 @@ import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
+// v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
+// typed not run. A result's delivery waits while its same-leg verification obligation is still open.
+const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND v.kind='verification' AND v.state='open' WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -6634,10 +6637,14 @@ export class Store {
   deliveryAttemptIsCurrent(id,attemptId) { return !!this.db.prepare("SELECT 1 FROM notifications WHERE id=? AND state='sending' AND attempt_id=?").get(id,attemptId); }
   // Reserve a durable owner-attention delivery for a currently attached long-poll.
   // The caller must release it on socket close; only a completed response settles it.
+  // A finished job whose same-leg owner check is still running has no terminal result yet (v3 Amendment 3 item 4).
+  verificationSettling(requestId) {
+    return !!this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='verification' AND state='open' LIMIT 1").get(requestId);
+  }
   deliveryKind(requestId, t3Kind) { return this.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(requestId).delivery==='none'?'wait':t3Kind; }
   deliveryCursor(requestId) { return this.db.prepare('SELECT COALESCE(max(rowid),0) cursor FROM notifications WHERE request_id=?').get(requestId).cursor; }
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
-    const row=this.db.prepare("SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') ORDER BY rowid LIMIT 1").get(requestId,cursor);
+    const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
     if(!row||this.suppressStaleQuestion(row)) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
     const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
@@ -6951,7 +6958,7 @@ export class Store {
   }
   due() {
     const blocked=this.destinationBlockRecheck();
-    return this.db.prepare("SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? ORDER BY next_at,created_at,id")
+    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }

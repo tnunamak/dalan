@@ -476,6 +476,28 @@ test('a frozen job that sealed no change settles as nothing to check, not a mate
   assert.deepEqual([result().verification.state,result().verification.reason],['not_run','no_change_to_check']);
   assert.equal(result().obligations.find(o=>o.kind==='verification')?.receipt?.reason,'no_change_to_check');
 });
+test('a frozen job result reaches no requester route until its owner check settles',t=>{
+  const {store}=fixture(t), id='frozen-held-delivery';
+  const claim=start(store,id), repo='fixture/repo';
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+    checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+  store.transaction(()=>recordFrozenRequirements(store.db,id,
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+  const receipt=finish(store,id,claim);
+  const delivery=store.db.prepare(`SELECT n.id,n.kind FROM delegated_result_obligations o JOIN notifications n ON n.id=o.operation_id
+    WHERE o.report_id=? AND o.kind='delivery'`).get(receipt.receipt_id);
+  assert.ok(delivery);
+  const pushed=()=>store.due().some(row=>row.id===delivery.id);
+  assert.equal(pushed(),false);
+  assert.equal(store.claimWaiterDelivery(id,0),null);
+  assert.equal(store.verificationSettling(id),true);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  workspace.finishVerificationNotRun(id,receipt.receipt_id,'verification_materialization_not_scheduled');
+  assert.equal(store.verificationSettling(id),false);
+  assert.equal(store.get(id).report.delegated_result.verification.reason,'verification_materialization_not_scheduled');
+  if(delivery.kind!=='wait') assert.equal(pushed(),true);
+  assert.equal(store.claimWaiterDelivery(id,0)?.id,delivery.id);
+});
 test('materialization cannot start without a matching durable report receipt',async t=>{
   const {store}=fixture(t),id='materialize-no-report';
   start(store,id);

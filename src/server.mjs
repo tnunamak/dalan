@@ -1229,6 +1229,20 @@ w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_witho
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
 // A finished job's reply is built first, then marked fetched and consumed: a failed read leaves it for the next wait (#416).
+// A finished job is a result for its requester only once its same-leg owner check settled (v3 Amendment 3 item 4).
+const resultReady=(row,requestId)=>row?.status==='cancelled'||row?.status==='finished'&&!store.verificationSettling(requestId);
+// The check settled: send the now-terminal result to the pushed route and to a waiter that attached during the check.
+function deliverSettledResult(requestId) {
+  if(store.verificationSettling(requestId)) return;
+  runDrain();
+  if(notifyAttachedWaiter(requestId)) return;
+  const waiter=waiters.get(requestId);
+  if(!waiter) return;
+  waiters.delete(requestId);
+  clearTimeout(waiter.timer);
+  try { terminalWaitReply(waiter.res,requestId,waiter.consume); }
+  catch { json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)}); }
+}
 function terminalWaitReply(res,requestId,consume) {
   const summary=waitSummary(requestId);
   store.recordFetched(requestId);
@@ -1253,7 +1267,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     if(sealing()){detach();return json(res,503,quiesceProblem());}
     let row=null;
     try { row=store.get(requestId); } catch { /* retry until our own deadline */ }
-    if(['finished','cancelled'].includes(row?.status)) {
+    if(resultReady(row,requestId)) {
       detach();
       try {
         return terminalWaitReply(res,requestId,consume);
@@ -1287,7 +1301,7 @@ async function waitHeld(req,res,requestId,timeoutMs,consume) {
 }
 async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
-  if(['finished','cancelled'].includes(immediate.status)) return terminalWaitReply(res,requestId,consume);
+  if(resultReady(immediate,requestId)) return terminalWaitReply(res,requestId,consume);
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
   const queueBlocker=queuedRepositoryBlocker(immediate);
   if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,request_id:requestId,...store.continuingAttribution(requestId)});
@@ -1296,7 +1310,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const destination=await destinations.for(immediate.delivery_mode);
   if(req.aborted||res.destroyed)return;
   const current=store.get(requestId);
-  if(['finished','cancelled'].includes(current.status)) {
+  if(resultReady(current,requestId)) {
     return terminalWaitReply(res,requestId,consume);
   }
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
@@ -1315,7 +1329,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
     let blocker=null;
     try {
       const row=store.get(requestId);
-      if(['finished','cancelled'].includes(row.status)) {
+      if(resultReady(row,requestId)) {
         return terminalWaitReply(res,requestId,consume);
       }
       blocker=queuedRepositoryBlocker(row);
@@ -2306,7 +2320,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           request?.assignment?.execution_scope==='implementation'&&!hasLocalAttachment(store.db,requestId)
           ? workspace.scheduleCommittedMaterialization(requestId,receipt.receipt_id):null;
         if(materializing) void materializing.catch(()=>log({kind:'materialized_candidate_unavailable',request_id:requestId}))
-          .finally(()=>cleanupFinishedWorkspace(requestId));
+          .finally(()=>{ cleanupFinishedWorkspace(requestId); deliverSettledResult(requestId); });
         else {
           // The workspace is absent when worker workspaces are disabled; the
           // committed obligation is still settled through the store.
@@ -2314,6 +2328,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receipt.receipt_id,
               'verification_materialization_not_scheduled',store.stamp()));
           cleanupFinishedWorkspace(requestId);
+          deliverSettledResult(requestId);
         }
         // Say what was recorded for the pending check. A protocol receipt keeps its own shape.
         const recorded=pendingIntake&&!strictJob&&!receipt.duplicate&&!receipt.late?store.db.prepare(`SELECT json_extract(fields,'$.verification.state') state,
