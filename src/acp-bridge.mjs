@@ -711,6 +711,7 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
       } else if (remote.draft_readback === 'unconfirmed') {
         lines.push('Draft readback did not confirm the expected open draft.');
       }
+<<<<<<< HEAD
       if (remote.draft_attempted === true) {
         lines.push('A draft pull request may already exist.');
       } else if (remote.draft_attempted === false) {
@@ -718,6 +719,9 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
       } else {
         lines.push('Draft creation history for this run is unverified.');
       }
+=======
+      if (remote.draft_attempted) lines.push('A draft pull request may already exist.');
+>>>>>>> origin/main
     }
   } else if (!published && publication) {
     lines.push(typeof publication === 'string' ? publication : `Not published: ${publication.reason ?? 'head not verified'}`);
