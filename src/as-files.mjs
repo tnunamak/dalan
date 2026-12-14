@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { UNSUPPORTED_FS_MAGIC } from './home-storage.mjs';
 import { generateKeyPairSync, randomBytes, randomUUID, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 
 // Text that comes from a vendor: no control, format or separator characters (terminal escapes, bidi overrides), bounded length.
@@ -232,10 +233,9 @@ const newEcKey = () => ({ ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).
 // Never unlink this database: every starter and rotation must contend on the same inode.
 export function acquireAsOwner(dir) {
   assertPrivateDir(dir);
-  // Linux magic values from linux/magic.h. These filesystems cannot provide the local ownership guarantee.
   if (process.platform === 'linux') {
     const type = Number(fs.statfsSync(dir).type) >>> 0;
-    if ([0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x65735546].includes(type)) fail('AS state must use a local filesystem; NFS, SMB/CIFS and FUSE are unsupported. For a trial, use a short directory on a local disk: dalan try --home /short/local/path (not your real home or an existing bridge home)');
+    if (UNSUPPORTED_FS_MAGIC.has(type)) fail('AS state must use a local filesystem; NFS, SMB/CIFS and FUSE are unsupported. For a trial, use a short directory on a local disk: dalan try --home /short/local/path (not your real home or an existing bridge home)');
   }
   // Keep this path private: a same-process raw open/close can release SQLite's POSIX lock.
   const file = path.join(dir, 'as-owner.sqlite');

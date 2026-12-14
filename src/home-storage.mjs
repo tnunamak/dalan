@@ -1,0 +1,103 @@
+// Observe where a Dalan home lives. v3 W6.4: canonical homes must be on supported local unsynced storage.
+// Doctor and install report known markers and unsupported mounts where observable; lack of detection is not isolation evidence.
+import fs from 'node:fs';
+import path from 'node:path';
+import { defaultPath } from './paths.mjs';
+
+// Linux magic values from linux/magic.h. These filesystems cannot provide the local ownership guarantee.
+export const UNSUPPORTED_FS_MAGIC = Object.freeze(new Map([
+  [0x6969, 'nfs'],
+  [0x517b, 'smb'],
+  [0xff534d42, 'cifs'],
+  [0xfe534d42, 'smb'],
+  [0x65735546, 'fuse'],
+]));
+
+const SYNC_ENTRIES = [
+  ['.dropbox', 'Dropbox'], ['.dropbox.cache', 'Dropbox'], ['.stfolder', 'Syncthing'],
+];
+const SYNC_SEGMENTS = new Map([
+  ['Dropbox', 'Dropbox'], ['OneDrive', 'OneDrive'], ['Google Drive', 'Google Drive'], ['iCloud Drive', 'iCloud Drive'],
+]);
+const SYNC_SEGMENT_PAIRS = [['Library', 'Mobile Documents', 'iCloud Drive'], ['Library', 'CloudStorage', 'cloud storage provider']];
+
+// lstat never follows a symlink: a link inside the path cannot make an outside folder look like ours.
+const lstatExists = file => { try { fs.lstatSync(file); return true; } catch { return false; } };
+
+// Resolve through the nearest existing ancestor, so the walk follows where the data really lives.
+function physicalPath(dir) {
+  const rest = [];
+  for (let at = path.resolve(dir); ; at = path.dirname(at)) {
+    try { return path.join(fs.realpathSync(at), ...rest.reverse()); } catch { rest.push(path.basename(at)); }
+    if (path.dirname(at) === at) return path.resolve(dir);
+  }
+}
+
+function syncMarkers(dir, exists) {
+  const found = new Set();
+  const resolved = physicalPath(dir);
+  const segments = [...path.resolve(dir).split(path.sep), ...resolved.split(path.sep)].filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const name = SYNC_SEGMENTS.get(segments[i]);
+    if (name) found.add(`path segment ${segments[i]} (${name})`);
+    for (const [a, b, label] of SYNC_SEGMENT_PAIRS) {
+      if (segments[i] === a && segments[i + 1] === b) found.add(`path segment ${a}/${b} (${label})`);
+    }
+  }
+  for (let at = resolved; ; at = path.dirname(at)) {
+    for (const [entry, label] of SYNC_ENTRIES) if (exists(path.join(at, entry))) found.add(`${entry} in ${at} (${label})`);
+    if (exists(path.join(at, '.sync', 'ID'))) found.add(`.sync/ID in ${at} (Resilio Sync)`);
+    if (path.dirname(at) === at) break;
+  }
+  return [...found];
+}
+
+function observeType(dir, platform, statfs) {
+  // statfs needs an existing path: use the nearest existing ancestor of a home that is not created yet.
+  let at = path.resolve(dir), stat = null;
+  for (;;) {
+    try { stat = statfs(at); break; } catch (error) {
+      if (path.dirname(at) === at) break;
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') break;
+      at = path.dirname(at);
+    }
+  }
+  if (platform !== 'linux') return { fstype: 'unknown' };
+  const type = stat ? Number(stat.type) >>> 0 : NaN;
+  if (!Number.isFinite(type)) return { fstype: 'unknown' };
+  return { fstype: UNSUPPORTED_FS_MAGIC.get(type) ?? 'local', magic: type };
+}
+
+export function observeHomeStorage(dir, { platform = process.platform, statfs = fs.statfsSync, exists = lstatExists } = {}) {
+  const { fstype, magic } = observeType(dir, platform, statfs);
+  const sync_markers = syncMarkers(dir, exists);
+  let supported, reason;
+  if (UNSUPPORTED_FS_MAGIC.has(magic)) {
+    supported = false;
+    reason = `${dir} is on ${fstype.toUpperCase()} storage, which is network or user-space mounted`;
+  } else if (sync_markers.length) {
+    supported = false;
+    reason = `${dir} is inside synced storage (${sync_markers.join('; ')})`;
+  } else if (fstype === 'unknown') {
+    supported = 'unknown';
+    reason = `the storage type of ${dir} could not be observed on ${platform}`;
+  } else {
+    supported = true;
+    reason = `${dir} is on local storage with no sync marker found`;
+  }
+  return { path: dir, fstype, sync_markers, supported, reason };
+}
+
+export function homeStorageRefusal(observation) {
+  return observation.supported === false
+    ? `home_storage_unsupported: ${observation.reason}. Use a home on a local, unsynced disk.` : null;
+}
+
+export const storageObservationRecord = o => ({ fstype: o.fstype, sync_markers: o.sync_markers, supported: o.supported });
+
+// A service home is observed at its root and at the bridge data directory; the worst observation stands.
+export function observeServiceHome(home, options = {}) {
+  const observe = options.observe ?? observeHomeStorage;
+  const seen = [home, defaultPath(home, '.local/share/dot-bridge')].map(dir => observe(dir, options));
+  return seen.find(o => o.supported === false) ?? seen.find(o => o.supported === 'unknown') ?? seen[0];
+}

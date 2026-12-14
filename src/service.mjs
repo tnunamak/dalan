@@ -19,6 +19,7 @@ import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, des
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
+import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
@@ -534,6 +535,11 @@ async function installServiceLocked(o, seams) {
   const mac = platform === 'darwin';
   assertRealDirectoryPath(path.dirname(o.home), { owner: true });
   assertRealDirectoryPath(o.home, { owner: true });
+  // Refuse a synced or network home before anything is written. An unobservable home installs, and the receipt says so.
+  const storage = observeServiceHome(o.home, { platform, observe: seams.observeHomeStorage, statfs: seams.statfs, exists: seams.exists });
+  const storageRefusal = homeStorageRefusal(storage);
+  if (storageRefusal) fail(storageRefusal);
+  const storageFields = { storage_class: 'local-unsynced', storage_observation: storageObservationRecord(storage) };
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
   const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
   const gozarHome = o.writeUnitsOnly ? null : (saved?.gozarHome ?? gozarHomeFor(env));
@@ -691,7 +697,7 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, approved_release: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version, platform, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, approved_release: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
@@ -758,7 +764,9 @@ async function installServiceLocked(o, seams) {
   writeAtomic(homeFiles.resourceFile, `${routeReply.published}/${homeFiles.secret}/mcp\n`);
   // Record the milestone only after the existing install finished publishing
   // its local connector file. This receipt does not assert current readiness.
-  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan || !requireRecordedHome) {
+  if (installed.install_phase !== 'completed' || installed.enrollment_pending === true || !requireRecordedPlan || !requireRecordedHome ||
+      JSON.stringify([installed.storage_class, installed.storage_observation]) !== JSON.stringify([storageFields.storage_class, storageFields.storage_observation])) {
+    Object.assign(installed, storageFields);
     installed.install_home_sha256 = homeBinding;
     installed.install_plan_sha256 = planDigest;
     installed.install_phase = 'completed';

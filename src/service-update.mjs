@@ -5,6 +5,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -400,6 +401,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
+    // A home that now looks synced or network-mounted fails closed, whether or not the install recorded a declaration.
+    const storage = observeServiceHome(home, { observe: seams.observeHomeStorage, statfs: seams.statfs, exists: seams.exists });
+    const storageRefusal = homeStorageRefusal(storage);
+    if (storageRefusal) fail(storageRefusal);
     let current = path.join(home, 'current');
     let oldRepo = fs.existsSync(current) ? fs.realpathSync(current) : receipt.repo;
     if (!oldRepo || !fs.existsSync(oldRepo)) fail('current service repository is missing');
@@ -469,6 +474,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
       phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
+      receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
