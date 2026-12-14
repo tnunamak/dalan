@@ -610,12 +610,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
 // Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
-<<<<<<< HEAD
-  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
-  'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-=======
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
->>>>>>> 6d1fdecd (Install and update refuse to overwrite a unit you edited by hand)
+  'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
