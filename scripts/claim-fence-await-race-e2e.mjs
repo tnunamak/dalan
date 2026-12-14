@@ -130,7 +130,12 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     assert.ok(!result.error&&result.verdict!=='reject',JSON.stringify(result));
   }
   const db=()=>new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
-  const snapshot=id=>{const d=db();try {return {tables:fullSnapshot(d,id),files:fileSnapshot(home,id)};}finally{d.close();}};
+  // A refused call by a holder whose connection is no longer live records one credential_revoked fact after the
+  // rollback, by design (store.assertMutationConnection). It observes the refusal; it is not a change the call made.
+  const snapshot=id=>{const d=db();try {const tables=fullSnapshot(d,id);
+    tables.continuing_events=tables.continuing_events.filter(e=>e.kind!=='credential_revoked');
+    return {tables,files:fileSnapshot(home,id)};}finally{d.close();}};
+  const revokedFacts=id=>{const d=db();try {return d.prepare("SELECT reason FROM continuing_events WHERE request_id=? AND kind='credential_revoked'").all(id).map(e=>e.reason);}finally{d.close();}};
   // Pause the next makeRoom call at its await. `fire` starts the call and returns its pending result. `change` runs while the
   // call is paused; the snapshot is taken at that moment, after the dispatch-time activity touch, before `change`.
   async function held(fire,change,id) {
@@ -143,7 +148,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     change();
     fs.writeFileSync(hold+'.release','');
     const reply=await pending;
-    return {reply,before,after:snapshot(id)};
+    return {reply,before,after:snapshot(id),revoked:revokedFacts(id)};
   }
   const claimArgs=id=>({request_id:id,claimant:'run',acquisition_id:'acq',...(native?{command_key:'claim-'+id,expected_revision:1}:{})});
   return {connect,submit,rpc,snapshot,held,claimArgs,auth,native,
@@ -162,9 +167,10 @@ const finishArgs=(id,claim,native)=>({request_id:id,claim_id:claim.claim_id,outc
   result:native?JSON.stringify({source:'fixture',policy:'fixture'}):'held result',
   ...(native?{command_key:'finish-'+id,expected_revision:claim.revision,artifact_ids:[]}:{})});
 const changer=(f,a,change)=>()=>{if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('held-b',true);};
-function assertRefused({reply,before,after},label) {
+function assertRefused({reply,before,after,revoked},label) {
   assert.match(String(reply.error),/connection_not_live/,label+': '+JSON.stringify(reply));
   assert.deepEqual(after,before,label+': the refused call changed state');
+  assert.deepEqual(revoked,['connection_not_live'],label+': the refusal records one revoked-connection fact');
 }
 
 for(const native of [false,true]) {
