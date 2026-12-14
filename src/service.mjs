@@ -923,6 +923,9 @@ export function rolesLeftLines(roles) {
     if (value?.unknown) lines.push(`Still authorized (${kind}): unknown, ${value.reason}. Revoke with dalan service uninstall --revoke ${kind}, or keep them for a later reinstall.`);
     else if (value?.length) lines.push(`Still authorized (${kind}): ${value.join(', ')}. Revoke with dalan service uninstall --revoke ${kind}, or keep them for a later reinstall.`);
   }
+  const configured = roles?.configured_workers;
+  if (configured?.unknown) lines.push(`Configured workers not connected now: unknown, ${configured.reason}.`);
+  else if (configured?.length) lines.push(`Configured workers not connected now: ${configured.join(', ')}. They have no connection to revoke; their configuration stays in the moved-aside home.`);
   return lines;
 }
 

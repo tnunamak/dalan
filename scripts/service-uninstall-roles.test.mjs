@@ -69,7 +69,7 @@ test('uninstall lists the roles left active and revokes nothing by default', asy
   const home = await installedHome('list');
   seedStore(home);
   const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
-  assert.deepEqual(result.roles_left_active, { workers: ['dot'], requesters: ['Laptop requester'] });
+  assert.deepEqual(result.roles_left_active, { workers: ['dot'], requesters: ['Laptop requester'], configured_workers: ['muse'] });
   assert.equal(result.revoked, undefined);
   assert.deepEqual(state(moved(result)), { active: ['dot'], statics: ['requester_client_1'] });
 });
@@ -80,11 +80,12 @@ test('--revoke workers revokes worker connections only', async () => {
   const out = [];
   const result = await serviceMain(['uninstall', '--home', home, '--revoke', 'workers'], { env, platform: 'linux', spawn, out: line => out.push(line) });
   assert.deepEqual(result.revoked, { workers: ['dot'] });
-  assert.deepEqual(result.roles_left_active, { workers: [], requesters: ['Laptop requester'] });
+  assert.deepEqual(result.roles_left_active, { workers: [], requesters: ['Laptop requester'], configured_workers: ['muse'] });
   assert.deepEqual(state(moved(result)), { active: [], statics: ['requester_client_1'] });
   assert.ok(out.includes(`Revoked workers: ${'dot'}`));
   assert.ok(out.some(line => /Still authorized \(requesters\): Laptop requester\. Revoke with dalan service uninstall --revoke requesters/.test(line)));
   assert.ok(!out.some(line => /Still authorized \(workers\)/.test(line)));
+  assert.ok(out.some(line => /^Configured workers not connected now: muse\./.test(line)));
 });
 
 test('--revoke workers --revoke requesters revokes both; a bad kind is refused', async () => {
@@ -110,6 +111,28 @@ test('an unreadable store gives unknown with a reason, never an empty list', asy
   const result2 = await uninstallService({ home: missing }, { env, platform: 'linux', spawn });
   assert.equal(result2.roles_left_active.workers.unknown, true);
   assert.match(result2.roles_left_active.workers.reason, /missing/);
+});
+
+test('configured workers not connected are listed by name; an unreadable workers config is unknown, never empty', async () => {
+  const home = await installedHome('configured');
+  seedStore(home);
+  const before = fs.readFileSync(path.join(configOf(home), 'workers.json'), 'utf8');
+  const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
+  assert.deepEqual(result.roles_left_active.configured_workers, ['muse']);
+  assert.equal(fs.readFileSync(path.join(configOf(moved(result)), 'workers.json'), 'utf8'), before, 'listing changes nothing');
+  const broken = await installedHome('configured-broken');
+  seedStore(broken);
+  fs.writeFileSync(path.join(configOf(broken), 'workers.json'), '{not json', { mode: 0o600 });
+  const out = [];
+  const result2 = await serviceMain(['uninstall', '--home', broken], { env, platform: 'linux', spawn, out: line => out.push(line) });
+  assert.equal(result2.roles_left_active.configured_workers.unknown, true);
+  assert.match(result2.roles_left_active.configured_workers.reason, /workers\.json could not be read/);
+  assert.deepEqual(result2.roles_left_active.workers, ['dot']);
+  assert.ok(out.some(line => /^Configured workers not connected now: unknown, /.test(line)));
+  const absent = await installedHome('configured-absent');
+  fs.rmSync(path.join(configOf(absent), 'workers.json'));
+  const result3 = await uninstallService({ home: absent }, { env, platform: 'linux', spawn });
+  assert.match(result3.roles_left_active.configured_workers.reason, /workers\.json is missing/);
 });
 
 test('restore-check with a missing key reports recovery new_home_required and the sentence', () => {

@@ -7,11 +7,27 @@ import { AsStore, openAsValue } from './as-store.mjs';
 export const REVOKE_KINDS = ['workers', 'requesters'];
 const unknown = reason => ({ unknown: true, reason });
 
+// Names in the home's workers config. Read-only, plain JSON: it never builds a profile, so a missing file does not invent the legacy default worker.
+function readConfiguredWorkers(configDir) {
+  const file = path.join(configDir, 'workers.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed === null || typeof parsed.workers !== 'object' || parsed.workers === null || Array.isArray(parsed.workers)) return unknown(`${file} has no workers object`);
+    return Object.keys(parsed.workers).sort();
+  } catch (error) { return unknown(error.code === 'ENOENT' ? `${file} is missing` : `${file} could not be read: ${error.message}`); }
+}
+// Configured workers with no active connection: they are not in `workers`, so revoking workers does not touch them.
+const withConfigured = (roles, configDir) => {
+  const configured = readConfiguredWorkers(configDir);
+  const connected = Array.isArray(roles.workers) ? new Set(roles.workers) : new Set();
+  return { ...roles, configured_workers: Array.isArray(configured) ? configured.filter(name => !connected.has(name)) : configured };
+};
+
 // Read-only: lists the worker connections and requester clients that stay authorized. It takes no lock and writes nothing.
 // A store it cannot read gives `unknown` with a reason for both kinds, never an empty list.
 export function readRolesLeftActive(configDir) {
   const { db: file } = asFiles(configDir);
-  const both = reason => ({ workers: unknown(reason), requesters: unknown(reason) });
+  const both = reason => withConfigured({ workers: unknown(reason), requesters: unknown(reason) }, configDir);
   if (!fs.existsSync(file)) return both(`${file} is missing`);
   let db;
   try {
@@ -31,7 +47,7 @@ export function readRolesLeftActive(configDir) {
         return name || id;
       } catch { return id; }
     });
-    return { workers, requesters };
+    return withConfigured({ workers, requesters }, configDir);
   } catch (error) {
     return both(`the authorization store could not be read: ${error.message}`);
   } finally { db?.close(); }
