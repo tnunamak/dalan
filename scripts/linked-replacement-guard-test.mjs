@@ -46,6 +46,8 @@ try {
   s.cancel('lr_a_repl_0001','withdrawn');
   assert.equal(submit(s,'lr_a_repl_0003','nc',{m:meta('r4','ctx:a'),revises:link('lr_a_prior_0001','oa')}).status,'queued');
   pass('a cancelled replacement does not use the one replacement');
+  // Clear the queue: the fair service order grants only the job that is next, and later scenarios claim their own priors.
+  s.cancel('lr_a_repl_0003','withdrawn');
 
   // ---- Refused: the ended job's result carries a sealed patch. The patch stays decidable.
   submit(s,'lr_b_prior_0001','ob',{m:meta('r1','ctx:b')}); end('lr_b_prior_0001');
@@ -56,10 +58,10 @@ try {
   pass('refused: replacing a job whose result carries a patch (replacement_prior_has_patch); the patch is still decidable');
 
   // ---- Not restricted: v3 T6 corrects a job that has not ended, queued or claimed, even with a sealed patch on the claim.
+  submit(s,'lr_d_prior_0001','od',{m:meta('r1','ctx:d')}); claim('lr_d_prior_0001'); // claimed before c queues, so it is next in the fair order
   submit(s,'lr_c_prior_0001','oc',{m:meta('r1','ctx:c')});
   assert.equal(submit(s,'lr_c_repl_0001','nc',{m:meta('r2','ctx:c'),revises:link('lr_c_prior_0001','oc')}).status,'queued');
   assert.equal(submit(s,'lr_c_repl_0002','nd',{m:meta('r3','ctx:c'),revises:link('lr_c_prior_0001','oc')}).status,'queued','T6: several corrections of a queued job');
-  submit(s,'lr_d_prior_0001','od',{m:meta('r1','ctx:d')}); claim('lr_d_prior_0001');
   assert.equal(submit(s,'lr_d_repl_0001','nd',{m:meta('r2','ctx:d'),revises:link('lr_d_prior_0001','od')}).status,'queued');
   pass('a correction of a job that has not ended (T6) is not restricted');
 

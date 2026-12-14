@@ -24,10 +24,10 @@ try {
   const workers=parseWorkers({workers:{[W]:{connections:[{issuer:'https://fixture.invalid',subject:SUBJECT,client_id:'fixture-client'}]}}});
   s=new Store(join(dir,'cap.db'),{now:()=>now,capacity:4,resumeIdleMs:0,workers,limits:{leaseMs:10*MIN,laneCapacity:4,workerMaxClaims:{[W]:4}}});
   const payload=id=>({schema_version:1,request_id:id,brief:`retired ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
+  // One job claimed and left to expire three times: the fair queue order grants only the job that is next.
+  s.submit(payload('e0'),{mode:'none'},'','owner',false,null,'normal',null,payload('e0'),null,W);
   for(let n=0;n<3;n++){
-    const id=`e${n}`;
-    s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,W);
-    s.claim(id,'holder-'+id,SUBJECT,4,null,W,null,10*MIN,null,null,null,null,null);
+    s.claim('e0','holder-'+n,SUBJECT,4,null,W,null,10*MIN,null,null,null,null,null);
     now+=11*MIN;s.sweepStaleLeases();
   }
   assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='abandoned'").get().n>=3,true,'three claims expired');
