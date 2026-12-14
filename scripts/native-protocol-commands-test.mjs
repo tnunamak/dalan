@@ -123,6 +123,8 @@ try{
  assert.equal(store.isProtocolJob(historical.request_id),false);
  assert.equal(store.protocolRevision(historical.request_id),null);
  // Legacy stays unregistered; compatibility get only records liveness.
+ // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the unclaimed 'historical' job is older, so cancel it before claiming 'legacy'.
+ store.cancel(historical.request_id);
  const legacy=payload('legacy');delete legacy.protocol;submit(legacy);
  const c=store.claim('legacy','fixture',subject,10,null,worker,'legacy',100);
  assert.equal(Date.parse(row('legacy').lease_deadline_at),now+100);assert.equal(store.isProtocolJob('legacy'),false);

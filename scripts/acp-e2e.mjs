@@ -743,6 +743,8 @@ exec "$FIXTURE_REAL_GIT" "$@"
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; earlier fixtures left queued (the EOF job) would be ahead of the revise jobs, so cancel them first.
+  for (const r of rows('%').filter(r => r.status === 'queued')) { const t = ownerToken(readOrCreateSecret(secretFile), r.request_id); await adminRequest(socket, '/cancel', { method: 'POST', payload: { id: r.request_id }, token: t }); }
   for(const crashBeforeAdmission of [false,true]) {
     const id=crashBeforeAdmission?'dec_revise_before_admission':'dec_revise_held_work';
     const receivedCorrection=Promise.withResolvers();

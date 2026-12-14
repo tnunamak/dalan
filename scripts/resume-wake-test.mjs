@@ -162,6 +162,9 @@ async function mcpAcquisitions() {
   const serverHome=path.join(home,'mcp'), data=path.join(serverHome,'.local/share/dot-bridge');
   fs.mkdirSync(data,{recursive:true});
   const store=new Store(path.join(data,'bridge.db'));
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the fresh job is submitted first so claiming it takes the head while the keyed job waits.
+  const freshId='req_00000000-0000-4000-8000-000000000002';
+  store.submit(payload(freshId),{mode:'none'},'','owner');
   store.submit(payload('req_00000000-0000-4000-8000-000000000001'),{mode:'none'},'','owner');
   const child=spawn(process.execPath,['src/server.mjs'],{env:{...process.env,HOME:serverHome,NODE_ENV:'test',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_RESUME_IDLE_MS:String(IDLE)},stdio:['ignore','pipe','pipe']});
   const exited=new Promise(resolve=>child.once('exit',resolve));
@@ -189,8 +192,6 @@ async function mcpAcquisitions() {
     for(const invalid of ['', 'has spaces', 'x'.repeat(129),42,null]) {
       const result=await claim(invalid); assert.equal(result.error,true); assert.match(result.value,/invalid acquisition_id/);
     }
-    const freshId='req_00000000-0000-4000-8000-000000000002';
-    store.submit(payload(freshId),{mode:'none'},'','owner');
     const freshFirst=await claimFor(freshId,undefined); assert.equal(freshFirst.error,false,freshFirst.value);
     const freshRetry=await claimFor(freshId,undefined); assert.equal(freshRetry.error,false,freshRetry.value);
     const freshGrant=JSON.parse(freshFirst.value), freshAgain=JSON.parse(freshRetry.value);
@@ -282,6 +283,8 @@ try {
     assert.ok(r.idle_seconds>=120); assert.match(r.note,/prior lease expired.*Call claim\(request_id, claimant, acquisition_id\).*new epoch.*get first/i);
     assert.equal(s.listPending('other').some(x=>x.resume&&x.request_id==='req_a'),false,'only the owner sees its resume entries');
     submit(s,'req_queued'); assert.equal(s.listPending('lark')[0].request_id,'req_a','resume entries come before queued work');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the queued probe so later fixtures claim the head of the queue.
+    s.cancel('req_queued');
     pass('list_pending lists the resume entry first, for its own worker only');
   }
 
@@ -363,7 +366,10 @@ try {
   {
     const fin=(id,claim)=>s.finish(id,claim.claim_id,'completed','done','ok','sub',null,'lark');
     submit(s,'req_m1'); const m1=s.claim('req_m1','r1','sub',6,null,'lark'); now=Date.parse(s.get('req_m1').claim.lease_expires_at); const m1b=newRun.claim('req_m1','r2','sub',6,null,'lark'); now+=5*MIN; fin('req_m1',m1b); void m1;
-    submit(s,'req_m2'); s.claim('req_m2','r1','sub',6,null,'lark'); now+=LEASE+MIN; s.sweepStaleLeases(); const m2=s.claim('req_m2','r2','sub',6,null,'lark'); now+=9*MIN; fin('req_m2',m2);
+    submit(s,'req_m2'); s.claim('req_m2','r1','sub',6,null,'lark'); now+=LEASE+MIN; s.sweepStaleLeases();
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the sweep requeues other leftover claims with new tail sequences, some ahead of req_m2, so cancel them (the abandon events they already wrote stay counted).
+    for(const {request_id:left} of s.db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND target_worker='lark' AND request_id<>'req_m2'").all()) s.cancel(left);
+    const m2=s.claim('req_m2','r2','sub',6,null,'lark'); now+=9*MIN; fin('req_m2',m2);
     const m=lifecycleMetrics(s,{since:'2026-10-23T00:00:00Z'}), w=m.resume_wake.by_worker.lark;
     assert.ok(w.resumed.value>=3,'resumed count'); assert.ok(w.lease_expiry_retries.value>=1,'the sweep abandoned stale claims (including the other tests\' leftovers)');
     assert.equal(w.time_to_finish_resumed.n.value>=1,true); assert.equal(w.time_to_finish_lease_expiry.n.value,1);

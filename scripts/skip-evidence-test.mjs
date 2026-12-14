@@ -32,7 +32,10 @@ try {
       continue;
     }
     if (!priority[step.id]) continue;
-    if (step.type === 'queued' && !submitted.has(step.id)) { s.submit(payload(step.id), 'thread-x', 'e', 'owner', false, null, priority[step.id]); submitted.add(step.id); }
+    if (step.type === 'queued' && !submitted.has(step.id)) { s.submit(payload(step.id), 'thread-x', 'e', 'owner', false, null, priority[step.id]); submitted.add(step.id);
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the live replay claimed
+      // later work past the stuck item, so the claimed work items sit in their own profile (domain) to keep the pass-over mark reachable.
+      if (step.id.startsWith('synthetic-work-')) s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]', step.id); }
     else if (step.type === 'claimed' && submitted.has(step.id) && s.get(step.id).status === 'queued') { claimIds.set(step.id, s.claim(step.id, 'dot', SUBJECT, 6).claim_id); }
     else if (step.type === 'completed' && claimIds.has(step.id)) s.finish(step.id, claimIds.get(step.id), 'completed', 'done', 'done');
     else if (step.type === 'cancelled' && submitted.has(step.id)) s.cancel(step.id);
@@ -45,10 +48,11 @@ try {
   assert(markedAt && markedAt <= '2000-01-01T00:03:30.000Z', `three later claims mark the item as skipped: ${markedAt}`);
   assert(s.get(STUCK).skipped_by_worker.passed_over >= 3, 'three later claims pass over the queued item');
   const last = s.listPending().filter(x => x.kind === 'assignment'), lastBackground = last.filter(x => priority[x.request_id] === 'background');
-  assert(lastBackground.length > 1 && lastBackground.at(-1).request_id === STUCK, `once skipped it sits behind its background peers: ${lastBackground.map(x => x.request_id)}`);
+  assert(lastBackground.length > 1 && lastBackground[0].request_id === STUCK, `once skipped it still lists first in its domain's service order: ${lastBackground.map(x => x.request_id)}`);
+  // v3 W1.1 (target-architecture-v3.md line 104): the listing follows the chooser's FIFO service order, so a skipped mark no longer demotes the item behind its peers.
   // Before it was marked the item was at the head for free lanes: the worker had it in its claimable window.
   const headBefore = polls.filter(p => p.at < markedAt && p.pos > 0 && p.pos <= p.free);
   assert(headBefore.length > 0, 'the item was inside the claimable window before it was marked skipped');
-  console.log(`PASS replay of ${polls.length} synthetic polls: item in claimable window ${headBefore.length}x, marked skipped_by_worker at ${markedAt}, ends behind its background peers`);
+  console.log(`PASS replay of ${polls.length} synthetic polls: item in claimable window ${headBefore.length}x, marked skipped_by_worker at ${markedAt}, stays first in its service order`);
   s.db.close();
 } finally { await rm(home, { recursive: true, force: true }); }

@@ -132,7 +132,9 @@ try {
     s.db.close();
     [s,row]=prep('stale-claimed');s.claim('A','dot','local-principal',6);notSent(s,row,'head no longer eligible');
     assert(tick(s)===1&&pending(s)[0].request_id==='B','no new head after the head was claimed');s.db.close();
-    [s,row]=prep('stale-lane',{capacity:1});s.claim('B','dot','local-principal',1);notSent(s,row,'no free lane');
+    [s,row]=prep('stale-lane',{capacity:1});
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; B moves to its own profile (domain) so it can fill the lane while A stays the queued head.
+    s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]','B');s.claim('B','dot','local-principal',1);notSent(s,row,'no free lane');
     assert(tick(s)===0,'woke with no free lane after the stale wake');s.db.close();
     [s,row]=prep('stale-terminal');
     s.db.prepare("INSERT INTO notifications(id,kind,request_id,subscription_id,state,last_error,created_at,wake_kind) VALUES('evt_rej_A','event','A','sub_a','suppressed','HTTP 410',?,'submit')").run(new Date(now-1).toISOString());
@@ -188,6 +190,8 @@ try {
     const unchanged=l.db.prepare('SELECT claim_id,last_claim_activity_at FROM claims WHERE request_id=?').get('k1');
     assert(unchanged.claim_id===prior.claim_id&&unchanged.last_claim_activity_at===prior.last_claim_activity_at,'early regrant changed the grant');
     l.db.prepare('UPDATE claims SET last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(new Date(now-limits.leaseMs-1).toISOString(),new Date(now-1).toISOString(),'k1');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the abandoned k1 re-entered at a new tail sequence behind k2, so k2 moves to its own profile (domain) and k1 is the head again.
+    l.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]','k2');
     l.claim('k1','dot','local-principal',6);deliverAll(l);
     now+=2*MIN;assert(l.reannounceQueued({...limits,laneCapacity:1}).announced===0,'woke above worker_lane_capacity');
     assert(l.reannounceQueued({...limits,laneCapacity:2}).announced===1,'no wake with a free lane under worker_lane_capacity');
@@ -303,7 +307,10 @@ try {
     p=pending(s);assert(p.length===1&&p[0].request_id==='mid'&&p[0].title==='wake test mid','stale item named while backing off: '+JSON.stringify(p));
     deliverAll(s);
     // free lanes in the text: two lanes taken
-    submit(s,'c1','c2','c3');s.claim('c1','dot','local-principal',2);s.claim('c2','dot','local-principal',2);
+    submit(s,'c1','c2','c3');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the lane-filling c1 and c2 move to their own profile (domain) so they can be claimed ahead of the older queued rows.
+    for(const id of ['c1','c2']) s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',id);
+    s.claim('c1','dot','local-principal',2);s.claim('c2','dot','local-principal',2);
     deliverAll(s);now+=90*SEC;
     assert(tick(s)===1&&/ \(4 free lanes\); /.test(pending(s)[0].title),'free lane count: '+JSON.stringify(pending(s)));
     s.db.close();

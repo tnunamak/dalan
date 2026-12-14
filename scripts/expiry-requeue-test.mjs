@@ -306,7 +306,8 @@ try {
   // F6. Migration 59 preserves a populated schema-58 database, not just an empty fixture.
   {
     const file=join(home,'populated-v58.db');let s=new Store(file,{now:()=>now,limits});
-    for(const id of ['mg_queued','mg_claimed','mg_finished']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
+        // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; jobs are submitted in claim order; mg_queued stays queued.
+    for(const id of ['mg_claimed','mg_finished','mg_queued']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
     const c=s.claim('mg_claimed','dot','local-principal',6),f=s.claim('mg_finished','dot','local-principal',6);
     s.finish('mg_finished',f.claim_id,'completed','done','ok');
     // DROP and ADD may reorder SQLite columns without changing the saved data.

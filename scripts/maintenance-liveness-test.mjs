@@ -29,9 +29,10 @@ function seed(home,{paused=false,webhookUrl=null,expireQueued=true,expireLease=t
   const store=new Store(dbPath,{allowDefaultHomeMigration:true});
   const payload=id=>({schema_version:1,request_id:id,brief:'maintenance fixture',inputs:[],expected_output:'result',execution_scope:'read-only',valid_until:new Date(Date.now()+3600000).toISOString()});
   if(webhookUrl) store.subscribe('sub_maintenance',webhookUrl,'whsec_fixture',new Date(Date.now()+3600000).toISOString());
-  store.submit(payload('queued_expiry'),{mode:'none'},'','owner');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; submit and claim the held job first, then enqueue the one that stays queued.
   store.submit(payload('claimed_lease'),{mode:'none'},'','owner');
   store.claim('claimed_lease','worker');
+  store.submit(payload('queued_expiry'),{mode:'none'},'','owner');
   if(paused) store.setPause('maintenance test');
   if(expireQueued) store.db.prepare("UPDATE assignments SET valid_until=? WHERE request_id='queued_expiry'").run(new Date(Date.now()-1000).toISOString());
   if(expireLease) {

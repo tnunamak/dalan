@@ -17,7 +17,8 @@ const payload=id=>({schema_version:1,request_id:id,brief:'grant lease test',inpu
 let store;
 try {
   store=open();
-  for(const id of ['default','long','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; req_sweep is claimed before req_persist, so it is submitted before it.
+  for(const id of ['default','long','sweep','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
   const defaultClaim=store.claim('req_default','default-worker','local-principal',6);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_default').lease_ms,2000,'omitted duration did not use configured default');
 
@@ -62,7 +63,6 @@ try {
   assert.equal(store.get('req_long').claim.lease_expires_at,exact.lease_expires_at);
 
   const sweepId='req_sweep';
-  store.submit(payload(sweepId),{mode:'none'},null,'owner');
   store.claim(sweepId,'sweep-worker','local-principal',6,null,'dot',null,500);
   now+=499;
   assert.equal(store.claims().find(claim=>claim.request_id===sweepId).expired,false,'claim diagnostics expired before the stored deadline');

@@ -153,7 +153,8 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
 // cancel records a reason
 {
   const s=fresh('cancel');
-  submit(s,'c1'); submit(s,'c2'); claim(s,'c2');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; c2 is claimed, so it is submitted first.
+  submit(s,'c2'); submit(s,'c1'); claim(s,'c2');
   s.cancel('c1','pr_closed'); s.cancel('c2','pr_closed');
   assert(row(s,'c1').cancelled_reason==='pr_closed'&&row(s,'c2').status==='cancelled'&&row(s,'c2').cancelled_reason==='pr_closed','cancel reason');
   assert(lane(s)===2,'a cancelled claim frees its lane');
@@ -206,6 +207,8 @@ for(const [name,end] of [['break-clear',s=>s.clearBreak()],['break-tool-call',s=
   assert(JSON.stringify(s.sweepStaleLeases())==='["g1"]','sweep abandons the expired claim');
   let msg=''; try{s.progress('g1',c.claim_id,'late');}catch(e){msg=e.message;}
   assert(msg==='invalid claim','after the sweep the old claim is just invalid: '+msg);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the swept g1 requeued at the tail ahead of g2, so cancel it; this case is about g2's epoch.
+  s.cancel('g1');
   submit(s,'g2'); const d=claim(s,'g2'); now+=HOUR;
   const again=claim(s,'g2');
   assert(again.epoch===2&&again.claim_id!==d.claim_id&&again.duplicate===false,'re-claim after the deadline is a new epoch: '+JSON.stringify(again));

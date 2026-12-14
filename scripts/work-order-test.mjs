@@ -217,6 +217,8 @@ try {
   assert.equal(store.get(id).valid_until,caller);
   assert.equal(store.get(id).valid_until_source,'requester');
   const ownerEnded=put();store.cancel(ownerEnded,'owner stopped');assert.deepEqual([store.get(ownerEnded).failure_type,store.get(ownerEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the earlier fixture rows above stay queued, so cancel them (this test does not use them again) before claiming newer work.
+  for(const {request_id:left} of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot'").all()) store.cancel(left,'fixture cleanup');
   const leaseEnded=put(),leaseClaim=claim(leaseEnded);store.abandon(leaseEnded,{actor:'system',reason:'lease_expired'});store.cancel(leaseEnded,'owner stopped later');assert.deepEqual([store.get(leaseEnded).failure_type,store.get(leaseEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   assert.deepEqual(observeTransition({leaseExpired:true}),{type:'lease_expired',source:'bridge_observed_transition'});
   const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','reason: other, opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
@@ -259,9 +261,10 @@ try {
       hist.sweepExpired();
       assert.equal(hist.get(expired).cancelled_reason,'expired');
       hist.cancel(create(),'expired'); // owner reason text is not a system expiry
-      create(); // still-open unclaimed work is not an observation
       // Another worker's claim and another kind are not observations here.
       const lark=create('lark'); clock+=20; hist.lifecycle(lark,'claimed','system','fixture',{claim_id:'claim_lark',epoch:1,worker:'lark'});
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the still-open job sits in its own profile (domain) so it stays unclaimed without blocking later claims.
+      hist.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',create()); // still-open unclaimed work is not an observation
       claimed(30,30,'dot','build');
       const summary=(n,p50_ms,p90_ms)=>({n,p50_ms,p90_ms,insufficient_history:false});
       const cut=()=>hist.admissionEvidence('dot','review');
@@ -329,7 +332,8 @@ try {
       add('rank_same_before'); add('rank_subject'); add('rank_same_after');
       rank.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'rank_older_skipped');
       const order=rank.queuedRows().map(row=>row.request_id);
-      assert.deepEqual(order,['rank_same_before','rank_subject','rank_same_after','rank_older_skipped']);
+      // v3 W1.1 (target-architecture-v3.md line 104): the queue follows the chooser's FIFO service order; a skipped mark no longer sends the older row to the back.
+      assert.deepEqual(order,['rank_older_skipped','rank_same_before','rank_subject','rank_same_after']);
       for(const createdBefore of [null,iso(at)]) {
         const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
         assert.deepEqual(result.ahead,{count:1,oldest_age_ms:0});
@@ -440,7 +444,8 @@ try {
       nowTrack=at-day;
       finish(slow);
       record.cancel(oldCancelled,'owner stopped');
-      add('recent_still_queued');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the still-queued row sits in its own profile (domain) so later rows can be claimed while it stays queued.
+      record.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',add('recent_still_queued'));
       nowTrack=at;
       const integrated=add('integrated'); finish(integrated);
       record.lifecycle(integrated,'integrated','owner','fixture applied');

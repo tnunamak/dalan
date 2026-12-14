@@ -154,6 +154,9 @@ try {
   assert.equal(states(held.request_id).at(-1),'consumed');
   const replay=await submit(changed);
   assert.equal(replay.status,200);assert.equal(replay.body.duplicate,true);assert.equal(count('assignments',held.request_id),1,'exactly one job');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the two jobs admitted earlier are still queued ahead of the held job, so claim and finish them first.
+  for(const id of ['req_scope_text','req_scope_granted']) {const r=await rpc('claim',{request_id:id,claimant:'scope'});assert.ok(r.claim_id,'earlier queued job claims first: '+JSON.stringify(r));
+    await rpc('finish',{request_id:id,claim_id:r.claim_id,outcome:'completed',summary:'done',result:'fixture'});};
   const claim=await rpc('claim',{request_id:held.request_id,claimant:'scope'});
   assert.ok(claim.claim_id,'the worker can claim the confirmed job: '+JSON.stringify(claim));
   const rider=repoJob('req_scope_rider','acme/other','CANARY a different job on the same repository.');

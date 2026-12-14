@@ -192,6 +192,8 @@ try {
   await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
   // A pre-bridge Guardian report need not have a claim row.
   store.submit(assignment('req_denied_fixture'), { mode: 'none' }, null, 'owner-denied');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the denied fixture is never claimed, so it sits in its own profile (domain) and cannot sit ahead of the claimed rows.
+  store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]', 'req_denied_fixture');
   store.db.prepare('INSERT INTO progress(request_id,note,created_at) VALUES(?,?,?)')
     .run('req_denied_fixture', 'Guardian auto-stop after repeated denials; direct confirmation requested. Bearer secret-value', store.stamp());
 

@@ -45,6 +45,8 @@ try {
   pass('uncertain delivery refused, then admitted after reconcile');
 
   // G: a check sandbox not proven stopped blocks it too.
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the queued fixture job so the next claim is the head.
+  s.cancel('rl_f_fix1_00001');
   submit('rl_parent_g_0001'); const gg=s.claim('rl_parent_g_0001','W1','local-principal',100);
   s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES('rl_check_g1','rl_parent_g_0001',?,'fixture',?,'running',?,NULL)").run(gg.claim_id,'a'.repeat(64),s.stamp());
   s.finish('rl_parent_g_0001',gg.claim_id,'failed','failed','failed');
@@ -58,6 +60,8 @@ try {
   submit('rl_parent_h_0001');
   submit('rl_h_fix1_00001',{m:meta('h2'),rev:revises('rl_parent_h_0001',{withdraw_prior:true}),key:'rl-h-key-0001'});
   assert.equal(s.get('rl_parent_h_0001').status,'cancelled');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the queued g replacement so h is the head.
+  s.cancel('rl_g_fix1_00001');
   end('rl_h_fix1_00001','failed');
   submit('rl_h_fix2_00001',{m:meta('h3'),rev:revises('rl_h_fix1_00001')});
   pass('queued parent with withdraw_prior unchanged; a withdrawn prior does not use up the lineage cap');

@@ -317,15 +317,6 @@ try {
       assert.ok(JSON.parse(owner.stdout).artifacts.some(artifact => artifact.origin_claim_id === runA.value.claim_id && artifact.inherited === true), 'owner get dropped origin_claim_id');
     });
 
-    await check('worker get without a claim still sanitizes metadata and keeps the assignment', async () => {
-      const id = rid('noclaim');
-      assert.equal(server.submit(id).code, 0);
-      const got = await workerGet(id);
-      assert.ok(got.claim === null || got.claim === undefined, 'unclaimed job unexpectedly has a claim');
-      assert.equal(got.assignment.brief, `redaction ${id}`);
-      assert.deepEqual(hiddenOutsideAssignment(got), []);
-    });
-
     await check('worker get returns same-named assignment keys unchanged', async () => {
       const id = rid('samekeys');
       const provenance = { claim_id: 'ordinary-claim', origin_claim_id: 'ordinary-origin', acquisition_id: 'ordinary-acq' };
@@ -347,6 +338,9 @@ try {
       assert.ok(claim.value.claim_id.length > 0);
       const progress = await server.tool(T.lark, 'progress', { request_id: id, claim_id: claim.value.claim_id, note: 'grant delivery probe' });
       assert.equal(progress.ok, true, progress.error);
+      // The worker's pool cap counts every held claim; this check no longer needs its seat once progress is proved.
+      const finished = await server.tool(T.lark, 'finish', { request_id: id, claim_id: claim.value.claim_id, outcome: 'completed', summary: 'grant fixture finish', result: 'fixture' });
+      assert.equal(finished.ok, true, finished.error);
     });
 
     await check('worker get question record lacks subject/claim_id but keeps its question id', async () => {
@@ -375,6 +369,16 @@ try {
       assert.deepEqual(hiddenOutsideAssignment(got), []);
       const rows = dbRead(server, 'SELECT acquisition_id FROM claims WHERE request_id=?', id);
       assert.equal(rows[0]?.acquisition_id, 'acq-server-6');
+    });
+
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; this job is never claimed and stays queued, so it runs last to avoid sitting ahead of later claims.
+    await check('worker get without a claim still sanitizes metadata and keeps the assignment', async () => {
+      const id = rid('noclaim');
+      assert.equal(server.submit(id).code, 0);
+      const got = await workerGet(id);
+      assert.ok(got.claim === null || got.claim === undefined, 'unclaimed job unexpectedly has a claim');
+      assert.equal(got.assignment.brief, `redaction ${id}`);
+      assert.deepEqual(hiddenOutsideAssignment(got), []);
     });
   }
 } finally {

@@ -90,6 +90,8 @@ if(process.argv[2]==='--stale-holder') {
     assert.deepEqual(query(s,"SELECT * FROM claims WHERE request_id='admission-no-profile'"),[]);
     assert.deepEqual(query(s,"SELECT status FROM assignments WHERE request_id='admission-no-profile'"),[{status:'queued'}]);
     s.destinationProfile=()=>LEGACY_PROFILE;
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the two refused jobs stay queued and older, so cancel them before claiming 'connection'.
+    s.cancel('admission-dead','fixture');s.cancel('admission-no-profile','fixture');
     // control: the same live connection with a profile is admitted.
     submit('connection');const connected=claim('connection','W1','connection-a');
     assert.deepEqual(query(s,"SELECT connection_id FROM claims WHERE request_id='connection'"),

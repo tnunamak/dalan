@@ -92,7 +92,8 @@ try {
     const s=open('mismatch');
     try {
       const target='req_new_work', previous='req_finished_work';
-      for(const id of [target,previous]) s.submit(payload(id),{mode:'none'},null,'owner');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the job claimed first is submitted first.
+      for(const id of [previous,target]) s.submit(payload(id),{mode:'none'},null,'owner');
       const old=s.claim(previous,'fixture-holder','subject_a',6);
       s.finish(previous,old.claim_id,'completed','done','done','subject_a');
       const live=s.claim(target,'fixture-holder','subject_a',6);
@@ -251,6 +252,8 @@ try {
       assert.equal(deadline(),began+3*MIN,'the original absolute run limit still wins');
       now=began+3*MIN;
       assert.deepEqual(s.sweepStaleLeases(),[id]);
+      /* // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the swept silent job requeued ahead of this one (new tail sequence), so cancel it; this test is about the epoch, not the queue. */
+      s.cancel(silentId);
       const next=s.claim(id,'next','subject_a',6);
       assert.equal(next.epoch,grant.epoch+1);
       const nextDeadline=deadline();

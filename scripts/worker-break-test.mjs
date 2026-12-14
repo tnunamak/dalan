@@ -396,7 +396,8 @@ try {
   {
     const T=Date.parse('2026-10-09T14:24:44.840Z');now=T-31*HOUR;
     const s=new Store(join(home,'ledger.db'),{now:()=>now,capacity:6,limits});
-    for(const id of ['A','B','C','D']) s.submit(payload(id),'thread-x','e','owner');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; submitted in claim order (D, A, B, C).
+    for(const id of ['D','A','B','C']) s.submit(payload(id),'thread-x','e','owner');
     const at=ms=>{now=T-ms;};
     at(30*HOUR);call(s,1);s.recordResponseBytes('dot','get',99);
     at(20*HOUR);s.recordResponseBytes('dot','get',1000);at(3*HOUR);s.recordResponseBytes('dot','read_file',700);

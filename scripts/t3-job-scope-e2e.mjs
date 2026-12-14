@@ -130,6 +130,8 @@ try {
     store.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=? WHERE request_id=?').run(deadline,sameBoot?lease.lease_boot_id:null,request_id);
     const result=await call('dot-bridge.work',secret,'t3_thread_send',{threadId,message:'malformed lease'});
     malformed.push({deadline,sameBoot,denied:result.isError,expired:store.leaseExpired({...lease,lease_deadline_at:deadline,lease_boot_id:sameBoot?lease.lease_boot_id:null})});
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; maintenance may requeue the corrupted-lease job at a new tail sequence, which would block the next fixture's claim, so cancel it.
+    try{store.cancel(request_id,'fixture');}catch{}
   }
   assert.deepEqual(malformed,[null,'garbage'].flatMap(deadline=>[true,false].map(sameBoot=>({deadline,sameBoot,denied:true,expired:true}))),'NULL and unparseable deadlines must expire and deny writes with either clock');
   assert.equal(fs.readFileSync(path.join(home,'effects'),'utf8'),'send\nsend\n','malformed leases must dispatch no CLI writes');

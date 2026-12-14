@@ -139,6 +139,8 @@ try {
     for (const [id, worker] of [['second', 'alpha'], ['first', 'alpha'], ['earlier', 'alpha'], ['other', 'beta']]) {
       const task = payload(id);
       history.submit(task, { mode: 'none' }, null, 'owner', false, null, 'normal', null, task, null, worker);
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; each job gets its own profile (domain) so the test can still claim them out of assignment order.
+      history.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run(JSON.stringify([`w1-fixture-${id}`]), id);
     }
     // Claims enter in a different order from their assignments; the earliest timestamp is inserted last.
     history.claim('first', 'fixture-worker', 'fixture-user', 6, null, 'alpha');
@@ -190,7 +192,8 @@ try {
       e.submit(payload(id), { mode: 'none' }, null, 'owner');
       now += 1000;
       e.db.prepare('INSERT INTO progress(request_id,note,created_at) VALUES(?,?,?)').run(id, text, e.stamp());
-      if (n % 2 === 0) { const c = e.claim(id, 'dot', 'subject', 6); e.finish(id, c.claim_id, 'completed', text, 'result', 'subject'); }
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; rows that get claimed sit in their own profile (domain) while the unclaimed ones stay queued.
+      if (n % 2 === 0) { e.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run(JSON.stringify([`w1-fixture-${id}`]), id); const c = e.claim(id, 'dot', 'subject', 6); e.finish(id, c.claim_id, 'completed', text, 'result', 'subject'); }
       if (n % 3 === 0) e.db.prepare("INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run(id, 'claim_x', 1, 'dot', 'completed', text, 'late', 'sha', 0, e.stamp());
     }
     assert.deepEqual(incremental(), naive(), `round ${round}`);

@@ -21,6 +21,9 @@ const mark=(id,{at=now,passed=5}={})=>s.db.prepare('UPDATE assignments SET skipp
 const submit=(id,target)=>s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,target);
 try {
   for(const id of ['sk_old','sk_young','sk_fewpass','sk_claimed','sk_unmarked']) submit(id);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the claimed row gets its own
+  // profile (domain) so it can be claimed while the older queued rows stay queued.
+  s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]','sk_claimed');
   mark('sk_old'); mark('sk_young'); mark('sk_fewpass',{passed:2}); mark('sk_claimed');
   const c=s.claim('sk_claimed','dot','local-principal',6);
   now+=5*HOUR+59*MIN;

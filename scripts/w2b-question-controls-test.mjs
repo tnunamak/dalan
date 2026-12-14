@@ -114,6 +114,8 @@ test('W2b-10: cancel, withdrawing correction and allowed finish retire open ques
   submit(store,'req_j3_question_after_revision',{key:'fixture-withdrawing-revision',
     revises:{prior_id:prior,prior_token:owner,withdraw_prior:true}});
   assert.equal(store.get(prior).cancelled_reason,'revised');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the revision job stays queued ahead of `finished`, so retire it first.
+  store.cancel('req_j3_question_after_revision');
 
   const claim=questionFixture(store,finished);
   assert.throws(()=>store.finish(finished,claim,'completed','Done','Synthetic result'),{code:'QUESTION_OPEN'});

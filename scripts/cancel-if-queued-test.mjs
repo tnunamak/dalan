@@ -148,7 +148,8 @@ try {
   const nativeOwner=id=>createHmac('sha256',fixtureMaterial).update(id).digest('hex');
   const cliStore=new Store(cliDb);
   const ids=['queued','active','requeued','legacy'].map((_,i)=>'acp-'+String(i+1).repeat(24));
-  for(const id of ids)cliStore.submit(payload(id),none,'env',nativeOwner(id),false,null,'normal',meta);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; submit in claim order (requeued, active, then the rest) so each exact-ID claim is the head.
+  for(const id of [ids[2],ids[1],ids[0],ids[3]])cliStore.submit(payload(id),none,'env',nativeOwner(id),false,null,'normal',meta);
   cliStore.claim(ids[2],'dot');
   cliStore.abandon(ids[2],{actor:'system',reason:'lease_expired'});
   cliStore.claim(ids[1],'dot');

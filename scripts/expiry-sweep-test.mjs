@@ -73,10 +73,11 @@ try {
   // the sweep
   {
     const s=fresh('sweep');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; sw_claimed is submitted first so it is the head when claimed.
+    s.submit(payload('sw_claimed',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_q_expired',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_q_live',iso(now+HOUR)),'thread-x','e','owner');
     s.submit(payload('sw_q_none'),'thread-x','e','owner');
-    s.submit(payload('sw_claimed',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_other_expired',iso(now+MIN)),'thread-x','e','owner',false,null,'normal',null,payload('sw_other_expired',iso(now+MIN)),null,'lark');
     const c=s.claim('sw_claimed','dot','local-principal',6);
     assert(s.sweepExpired().length===0,'swept before valid_until');
@@ -156,7 +157,8 @@ try {
   {
     const file=join(home,'v26.db');
     let s=new Store(file,{now:()=>now,limits});
-    s.submit(payload('mg_q',iso(now-MIN+2*MIN)),'thread-x','e','owner');s.submit(payload('mg_c',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_f',iso(now+HOUR)),'thread-x','e','owner');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; jobs are submitted in claim order; mg_q stays queued.
+    s.submit(payload('mg_c',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_f',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_q',iso(now-MIN+2*MIN)),'thread-x','e','owner');
     const c=s.claim('mg_c','dot','local-principal',6);const f=s.claim('mg_f','dot','local-principal',6);s.finish('mg_f',f.claim_id,'completed','x','y');
     preWorkerFixture(s);
     // A v26 database has no settlement trigger, which reads cancelled_reason.
