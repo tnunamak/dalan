@@ -10,6 +10,7 @@
 | `dalan_forecast` | Returns admission verdict, reasons, and available queue or worker estimates without queuing or reserving a job. Pass `assignment`, with optional `worker` and `execution`. CLI equivalent: `dalan forecast`. | yes |
 | `dalan_correct` | Queues a new job that corrects an earlier job you submitted, like `dalan submit --revises`. Pass `revises` (the earlier request_id) and `assignment`. The earlier job is not cancelled, but its result can no longer be accepted. | no |
 | `dalan_jobs` | Find jobs you asked for in earlier sessions using the same private bridge home. Returns a redacted preview, ID, state, worker and creation time. Optional `limit` (default 15, maximum 50) and `filter`. CLI: `dalan recent-jobs [--limit N] [--filter TEXT] [--json]`. | yes |
+| `dalan_inbox` | Lists finished results you have not read, and open questions, for every job in this bridge home, including jobs an earlier session submitted. Optional `since` (`Nh`, `Nd`, an RFC3339 time or `all`; default `7d`). It marks nothing read; `dalan_result` does. CLI: `dalan inbox --all --since 7d --json`. | yes |
 | `dalan_cancel` | Cancels a queued job, or asks the worker on a claimed job to stop, like `dalan cancel`. Find the request ID with `dalan_jobs` if needed. Optional `reason`. | no |
 | `dalan_accept` | Records your verdict on a finished job, like `dalan accept` or `dalan reject`. Pass `request_id` and `verdict` (`accept` or `reject`); optional `note`. | no |
 | `dalan_note` | Append an owner note to a job you submitted. Pass `request_id` and `text` (at most 4096 UTF-8 bytes). Equivalent to `dalan note`; it does not answer a question. | no |
@@ -29,6 +30,14 @@ Recent jobs searches the 80 latest private local receipts; jobs without a receip
 The job tools run the matching `dalan` command with `--json`, so receipts, assignment checks and verdicts are the same as on the command line. Failures are tool results with `isError: true` and a message; they never end the server. Only protocol messages go to standard output; logs go to standard error.
 
 On the CLI, use `dalan submit --follows REQUEST_ID` for the same link. It cannot be combined with `--eligible`, `--policy`, or `--revises`.
+
+## Results after you close the session
+
+A job keeps running after the session that submitted it ends. Its result stays in the bridge home until you read it. The server instructions ask the agent to call `dalan_inbox` once at session start, so a new session in any MCP client finds results that an earlier session asked for. Reading one with `dalan_result` marks it read.
+
+For a client that can run a command when a session starts, run `dalan inbox --notice`. It prints one line about finished jobs that no earlier notice or inbox list has shown, or nothing. Each job is named at most once, even when two sessions start together. The Dalan Claude Code plugin does this with a `SessionStart` hook and shows the line to you and to Claude.
+
+Nothing starts a session for you: Dalan does not resume an idle or closed session on its own, because that would spend your model quota without your asking. In Claude Code, `dalan_delegate` (below) lets Claude Code itself start a turn when a job finishes in an idle session. [Design note](design/result-return.md).
 
 ## Continuing work
 

@@ -598,5 +598,6 @@
   "node --test scripts/backup-restore-test.mjs",
   "node --test scripts/chain-after-test.mjs",
   "node --test scripts/correction-receipts-test.mjs",
-  "timeout --kill-after=5s 180s nice -n 10 node scripts/first-mcp-calls-test.mjs"
+  "timeout --kill-after=5s 180s nice -n 10 node scripts/first-mcp-calls-test.mjs",
+  "node scripts/result-return-e2e.mjs"
 ]

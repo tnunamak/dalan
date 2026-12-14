@@ -38,13 +38,13 @@ const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge, dalan_publish previews or opens a finished patch as a draft pull request. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge, dalan_publish previews or opens a finished patch as a draft pull request. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
 export const MAX_INPUT_FRAME_BYTES = 1024 * 1024 + 1;
 
-const SUBMIT_NEXT = 'Check dalan_status or dalan_result later, or read the inbox.';
+const SUBMIT_NEXT = 'Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.';
 const CLI = path.join(import.meta.dirname, '../bin/dalan.mjs');
 const requestId = { type: 'string', pattern: '^\\w[-\\w]{7,127}$', description: 'The request_id of a submitted job; it cannot start with a dash.' };
 // Existing jobs may carry a dash-leading ID (older submissions allowed one); lookup tools accept it so dalan_jobs results are usable.
@@ -99,6 +99,12 @@ export const TOOLS = [
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum results (default 15).' },
       filter: { type: 'string', maxLength: 80, description: 'Optional case-insensitive text in the returned fields.' } } },
     annotations: { title: 'Find your recent jobs', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: 'dalan_inbox', title: 'List unread results',
+    description: 'List finished results you have not read, and open questions, for every job in this bridge home, including jobs submitted from earlier sessions. Call it once at session start. Read a result with dalan_result, which marks it read; this list marks nothing read.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      since: { type: 'string', pattern: '^(all|\\d{1,6}[hd]|\\d{4}-\\d\\d-\\d\\dT[\\d:.]+(Z|[+-]\\d\\d:\\d\\d))$',
+        description: 'How far back to list finished results: Nh, Nd, an RFC3339 time, or all (default 7d). Questions are always listed.' } } },
+    annotations: { title: 'List unread results', readOnlyHint: true, openWorldHint: false } },
   { name: 'dalan_cancel', title: 'Cancel a job',
     description: 'Stop a queued job or withdraw a claimed one. Use dalan_jobs first if you do not know the request ID. The reply states the job’s state and, in stop_report, what actually stopped: queued work and bridge-side checks, but not a worker’s own compute; a hosted agent may keep thinking until its next call, which is refused.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: {
@@ -307,7 +313,7 @@ const parseJson = text => { try { return JSON.parse(text); } catch { return unde
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
 const hasWaitReport = value => !!value && (Object.hasOwn(value,'receipt_id')||Object.hasOwn(value,'report_result')||value.report_summary!=null);
 
-const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status', 'recent-jobs']);
+const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status', 'recent-jobs', 'inbox']);
 export function cliError(run, label, requestId) {
   const mutation=!RETRYABLE_CLI_READS.has(label);
   const context={action:label,requestId,mutation};
@@ -512,6 +518,13 @@ const handlers = {
     const run=await runCli(cli);
     const value=run.code===0?parseJson(run.stdout):undefined;
     return value!==undefined?asResult({value}):asResult(cliError(run,'recent-jobs'));
+  },
+  // Every receipt in this bridge home, not just this session's: a new session must see what an earlier one asked for.
+  // A partial read exits 1 with the inbox it could read on stdout.
+  async dalan_inbox(args) {
+    const run=await runCli(['inbox','--all','--since',args.since??'7d']);
+    const value=run.code===0||run.code===1?parseJson(run.stdout):undefined;
+    return value!==undefined?asResult({value}):asResult(cliError(run,'inbox'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),

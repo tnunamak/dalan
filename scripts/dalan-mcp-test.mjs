@@ -510,7 +510,7 @@ try {
   const tools = (await rpc('tools/list', {})).result.tools;
   const expectedOrdinaryNames = [
     'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
-    'dalan_jobs', 'dalan_note', 'dalan_publish', 'dalan_questions', 'dalan_result', 'dalan_status',
+    'dalan_inbox', 'dalan_jobs', 'dalan_note', 'dalan_publish', 'dalan_questions', 'dalan_result', 'dalan_status',
     'dalan_submit', 'dalan_tell', 'dalan_tools', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
     'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
     'dalan_work_recover', 'dalan_work_withdraw',
@@ -537,7 +537,7 @@ try {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.ok(tool.description.length > 20, tool.name);
   }
-  for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
+  for (const name of ['dalan_status', 'dalan_result', 'dalan_wait', 'dalan_questions', 'dalan_inbox']) assert.equal(byName[name].annotations.readOnlyHint, true, name);
   assert.deepEqual(byName.dalan_submit.inputSchema.properties.priority_class.enum, ['normal', 'background']);
   assert.equal(byName.dalan_submit.inputSchema.properties.requirements.type, 'array');
   assert.equal(byName.dalan_submit.annotations.readOnlyHint, false);
@@ -720,7 +720,7 @@ try {
     const reply = textOf(pinned);
     assert.ok(JSON.stringify(reply).includes(pinnedId));
     assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
-    assert.equal(reply.next, 'Check dalan_status or dalan_result later, or read the inbox.', 'MCP polling is stated honestly instead of claiming a wake');
+    assert.equal(reply.next, 'Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.', 'MCP polling is stated honestly instead of claiming a wake');
   } finally { pinnedDb.close(); }
   for (const name of ['dalan_forecast', 'dalan_submit']) {
     const previewId = `req_${randomUUID()}`;
