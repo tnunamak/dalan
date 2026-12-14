@@ -764,7 +764,7 @@ function scanArtifactBytes(bytes,budget,depth){
 }
 
 export function artifactSecretRule(bytes) {
-  try{return scanArtifactBytes(bytes,{remaining:artifactArchiveLimit,members:artifactMemberLimit},0);}
+  try{return scanArtifactBytes(Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes),{remaining:artifactArchiveLimit,members:artifactMemberLimit},0);}
   catch(error){return archiveRefusal(error.archiveReason??'invalid_archive');}
 }
 
@@ -785,7 +785,7 @@ export function publicChallengeParameterValue(name,value) {
   return /^error_description=$/i.test(name)&&!opaqueChallengeValue(value);
 }
 
-function artifactTextRule(bytes) {
+function artifactTextRule(bytes,scanEncoded=true) {
   const text=bytes.toString('utf8');
   if(knownPattern&&text.search(knownPattern)!==-1) return 'registered_credential';
   if(privateKeyHeader.test(text)||pemBodyRanges(text).next().done===false) return 'private_key_armor';
@@ -797,7 +797,7 @@ function artifactTextRule(bytes) {
     const publicName=/^(?:resource_metadata|error_description)=$/i.test(match[2]);
     const inChallenge=/(?:^|[,{; \t\n])['"]?www-authenticate['"]?\s*:\s*['"]?$/i.test(prefix);
     const opening=match.index+match[0].length;
-    if(publicName&&inChallenge&&text[opening]==='"') {
+    if(scanEncoded&&publicName&&inChallenge&&text[opening]==='"') {
       const end=text.indexOf('"',opening+1);
       if(end!==-1&&publicChallengeParameterValue(match[2],text.slice(opening+1,end))) continue;
     }
@@ -805,6 +805,17 @@ function artifactTextRule(bytes) {
   }
   if(text.search(basicText)!==-1) return 'basic_credential';
   if(tokenContent.test(text)) return 'token_format';
+  if(scanEncoded) for(const match of text.matchAll(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_-])/g)) {
+    const encoded=match[0];
+    if(encoded.length>1024*1024) continue;
+    const normalized=encoded.replaceAll('-','+').replaceAll('_','/');
+    const decoded=Buffer.from(normalized,'base64');
+    if(decoded.toString('base64').replace(/=+$/,'')!==normalized.replace(/=+$/,'')) continue;
+    const decodedText=decoded.toString('utf8');
+    if(!Buffer.from(decodedText,'utf8').equals(decoded)) continue;
+    const rule=artifactTextRule(decoded,false);
+    if(rule) return rule;
+  }
   return null;
 }
 

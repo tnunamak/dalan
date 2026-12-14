@@ -439,7 +439,10 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   let branchState, draftAttempted = false;
   let initialBranchReadback = 'not_observed', finalBranchReadback = 'not_observed';
+<<<<<<< HEAD
   let draftReadback = 'not_observed';
+=======
+>>>>>>> origin/main
   try {
     if(createHash('sha256').update(body).digest('hex')!==sha256) {
       throw publicationError('selection','materialize sealed patch changed during preparation');
@@ -568,7 +571,10 @@ async function materializePatch({dir, temp, body, sha256, baseSha, files, commit
     if (branchState) error.remote_effect = Object.freeze({
       branch, branch_state:branchState, draft_attempted:draftAttempted,
       branch_readback:Object.freeze({initial:initialBranchReadback,final:finalBranchReadback}),
+<<<<<<< HEAD
       draft_readback:draftReadback,
+=======
+>>>>>>> origin/main
     });
     throw error;
   } finally {
