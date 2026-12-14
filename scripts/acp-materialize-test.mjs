@@ -18,6 +18,9 @@ function git(dir,...args) {
 const executable=(file,body)=>fs.writeFileSync(file,'#!'+process.execPath+'\n'+body,{mode:0o700});
 try {
   process.env.HOME=path.join(root,'home'); fs.mkdirSync(process.env.HOME);
+  // Force the ambient legacy dates away from the report time, and change them before replay.
+  process.env.GIT_AUTHOR_DATE=process.env.GIT_COMMITTER_DATE='1700000000 +0000';
+  const reportTime='2025-10-11T07:08:09.987Z';
   git(root,'init','--bare',bare); git(root,'init','-b','main',work);
   git(work,'config','user.name','Fixture'); git(work,'config','user.email','fixture@example.invalid');
   fs.writeFileSync(path.join(work,'a.txt'),'before\n'); git(work,'add','.'); git(work,'commit','-m','base');
@@ -32,12 +35,14 @@ try {
   fs.writeFileSync(path.join(work,'a.txt'),'after\n');
   const patch=Buffer.from(git(work,'diff')+'\n'); git(work,'checkout','--','a.txt');
   git(work,'remote','set-url','origin',remote); git(behind,'remote','set-url','origin',remote);
-  const trace=path.join(root,'git.log'), fail=path.join(root,'fail-gh'),pull=path.join(root,'draft-pull');
+  const trace=path.join(root,'git.log'), forgeTrace=path.join(root,'fake-forge.log'), fail=path.join(root,'fail-gh'),pull=path.join(root,'draft-pull');
   process.env.DALAN_GIT=path.join(root,'git-stub'); process.env.DALAN_GH=path.join(root,'gh-stub');
   executable(process.env.DALAN_GIT,`const fs=require('node:fs'),{spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+    if(args.some(a=>['push','fetch','ls-remote'].includes(a))&&!args.includes(${JSON.stringify(remote)})) process.exit(91);
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(forgeTrace)},JSON.stringify(a)+'\\n');
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
@@ -55,7 +60,7 @@ try {
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({mode,grant:['org:example-owner']}),{mode:0o600});
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
-    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
@@ -65,6 +70,8 @@ try {
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1');
   assert.ok(published.includes('Verified head SHA: '+tip));
+  const receiptSecond=String(Math.floor(Date.parse(reportTime)/1000));
+  assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%at %ct',tip),receiptSecond+' '+receiptSecond);
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
   const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
   assert.equal(body.split('\n\n')[0],introduction);
@@ -73,7 +80,12 @@ try {
   assert.ok(body.includes('Worker-reported exit codes: 0.'));
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
-  const count=pushCount(); assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1')); assert.equal(pushCount(),count,'second call pushes nothing');
+  const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
+  const count=pushCount(), priorCreates=createCount();
+  process.env.GIT_AUTHOR_DATE=process.env.GIT_COMMITTER_DATE='1800000000 +0000';
+  assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
+  assert.equal(pushCount(),count,'second call pushes nothing');
+  assert.equal(createCount(),priorCreates,'exact existing branch only reads back the original draft');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/dalan/materialize_acp_1'),tip);
   const assertSealedFetch = (answer, id) => {
     const sealed = row.report.workspace_evidence.patch_artifact;
@@ -87,7 +99,7 @@ try {
   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
   setGrant(); fs.writeFileSync(fail,'fail');
   const failed=await answer({...row,request_id:'materialize_acp_fail'});
-  assert.match(failed,/Publication unverified: could not verify publication/);
+  assert.match(failed,/Publication unverified: draft pull request not confirmed/);
   assert.match(failed,/Branch push succeeded: dalan\/materialize_acp_fail/);
   assert.match(failed,/A draft pull request may already exist/);
   assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
@@ -111,7 +123,7 @@ try {
   assert.doesNotMatch(ambiguous,/matching GitHub push URL/);
   git(work,'remote','remove','duplicate');
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
-  assert.match(stale,/Publication unverified: could not verify publication/);
+  assert.match(stale,/Publication unverified: sealed publication inputs changed/);
   assert.match(stale,/Observed remote branch: dalan\/materialize_acp_1/);
   assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
   assertSealedFetch(stale, row.request_id);
