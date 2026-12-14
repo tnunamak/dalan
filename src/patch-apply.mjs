@@ -2,6 +2,8 @@
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
+import { gitEnv } from './git-env.mjs';
+import { artifactSecretRule, artifactSecretRuleEpoch } from './redaction.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -73,6 +75,9 @@ export function publicationFailureText(error) {
   if(error?.publicationCode==='deadline') return 'publication deadline reached';
   if(error?.publicationCode==='identity') return 'draft identity or state changed; publication not verified';
   if(error?.publicationCode==='authority') return 'publication authority changed';
+  if(error?.publicationCode==='selection') return 'sealed publication inputs changed';
+  if(error?.publicationCode==='content_unqualified') return 'prepared file types could not be verified for publication';
+  if(error?.publicationCode==='draft_unconfirmed') return 'draft pull request not confirmed';
   return 'could not verify publication';
 }
 
@@ -117,7 +122,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   dryRun=false, approve=false, standingOnly=false, fetchBase=false, timeoutMs=30000}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   const grant=readMaterializeGrant(grantFile);
-  if(got.status!=='finished'||got.revised_by) throw new Error('materialize needs a current, finished result');
+  if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
+    throw new Error('materialize needs a current, finished result');
+  }
   const completed = row => row.report?.outcome === 'completed' && row.report.late !== true && row.report.result_authority !== false;
   // Automatic materialization is only for successful, authoritative results.
   // Explicit owner materialization keeps its existing review/approval policy.
@@ -127,11 +134,43 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       base_sha:got.assignment?.inputs?.[0]?.base_sha??null,files:[],decision,published:false,reason:decision.reason};
   }
   const ev=got.report?.workspace_evidence, art=ev?.patch_artifact, inputs=got.assignment?.inputs;
-  if(!Array.isArray(inputs)||inputs.length!==1||!art?.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
+  if(!Array.isArray(inputs)||inputs.length!==1||typeof inputs[0]?.github_repo!=='string'||typeof art?.artifact_id!=='string'||!art.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
   const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
+  if(ev.base_sha!=null && inputs[0].base_sha!=null && ev.base_sha!==inputs[0].base_sha) {
+    throw new Error('materialize needs one consistent pinned base commit');
+  }
+  // Finished bridge reports own this timestamp. It stabilizes an exact legacy commit replay,
+  // but is not approval, a W3 author enrollment, or evidence that any remote write happened.
+  const recordedTime=got.report?.created_at;
+  let commitDate=null; // Older results without a report timestamp keep prior local date behavior.
+  if(recordedTime!=null) {
+    const valid=typeof recordedTime==='string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(recordedTime);
+    const ms=valid?Date.parse(recordedTime):NaN;
+    if(typeof got.report.receipt_id!=='string' || !/^[-\w]{1,160}$/u.test(got.report.receipt_id) ||
+       !Number.isSafeInteger(ms) || ms<0 || new Date(ms).toISOString()!==recordedTime) {
+      throw publicationError('selection','materialize needs a canonical recorded time for the sealed result');
+    }
+    commitDate=Math.floor(ms/1000)+' +0000';
+  }
+  const reportedExits=row=>(Array.isArray(row.worker_runs)?row.worker_runs:[])
+    .map(run=>run?.exit_code).filter(Number.isInteger);
+  // Equal patch bytes alone do not carry the selection to a different result, repo or base.
+  const pinResult = row => {
+    const source=row?.assignment?.inputs;
+    if(!Array.isArray(source)||source.length!==1||typeof source[0]?.github_repo!=='string') return null;
+    const report=row.report, evidence=report?.workspace_evidence, patch=evidence?.patch_artifact;
+    return [
+      source[0].github_repo.toLowerCase(),source[0].base_sha??null,evidence?.base_sha??null,
+      patch?.artifact_id,patch?.size,patch?.sha256,evidence?.diff_sha256??null,
+      report?.receipt_id??null,report?.outcome??null,report?.late===true,report?.result_authority===false,
+      row.assignment.execution_scope??null,report?.created_at??null,
+      row.assignment.title??null,report?.summary??null,reportedExits(row).join(','),
+    ];
+  };
+  const originalPin=pinResult(got);
   const decision=materializeDecision(grant,repo,id,got.publication_authority);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
   if(standingOnly && !decision.push) return result;
@@ -166,16 +205,24 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       if (typeof got.report.receipt_id === 'string' && /^[-\w]+$/u.test(got.report.receipt_id)) {
         evidence.push('Result receipt: `'+got.report.receipt_id+'`');
       }
-      const exits=(got.worker_runs ?? []).map(run => run.exit_code).filter(Number.isInteger);
+      const exits=reportedExits(got);
       if (exits.length) evidence.push('Worker-reported exit codes: '+exits.join(', ')+'.');
       const description=[introduction,...evidence].join('\n\n');
-      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,
+      Object.assign(result,await materializePatch({dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,title,description,introduction,fetchBase,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
-          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||current.report?.workspace_evidence?.patch_artifact?.sha256!==art.sha256 || (standingOnly && !completed(current))) {
-            throw new Error('materialize result changed before publication; '+after);
+          const currentPin=pinResult(current);
+          if(current?.request_id!==id||current.status!=='finished'||current.revised_by||
+             current.cancellation_requested===true||current.authority_revoked===true||
+             !originalPin||!currentPin||!originalPin.every((value,index)=>value===currentPin[index])||
+             (standingOnly && !completed(current))) {
+            throw publicationError('selection','materialize result changed before publication; '+after);
+          }
+          const currentlyWritable=current.assignment.execution_scope?writableScope(current.assignment):null;
+          if(currentlyWritable && result.files.some(file=>!currentlyWritable(file))) {
+            throw publicationError('selection','materialize scope changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
@@ -205,12 +252,135 @@ function githubPushRepo(url) {
   return (ssh?.[1] ?? absolute?.[1])?.replace(/\.git$/i, '').toLowerCase();
 }
 
-async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
+// Paths alone do not qualify how the outgoing tree represents them. Require
+// exact raw entry evidence; this is a mode boundary, not a content/history scan.
+function verifyPreparedEntries(changed, files) {
+  const refuse=()=>publicationError('content_unqualified','materialize needs complete regular-file tree evidence');
+  if(changed.error || changed.status!==0 || !Buffer.isBuffer(changed.stdout)) throw refuse();
+  let records;
+  try { records=decodePatchPathOutput(changed.stdout).split('\0'); }
+  catch { throw refuse(); }
+  if(records.pop()!=='' || !records.length || records.length%2!==0) throw refuse();
+
+  const allowed=new Set(files), seen=new Set(), outgoing=new Set(), outgoingPaths=[];
+  const regular=mode=>mode==='100644' || mode==='100755';
+  const zero='0'.repeat(40);
+  for(let i=0;i<records.length;i+=2) {
+    const entry=/^:([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AMD])$/u.exec(records[i]);
+    const name=records[i+1];
+    if(!entry || entry[0]!==records[i] || !name || seen.has(name)) throw refuse();
+    const [,before,after,oldObject,newObject,status]=entry;
+    const oldRegular=regular(before) && oldObject!==zero;
+    const newRegular=regular(after) && newObject!==zero;
+    const verified=status==='A' ? before==='000000' && oldObject===zero && newRegular
+      : status==='D' ? oldRegular && after==='000000' && newObject===zero
+      : oldRegular && newRegular && (before!==after || oldObject!==newObject);
+    if(!verified) throw refuse();
+    if(!allowed.has(name)) {
+      throw publicationError('selection','materialize private index changed paths outside the sealed patch');
+    }
+    seen.add(name);
+    if(status!=='D') { outgoing.add(newObject); outgoingPaths.push(name); }
+  }
+  return {objects:[...outgoing],paths:outgoingPaths};
+}
+
+// Narrow publication check: plain UTF-8 only, using the existing artifact
+// scanner. The match, object bytes and path are never included in a refusal.
+// A pass is not a claim about other encodings, formats, or reachable history.
+function scanPublicationText(bytes, budget) {
+  const refuse=()=>publicationError('content_unqualified','materialize publication text needs a qualified local scan');
+  budget.remaining();
+  const text=bytes.toString('utf8');
+  if(!Buffer.from(text).equals(bytes) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text)) {
+    throw refuse();
+  }
+  let rule;
+  try { rule=artifactSecretRule(bytes); }
+  catch { throw refuse(); }
+  if(rule!==null) throw refuse();
+  budget.remaining();
+}
+
+const localObjectReadEnvironment=env=>({...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''});
+
+// Inspect the actual new-side blobs, not diff text or working-tree files. This
+// rejects standard LFS declarations and scans these exact changed bytes only.
+function verifyPreparedBlobs(worktree, objects, budget, env) {
+  if(!objects.length) return;
+  const refuse=()=>publicationError('content_unqualified','materialize needs bounded local prepared file bytes');
+  const maxBytes=16*1024*1024;
+  if(objects.length>4096) throw refuse();
+
+  const input=Buffer.from(objects.join('\n')+'\n');
+  const localRead=localObjectReadEnvironment(env);
+  const localBatch=option=>{
+    const result=budget.git(worktree,['cat-file',option],input,localRead,'buffer');
+    if(result.error || result.status!==0 || !Buffer.isBuffer(result.stdout)) throw refuse();
+    return result.stdout;
+  };
+  const metadata=localBatch('--batch-check').toString('latin1').split('\n');
+  if(metadata.pop()!=='' || metadata.length!==objects.length) throw refuse();
+  let total=0;
+  const sizes=metadata.map((row,i)=>{
+    const match=/^([a-f0-9]{40}) blob (0|[1-9][0-9]*)$/u.exec(row);
+    if(!match || match[1]!==objects[i]) throw refuse();
+    const size=Number(match[2]);
+    if(!Number.isSafeInteger(size) || size>maxBytes-total) throw refuse();
+    total+=size;
+    return size;
+  });
+
+  const bytes=localBatch('--batch');
+  const lfs=Buffer.from('version https://git-lfs.github.com/spec/v1');
+  let offset=0;
+  for(let i=0;i<objects.length;i++) {
+    const header=Buffer.from(metadata[i]+'\n');
+    if(!bytes.subarray(offset,offset+header.length).equals(header)) throw refuse();
+    offset+=header.length;
+    const blob=bytes.subarray(offset,offset+sizes[i]);
+    if(blob.length!==sizes[i] || bytes[offset+sizes[i]]!==10) throw refuse();
+    offset+=sizes[i]+1;
+    if(createHash('sha1').update('blob '+blob.length+'\0').update(blob).digest('hex')!==objects[i]) throw refuse();
+    if(blob.subarray(0,lfs.length).equals(lfs) &&
+       (blob.length===lfs.length || blob[lfs.length]===10 || blob[lfs.length]===13)) {
+      throw publicationError('content_unqualified','materialize cannot qualify a Git LFS pointer');
+    }
+    scanPublicationText(blob,budget);
+  }
+  if(offset!==bytes.length) throw refuse();
+}
+
+// Validate the exact object the private index produced. The reported tree and
+// parent are not enough: the commit can also carry different identity, text or
+// headers. This uses the selected legacy identity, not an enrolled signer.
+function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,budget}) {
+  const identity=role=>env['GIT_'+role+'_NAME']+' <'+env['GIT_'+role+'_EMAIL']+'> '+env['GIT_'+role+'_DATE'];
+  const expected=Buffer.from([
+    'tree '+tree,'parent '+parent,'author '+identity('AUTHOR'),'committer '+identity('COMMITTER'),
+    '',title,'',introduction,'',
+  ].join('\n'));
+  const read=budget.git(worktree,['cat-file','commit',head],undefined,localObjectReadEnvironment(env),'buffer');
+  if(read.error || read.status!==0 || !Buffer.isBuffer(read.stdout) || !read.stdout.equals(expected) ||
+     createHash('sha1').update('commit '+expected.length+'\0').update(expected).digest('hex')!==head) {
+    throw publicationError('selection','materialize prepared commit bytes do not match the selected unsigned commit');
+  }
+  scanPublicationText(read.stdout,budget);
+}
+
+async function materializePatch({dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, description, introduction, recheck, fetchBase, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   const ref = 'refs/heads/' + branch;
   if (!materializeRepo.test(repo) || !/^dalan\/[-\w]{8,128}$/.test(branch) || !/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new Error('materialize needs a pinned GitHub repo and a scoped branch');
   }
+  const scanEpoch=artifactSecretRuleEpoch();
+  const requireCurrentScan=()=>{
+    if(artifactSecretRuleEpoch()!==scanEpoch) {
+      throw publicationError('content_unqualified','materialize local scan policy changed before publication');
+    }
+  };
+  for(const field of [title,introduction,description]) scanPublicationText(Buffer.from(field),budget);
   const run = (program, cwd, args, label, cleanup, env) => {
     const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
@@ -218,6 +388,34 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     return r.stdout.trim();
   };
   const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?ghEnv():undefined);
+  // Use the established read-only identity values of the legacy operator, not a new signer.
+  // Identity lookup does not run a hook or filter. Drop any inherited Git repository/index/config redirection.
+  const identityKeys = new Set(['GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_AUTHOR_DATE',
+    'GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_COMMITTER_DATE']);
+  const identityEnv = Object.fromEntries(Object.entries(process.env)
+    .filter(([key])=>!key.startsWith('GIT_') || identityKeys.has(key)));
+  identityEnv.GIT_TERMINAL_PROMPT='0';
+  identityEnv.GIT_NO_LAZY_FETCH='1';
+  if(commitDate!=null) identityEnv.GIT_AUTHOR_DATE=identityEnv.GIT_COMMITTER_DATE=commitDate;
+  const privateEnv=gitEnv();
+  delete privateEnv.GIT_ASKPASS;
+  privateEnv.GIT_TERMINAL_PROMPT='0';
+  privateEnv.GIT_NO_REPLACE_OBJECTS='1';
+  const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(process.env.DALAN_GIT||'git',cwd,
+    ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],label,cleanup,env);
+  const legacyIdentity=()=>{
+    const env={...privateEnv};
+    for(const role of ['AUTHOR','COMMITTER']) {
+      const identity=prepGit(dir,['var','GIT_'+role+'_IDENT'],'read legacy local commit identity',undefined,identityEnv);
+      const parts=/^([^<>\u0000-\u001f\u007f]{1,250}) <([^<>\u0000-\u001f\u007f]{1,250})> (\d{1,16}) ([+-]\d{4})$/u.exec(identity);
+      if(!parts) throw publicationError('selection','materialize needs a bounded local commit identity');
+      const [,name,email,seconds,zone]=parts;
+      env['GIT_'+role+'_NAME']=name;
+      env['GIT_'+role+'_EMAIL']=email;
+      env['GIT_'+role+'_DATE']=commitDate??(seconds+' '+zone);
+    }
+    return env;
+  };
   const ghRepo = 'github.com/' + repo;
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,{...ghEnv(),GH_HOST:'github.com'});
   // Require a real checkout, including when it is a linked worktree.
@@ -241,44 +439,91 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
   let branchState, draftAttempted = false;
   try {
-    gitCmd(dir,['worktree','add','--detach',worktree,baseSha],'create detached worktree');
-    applyPatch({dir:worktree, patch:body, sha256, baseSha, runGit:budget.git});
-    gitCmd(worktree,['add','-A','--','.'],'stage patch');
-    gitCmd(worktree,['commit','--no-gpg-sign','-m',title,'-m',introduction],'commit patch with local identity');
+    if(createHash('sha256').update(body).digest('hex')!==sha256) {
+      throw publicationError('selection','materialize sealed patch changed during preparation');
+    }
+    const commitEnv=legacyIdentity();
+    // No checkout means no checkout filters and no unrelated worktree files to stage.
+    prepGit(dir,['worktree','add','--detach','--no-checkout',worktree,baseSha],'create no-checkout detached worktree');
+    prepGit(worktree,['read-tree',baseSha],'seed private index from pinned base');
+    const applyArgs=['-c','apply.ignoreWhitespace=no','apply','--cached','--whitespace=nowarn'];
+    for(const phase of [['--check'],[]]) {
+      const result=budget.git(worktree,[...applyArgs,...phase,'-'],body,privateEnv);
+      if(result.error || result.status!==0) {
+        throw publicationError('selection','materialize sealed patch could not be prepared in the private index');
+      }
+    }
+    const baseTree=prepGit(worktree,['rev-parse',baseSha+'^{tree}'],'read pinned base tree');
+    const preparedTree=prepGit(worktree,['write-tree'],'read prepared private index tree');
+    if(!/^[a-f0-9]{40}$/.test(baseTree) || !/^[a-f0-9]{40}$/.test(preparedTree) || preparedTree===baseTree) {
+      throw publicationError('selection','materialize private index did not produce a changed tree');
+    }
+    const changed=budget.git(worktree,['diff-tree','-r','--raw','--no-abbrev','-z','--no-renames',
+      '--ignore-submodules=none','--no-ext-diff','--no-textconv','--no-relative',baseTree,preparedTree],
+      undefined,privateEnv,'buffer');
+    const prepared=verifyPreparedEntries(changed,files);
+    if(prepared.paths.length>4096 || prepared.paths.reduce((n,name)=>n+Buffer.byteLength(name),0)>512*1024) {
+      throw publicationError('content_unqualified','materialize path scan exceeds its local budget');
+    }
+    for(const name of prepared.paths) scanPublicationText(Buffer.from(name),budget);
+    verifyPreparedBlobs(worktree,prepared.objects,budget,privateEnv);
+    prepGit(worktree,['-c','i18n.commitEncoding=UTF-8','commit','--no-gpg-sign','--cleanup=verbatim','-m',title,'-m',introduction],
+      'commit private index with local identity',
+      undefined,commitEnv);
+    const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
+      'read exact prepared commit').split(/\s+/u);
+    if(!/^[a-f0-9]{40}$/.test(preparedHead) || parent!==baseSha || committedTree!==preparedTree || preparedExtra.length) {
+      throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
+    }
+    verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:baseSha,title,introduction,env:commitEnv,budget});
     const tip = gitCmd(worktree,['ls-remote','--heads',remote,ref],'inspect scoped remote branch',undefined,true);
     if(tip) {
       const cols=tip.split(/\s+/);
       if(cols.length!==2 || !/^[a-f0-9]{40}$/.test(cols[0]) || cols[1]!==ref) throw new Error('materialize received an invalid remote ref');
       branchState = 'observed';
-      gitCmd(worktree,['fetch','--no-tags','--no-write-fetch-head',remote,cols[0]],'read the existing scoped branch',undefined,true);
-      const existing=gitCmd(worktree,['show','-s','--format=%P %T',cols[0]],'read existing branch tree');
-      const candidate=gitCmd(worktree,['show','-s','--format=%P %T','HEAD'],'read candidate tree');
-      if(existing!==candidate) throw new Error('materialize will not replace the existing branch with different content');
+      // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
+      if(cols[0]!==preparedHead) {
+        throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
+      }
     }
     await recheck('push');
+    requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
     if (!tip) {
       branchState = 'push_unconfirmed';
-      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,'HEAD:'+ref],'create scoped remote branch',undefined,true);
+      gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true);
       branchState = 'push_succeeded';
     }
-    const expectedHead=tip ? tip.split(/\s+/)[0] : gitCmd(worktree,['rev-parse','HEAD'],'read published commit');
+    const expectedHead=preparedHead;
+    const findDraft=cause=>{
+      let found;
+      try {
+        found=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
+          '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
+      } catch(error) {
+        throw publicationError('draft_unconfirmed','draft lookup did not confirm an existing pull request',cause??error);
+      }
+      if(!found) throw publicationError('draft_unconfirmed','no prior draft pull request was confirmed',cause);
+      return found;
+    };
     let pr_url;
     try {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
-      draftAttempted = true;
-      try {
-        pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-          '--title',title,'--body',description],'open draft pull request');
-      } catch(error) {
-        // A create call can fail after the draft was opened, and a replay can find the draft
-        // the first publication opened. Look for it before reporting failure.
+      requireCurrentScan();
+      if(tip) {
+        // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
+        pr_url=findDraft();
+      } else {
+        draftAttempted = true;
         try {
-          pr_url=ghCmd(['pr','list','--repo',ghRepo,'--state','open','--base',targetBase,'--head',branch,
-            '--json','url,isDraft','--jq','.[] | select(.isDraft) | .url'],'find existing draft pull request');
-        } catch { throw error; }
-        if(!pr_url) throw error;
+          pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
+            '--title',title,'--body',description],'open draft pull request');
+        } catch(error) {
+          // A lost create reply is evidence only: look up, never repeat the create.
+          pr_url=findDraft(error);
+        }
+        if(!pr_url) pr_url=findDraft();
       }
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       if(!pr_url.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(pr_url.slice(prefix.length))) {
@@ -295,8 +540,8 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
         {cause:error}),{publicationCode:error.publicationCode});
     }
-    // The existing scoped branch may have an equivalent tree under a different
-    // commit. Report its actual commit, and refuse success if the ref moved.
+    // The existing scoped branch must identify the exact prepared commit.
+    // Refuse success if its head moved before the final observation.
     const remoteHead=gitCmd(worktree,['ls-remote','--heads',remote,ref],'verify published head',undefined,true);
     const [head,remoteRef,...extra]=remoteHead.split(/\s+/);
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
@@ -308,11 +553,11 @@ async function materializePatch({dir, temp, body, sha256, baseSha, repo, branch,
     if (branchState) error.remote_effect = {branch, branch_state:branchState, draft_attempted:draftAttempted};
     throw error;
   } finally {
-    try { gitCmd(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
+    try { prepGit(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
     catch {
       // A failed add or remove may leave a registration without a worktree directory.
       try {
-        const records=gitCmd(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
+        const records=prepGit(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
         if(records.split('\0').includes('worktree '+worktree)) rememberCleanup();
       } catch { rememberCleanup(); }
     }
