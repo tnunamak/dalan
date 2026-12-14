@@ -28,3 +28,23 @@ Fixture receipts (`fixture_db_copy`, issuer `fixture:...`) are recorded and neve
 `node scripts/live-trial/route-wave.mjs --plan` prints the packet for the four requester/worker pairings. `--dry-run` runs `t3-wake-fence-e2e` and `durability-e2e`, writes fixture receipts into a scratch directory and shows that no route qualifies. `--ingest OBSERVATIONS.json --db BRIDGE_DB` turns the observations of the live wave into receipts. `--live` is refused: the wave runs once, after result-return wiring lands.
 
 `scripts/check-release-route-claims.mjs` (run by `scripts/publish-dalan.sh`) fails when the release notes for the package version call one of these routes supported or qualified (also "support", "qualify", markdown or line breaks inside the name, "Claude" or "ChatGPT" alone) while its record lacks the receipts. A route whose record is marked qualified is believed only if `DALAN_BRIDGE_DB` is set and the receipts re-read from it; otherwise the claim fails. A denial in the same clause ("not supported", "unqualified") is fine. Receipts are append-only. `activation_claimed` is declared by the record; whether Dots and Muse claim activation is still an open decision, and a receipt's paired route is the issuer's statement (the database proves the work and its worker, not the requester).
+
+### Observation file for `--ingest`
+
+One file per wave. `wave_id`, `issuer`, `observed_on` (YYYY-MM-DD), `serving_release_id` (64 hex, the release serving the bridge) and `runs` are required. Each run is one job: one `requester` route, one `worker` route, one `scenario`, its own `work_id` (a request id in `assignments`; one job cannot back two scenarios), the `attempt_id` from that job's continuing events, `outcome` (`passed`, `failed`, `blocked` or `inconclusive`) and an `evidence_ref`. The `clarification` job must have an answered row in `job_questions`. An `activation` run also sets `wake_enabled: true` and `activated_run: {work_id, attempt_id, target}`, naming the original submitted work. `routes.<route_id>` carries the per-route facts (`client_version`, `mcp_revision`, `auth_mode`, `catalog_fingerprint`, `requester_ref`, `worker_host_ref`, `activation`). Four pairings times five scenarios make twenty runs.
+
+```json
+{
+  "wave_id": "wave-2026-12-16", "issuer": "operator-name", "observed_on": "2026-12-16",
+  "serving_release_id": "<64 hex>", "dalan_commit": "<40 hex>",
+  "runs": [
+    {"requester": "claude-code-terminal", "worker": "chatgpt-dots", "scenario": "submit", "work_id": "req_...", "attempt_id": "run_...", "outcome": "passed", "evidence_ref": "log or url", "wake_enabled": false}
+  ],
+  "routes": {
+    "claude-code-terminal": {"client_version": "x.y.z", "mcp_revision": "2025-11-25", "auth_mode": "oauth", "catalog_fingerprint": "<64 hex>", "requester_ref": "...", "worker_host_ref": "...", "activation": {"claimed": false}},
+    "chatgpt-dots": {"client_version": "...", "mcp_revision": "...", "auth_mode": "...", "catalog_fingerprint": "<64 hex>", "requester_ref": "...", "worker_host_ref": "...", "activation": {"claimed": true, "mechanism": "worker re-wake", "target": "dot", "kind": "native_endpoint"}}
+  }
+}
+```
+
+The database proves the work exists, the attempt belongs to it, the job targets the route's own worker and, for the clarification step, that a question was asked and answered. The other scenario labels (end turn, recover, restart and recovery) and the requester side of each pairing are the issuer's statement, backed by the evidence reference.
