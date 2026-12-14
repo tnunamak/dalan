@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { COMMANDS } from '../src/cli-help.mjs';
 import { docsUrl } from '../src/docs-url.mjs';
+import { handleFrame } from '../src/mcp-stdio.mjs';
 import { READ_API_COMMANDS } from '../src/read-api.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-help-'));
@@ -117,6 +118,40 @@ test('the flags that error messages tell users to pass appear in help', () => {
   assert.match(dalan('submit', '--help').stdout, /--allow-scope-prune/);
 });
 
+
+test('mcp help matches both tools/list profiles and documents the delegation requirement', async () => {
+  const run = dalan('mcp', '--help');
+  assert.equal(run.status, 0, run.stderr);
+  const documented = [...new Set(run.stdout.match(/\bdalan_[a-z_]+\b/g) ?? [])].sort();
+  const modernMeta = (extensions = {}) => ({
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': { extensions },
+  });
+  const noWork = () => assert.fail('advertising help and refusing unauthorised delegation must not submit a job');
+  const rpc = (method, params) => handleFrame({ jsonrpc: '2.0', id: 1, method, params }, { requesterWork: noWork });
+  const names = response => response.result.tools.map(tool => tool.name).sort();
+  const legacy = names(await rpc('tools/list', {}));
+  const modernWithoutTasks = names(await rpc('tools/list', { _meta: modernMeta() }));
+  const modernWithTasks = names(await rpc('tools/list', {
+    _meta: modernMeta({ 'io.modelcontextprotocol/tasks': {} }),
+  }));
+  assert.ok(!legacy.includes('dalan_delegate'));
+  assert.ok(modernWithTasks.includes('dalan_delegate'));
+  assert.deepEqual(modernWithoutTasks, modernWithTasks);
+  assert.deepEqual(documented, modernWithTasks, 'help must match advertised tool names');
+  for (const name of legacy) assert.ok(documented.includes(name), name);
+  assert.match(run.stdout, /^.*dalan_delegate.*requires the MCP Tasks extension/m);
+  const blocked = await rpc('tools/call', { name: 'dalan_delegate', arguments: {}, _meta: modernMeta() });
+  assert.equal(blocked.error.code, -32021);
+});
+
+test('submit help explains what follows does and which other options it excludes', () => {
+  const run = dalan('submit', '--help');
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /--follows REQUEST_ID[^\n]*finished job[^\n]*this bridge home/);
+  assert.match(run.stdout, /its result is not copied/i);
+  assert.match(run.stdout, /cannot combine with --eligible, --policy, or --revises/i);
+});
 test('apply help describes finished jobs, not accepted ones', () => {
   const text = dalan('apply', '--help').stdout;
   assert.match(text, /^Apply a finished job's patch/m);
