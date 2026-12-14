@@ -75,6 +75,8 @@ try {
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
   const body=JSON.parse(fs.readFileSync(pull,'utf8')).body;
   assert.equal(body.split('\n\n')[0],introduction);
+  const unverified='The checks listed below were run and reported by the worker; Dalan has not verified this change; merge only after the repository\'s own required checks pass on this exact head.';
+  assert.equal(body.split('\n\n')[1],unverified,'unverified sentence sits near the top of the draft description');
   assert.ok(body.includes(row.report.workspace_evidence.patch_artifact.sha256));
   assert.ok(body.includes('Result receipt: `receipt_fixture`'));
   assert.ok(body.includes('Worker-reported exit codes: 0.'));
@@ -148,6 +150,9 @@ try {
   }
   assert.equal(pushCount(),priorPushes,'typed unsuccessful results never publish automatically');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/main'),base);
+  const draftBodies=fs.readFileSync(forgeTrace,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(args=>args[0]==='pr'&&args[1]==='create').map(args=>args[args.indexOf('--body')+1]);
+  assert.ok(draftBodies.length>1,'expected several draft pull requests in this test');
+  for (const draftBody of draftBodies) assert.equal(draftBody.split('\n\n')[1],unverified,'every draft pull request carries the unverified sentence near the top');
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];
