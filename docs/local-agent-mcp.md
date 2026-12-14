@@ -1,6 +1,6 @@
 # Use Dalan from a local agent (`dalan mcp`)
 
-`dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer (Claude Code, Codex, [Gemini CLI](clients/gemini-cli.md)) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
+`dalan mcp` is a local MCP server on standard input and output. It lets an agent on the bridge computer ([Claude Code](clients/claude-code.md), [Codex CLI](clients/codex-cli.md), [Cursor](clients/cursor.md), [Claude Desktop](clients/claude-desktop.md), [Gemini CLI](clients/gemini-cli.md), [VS Code Copilot](clients/vscode-copilot.md), [Zed](clients/zed.md), [Windsurf](clients/windsurf.md), [OpenCode](clients/opencode.md)) hand off a job and read the result as tool calls, without shell commands. It is not the worker endpoint: workers and ChatGPT connect to the bridge over HTTP as described in [connect any worker](worker-clients.md).
 
 ## Tools
 
@@ -42,6 +42,20 @@ Answers starting with a dash are refused; ask the person to rephrase so the answ
 
 The server has the access of the user who starts it: it reaches the bridge through the local admin socket, as the CLI does. It opens no network port and has no separate credential. Do not run it for someone you would not give `dalan` to. For a service made by `dalan service install`, `dalan mcp` finds the remembered service home, so you set nothing. For a `dalan try` bridge or a bridge you started by hand, set `DALAN_HOME` in this MCP server's environment to the exact home of the running bridge, using the Home line that the running trial printed. A local `dalan try` prints `$HOME/.local/share/dalan-trial`; a public trial prints its own home. A trial home is not the CLI's normal default, and `dalan mcp` does not stop to ask which home you meant.
 
+## Other clients
+
+Each client below has a profile in one table, so setup and the wire behavior match what that client supports. `dalan setup --client NAME` prints the entry for its settings file, and `--write` merges it without touching your other servers (not for Codex CLI, which uses TOML). `dalan mcp --client NAME` is what that entry runs. The [client matrix](clients/README.md) compares them.
+
+| Client | `NAME` | Quickstart |
+|---|---|---|
+| Claude Desktop | `claude-desktop` | [Claude Desktop](clients/claude-desktop.md) |
+| Cursor | `cursor` | [Cursor](clients/cursor.md) |
+| Gemini CLI | `gemini-cli` | [Gemini CLI](clients/gemini-cli.md) |
+| VS Code with GitHub Copilot | `vscode-copilot` | [VS Code Copilot](clients/vscode-copilot.md) |
+| Zed | `zed` | [Zed](clients/zed.md) |
+| Windsurf | `windsurf` | [Windsurf](clients/windsurf.md) |
+| OpenCode | `opencode` | [OpenCode](clients/opencode.md) |
+
 ## Claude Code
 
 For a service made by `dalan service install`:
@@ -72,23 +86,9 @@ dalan connect approve CODE --worker W --replace
 
 `--replace` ends the old connection for worker `W`. The new connection receives every queued and future job for `W`, including briefs you approved before the switch. Use it only for a code you started yourself.
 
-## Codex
+## Codex CLI
 
-Add this to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.dalan]
-command = "/path/to/dalan"
-args = ["mcp"]
-tool_timeout_sec = 340
-env = { DALAN_HOME = "/absolute/path/to/the-running-bridge-home" }
-```
-
-Omit the `env` line for a service made by `dalan service install`.
-
-Replace `/path/to/dalan` with the output of `command -v dalan`, or with `node /path/to/dalan/bin/dalan.mjs` split into `command = "node"` and `args = ["/path/to/dalan/bin/dalan.mjs", "mcp"]`.
-
-Use an absolute home path in the TOML; do not leave `$HOME` or `~` in it. Start a new client session and ask it to call `dalan_status`. Check that the returned status belongs to your running bridge before submitting a job. If the call cannot connect, verify the configured home and run `dalan status --json` in a shell that selects the same home. For a complete submit-and-result example, follow [Send one small job and read the result](codex-to-muse.md#4-send-one-small-job-and-read-the-result), using your connected worker's name.
+Run `dalan setup --client codex-cli` to print a local stdio snippet. It does not change your configuration. See the [Codex CLI quickstart](clients/codex-cli.md) for non-overwriting setup, plain-tool delegation and capability limits.
 
 ### Background delegation in Codex
 

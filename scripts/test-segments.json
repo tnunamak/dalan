@@ -568,5 +568,6 @@
   "node --test scripts/w1-debt-retirement-test.mjs",
   "node --test scripts/w1-disclosure-fence-test.mjs",
   "node --test scripts/w1-finish-exchange-test.mjs",
-  "node --test scripts/w1-pickup-observation-test.mjs"
+  "node --test scripts/w1-pickup-observation-test.mjs",
+  "node --test scripts/requester-client-test.mjs"
 ]

@@ -199,6 +199,8 @@ const delegateTool = {
   inputSchema: { ...submitTool.inputSchema, properties: delegateProperties },
   annotations: { ...submitTool.annotations, title: 'Delegate a job' },
 };
+// Tool names a modern client can list, for tests that check a client row's tool-count limit.
+export const advertisedToolNames = ({ withDelegate = true } = {}) => [...TOOLS, ...workTools, ...(withDelegate ? [delegateTool] : [])].map(tool => tool.name);
 
 // A SafeError carries a message written by Dalan; any other thrown value is a crash whose text never reaches the client.
 class SafeError extends Error {}
@@ -833,10 +835,13 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   }
   const ok = result => ({ jsonrpc: '2.0', id, result: modern
     ? { resultType: 'complete', ...result, _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } } : result });
-  const offersTasks = clientProfile?.nativeTasks !== false;
+  // 'off' hides native Tasks for the whole session; 'negotiated' offers them only on a request that declares the extension.
+  const tasksMode = clientProfile?.tasks ?? 'always';
+  const offersTasks = tasksMode !== 'off';
   const instructions = clientProfile?.instructions ? `${INSTRUCTIONS} ${clientProfile.instructions}` : INSTRUCTIONS;
   const hasTasks = offersTasks && modern && isRecord(capabilities.extensions) && Object.hasOwn(capabilities.extensions, TASKS_EXTENSION)
     && isRecord(capabilities.extensions[TASKS_EXTENSION]);
+  const advertiseTasks = tasksMode === 'negotiated' ? hasTasks : offersTasks;
   const missingTasks = () => offersTasks
     ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
     : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
@@ -847,14 +852,14 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
     switch (method) {
       case 'server/discover': {
         try {return {jsonrpc:'2.0',id,result:await sdkDiscovery({identity:SERVER_INFO,
-          capabilities:{tools:{},...(offersTasks?TASKS_CAPABILITIES:{})},params,
-          instructions:offersTasks ? `${instructions} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : instructions})};}
+          capabilities:{tools:{},...(advertiseTasks?TASKS_CAPABILITIES:{})},params,
+          instructions:advertiseTasks ? `${instructions} Use dalan_delegate to follow a job as an MCP task when the client supports the Tasks extension.` : instructions})};}
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
       case 'ping': return ok({});
-      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(offersTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
+      case 'tools/list': return ok(modern ? {tools:[...TOOLS,...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...TOOLS,...workTools]});
       case 'tools/call': {
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {

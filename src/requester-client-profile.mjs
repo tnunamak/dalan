@@ -1,20 +1,213 @@
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// Local operator-selected requester behavior, never an identity assertion or OAuth rule.
-const profiles = new Map([
-  ['gemini-cli', Object.freeze({
-    id: 'gemini-cli',
-    nativeTasks: false,
-    instructions: 'Gemini CLI uses ordinary requester tools. Save the returned request_id. Use dalan_wait or dalan_result to check for completion; reopen the same Dalan home and reuse that ID if the session ends. Use dalan_questions and dalan_answer for clarification. No completion push is configured.',
-    setup: env => ({ mcpServers: { dalan: {
-      command: 'dalan', args: ['mcp', '--client', 'gemini-cli'],
-      ...(env.DALAN_HOME ? { env: { DALAN_HOME: path.resolve(env.DALAN_HOME) } } : {}),
-    } } }),
-  })],
+// The one capability table for local requester clients: agents that run `dalan mcp` on the bridge computer.
+//
+// Each row says what the client gets (native Tasks, push, elicitation, tool-count limit) and where and how its
+// MCP configuration is stored. `dalan setup --client ID` prints or merges the entry, `dalan mcp --client ID`
+// applies the row's wire behavior, and docs/clients/ is checked against this table by a test.
+//
+// A row is an operator-selected presentation choice. It is never an identity assertion, an OAuth rule or a grant:
+// the client name a peer reports on the wire selects nothing, and authorization stays with the bridge.
+// A client without a row still works through plain `dalan mcp` and negotiates from the frames it sends.
+//
+// Fields
+//   tasks         'off'        never offer dalan_delegate or the Tasks capability; use dalan_submit, then wait.
+//                 'negotiated' offer them only on a request that itself declares the 2026-07-28 Tasks extension.
+//   push          true when Dalan can deliver a completion to the client unprompted. No local client has it today;
+//                 results arrive through dalan_wait or dalan_result with the saved request ID.
+//   elicitation   true when Dalan relies on the client's MCP elicitation. False means worker questions go through
+//                 dalan_questions and dalan_answer, whatever the client itself supports.
+//   toolLimit     the client's documented ceiling on tools it will load, or null when none was verified.
+//   shell         false when the agent inside the client has no terminal, so installing Dalan, choosing a bridge home and
+//                 checking status are steps the person runs. Default true.
+//   launch        'path'     the entry runs `dalan` and relies on the client's PATH (override with `--command`).
+//                 'absolute' the client starts the command without a shell or a useful PATH, so the entry names this
+//                 Node and this Dalan launcher by absolute path (override with `--command`).
+//   config        where the entry goes: `format` json|toml, `key` the object path that holds the servers, `file`
+//                 the user-level file, and `entry` the builder for the Dalan server value.
+//   source        the primary documentation the row was checked against, with its check date.
+
+const DEFAULT_COMMAND = 'dalan';
+const dalanLauncher = fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url));
+const WAIT_SECONDS = 300;
+
+const homeDir = env => (typeof env.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : os.homedir());
+const xdgConfig = env => (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()) || path.join(homeDir(env), '.config');
+const underHome = (...parts) => ({ env }) => path.join(homeDir(env), ...parts);
+
+// The usual stdio entry: command, args and an optional env object.
+const stdioEntry = extra => ({ command, args, home }) => ({
+  ...extra, command, args: [...args], ...(home ? { env: { DALAN_HOME: home } } : {}),
+});
+
+const row = spec => Object.freeze({
+  push: false, elicitation: false, shell: true, launch: 'path', toolLimit: null, runtimeTested: false, ...spec,
+});
+
+export const REQUESTER_CLIENTS = Object.freeze([
+  row({
+    id: 'gemini-cli', name: 'Gemini CLI', tasks: 'off', doc: 'gemini-cli.md',
+    toolLimit: null,
+    config: { format: 'json', key: ['mcpServers'], file: underHome('.gemini', 'settings.json'), entry: stdioEntry({}) },
+    source: { url: 'https://geminicli.com/docs/tools/mcp-server/', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'codex-cli', name: 'OpenAI Codex CLI', tasks: 'negotiated', doc: 'codex-cli.md',
+    toolTimeoutSec: 340,
+    config: {
+      format: 'toml', key: ['mcp_servers'],
+      file: ({ env }) => path.join((typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim()) || path.join(homeDir(env), '.codex'), 'config.toml'),
+      entry: ({ command, args, home }) => ({ command, args: [...args], tool_timeout_sec: 340, ...(home ? { env: { DALAN_HOME: home } } : {}) }),
+    },
+    source: { url: 'https://learn.chatgpt.com/docs/extend/mcp?surface=cli', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'cursor', name: 'Cursor', tasks: 'off', doc: 'cursor.md',
+    config: { format: 'json', key: ['mcpServers'], file: underHome('.cursor', 'mcp.json'), entry: stdioEntry({}) },
+    source: { url: 'https://cursor.com/guides/coding-agent-mcp', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'vscode-copilot', name: 'VS Code with GitHub Copilot', tasks: 'off', doc: 'vscode-copilot.md',
+    // VS Code documents 128 tools per chat request; the active harness and tool configuration decide availability.
+    toolLimit: { max: 128, scope: 'per chat request' },
+    config: {
+      format: 'json', key: ['mcpServers'],
+      file: ({ env }) => path.join((typeof env.COPILOT_HOME === 'string' && env.COPILOT_HOME.trim()) || path.join(homeDir(env), '.copilot'), 'mcp-config.json'),
+      entry: stdioEntry({ type: 'stdio' }),
+      // The native Copilot harness enables a server's tools by pattern.
+      entryDefaults: { tools: ['*'] },
+    },
+    source: { url: 'https://code.visualstudio.com/docs/agents/reference/mcp-configuration', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'zed', name: 'Zed', tasks: 'off', doc: 'zed.md',
+    // A GUI-built Zed often cannot see the folder npm installs into.
+    launch: 'absolute',
+    config: {
+      format: 'json', key: ['context_servers'],
+      // Zed reads settings.json as JSON with comments; setup refuses a file it cannot parse as plain JSON.
+      file: ({ env, platform }) => (platform === 'win32'
+        ? path.join(env.APPDATA ?? path.join(homeDir(env), 'AppData', 'Roaming'), 'Zed', 'settings.json')
+        : path.join(homeDir(env), '.config', 'zed', 'settings.json')),
+      entry: stdioEntry({}),
+    },
+    source: { url: 'https://zed.dev/docs/ai/mcp', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'windsurf', name: 'Windsurf (Cascade)', tasks: 'off', doc: 'windsurf.md',
+    // Cascade loads at most 100 tools in total across all configured servers.
+    toolLimit: { max: 100, scope: 'across all configured servers' },
+    // Newer builds also read a Cortex-managed ~/.config/devin/mcp_config.json; `--path FILE` covers either.
+    config: { format: 'json', key: ['mcpServers'], file: underHome('.codeium', 'windsurf', 'mcp_config.json'), entry: stdioEntry({}) },
+    source: { url: 'https://docs.windsurf.com/windsurf/cascade/mcp', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'claude-desktop', name: 'Claude Desktop', tasks: 'off', doc: 'claude-desktop.md',
+    // Claude Desktop starts stdio servers directly: no shell, no `~` or `$HOME` expansion, no PATH lookup. It reads the
+    // file only at startup, so an edit needs a full quit and restart. Native Tasks and elicitation are Claude Code
+    // features; the desktop app gives its agent MCP tools only, with no terminal.
+    shell: false, launch: 'absolute',
+    config: {
+      format: 'json', key: ['mcpServers'],
+      // The Linux location is community-managed and not in Anthropic's official documentation.
+      file: ({ env, platform }) => (platform === 'darwin'
+        ? path.join(homeDir(env), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
+        : platform === 'win32'
+          ? path.join(env.APPDATA ?? path.join(homeDir(env), 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json')
+          : path.join(homeDir(env), '.config', 'Claude', 'claude_desktop_config.json')),
+      entry: stdioEntry({}),
+    },
+    source: { url: 'https://modelcontextprotocol.io/quickstart/user', checkedAt: '2026-12-14' },
+  }),
+  row({
+    id: 'opencode', name: 'OpenCode', tasks: 'off', doc: 'opencode.md',
+    config: {
+      format: 'json', key: ['mcp'], file: ({ env }) => path.join(xdgConfig(env), 'opencode', 'opencode.json'),
+      // OpenCode takes one command array, an enable flag and a timeout in milliseconds.
+      entry: ({ command, args, home }) => ({
+        type: 'local', command: [command, ...args], enabled: true, timeout: (WAIT_SECONDS + 5) * 1000,
+        ...(home ? { environment: { DALAN_HOME: home } } : {}),
+      }),
+    },
+    source: { url: 'https://opencode.ai/docs/mcp-servers/', checkedAt: '2026-12-14' },
+  }),
 ]);
 
+const byId = new Map(REQUESTER_CLIENTS.map(client => [client.id, client]));
+export const requesterClientIds = () => REQUESTER_CLIENTS.map(client => client.id);
+
 export function requesterClientProfile(id) {
-  const profile = profiles.get(id);
-  if (!profile) throw new Error('Unknown requester client profile; supported: ' + [...profiles.keys()].join(', '));
-  return profile;
+  const profile = byId.get(id);
+  if (!profile) throw new Error('Unknown requester client profile; supported: ' + requesterClientIds().join(', '));
+  return Object.freeze({ ...profile, instructions: instructionsFor(profile) });
+}
+
+function instructionsFor(profile) {
+  const tasks = profile.tasks === 'negotiated'
+    ? ' Native Tasks are offered only on a request that negotiates them.' : '';
+  const shell = profile.shell ? '' : ' The agent has no shell: name the steps that need a terminal instead of running them.';
+  return `${profile.name} uses ordinary requester tools. Save the returned request_id. Use dalan_wait or dalan_result to check for completion; reopen the same Dalan home and reuse that ID if the session ends. Use dalan_questions and dalan_answer for clarification. No completion push is configured.${tasks}${shell}`;
+}
+
+// A literal absolute path with no interpolation or control characters. Clients such as VS Code expand `${...}`.
+export function literalAbsolutePath(value) {
+  return typeof value === 'string' && value.length <= 4096 && path.isAbsolute(value)
+    && !value.includes('${') && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+// The Dalan server value for one client. `command` and `home` come from `--command` and `--home`. Without them the
+// command is `dalan` (or this Node and launcher by absolute path for a `launch: 'absolute'` row) and the home is the
+// caller's DALAN_HOME, made absolute.
+export function serverEntry(profile, { env = process.env, command, home } = {}) {
+  const launchHome = home ?? (env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : undefined);
+  const tail = ['mcp', '--client', profile.id];
+  const launch = command !== undefined || profile.launch === 'path'
+    ? { command: command ?? DEFAULT_COMMAND, args: tail }
+    : { command: process.execPath, args: [dalanLauncher, ...tail] };
+  const entry = profile.config.entry({ ...launch, home: launchHome });
+  return profile.config.entryDefaults ? { ...entry, ...structuredClone(profile.config.entryDefaults) } : entry;
+}
+
+// Where the client keeps its user-level configuration.
+export function configFilePath(profile, { env = process.env, platform = process.platform } = {}) {
+  return profile.config.file({ env, platform });
+}
+
+// The setup fragment: the entry nested under the client's key path, e.g. {"mcpServers":{"dalan":{...}}}.
+export function configFragment(profile, entry) {
+  return profile.config.key.reduceRight((inner, key) => ({ [key]: inner }), { dalan: entry });
+}
+
+const tomlString = value => JSON.stringify(String(value));
+const tomlKey = key => (/^[A-Za-z0-9_-]+$/u.test(key) ? key : tomlString(key));
+
+// TOML text for the one client that stores servers in TOML. Only the shapes this table produces are supported.
+export function renderTomlFragment(profile, entry) {
+  const header = [...profile.config.key, 'dalan'].map(tomlKey).join('.');
+  const lines = [
+    '# Copy these tables into your Codex config.toml. Nothing has been written.',
+    '# If dalan is already configured, merge the settings or choose a different server name.',
+    '# Replace "dalan" with its absolute executable path if Codex cannot find it.',
+    `[${header}]`,
+  ];
+  for (const [name, value] of Object.entries(entry)) {
+    if (name === 'env') continue;
+    lines.push(`${tomlKey(name)} = ${Array.isArray(value) ? `[${value.map(tomlString).join(', ')}]` : typeof value === 'number' ? value : tomlString(value)}`);
+  }
+  if (entry.env) {
+    lines.push('', `[${header}.env]`);
+    for (const [name, value] of Object.entries(entry.env)) lines.push(`${tomlKey(name)} = ${tomlString(value)}`);
+  } else {
+    lines.push('', '# For a trial or manual bridge, select the exact running home:', `# [${header}.env]`, '# DALAN_HOME = "/absolute/path/to/the-running-bridge-home"');
+  }
+  return lines.join('\n') + '\n';
+}
+
+// What `dalan setup --client ID` prints on standard output: the paste-ready fragment and nothing else.
+export function renderFragment(profile, entry) {
+  return profile.config.format === 'toml'
+    ? renderTomlFragment(profile, entry)
+    : JSON.stringify(configFragment(profile, entry), null, 2) + '\n';
 }
