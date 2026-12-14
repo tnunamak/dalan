@@ -571,6 +571,11 @@ test('protocol replay keeps its native receipt; refused fresh epoch creates no r
   assert.equal(replay.claim_id,first.claim_id);assert.equal(replay.epoch,first.epoch);
   assert.equal(replay.destination_revision,A);
   f.clock(11);
+  // A native protocol job stays with a quiet run until its stop is proved (v3 W1.2). Prove it, so the fresh claim
+  // reaches the destination check this test is about instead of stopping at stop_unproved.
+  f.store.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at,resolved_at,resolution,resolved_by)
+    VALUES(?,?,?,?,?,?,?,?,'stop_proved','fixture: qualified observer')`)
+    .run(id,first.claim_id,first.epoch,'alpha','subject','fixture stop proof',f.store.stamp(),f.store.stamp());
   const revision=f.store.protocolRevision(id),events=f.store.protocolFacts(id).length;
   refusal(()=>f.store.claim(id,'new','subject',100,null,'alpha','new',10,{key:'claim-two',revision}),'destination_changed');
   assert.equal(f.store.protocolRevision(id),revision);assert.equal(f.store.protocolFacts(id).length,events);
