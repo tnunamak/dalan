@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setTimeout as wait } from 'node:timers/promises';
+import { scheduler } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
@@ -27,7 +27,7 @@ function bridge() {
     state.closed = new Promise(resolve => server.once('exit', resolve));
     server.stdout.on('data', d => { output += d; const m = /^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?$/m.exec(output); if (m) state.port = Number(m[1]); });
     server.stderr.on('data', d => { errors += d; });
-    for (let i = 0; i < 400 && !state.port && server.exitCode === null; i++) await wait(25);
+    for (let i = 0; i < 400 && !state.port && server.exitCode === null; i++) await scheduler.wait(25);
     assert.ok(state.port, 'isolated bridge did not start: ' + errors);
     const config = ['dalan', 'dot-bridge'].map(dir => path.join(home, '.config', dir, 'env')).find(file => fs.existsSync(file));
     state.secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(config, 'utf8'))[1];
@@ -48,13 +48,13 @@ function bridge() {
   state.finish = async (id, outcome, result = 'result text') => {
     let claim;
     for (let i = 0; i < 40 && !claim; i++) {
-      try { claim = await state.rpc('claim', { request_id: id, claimant: 'fixture' }); } catch (error) { if (i === 39) throw error; await wait(250); }
+      try { claim = await state.rpc('claim', { request_id: id, claimant: 'fixture' }); } catch (error) { if (i === 39) throw error; await scheduler.wait(250); }
     }
     await state.rpc('finish', { request_id: id, claim_id: claim.claim_id, outcome, result, summary: 'summary of ' + id });
   };
   // The release runs on a timer, so poll the owner read until the job leaves the held state.
   state.settled = async id => {
-    for (let i = 0; i < 100; i++) { const read = state.get(id); if (read.status !== 'held') return read; await wait(100); }
+    for (let i = 0; i < 100; i++) { const read = state.get(id); if (read.status !== 'held') return read; await scheduler.wait(100); }
     throw new Error(`${id} stayed held`);
   };
   state.pending = async () => JSON.stringify(await state.rpc('list_pending', {}));
@@ -160,7 +160,7 @@ test('a wait on a held job follows the released job to its result', async () => 
       const child = spawn(process.execPath, ['bin/dalan.mjs', 'wait', 'req_wait_next', '--timeout', '30', '--json'], { cwd: repo, env: b.env, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = ''; child.stdout.on('data', d => { out += d; }); child.on('close', () => resolve(out));
     });
-    await wait(300);
+    await scheduler.wait(300);
     await b.finish('req_wait_prior', 'completed');
     await b.settled('req_wait_next');
     await b.finish('req_wait_next', 'completed', 'second result');
