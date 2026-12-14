@@ -46,7 +46,10 @@ const EVIDENCE_WORDS = {
 const checkWords = check => check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? 'exited with an error' : `not run${check.reason ? ` (${check.reason})` : ''}`;
 function verificationLines(verification) {
   if (!verification?.checks?.length) return [];
-  const evidence = EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
+  const ran = verification.checks.filter(check => check.state === 'passed' || check.state === 'failed').length;
+  const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
+    ? `attested exit only, for the ${ran} of ${verification.checks.length} checks that ran (no test cases were observed)`
+    : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
   return [`Verification: ${verification.state}${verification.reason ? ` (${verification.reason})` : ''}. Evidence: ${evidence}.`,
     ...verification.checks.map(check => `  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}`)];
 }

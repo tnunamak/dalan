@@ -282,4 +282,7 @@ test('dalan get says an exit is an attested exit and never says tests passed', (
   const none = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence({ state: 'not_run', reason: 'owner_plan_not_recorded', checks: [{ check_id: 'unit', state: 'not_run', reason: 'bridge_check_missing' }], acceptance: [] }) } } }, { id: 'req_x', cli: 'dalan' });
   assert.match(none, /Evidence: none \(no check ran\)/);
   assert.match(none, /unit: not run \(bridge_check_missing\); evidence none/);
+  const mixed = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence({ state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }, { check_id: 'lint', state: 'not_run', reason: 'bridge_check_missing' }], acceptance: [] }) } } }, { id: 'req_x', cli: 'dalan' });
+  assert.match(mixed, /Evidence: attested exit only, for the 1 of 2 checks that ran/);
+  assert.doesNotMatch(mixed, /saw each check command exit/);
 });
