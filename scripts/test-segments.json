@@ -642,5 +642,6 @@
   "node scripts/w1-edge-inventory-test.mjs",
   "node --test scripts/w2-inbox-route-test.mjs",
   "node --test scripts/destination-route-qualification-test.mjs",
-  "node --test scripts/mcp-tasks-required-test.mjs"
+  "node --test scripts/mcp-tasks-required-test.mjs",
+  "node scripts/setting-not-grant-test.mjs"
 ]
