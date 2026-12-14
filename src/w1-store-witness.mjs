@@ -1,0 +1,169 @@
+// v3 W1.3 "One clock, one writer boundary" (rows W1-35, W1-36, W1-37): one private authoritative Store writer.
+//
+// The Store registers connection-local SQL functions on its own connection when it opens. Triggers in the database call
+// them, so a second connection, a raw sqlite3 shell or a legacy writer has no such function and every write to a
+// protected table aborts ("no such function"). Triggers also bind the exact previous state: a generation only moves
+// forward by the step its transition allows, a decided or resolved row is immutable, a time never moves back, and charge
+// history is never deleted. An append-only log (w1_store_witness_log) records each charge transition with its previous
+// state, epoch and the witness it was written under.
+//
+// Rollback: an older Dalan does not register these functions, so a database with these triggers fails every claim write
+// in it. SUPPORTED_SCHEMA_VERSION was raised for that reason (schema 88): an older binary refuses a database above its
+// own version, and the downgrade guard (scripts/downgrade-guard-test.mjs) covers it.
+//
+// Where the witness stops (v3-silent, stated so the amendment owner can rule on it): the witness is held by the Store's
+// own connection. Code that has the Store handle is inside the trust boundary ("trust the actual Store boundary, not a
+// grep"); the log records whether a write ran inside a Store transaction (store_transaction) or directly on the Store
+// connection (store_connection).
+//
+// Inventory of protected W1 writes. `guard` says which trigger set covers the table:
+//   store_witness  the Store-connection witness above, plus the transition rules named in `rules`
+//   pool_config    the pool configuration witness (src/w1-pool.mjs): exact owner authority and expected generation
+//   not_guarded    stated reason: why the table is out of this guard
+export const W1_PROTECTED_WRITES=[
+  {table:'claims',guard:'store_witness',rules:'insert/update witnessed; no delete; request fixed (worker is fixed by claims_worker_immutable); epoch +1 only with a new claim id; claimed_at never moves back; a revived claim takes epoch+1',
+    writers:['claimInTransaction (allocator/seal: grant, takeover)','startNextEpoch (resume, next epoch)','abandonInTransaction / releaseWorkerClaim (revoke/fence, finish)','setClaimDeadlineInTransaction / renewClaim / endLeaseNowInTransaction / refreshClaimActivity / recordToolActivity / recordSuccessfulClaimWork / progressInTransaction / observeClaimActivity (exposure/start/heartbeat)','initializeLeaseClock (startup sweep/clock)','destinationGrantedInTransaction']},
+  {table:'stop_unproved_holds',guard:'store_witness',rules:'insert/update witnessed; no delete; keys and held_at fixed forward only; a resolved row (except holder_returned) is immutable apart from its successor link; resolved_at not before held_at',
+    writers:['holdStopUnprovedInTransaction (hold/sweep)','resolveStopUnprovedInTransaction (finish/settlement, release)','recordFencedRecovery','takePreviousRunNotice']},
+  {table:'fenced_call_refusals',guard:'store_witness',rules:'witnessed; no delete',writers:['recordFencedCallRefusal (revoke/fence audit)']},
+  {table:'w1_holds',guard:'store_witness',rules:'witnessed; no delete; key columns and since fixed; cleared/expired set once',writers:['openAllocatorHold','clearAllocatorHold','expireAllocatorHolds (hold/sweep/clock)']},
+  {table:'settlement_clock',guard:'store_witness',rules:'witnessed; no delete; the persisted trusted-time high-water never moves back',writers:['createSettlementClock in src/w4-clock.mjs (clock)']},
+  {table:'w1_debt_reviews',guard:'store_witness',rules:'witnessed; append-only (no delete); decided row immutable; decided_at not before opened_at',writers:['openDebtReviewInTransaction','retire / retirementDecisionInTransaction','sweepDebtReviews','openLinkedReview (retirement and audit)']},
+  {table:'w1_retirement_policy',guard:'pool_config',rules:'owner authority only; generation advances by one; updated_at never moves back; no delete',writers:['setRetirementPolicy (retirement-policy/risk-budget generation)']},
+  {table:'w1_pools / w1_tenants / w1_pool_audit',guard:'pool_config',rules:'see src/w1-pool.mjs: witness, generation +1, append-only audit',writers:['setPoolCap','enrollTenant','recordDefaultPools (K/C_t, seat assignment, capability/profile enrollment)']},
+  {table:'w1_exchanges',guard:'store_witness',rules:'witnessed; no delete; a disposed exchange is immutable',writers:['W1Exchanges.open / dispose (finish/settlement)']},
+  {table:'w1_domain_pointer / w1_scan',guard:'store_witness',rules:'witnessed; the pointer generation never moves back; the pointer is not deleted',writers:['Store chooser: w1GateInTransaction (allocator pointer and scan)']},
+  {table:'w1_service_counter',guard:'not_guarded',rules:'assignment triggers advance it for every writer by design (an enqueue by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
+  {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
+];
+// Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,
+// held_run_retirement, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
+// once, so there is no Store transition to witness. W1 v3-silent: a restart with a larger worker_max_claims raises the
+// default K without a generation row; K itself (w1_pools) is witnessed.
+export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','requester_allowance'];
+
+// Registered by the Store on its own connection before any migration or write.
+export function registerStoreWitness(db,{stamp}) {
+  db.function('w1_store_witness',{deterministic:false},()=>1);
+  db.function('w1_store_witness_mode',{deterministic:false},()=>db.isTransaction?'store_transaction':'store_connection');
+  db.function('w1_store_witness_at',{deterministic:false},()=>stamp());
+}
+
+const refuse=text=>`SELECT RAISE(ABORT,'${text}')`;
+const OWNER_AUTHORITIES="'operator','owner'";
+
+// Witness for insert and update, and a refusal for delete, on one table.
+function guard(table,{update=true,noDelete=true,deleteWitness=false}={}) {
+  const sql=[`CREATE TRIGGER IF NOT EXISTS w1_witness_${table}_insert BEFORE INSERT ON ${table} WHEN w1_store_witness()=0
+    BEGIN ${refuse(`${table} requires the Store witness`)}; END;`];
+  if(update) sql.push(`CREATE TRIGGER IF NOT EXISTS w1_witness_${table}_update BEFORE UPDATE ON ${table} WHEN w1_store_witness()=0
+    BEGIN ${refuse(`${table} requires the Store witness`)}; END;`);
+  if(noDelete) sql.push(`CREATE TRIGGER IF NOT EXISTS w1_witness_${table}_delete BEFORE DELETE ON ${table}
+    BEGIN ${refuse(`${table} rows are retained history`)}; END;`);
+  else if(deleteWitness) sql.push(`CREATE TRIGGER IF NOT EXISTS w1_witness_${table}_delete BEFORE DELETE ON ${table} WHEN w1_store_witness()=0
+    BEGIN ${refuse(`${table} requires the Store witness`)}; END;`);
+  return sql.join('\n');
+}
+
+export function installStoreWitness(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS w1_store_witness_log(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, witness TEXT NOT NULL, operation TEXT NOT NULL, subject_table TEXT NOT NULL,
+      request_id TEXT NOT NULL, claim_id TEXT, previous_state TEXT, previous_epoch INTEGER, state TEXT, epoch INTEGER);
+    CREATE TRIGGER IF NOT EXISTS w1_store_witness_log_insert BEFORE INSERT ON w1_store_witness_log WHEN w1_store_witness()=0
+      BEGIN ${refuse('w1_store_witness_log requires the Store witness')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_store_witness_log_no_update BEFORE UPDATE ON w1_store_witness_log
+      BEGIN ${refuse('w1_store_witness_log is append-only')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_store_witness_log_no_delete BEFORE DELETE ON w1_store_witness_log
+      BEGIN ${refuse('w1_store_witness_log is append-only')}; END;`);
+
+  // claims: every charge-bearing write is witnessed, with the exact previous state bound.
+  db.exec(`${guard('claims')}
+    CREATE TRIGGER IF NOT EXISTS w1_claims_transition BEFORE UPDATE ON claims
+      WHEN NEW.request_id IS NOT OLD.request_id
+        OR NEW.epoch<OLD.epoch OR NEW.epoch>OLD.epoch+1
+        OR (NEW.claim_id IS NOT OLD.claim_id)<>(NEW.epoch>OLD.epoch)
+        OR NEW.claimed_at<OLD.claimed_at
+        OR (OLD.state<>'active' AND NEW.state='active' AND NEW.epoch<>OLD.epoch+1)
+      BEGIN ${refuse('a claim keeps its request; its epoch moves one step forward with its claim id and never backdates')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_claims_log_insert AFTER INSERT ON claims BEGIN
+      INSERT INTO w1_store_witness_log(at,witness,operation,subject_table,request_id,claim_id,state,epoch)
+        VALUES(w1_store_witness_at(),w1_store_witness_mode(),'claim_grant','claims',NEW.request_id,NEW.claim_id,NEW.state,NEW.epoch); END;
+    CREATE TRIGGER IF NOT EXISTS w1_claims_log_update AFTER UPDATE OF state,epoch,claim_id,claimant,subject,lane_key,abandoned_at ON claims
+      WHEN NEW.state IS NOT OLD.state OR NEW.epoch IS NOT OLD.epoch OR NEW.claim_id IS NOT OLD.claim_id OR NEW.claimant IS NOT OLD.claimant
+        OR NEW.subject IS NOT OLD.subject OR NEW.lane_key IS NOT OLD.lane_key OR NEW.abandoned_at IS NOT OLD.abandoned_at BEGIN
+      INSERT INTO w1_store_witness_log(at,witness,operation,subject_table,request_id,claim_id,previous_state,previous_epoch,state,epoch)
+        VALUES(w1_store_witness_at(),w1_store_witness_mode(),
+          CASE WHEN NEW.epoch>OLD.epoch THEN 'claim_takeover' WHEN NEW.state='abandoned' AND OLD.state<>'abandoned' THEN 'claim_abandon' ELSE 'claim_change' END,
+          'claims',NEW.request_id,NEW.claim_id,OLD.state,OLD.epoch,NEW.state,NEW.epoch); END;`);
+
+  // stop_unproved_holds: a hold is reopened only after holder_returned, never backdated, never deleted.
+  db.exec(`${guard('stop_unproved_holds')}
+    CREATE TRIGGER IF NOT EXISTS w1_holds_insert_order BEFORE INSERT ON stop_unproved_holds
+      WHEN NEW.held_at<COALESCE((SELECT max(held_at) FROM stop_unproved_holds WHERE request_id=NEW.request_id),'')
+      BEGIN ${refuse('a stop_unproved hold cannot be backdated before an earlier hold of the same job')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_holds_transition BEFORE UPDATE ON stop_unproved_holds
+      WHEN NEW.request_id IS NOT OLD.request_id OR NEW.claim_id IS NOT OLD.claim_id OR NEW.epoch IS NOT OLD.epoch
+        OR NEW.worker IS NOT OLD.worker OR NEW.subject IS NOT OLD.subject OR NEW.held_at<OLD.held_at
+        OR (NEW.resolved_at IS NOT NULL AND NEW.resolved_at<NEW.held_at)
+        OR (OLD.resolved_at IS NOT NULL AND OLD.resolution<>'holder_returned'
+          AND (NEW.resolved_at IS NOT OLD.resolved_at OR NEW.resolution IS NOT OLD.resolution OR NEW.resolved_by IS NOT OLD.resolved_by
+            OR NEW.reason IS NOT OLD.reason OR NEW.held_at IS NOT OLD.held_at OR NEW.residual IS NOT OLD.residual
+            OR (OLD.successor_claim_id IS NOT NULL AND NEW.successor_claim_id IS NOT OLD.successor_claim_id)))
+      BEGIN ${refuse('a stop_unproved hold keeps its keys, never backdates, and a resolved hold is immutable')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_holds_log_insert AFTER INSERT ON stop_unproved_holds BEGIN
+      INSERT INTO w1_store_witness_log(at,witness,operation,subject_table,request_id,claim_id,state,epoch)
+        VALUES(w1_store_witness_at(),w1_store_witness_mode(),'hold_open','stop_unproved_holds',NEW.request_id,NEW.claim_id,NEW.resolution,NEW.epoch); END;
+    CREATE TRIGGER IF NOT EXISTS w1_holds_log_update AFTER UPDATE ON stop_unproved_holds
+      WHEN NEW.resolved_at IS NOT OLD.resolved_at OR NEW.resolution IS NOT OLD.resolution OR NEW.held_at IS NOT OLD.held_at BEGIN
+      INSERT INTO w1_store_witness_log(at,witness,operation,subject_table,request_id,claim_id,previous_state,previous_epoch,state,epoch)
+        VALUES(w1_store_witness_at(),w1_store_witness_mode(),
+          CASE WHEN NEW.resolved_at IS NULL AND OLD.resolved_at IS NOT NULL THEN 'hold_reopen' WHEN NEW.resolved_at IS NOT NULL THEN 'hold_resolve' ELSE 'hold_change' END,
+          'stop_unproved_holds',NEW.request_id,NEW.claim_id,OLD.resolution,OLD.epoch,NEW.resolution,NEW.epoch); END;`);
+
+  db.exec(guard('fenced_call_refusals'));
+
+  db.exec(`${guard('w1_holds')}
+    CREATE TRIGGER IF NOT EXISTS w1_holds_alloc_transition BEFORE UPDATE ON w1_holds
+      WHEN NEW.id IS NOT OLD.id OR NEW.pool IS NOT OLD.pool OR NEW.realm IS NOT OLD.realm OR NEW.capability IS NOT OLD.capability
+        OR NEW.issuer IS NOT OLD.issuer OR NEW.authority IS NOT OLD.authority OR NEW.since IS NOT OLD.since OR NEW.until IS NOT OLD.until
+        OR (OLD.cleared_at IS NOT NULL AND NEW.cleared_at IS NOT OLD.cleared_at) OR (OLD.expired_at IS NOT NULL AND NEW.expired_at IS NOT OLD.expired_at)
+      BEGIN ${refuse('an allocator hold keeps its scope and deadline; it is cleared or expired once')}; END;`);
+
+  // Debt reviews: the existing append-only and decided-immutable triggers stay; add the witness and no backdated decision.
+  db.exec(`${guard('w1_debt_reviews',{noDelete:false})}
+    CREATE TRIGGER IF NOT EXISTS w1_debt_reviews_decision_time BEFORE UPDATE ON w1_debt_reviews
+      WHEN NEW.decided_at IS NOT NULL AND NEW.decided_at<OLD.opened_at
+      BEGIN ${refuse('a w1 debt review decision cannot be backdated before the review opened')}; END;`);
+
+  // Retirement policy is configuration: the pool configuration witness, owner authority and one generation step.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_retirement_policy_witness_insert BEFORE INSERT ON w1_retirement_policy
+      WHEN w1_pool_witness()=0 OR NEW.updated_by NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_retirement_policy requires the owner configuration witness')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_retirement_policy_witness_update BEFORE UPDATE ON w1_retirement_policy
+      WHEN w1_pool_witness()=0 OR NEW.updated_by NOT IN (${OWNER_AUTHORITIES}) OR NEW.pool IS NOT OLD.pool
+        OR NEW.generation<>OLD.generation+1 OR NEW.updated_at<OLD.updated_at
+      BEGIN ${refuse('w1_retirement_policy needs the owner witness and advances one generation without backdating')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_retirement_policy_no_delete BEFORE DELETE ON w1_retirement_policy
+      BEGIN ${refuse('w1_retirement_policy rows are retained history')}; END;`);
+
+  db.exec(`${guard('w1_exchanges')}
+    CREATE TRIGGER IF NOT EXISTS w1_exchanges_disposed BEFORE UPDATE ON w1_exchanges
+      WHEN NEW.finish_key IS NOT OLD.finish_key OR NEW.request_id IS NOT OLD.request_id OR NEW.opened_at IS NOT OLD.opened_at
+        OR (OLD.disposition IS NOT NULL AND (NEW.disposition IS NOT OLD.disposition OR NEW.disposed_at IS NOT OLD.disposed_at OR NEW.taken_request_id IS NOT OLD.taken_request_id))
+      BEGIN ${refuse('a w1 exchange keeps its identity and a disposed exchange is immutable')}; END;`);
+
+  db.exec(`${guard('w1_domain_pointer',{deleteWitness:false})}
+    CREATE TRIGGER IF NOT EXISTS w1_domain_pointer_forward BEFORE UPDATE ON w1_domain_pointer
+      WHEN NEW.domain IS NOT OLD.domain OR NEW.generation<OLD.generation
+      BEGIN ${refuse('the w1 chooser pointer generation cannot move back')}; END;
+    ${guard('w1_scan',{noDelete:false,deleteWitness:true})}`);
+}
+
+// The W4 settlement clock table is created after the Store migrates (createSettlement), so its guard is installed there.
+export function installClockWitness(db) {
+  // The persisted trusted-time high-water (the W4 settlement clock row) only moves forward.
+  db.exec(`${guard('settlement_clock')}
+    CREATE TRIGGER IF NOT EXISTS w1_clock_high_water_forward BEFORE UPDATE ON settlement_clock
+      WHEN NEW.high_water_ms<OLD.high_water_ms
+      BEGIN ${refuse('the trusted-time high-water cannot move back')}; END;`);
+}

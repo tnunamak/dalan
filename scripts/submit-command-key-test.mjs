@@ -146,7 +146,7 @@ if(process.argv[2]==='--race-child') {
       console.log('PASS continuing subagent history: callers isolated; exact replay and original result survive restart');
     }
 
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,87);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,88);
     console.log('submit-command-key-test ok: exact durable receipt, intent and owner binding, legacy compatibility, atomic rollback, 12 concurrent SQLite writers');
   } finally { s.db.close(); fs.rmSync(root,{recursive:true,force:true}); }
 }

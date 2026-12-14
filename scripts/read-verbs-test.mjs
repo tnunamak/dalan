@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Store } from '../src/store.mjs';
 import { DatabaseSync } from 'node:sqlite';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
@@ -138,7 +139,7 @@ try {
   // Owner-local fixtures: a normal cancelled row is not proof; a supervisor record or
   // owner-bound queued withdrawal must positively establish the narrower fact.
   assert.ok(all.jobs.every(row => !Object.hasOwn(row,'compute_stop_evidence')));
-  const evidenceDB = new DatabaseSync(file);
+  const evidenceDB = openWitnessedDb(file);
   try {
     const evidenceAt = '2026-11-04T00:00:00.000Z';
     const ids = ['host_done','host_mixed','host_running','claim_only','withdrawn','foreign','no_receipt','prior_claim','invalid_receipt'];
@@ -177,7 +178,7 @@ try {
   const nextCancelled = page('jobs','--status','cancelled','--limit','1','--cursor',firstCancelled.next_cursor);
   assert.deepEqual([...firstCancelled.jobs,...nextCancelled.jobs],cancelled.jobs.slice(0,2));
   assert.deepEqual(fs.readFileSync(file),evidenceBytes,'compute status must not write the store');
-  const old = new DatabaseSync(file);
+  const old = openWitnessedDb(file);
   try { old.exec('DROP INDEX IF EXISTS check_jobs_pending_stop; ALTER TABLE check_jobs DROP COLUMN stop_verified; DROP TABLE offer_withdraw_receipts;'); }
   finally { old.close(); }
   const oldEvidenceBytes=fs.readFileSync(file);

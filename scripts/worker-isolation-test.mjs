@@ -19,6 +19,7 @@ import { defaultPath } from '../src/paths.mjs';
 import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_ISOLATION_TMP??path.join(os.homedir(), '.tmp');
@@ -818,7 +819,7 @@ const dbRead = (server, sql, ...args) => { const db = new DatabaseSync(server.db
 // queued on the shared server; park every other queued job of the same worker in another profile (domain) for one claim,
 // then restore, so the job under test is its domain's head and the queue the later tests see is unchanged.
 const claimParked = async (server, tool, args) => {
-  const write = fn => { const db = new DatabaseSync(server.dbPath); try { db.exec('PRAGMA busy_timeout=5000'); return fn(db); } finally { db.close(); } };
+  const write = fn => { const db = openWitnessedDb(server.dbPath); try { db.exec('PRAGMA busy_timeout=5000'); return fn(db); } finally { db.close(); } };
   const saved = write(db => db.prepare("SELECT request_id,required_capabilities c FROM assignments WHERE status='queued' AND request_id<>?").all(args.request_id));
   write(db => { const park = db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?'); for (const row of saved) park.run('["w1-fixture-other"]', row.request_id); });
   try { return await server.tool(tool, 'claim', args); }
@@ -1295,7 +1296,7 @@ await check('old-build ID-only artifact UPDATE and DELETE each affect one reques
       assert.equal((await server.tool(T.dot,'artifact_chunk',{request_id:request,claim_id:claim.claim_id,artifact_id:alias,offset:0,data_base64:bytes.toString('base64'),final:true,sha256})).ok,true);
       rows.push({request,id:dbRead(server,'SELECT id FROM artifacts WHERE request_id=?',request)[0].id,size:bytes.length});
     }
-    await server.stop();const db=new DatabaseSync(server.dbPath);
+    await server.stop();const db=openWitnessedDb(server.dbPath);
     try {
       const updated=db.prepare('UPDATE artifacts SET size=size+1 WHERE id=?').run(rows[0].id).changes;
       const sibling=db.prepare('SELECT size FROM artifacts WHERE request_id=?').get(rows[1].request)?.size;
@@ -1337,7 +1338,7 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
     assert.equal((await server.tool(T.dot,'claim',{request_id:r2,claimant:'dot'})).ok,true);
     await server.stop();
     // Seed old eligibility while stopped, so test setup never races the delivery writer.
-    const db=new DatabaseSync(server.dbPath);
+    const db=openWitnessedDb(server.dbPath);
     try {db.prepare('UPDATE assignments SET eligible_since=? WHERE request_id=?').run(new Date(Date.now()-11*60000).toISOString(),waiting);} finally {db.close();}
     fs.writeFileSync(path.join(server.home,'.config/dot-bridge/workers.json'),JSON.stringify(liveProfile),{mode:0o600});
     server=await startServer('mixed-scope-hints',null,{reuse:true});assert.notEqual(server.port,null,server.stderr);
@@ -1355,7 +1356,7 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
     assert.match(tooEarly.error,/claim_busy: prior lease has not expired/,'a live abandoned lease was reclaimed early');
     assert.equal(dbRead(server,'SELECT last_claim_activity_at FROM claims WHERE request_id=?',r2)[0].last_claim_activity_at,prior.last_claim_activity_at,'early regrant changed its lease');
     await server.stop();
-    const deadlineDb=new DatabaseSync(server.dbPath);
+    const deadlineDb=openWitnessedDb(server.dbPath);
     try {deadlineDb.prepare('UPDATE claims SET last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(new Date(Date.now()-3600001).toISOString(),new Date(Date.now()-1).toISOString(),r2);} finally {deadlineDb.close();}
     server=await startServer('mixed-scope-hints',null,{reuse:true});assert.notEqual(server.port,null,server.stderr);
     // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the expired r2 is requeued behind `waiting`, whose capacity_full answer is already asserted, so cancel it and r2 is the head.
@@ -1667,13 +1668,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,87);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,88);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,87);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,88);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1681,7 +1682,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,87);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,88);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1699,7 +1700,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 87',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 88',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1730,7 +1731,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 87',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,87);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,88);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

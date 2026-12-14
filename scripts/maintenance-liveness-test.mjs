@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { openWitnessedDb } from './../src/test-support/witnessed-db.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');
@@ -69,7 +70,7 @@ async function pausedMaintenance() {
   const home=path.join(root,'paused-home'),fixture=seed(home,{paused:true});
   const service=await start(home);
   try {
-    const db=new DatabaseSync(fixture.dbPath);
+    const db=openWitnessedDb(fixture.dbPath);
     try {
       // A claim idle since before the bridge started is held for one poll interval. Touch it after the start, as a live
       // worker would, so the expired lease deadline decides.
@@ -104,7 +105,7 @@ async function deliveryDoesNotBlockMaintenance() {
     let timer;
     const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('webhook did not start')),5000);});
     await Promise.race([requestSeen,deadline]).finally(()=>clearTimeout(timer));
-    const db=new DatabaseSync(fixture.dbPath);
+    const db=openWitnessedDb(fixture.dbPath);
     try {
       db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()-1000).toISOString(),'queued_expiry');
       db.prepare('UPDATE claims SET lease_deadline_at=?,last_claim_activity_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(new Date(Date.now()-1000).toISOString(),new Date().toISOString(),'claimed_lease');

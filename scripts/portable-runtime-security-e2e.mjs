@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import './runtime-loopback-guard.mjs';
 import { listenFixtureLoopback, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { openWitnessedDb } from './../src/test-support/witnessed-db.mjs';
 
 process.umask(0o077);
 assert.throws(() => net.connect({ host: '198.51.100.1', port: 9 }), /forbids non-loopback network/);
@@ -33,7 +34,7 @@ async function check(property, fn) {
   console.log(`${results.at(-1).status} ${property}${results.at(-1).error ? `: ${results.at(-1).error}` : ''}`);
 }
 const port = reservedPort;
-function sql(file, query, ...args) { const db = new DatabaseSync(file); db.exec('PRAGMA busy_timeout=5000'); try { const stmt = db.prepare(query); return /^\s*select/i.test(query) ? stmt.all(...args) : stmt.run(...args); } finally { db.close(); } }
+function sql(file, query, ...args) { const db = openWitnessedDb(file); db.exec('PRAGMA busy_timeout=5000'); try { const stmt = db.prepare(query); return /^\s*select/i.test(query) ? stmt.all(...args) : stmt.run(...args); } finally { db.close(); } }
 class Bridge {
   constructor(name) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); bridges.push(this); }
   async init() {

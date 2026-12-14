@@ -463,7 +463,7 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 87, 'schema version is not 87');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 88, 'schema version is not 88');
   } finally { reopened.db.close(); }
   log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();

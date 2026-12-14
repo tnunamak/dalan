@@ -132,7 +132,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 87;
+export const SUPPORTED_SCHEMA_VERSION = 88;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -211,6 +211,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
@@ -630,6 +631,8 @@ export class Store {
     this.dbPath=databasePath(file);
     let storage;
     try {
+      // v3 W1.3: the connection-local witness the protected-write triggers call (src/w1-store-witness.mjs).
+      registerStoreWitness(this.db,{stamp:()=>this.stamp()});
       if(isArchive(this.db)) throw archiveRefusal();
       this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
@@ -702,6 +705,7 @@ export class Store {
       this.initializeSubscriptionStorage();
       // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
+      installClockWitness(this.db);
       this.inputs=createInputs(this);
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
@@ -1521,6 +1525,10 @@ export class Store {
       if(version<86) { migrateOwnerUseReceipts(this.db); this.db.exec('PRAGMA user_version=86;'); }
       // v3 W3: one durable record per publication (intent, stages, claim, deadlines, observations). Additive.
       if(version<87) { migratePublicationOperations(this.db); this.db.exec('PRAGMA user_version=87;'); }
+      // v3 W1.3: the protected-write triggers on claims and the W1 charge tables call a function only this Store registers.
+      // An older binary does not register it and would fail every claim write, so the schema number refuses it (the triggers
+      // themselves are installed on every open, below, after every table they name exists).
+      if(version<88) this.db.exec('PRAGMA user_version=88;');
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -1713,6 +1721,7 @@ export class Store {
           WHEN substr(NEW.secret,1,3) <> 'v1.' OR (NEW.connection IS NOT NULL AND substr(NEW.connection,1,3) <> 'v1.')
           BEGIN SELECT RAISE(ABORT,'subscription storage requires encryption'); END`);
       }
+      installStoreWitness(this.db);
     });
   }
   sealSubscription(id, field, value) { return this.subscriptionCodec.seal(value, `subscriptions:${id}:${field}`); }

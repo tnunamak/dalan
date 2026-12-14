@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const a=new DotBridgeAdapter();
 const payload=id=>({schema_version:1,request_id:id,brief:'relationship lifetime',inputs:[],expected_output:'answer',execution_scope:'read-only'});
@@ -55,7 +56,7 @@ try {
   // An expired lease refuses the worker's finish and keeps no report (a question would park the job instead, W2.3). Checked before the end, after a
   // restart so the lease sweep's post-start grace keeps the claim in place while the deadline is moved into the past.
   await a.control({op:'restart'});
-  const expireDb=new DatabaseSync(a.dbFile);
+  const expireDb=openWitnessedDb(a.dbFile);
   expireDb.prepare("UPDATE claims SET lease_deadline_at='2000-01-01T00:00:00.000Z',lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?").run(expiredRequest);
   expireDb.close();
   assert.match((await a.mcp('W1','finish',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,outcome:'completed',summary:'expired authority',result:'must be refused'})).error,/lease_expired/);

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 // These cases cover the plain claim contract; the resume wake (idle own claims rotate on claim) is covered by resume-wake-test.
 process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
@@ -30,7 +31,7 @@ try {
     const fresh=s.claim('req_old_fresh','dot','subject_a',6),idle=s.claim('req_old_idle','dot','subject_a',6);
     s.db.close();
     // Rebuild claims with the exact v19 column set, as the live DB has it before this release.
-    const raw=new DatabaseSync(file);
+    const raw=openWitnessedDb(file);
     preWorkerFixture({db:raw});
     raw.exec(`PRAGMA foreign_keys=OFF; BEGIN;
       CREATE TABLE claims_v19 (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claimant TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, claimed_at TEXT NOT NULL, subject TEXT NOT NULL DEFAULT 'local-principal', last_progress_at TEXT, last_claim_activity_at TEXT, last_seen_note_seq INTEGER NOT NULL DEFAULT 0);
@@ -40,7 +41,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,87);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,88);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -56,7 +57,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,87);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,88);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
