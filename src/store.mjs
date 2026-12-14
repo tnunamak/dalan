@@ -61,6 +61,7 @@ import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-ef
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
+import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -1485,6 +1486,7 @@ export class Store {
       migrateScopeConfirmations(this.db);
       // W4 settlement envelopes: additive, after assignments, claims and reports exist (its triggers read them).
       migrateSettlement(this.db);
+      migrateW5Admission(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
@@ -2572,6 +2574,8 @@ export class Store {
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
+    // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
+    recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
     if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
     bindW2Return(this.db,id,w2Horizon);
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);

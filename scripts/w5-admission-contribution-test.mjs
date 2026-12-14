@@ -6,7 +6,9 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { w5AdmissionContribution } from '../src/w5-admission-contribution.mjs';
+import { readW5Admission, w5AdmissionContribution } from '../src/w5-admission-contribution.mjs';
+import { Store } from '../src/store.mjs';
+import { freezeRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { stopChild } from '../src/test-support/process.mjs';
 
 const repo = 'fixture/repository', base_sha = 'a'.repeat(40);
@@ -15,8 +17,11 @@ const job = extra => ({ schema_version: 1, request_id: 'r1', brief: 'x', inputs:
 const config = (checks = { unit: { argv: ['node', 'unit.mjs'] } }) =>
   ({ [repo]: { checks, verification_plan: { id: 'pinned', version: 1, checks: Object.keys(checks).slice(0, 1) } } });
 
+// Admission freezes the plan once; the contribution reads only that snapshot.
+const frozenW5 = (assignment, ownerConfig) => w5AdmissionContribution(freezeRequirements(assignment, ownerConfig));
+
 test('PlannedJobNamesScopeAndMode', () => {
-  const w5 = w5AdmissionContribution(job(), config());
+  const w5 = frozenW5(job(), config());
   assert.deepEqual(w5, { check_scope: ['unit'], plan: { id: 'pinned', version: 1, provenance: 'owner_checks_json' },
     dependency_mode: 'none', qualification: 'owner_plan', evidence_class: 'attested_exit', readiness: 'known', verification: 'planned' });
   assert(Object.isFrozen(w5) && Object.isFrozen(w5.check_scope));
@@ -26,38 +31,56 @@ test('PlannedJobNamesScopeAndMode', () => {
 test('RequiredEvidenceClassFollowsPlanMinimum', () => {
   const strict = config();
   strict[repo].verification_plan.min_evidence = { unit: 'observed_cases' };
-  assert.equal(w5AdmissionContribution(job(), strict).evidence_class, 'observed_cases');
+  assert.equal(frozenW5(job(), strict).evidence_class, 'observed_cases');
   const lax = config();
   lax[repo].verification_plan.min_evidence = { unit: 'attested_exit' };
-  assert.equal(w5AdmissionContribution(job(), lax).evidence_class, 'attested_exit');
+  assert.equal(frozenW5(job(), lax).evidence_class, 'attested_exit');
 });
 
-test('ReadOnlyJobPromisesNothing', () => {
-  const w5 = w5AdmissionContribution(job({ execution_scope: 'read-only', inputs: [] }), config());
-  assert.deepEqual(w5, { check_scope: [], plan: null, dependency_mode: null, qualification: 'unqualified',
-    evidence_class: null, readiness: 'known', verification: 'not_promised' });
-  assert.equal(w5AdmissionContribution(job(), config(), 'sandbox').verification, 'not_promised');
-  assert.equal(w5AdmissionContribution(job(), {}).verification, 'not_promised');
+test('NoFrozenPlanPromisesNothing', () => {
+  const none = { check_scope: [], plan: null, dependency_mode: null, qualification: 'unqualified',
+    evidence_class: null, readiness: 'known', verification: 'not_promised' };
+  assert.deepEqual(w5AdmissionContribution(null), none);
+  assert.deepEqual(frozenW5(job(), {}), none);
+  assert.equal(w5AdmissionContribution(null, { unknown: true }).readiness, 'unknown');
 });
 
 test('SetupMakesOwnerSetupMode', () => {
   const good = config({ unit: { argv: ['node', 'unit.mjs'], setup: { argv: ['npm', 'ci'], inputs: ['package-lock.json'] } } });
-  assert.equal(w5AdmissionContribution(job(), good).dependency_mode, 'owner_setup');
+  assert.equal(frozenW5(job(), good).dependency_mode, 'owner_setup');
+  assert.equal(frozenW5(job(), good).readiness, 'known');
   const bad = config({ unit: { argv: ['node', 'unit.mjs'], setup: { argv: [] } } });
-  const w5 = w5AdmissionContribution(job(), bad);
-  assert.equal(w5.dependency_mode, 'owner_setup');
-  assert.equal(w5.readiness, 'unknown');
+  assert.throws(() => freezeRequirements(job(), bad), /owner verification plan/);
 });
 
-test('BadConfigIsUnknownNotThrow', () => {
-  for (const bad of [null, 7, { [repo]: { verification_plan: { id: '!!', version: 1, checks: ['unit'] }, checks: {} } },
-    { [repo]: { verification_plan: { id: 'p', version: 1, checks: ['unit'] }, checks: { unit: { argv: 'no' } } } }]) {
-    const w5 = w5AdmissionContribution(job(), bad);
+test('ContributionDoesNotRereadTheOwnerConfig', () => {
+  const owner = config();
+  const frozen = freezeRequirements(job(), owner);
+  owner[repo].verification_plan = { id: 'changed-later', version: 9, checks: ['unit'], min_evidence: { unit: 'observed_cases' } };
+  const w5 = w5AdmissionContribution(frozen);
+  assert.equal(w5.plan.id, 'pinned');
+  assert.equal(w5.evidence_class, 'attested_exit');
+});
+
+test('MalformedSnapshotIsUnknownNotThrow', () => {
+  for (const bad of [7, 'x', {}, { plan: null }]) {
+    const w5 = w5AdmissionContribution(bad);
     assert.equal(w5.verification, 'not_promised');
     assert.equal(w5.readiness, 'unknown');
-    assert.deepEqual(w5.check_scope, []);
   }
-  assert.equal(w5AdmissionContribution(null, config()).readiness, 'unknown');
+});
+
+test('AdmissionStoresW5InItsOwnTransaction', t => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-w5-store-'));
+  const store = new Store(path.join(dir, 'isolated.sqlite'));
+  t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const payload = { schema_version: 1, request_id: 'w5-read-only', brief: 'Record a fixture', inputs: [],
+    execution_scope: 'read-only', expected_output: 'fixture' };
+  store.submit(payload, { mode: 'none' }, null, 'fixture-owner', false, null, 'normal', null, payload, null, 'dot', 'worker');
+  assert.deepEqual(readW5Admission(store.db, 'w5-read-only'), { check_scope: [], plan: null, dependency_mode: null,
+    qualification: 'unqualified', evidence_class: null, readiness: 'known', verification: 'not_promised' });
+  // A job admitted before the record existed is unknown, never invented.
+  assert.equal(readW5Admission(store.db, 'never-admitted').readiness, 'unknown');
 });
 
 test('SubmitReplyCarriesW5', async () => {

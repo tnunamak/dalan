@@ -101,10 +101,14 @@ export function freezeRequirements(assignment, ownerConfig) {
   if([...normalized.values()].some(check=>!check))
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   const checkDigests=Object.fromEntries([...normalized].map(([checkId,definition])=>[checkId,fingerprint(definition)]));
+  // Admission reports how each frozen check gets its dependencies, from this same read of the plan.
+  // An invalid setup already refused the plan above, so every listed setup is ready.
+  const setup=[...normalized].filter(([,definition])=>definition.setup).map(([checkId])=>checkId);
   return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks],
     ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
     ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
-    acceptance:[...acceptance],checkDigests};
+    acceptance:[...acceptance],checkDigests,
+    ...(setup.length?{setup_checks:setup}:{})};
 }
 
 /** Both preview and commit use this gate; optional plan problems do not reject old jobs. */
