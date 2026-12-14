@@ -1,6 +1,6 @@
 {
-  "integrations/t3/acp-kit/test/lock-worker.mjs": [1,0],
-  "integrations/t3/acp-kit/test/lock.test.mjs": [1,100],
+  "integrations/t3/acp-kit/test/lock-worker.mjs": [2,10],
+  "integrations/t3/acp-kit/test/lock.test.mjs": [2,110],
   "scripts/acp-crash-points-e2e.mjs": [1,50],
   "scripts/acp-e2e.mjs": [2,45],
   "scripts/acp-probe-fixture.mjs": [2,30],

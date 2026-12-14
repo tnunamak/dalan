@@ -480,8 +480,15 @@ test('RACE: many processes take over one stale lock at once; never two owners', 
 
 test('RACE: concurrent fresh acquire (no lock file) admits exactly one', async () => {
   const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
-  const startAt = Date.now() + 300;
-  const codes = await Promise.all(Array.from({ length: 8 }, () => run([file, log, String(startAt), '350'])));
+  const startAt = Date.now() + 300, release = path.join(dir, 'release'), CHILDREN = 8;
+  // A fixed hold can end before a slow child on a loaded host even starts, and that child then legitimately wins a
+  // second, sequential lock. So the winner holds until every other child has reported busy (or 20 s pass).
+  let busy = 0;
+  const done = Array.from({ length: CHILDREN }, () => run([file, log, String(startAt), `until:${release}`]).then(code => { if (code === 3) busy++; return code; }));
+  const give = Date.now() + 20000;
+  while (busy < CHILDREN - 1 && Date.now() < give) await new Promise(r => setTimeout(r, 10));
+  fs.writeFileSync(release, '');
+  const codes = await Promise.all(done);
   assert.equal(codes.filter(c => c === 0).length, 1, `codes ${codes}`);
   fs.rmSync(dir, { recursive: true });
 });
