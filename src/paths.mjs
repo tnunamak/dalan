@@ -63,7 +63,11 @@ export function rootWarnings(home=os.homedir()) {
     if(parent==='.config'&&hasSignalToken(legacy)&&!hasSignalToken(current)) {
       missing.push(...fs.readdirSync(legacy).filter(name=>signalToken.test(name)&&populated(path.join(legacy,name))).sort());
     }
-    return [{area:['config','data','state'][index],chosen,passed_over:current,missing}];
+    const reason=missing.length?'incomplete_alternate_root':'unknown';
+    const next_step=reason==='incomplete_alternate_root'
+      ?'Keep using the selected root. If you meant to migrate, verify a complete backup before moving anything.'
+      :'Keep using the selected root. Run dalan paths --json again under the service HOME before changing files.';
+    return [{area:['config','data','state'][index],chosen,passed_over:current,missing,reason,next_step}];
   });
 }
 
