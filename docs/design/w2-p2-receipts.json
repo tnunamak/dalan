@@ -1,0 +1,70 @@
+{
+  "comment": "W2.4 SOUND-review P2 receipts (v3 P3-6). Each P2 id names the test(s) that witness it, in a file listed in scripts/test-segments.json, or an owner-approved versioned deferral with the claim it disables. A deferral is valid for one 0.minor release series (its `version`). Checked before release by scripts/check-w2-p2-receipts.mjs.",
+  "P2-1": {
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Test 'park surrenders old authority but cannot free unverifiable capacity' (build plan slice 2) is not built; it needs the W1/W4 interfaces.",
+      "disabled_claim": "Parked execution stays off. Automatic continuation is refused (interim refusal; host receipt, installation and quiet hours are owned by another section, due 12-17)."
+    }
+  },
+  "P2-2": {
+    "tests": [
+      { "file": "scripts/w2-effect-fence-test.mjs", "test": "accepted turn rechecks live reference at actual start" }
+    ],
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Slice 4 test 'start-time fetch refuses stale and corrupted references without leaking bytes' is not built.",
+      "disabled_claim": "Automatic continuation is refused (interim refusal), so no queued turn exists to fetch at start."
+    }
+  },
+  "P2-3": {
+    "tests": [
+      { "file": "scripts/w2-return-journal-test.mjs", "test": "artifact horizon is verified as bytes, not metadata" }
+    ]
+  },
+  "P2-4": {
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Test 'answer and work deadline have two honest terminal orders' (build plan slice 2) is not built.",
+      "disabled_claim": "Parked execution stays off. Automatic continuation is refused (interim refusal)."
+    }
+  },
+  "P2-5": {
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Test 'restored receiver cannot acknowledge or reserve after successor pairing' (build plan slice 4) is not built; installation pairing is owned by another section (due 12-17).",
+      "disabled_claim": "Automatic continuation is refused (interim refusal); no receiver can reserve or start a turn."
+    }
+  },
+  "P2-6": {
+    "tests": [
+      { "file": "scripts/w2-effect-fence-test.mjs", "test": "native and receiver contenders share one qualified permit" }
+    ],
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Test 'signed readback cannot promote a foreign or weaker stage' (build plan slice 4) is not built.",
+      "disabled_claim": "Automatic continuation is refused (interim refusal); receiver receipts never promote a host stage."
+    }
+  },
+  "P2-7": {
+    "tests": [
+      { "file": "scripts/w2-return-journal-test.mjs", "test": "closed requester recovers without arming a second delivery" }
+    ],
+    "deferral": {
+      "version": "0.9",
+      "approved_by": "Dalan W2b section owner",
+      "reason": "Slice 5 test 'pending T3 return and unresolved owner attention survive cutover without reissue' is not built.",
+      "disabled_claim": "Automatic continuation is refused (interim refusal); legacy T3 delivery and owner-attention keys keep their current scope."
+    }
+  },
+  "P2-8": {
+    "tests": [
+      { "file": "scripts/w2-return-journal-test.mjs", "test": "exact terminal result survives artifact and journal crash cuts" }
+    ]
+  }
+}
