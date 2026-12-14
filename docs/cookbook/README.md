@@ -2,6 +2,8 @@
 
 Task-shaped recipes for common Dalan work. Each page assumes a running bridge and a connected worker; the [README quickstart](../../README.md) covers that setup. Replace `WORKER` with your worker's name and `REQUEST_ID` with the ID that `dalan submit` prints.
 
+For your first repository assignment, see [pin one file and inspect the sealed patch](../manual-setup.md#first-pinned-repository-job).
+
 1. [Delegate a task and wait for the result](01-delegate-and-wait.md)
 2. [Delegate, keep working, and collect the result later](02-delegate-and-collect-later.md)
 3. [Answer a worker's question during a job](03-answer-a-worker-question.md)

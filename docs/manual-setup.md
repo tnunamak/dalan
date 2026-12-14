@@ -10,6 +10,8 @@ For a hosted first result instead, use `dalan try --public` (after `npm install 
 
 ## Owner and requester setup
 
+If you already have a connected worker and have finished the text-only demo, jump to [your first pinned repository job](#first-pinned-repository-job). Otherwise follow this setup and finish the text demo first.
+
 1. Install Dalan and put `dalan` on your PATH.
 
    ```sh
@@ -47,6 +49,69 @@ For a hosted first result instead, use `dalan try --public` (after `npm install 
    ```
 
    **Check:** `config_dir` is inside your bridge home, and status returns the queue state. Doctor may say that host checks are unavailable; the first job does not need them. A socket connection error means the server is not running or this shell uses another home. (`DALAN_PORT` sets the MCP listener port, not the admin socket, which is derived from the home.)
+
+<a id="first-pinned-repository-job"></a>
+
+### First pinned repository job
+
+Use the same bridge home and connected worker that returned your text report. This example uses the local worker named `local`; substitute your own worker name in both commands if it differs. For repository work the bridge needs Git, Python 3.8 or newer, workspace access enabled when that home was created, and a host GitHub credential that can read the chosen repository. The worker must already be allowed that exact repository. Check the worker before submitting:
+
+```sh
+dalan worker list local --json
+```
+
+If the repository is not allowed, or the text-only home was created without workspace access, stop here. Use the [repository setup requirements](usage.md#repository-jobs-review-mode-and-checks) to arrange only the access you intend. Do not reuse a trial home as a persistent service or put a credential in the assignment.
+
+**1. Save the assignment as `repository-job.json`.** The repository, full commit SHA, file and task below are fictional. To use the example for real work, substitute a repository and full published commit you have approved, plus one existing file and a matching tiny edit. Choose a fresh request ID once (a `req_` prefix plus a UUID works), save it in this file, and keep the file unchanged for retries. The read and write lists must name that same existing file. Do not add a directory or any new output path.
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "req_4cbe390e-7cc8-4b2a-9f76-081c3d3cd694",
+  "brief": "In docs/welcome.md, replace only the sentence Welcome to the demo. with Welcome to the sample project. If the original sentence is missing or occurs more than once, report a blocker instead. Do not read or change any other file, run commands or checks, or publish anything.",
+  "inputs": [
+    {
+      "github_repo": "example-owner/first-pinned-repo",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567"
+    }
+  ],
+  "expected_output": "A sealed patch changing only docs/welcome.md and a short summary. Say that checks were not run.",
+  "execution_scope": "implementation",
+  "scope_paths": [
+    "docs/welcome.md"
+  ],
+  "read_paths": [
+    "docs/welcome.md"
+  ]
+}
+```
+
+**2. Submit without host execution or external delivery.** `implementation` permits the single scoped change in the bridge’s private workspace; `--execution none` provides no host checks or commands. `--deliver none` keeps the result in Dalan.
+
+```sh
+dalan submit --worker local --execution none --deliver none --file repository-job.json --json
+```
+
+Confirm the returned `request_id` is the one in the file. Give your connected worker only that ID and tell it to claim that job, make the edit in its temporary workspace, and seal the patch. It must not apply anything to your checkout, push, or open a pull request. A quiet submission queues work; it does not start the worker. If a response is lost, read the original request using the same ID and home before deciding whether to retry the identical submission.
+
+**3. Read the existing owner receipt and inspect the patch.** Run these from the same bridge home, with the saved assignment in your current directory:
+
+```sh
+REQUEST_ID="$(node -p 'require("./repository-job.json").request_id')"
+dalan wait "$REQUEST_ID"
+dalan get "$REQUEST_ID" --json
+```
+
+If the job is still queued, timed out, or returned a blocker, inspect the existing record and stop rather than submitting a replacement. If it completed, confirm the expected base in `report.workspace_evidence` and find its sealed `patch_artifact.artifact_id` and `sha256`. If these are missing, do not treat the change as verified.
+
+Replace `ARTIFACT_ID` with the ID from that receipt. Pick a new output filename if the example name already exists:
+
+```sh
+dalan artifact ARTIFACT_ID --output repository-job.patch
+node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync("repository-job.patch")).digest("hex"))'
+```
+
+Compare the printed digest with the receipt’s `sha256`, then open the patch as text and check that its only changed file and hunk match the assignment. Stop on a mismatch. Stop here even if they match: keep the receipt and patch for review. Do not apply, publish, or claim checks ran. No changes were made to your checkout.
 
 <a id="worker-setup"></a>
 
