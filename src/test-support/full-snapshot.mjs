@@ -14,6 +14,10 @@ import {isDeepStrictEqual} from 'node:util';
 // w2_installation_auth_nonces records each nonce a signed installation call spends, before any claim check, so an
 // authenticated call that is then refused still spends its nonce. w2_owner_presence is the owner-surface heartbeat
 // (observed_at_ms/expires_at_ms), written by presence reports and not by any assignment call.
+// settlement_retries, settlement_clock, settlement_profile and settlement_incidents are the settlement drain's own
+// bookkeeping (retry backoff, trusted-clock state, profile version, clock incidents), rewritten each drain pass or
+// clock check and never by an assignment call. worker_modes is refreshed from every list_pending call (store.mjs
+// worker evidence), which is call accounting that runs before any claim check.
 // transport_sessions records each MCP transport session when it is issued or ends (transport-sessions.mjs), keyed by
 // session, worker and subject; the lifecycle of a connection, not of any assignment call.
 // settlement_service is the single service-progress row the background settlement drain rewrites each pass
@@ -22,7 +26,7 @@ import {isDeepStrictEqual} from 'node:util';
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
-  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','w2_installation_auth_nonces','w2_owner_presence']);
+  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.

@@ -74,7 +74,7 @@ const REGISTRY_HANDLERS={
 // public). /a2a-worker/step: operator-driven bridge-as-worker; its adapter asserts the claim (a2a-worker-adapter.mjs).
 // /protocol/service/: capability-header protocol services for native protocol jobs.
 const WORKER_HTTP={'/a2a-worker/step':'operator_driven_claim_edge','/protocol/service/':'protocol_capability'};
-const NON_WORKER_HTTP=new Set(['/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
+const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
   '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims',
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
