@@ -556,6 +556,13 @@ export class Store {
         CREATE INDEX IF NOT EXISTS workspace_artifact_retirements_path ON workspace_artifact_retirements(path);
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS workspace_upload_stage_owners (
+          artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+          principal TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
+          WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db);
       this.ensureReadIndexes();
       this.pullQueue=new PullQueue(this);

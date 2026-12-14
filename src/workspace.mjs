@@ -53,6 +53,24 @@ function workspaceArtifactIdentity(id,file) {
 // historical serialized shape. Only this bridge-created object can name it.
 const busyFinishAttempts=new WeakMap();
 const WORKSPACE_RETENTION_MS=6*3600000;
+// Logical, unsealed upload staging. Sealed artifact retention and per-file
+// limits are separate, as is cleanup of unindexed physical leftovers.
+const UPLOAD_STAGE_JOB={count:64,bytes:64*1024*1024};
+const UPLOAD_STAGE_OWNER={count:256,bytes:256*1024*1024};
+
+function requireUploadStageCapacity(db,requestId,principal,addedCount,addedBytes) {
+  if(!addedCount&&!addedBytes) return;
+  const job=db.prepare(`SELECT count(*) count,coalesce(sum(max(size,0)),0) bytes FROM artifacts
+    WHERE request_id=? AND kind='upload' AND sealed=0`).get(requestId);
+  if(job.count+addedCount>UPLOAD_STAGE_JOB.count||job.bytes+addedBytes>UPLOAD_STAGE_JOB.bytes)
+    throw coded('upload_stage_limit','This job has reached its unsealed upload staging limit.');
+  const owner=db.prepare(`SELECT count(*) count,coalesce(sum(max(a.size,0)),0) bytes
+    FROM artifacts a LEFT JOIN workspace_upload_stage_owners o ON o.artifact_id=a.id
+    LEFT JOIN claims c ON c.request_id=a.request_id AND c.claim_id=a.claim_id
+    WHERE a.kind='upload' AND a.sealed=0 AND coalesce(o.principal,c.subject)=?`).get(principal);
+  if(owner.count+addedCount>UPLOAD_STAGE_OWNER.count||owner.bytes+addedBytes>UPLOAD_STAGE_OWNER.bytes)
+    throw coded('upload_stage_limit','This owner has reached its unsealed upload staging limit.');
+}
 // Cleanup runs inside the live server, so every step is an awaited child process or fs.promises call:
 // Synchronous cleanup can block restarts and periodic work; use asynchronous operations.
 // What a check ran: its declared test_paths, else the test files its argv names.
@@ -2248,12 +2266,21 @@ export class Workspace {
     if(row&&row.claim_id!==claimId) throw new Error('artifact binding mismatch');
     if(!row) {
       if(offset!==0) throw new Error('wrong upload offset');
+      requireUploadStageCapacity(this.store.db,requestId,subject,1,bytes.length);
       const globalId=uploadedArtifactId(requestId,claimId,id);
       if(this.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(globalId)) throw new Error('artifact id collision');
       const file=path.join(artifacts,globalId);
       this.store.db.prepare('INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,retention_until,client_artifact_id,origin_claim_id,origin_epoch) VALUES(?,?,?,?,?,?,0,?,?,?,?,(SELECT epoch FROM claims WHERE request_id=?))')
         .run(globalId,requestId,claimId,'upload',file,0,new Date().toISOString(),this.retention(requestId),id,claimId,requestId);
       row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(globalId);
+    }
+    if(!row.sealed) {
+      const owner=this.store.db.prepare('SELECT principal FROM workspace_upload_stage_owners WHERE artifact_id=?').get(row.id);
+      if(owner&&owner.principal!==subject) throw coded('upload_stage_principal_mismatch','This staged upload belongs to a different principal.');
+      if(previous&&offset===row.size) requireUploadStageCapacity(this.store.db,requestId,subject,0,bytes.length);
+      // Bind old stages only after the exact current claim check above;
+      // once bound, requeue/restart cannot move the existing owner charge.
+      if(!owner) this.store.db.prepare('INSERT INTO workspace_upload_stage_owners(artifact_id,principal) VALUES(?,?)').run(row.id,subject);
     }
     if(!fs.existsSync(row.path)) {
       if(row.size!==0) throw new Error('upload file missing');
@@ -2296,6 +2323,7 @@ export class Workspace {
       } finally {fs.closeSync(fd);}
       syncArtifactDirectories();
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(digest,row.id);
+      this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final);
     if(connectionId!==undefined) {

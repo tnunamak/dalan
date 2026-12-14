@@ -244,7 +244,7 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
 });
 
 function uploadStorage(t) {
-  const {store,b,workspace}=fixture(t);
+  const {store,a,b,workspace,reopen}=fixture(t);
   workspace.retention=()=>null;
   const uploadId='art_fixture_durable_upload', fds=new Map(), events=[];
   let nextFd=200, filePath, contents, durableBytes, durableDirectory=false, durableRoot=false, fault;
@@ -287,13 +287,14 @@ function uploadStorage(t) {
   t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
   const row=()=>store.db.prepare('SELECT size,sealed,sha256 FROM artifacts WHERE client_artifact_id=?').get(uploadId);
-  const upload=(offset,text,final,digest=textHash(text))=>workspace.chunk('fixture-finisher-b',
-    b.claim_id,SUBJECT,uploadId,offset,Buffer.from(text).toString('base64'),final,digest,'dot',proof=>{
+  const upload=(offset,text,final,digest=textHash(text),target={})=>(target.workspace??workspace).chunk(
+    target.request??'fixture-finisher-b',target.claimId??b.claim_id,target.subject??SUBJECT,uploadId,
+    offset,Buffer.from(text).toString('base64'),final,digest,'dot',proof=>{
       if(!final)return;
       assert.equal(proof.row.sealed,1);
       step('seal publication');
     });
-  return {upload,row,events,cut:name=>{fault=name;},openCount:()=>fds.size,
+  return {store,a,b,workspace,reopen,upload,row,events,cut:name=>{fault=name;},openCount:()=>fds.size,
     interruptedSuffix:text=>{contents=Buffer.concat([contents,Buffer.from(text)]);},
     restartBytes:()=>durableDirectory&&durableRoot?durableBytes?.toString():undefined};
 }
@@ -427,4 +428,61 @@ test('SealGcPowerCut: absent or non-regular identities authorize no unlink',asyn
     assert.equal((await s.sweep()).artifacts_removed,0);
     assert.ok(s.index());assert.equal(s.pending(),0);assert.deepEqual(s.observed,[]);
   }
+});
+
+const MiB=1024*1024;
+function seedStages(store,request,claim,count,size) {
+  const insert=store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,
+    origin_claim_id,origin_epoch) VALUES(?,?,?,'upload',?,?,0,?,?,?)`);
+  store.transaction(()=>{
+    for(let i=0;i<count;i++) {
+      const id='art_budget_'+request+'_'+i;
+      insert.run(id,request,claim.claim_id,join(folder,id),size,STAMP,claim.claim_id,claim.epoch);
+    }
+  });
+}
+const quota=(scope)=>error=>error.message.includes('upload_stage_limit')&&error.message.includes(scope);
+
+for(const [dimension,count,size] of [['count',64,0],['bytes',8,8*MiB]])
+  test('SealGcPowerCut: per-job staging '+dimension+' refuses without creating an upload',t=>{
+    const f=uploadStorage(t);
+    seedStages(f.store,'fixture-finisher-b',f.b,count,size);
+    assert.throws(()=>f.upload(0,'x',false),quota('job'));
+    assert.equal(f.row(),undefined);assert.deepEqual(f.events,[]);
+  });
+
+for(const [dimension,count,size] of [['count',256,0],['bytes',32,8*MiB]])
+  test('SealGcPowerCut: owner staging '+dimension+' spans jobs but not other principals',t=>{
+    const f=uploadStorage(t);
+    seedStages(f.store,'fixture-verifier-a',f.a,count,size);
+    assert.throws(()=>f.upload(0,'x',false),quota('owner'));
+    assert.equal(f.row(),undefined);assert.deepEqual(f.events,[]);
+    const request='fixture-other-owner-job',subject='fixture-other-upload-principal';
+    const data={schema_version:1,request_id:request,brief:'Independent staging fixture',execution_scope:'implementation',
+      expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}]};
+    f.store.submit(data,{mode:'none'},null,subject,false,null,'normal',null,data,null,'dot','host');
+    const claim=f.store.claim(request,'fixture',subject,10,null,'dot','fixture-'+request,60000);
+    const receipt=f.upload(0,'x',false,undefined,{request,claimId:claim.claim_id,subject});
+    assert.equal(receipt.offset,1);
+  });
+
+test('SealGcPowerCut: a full staging budget still allows exact replay and no-growth seal',t=>{
+  const f=uploadStorage(t);
+  f.upload(0,'body',false);
+  seedStages(f.store,'fixture-finisher-b',f.b,7,8*MiB);
+  const id='art_budget_last';
+  f.store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at,origin_claim_id,origin_epoch)
+    VALUES(?,?,?,'upload',?,?,0,?,?,?)`)
+    .run(id,'fixture-finisher-b',f.b.claim_id,join(folder,id),8*MiB-4,STAMP,f.b.claim_id,f.b.epoch);
+  assert.throws(()=>f.upload(4,'x',false),quota('job'));
+  assert.equal(f.row().size,4);assert.deepEqual(f.events,['append bytes']);
+  const fresh=f.reopen(), resumed=Object.create(f.workspace);
+  resumed.store=fresh;
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM workspace_upload_stage_owners WHERE principal=?").get(SUBJECT).n,1,
+    'committed staging owner survives a fresh Store instance');
+  const target={workspace:resumed};
+  assert.equal(f.upload(0,'body',false,undefined,target).offset,4);
+  assert.equal(f.upload(0,'body',true,undefined,target).sealed,true);
+  const owned=fresh.db.prepare(`SELECT count(*) n FROM workspace_upload_stage_owners WHERE principal=?`).get(SUBJECT);
+  assert.equal(owned.n,0);
 });
