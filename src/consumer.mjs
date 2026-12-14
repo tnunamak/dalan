@@ -11,8 +11,12 @@
 export const UNNAMED_LEGACY = 'unnamed-legacy';
 // A reader name is asserted by the caller that holds the owner capability; the bridge does not authenticate it. A receipt is
 // therefore the owner's own evidence that its named reader took the result in, not proof against the owner.
-// Contract version 2 is the first that must name a consumer. Version 1 keeps its negotiated behavior.
+// Contract version 2 is the first that must name a consumer. Version 1 kept its negotiated behavior (unnamed-legacy)
+// until the cutover below; from the cutover every submit must name one, whatever its contract version.
 export const CONSUMER_CONTRACT_VERSION = 2;
+// Lead ruling D2 (12-14): admission without a consumer ended at release 0.9.81; the bundled callers (CLI, MCP tools, plugin
+// agent) name one. Jobs admitted before keep unnamed-legacy. Setting this true would restore it for contract version 1.
+export const UNNAMED_LEGACY_ADMISSION = false;
 export const CONSUMER_REQUIRED = 'consumer_required';
 const tail = '[A-Za-z0-9._%-]{1,256}';
 const namePattern = new RegExp(`^(?:session:(?:claude|codex):${tail}|subagent:${tail}|t3:[A-Za-z0-9._:%-]{1,1024}|steward|owner-digest)$`);
@@ -30,11 +34,12 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+export const CONSUMER_UPDATE_FIX = 'update the Dalan plugin and the dalan command: an older client does not name who takes the result';
 export const CONSUMER_FIX = 'name who takes the result: run it from an agent session (Claude Code or Codex), or pass --consumer owner-digest (you read it yourself), --consumer steward (the steward process reads it), or --thread T3_THREAD_ID';
 
 export const consumerRequiredError = () => Object.assign(
   new Error(`${CONSUMER_REQUIRED}: this job names no consumer, so nobody is expected to take its result`),
-  { code: CONSUMER_REQUIRED, fix: [CONSUMER_FIX] });
+  { code: CONSUMER_REQUIRED, fix: [CONSUMER_UPDATE_FIX, CONSUMER_FIX] });
 
 export const CONSUMER_CHANGED = 'consumer_changed';
 // A retry under an admitted request ID that names a different consumer is changed intent (as a changed action is).
@@ -50,7 +55,7 @@ export function admissionConsumer(sent, version) {
     if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest`), { code: 'invalid_consumer' });
     return sent;
   }
-  if (!(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
+  if (UNNAMED_LEGACY_ADMISSION && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
   throw consumerRequiredError();
 }
 

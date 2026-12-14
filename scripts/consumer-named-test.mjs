@@ -157,7 +157,7 @@ function makeStore(name) {
 const reportDigest = sha(JSON.stringify({ outcome: 'completed', result: 'r', summary: 's' }));
 const dump = (store, table) => JSON.stringify(store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
 
-test('a job stores its consumer; no consumer means unnamed-legacy; get shows both', () => {
+test('a job stores its consumer; a row stored with none (admitted before the cutover) reads as unnamed-legacy; get shows both', () => {
   const { store, submit } = makeStore('store-name');
   submit('req_name_00000001', 'session:claude:s1');
   submit('req_name_00000002', null);
@@ -300,7 +300,7 @@ async function bridgeUp(name, prepare) {
 }
 const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', ...extra });
 
-test('the bridge refuses a current-version submit with no consumer and keeps older versions as unnamed-legacy', async () => {
+test('the bridge refuses a submit with no consumer on every contract version, and the fix says to update the plugin', async () => {
   const bridge = await bridgeUp('http-admit');
   try {
     const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
@@ -308,6 +308,7 @@ test('the bridge refuses a current-version submit with no consumer and keeps old
     assert.equal(refused.status, 400, JSON.stringify(refused.body));
     assert.equal(refused.body.code, 'consumer_required');
     assert.match(refused.body.fix.join(' '), /owner-digest/);
+    assert.match(refused.body.fix.join(' '), /update the Dalan plugin/);
     assert.equal(refused.body.request_certainty, 'declined');
     assert.equal(await count(), 0, 'a refusal creates no job');
     const preview = await bridge.call('/submit-preview', 'POST', submitBody(job(undefined, 2)));
@@ -321,15 +322,20 @@ test('the bridge refuses a current-version submit with no consumer and keeps old
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     const legacy = job(undefined, 1);
     const old = await bridge.call('/submit', 'POST', submitBody(legacy));
-    assert.equal(old.status, 200, JSON.stringify(old.body));
+    assert.equal(old.status, 400, 'an older client that names no consumer is refused after the cutover');
+    assert.equal(old.body.code, 'consumer_required');
+    assert.match(old.body.fix.join(' '), /update the Dalan plugin/);
+    const legacyNamed = job(undefined, 1);
+    const oldNamed = await bridge.call('/submit', 'POST', submitBody(legacyNamed, { consumer: 'owner-digest' }));
+    assert.equal(oldNamed.status, 200, 'contract version 1 is still accepted when it names a consumer');
     const bad = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { consumer: 'fix_pipeline' }));
     assert.equal(bad.status, 400);
     assert.equal(await count(), 2);
     const stored = bridge.db();
     try {
       assert.equal(stored.get(named.request_id).consumer, 'session:claude:s1');
-      assert.equal(stored.get(legacy.request_id).consumer, 'unnamed-legacy', 'an older contract version keeps its negotiated behavior');
-      assert.equal(stored.db.prepare("SELECT count(*) n FROM assignments WHERE consumer='unnamed-legacy'").get().n, 1);
+      assert.equal(stored.get(legacyNamed.request_id).consumer, 'owner-digest');
+      assert.equal(stored.db.prepare("SELECT count(*) n FROM assignments WHERE consumer='unnamed-legacy'").get().n, 0, 'no new unnamed-legacy job');
     } finally { stored.db.close(); }
   } finally { await bridge.stop(); }
 });
