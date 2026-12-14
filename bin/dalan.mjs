@@ -36,8 +36,21 @@ if (unsupported) { process.stderr.write(`dalan: ${unsupported}\n`); process.exit
 // Help requests, no command and unknown commands are answered here, before the trial-home guard and the CLI load.
 const help = resolveHelp(process.argv.slice(2), { freeTextCommandHelp: true });
 if (help) {
-  (help.stream === 'stdout' ? process.stdout : process.stderr).write(`${help.text}\n`);
+  const pathHelp = help.code === 0 && (process.argv[2] === 'paths' ||
+    (process.argv[2] === 'help' && process.argv[3] === 'paths'));
+  const extra = pathHelp ? '\n  dalan paths --backup-inputs [--json]   List selected workers, journal, audit log and checkpoint locations.' : '';
+  (help.stream === 'stdout' ? process.stdout : process.stderr).write(`${help.text}${extra}\n`);
   process.exitCode = help.code;
+} else if (process.argv[2] === 'paths' && process.argv.slice(3).includes('--backup-inputs')) {
+  const args = process.argv.slice(3);
+  if (new Set(args).size !== args.length || args.some(arg => arg !== '--backup-inputs' && arg !== '--json')) {
+    process.stderr.write('usage: dalan paths --backup-inputs [--json]\n');
+    process.exitCode = 1;
+  } else {
+    const { backupInputPaths } = await import('../src/paths.mjs');
+    const home = process.env.DALAN_HOME || os.homedir();
+    console.log(JSON.stringify(backupInputPaths(home)));
+  }
 } else if (localReadiness) {
   const args = process.argv.slice(3), json = args.includes('--json');
   if (new Set(args).size !== args.length || args.some(arg => arg !== '--readiness' && arg !== '--json')) {

@@ -212,3 +212,73 @@ test('signal tokens count as a family: rotation and stale copies neither block n
   }
  } finally {fs.rmSync(base,{recursive:true,force:true});}
 });
+
+test('backup input paths reflect the selected workers file and its actual companions without reading contents', () => {
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-backup-inputs-'));
+ const cli=path.resolve('bin/dalan.mjs'), cwd=path.join(root,'working area'), home=path.join(root,'isolated-home');
+ const hidden='opaque-fixture-content-not-for-stdout';
+ const row=(file,source,state='regular_file')=>({path:file,source,state});
+ const run=(settings={},args=['--backup-inputs','--json'])=>{
+  const result=spawnSync(process.execPath,[cli,'paths',...args],{
+   cwd,env:{HOME:home,DALAN_HOME:home,PATH:process.env.PATH,...settings},encoding:'utf8',
+  });
+  assert.equal(result.status,0,result.stderr);
+  assert.ok(!result.stdout.includes(hidden)&&!result.stderr.includes(hidden));
+  return JSON.parse(result.stdout);
+ };
+ try {
+  fs.mkdirSync(cwd);
+  const fresh=path.join(home,'.config/dalan');
+  assert.deepEqual(run(),{
+   workers_file:row(path.join(fresh,'workers.json'),'dalan_config_root','absent'),
+   migration_journal:row(path.join(fresh,'workers-repos.json'),'workers_file_basename','absent'),
+   audit_log:row(path.join(fresh,'workers-audit.jsonl'),'workers_file_directory','absent'),
+   audit_checkpoint:row(path.join(fresh,'workers-audit-checkpoint.sqlite'),'workers_file_directory','absent'),
+  });
+  assert.equal(fs.existsSync(home),false,'listing locations must not initialize the home');
+
+  const folder=path.join(cwd,"owner's profiles [offline]");
+  fs.mkdirSync(folder);
+  const workers=path.join(folder,'special workers + ü.json'), journal=path.join(folder,'special workers + ü-repos.json');
+  const audit=path.join(folder,'workers-audit.jsonl'), checkpoint=path.join(folder,'workers-audit-checkpoint.sqlite');
+  for(const file of [workers,journal,audit])fs.writeFileSync(file,hidden,{mode:0o600});
+  const names={
+   workers_file:row(workers,'DALAN_WORKERS_FILE'),
+   migration_journal:row(journal,'workers_file_basename'),
+   audit_log:row(audit,'workers_file_directory'),
+   audit_checkpoint:row(checkpoint,'workers_file_directory','absent'),
+  };
+  // The child sees the resolved CWD, even when the parent temp path has a symlink alias.
+  const childCwd=fs.realpathSync(cwd);
+  const relativeNames=Object.fromEntries(Object.entries(names).map(([key,entry])=>[
+   key,{...entry,path:path.resolve(childCwd,path.relative(cwd,entry.path))},
+  ]));
+  assert.deepEqual(run({DALAN_WORKERS_FILE:path.relative(cwd,workers)},['--backup-inputs']),relativeNames);
+  assert.deepEqual(run({DOT_BRIDGE_WORKERS_FILE:workers}),{
+   ...names,workers_file:row(workers,'DOT_BRIDGE_WORKERS_FILE'),
+  });
+  assert.equal(fs.existsSync(checkpoint),false,'a missing audit checkpoint is not created');
+  fs.writeFileSync(checkpoint,hidden,{mode:0o600}); // Deliberately not a database.
+  const present=run({DALAN_WORKERS_FILE:workers});
+  assert.deepEqual(present.audit_checkpoint,row(checkpoint,'workers_file_directory'));
+  assert.equal(fs.statSync(checkpoint).size,Buffer.byteLength(hidden),'the file remains an opaque backup input');
+
+  const legacy=path.join(home,'.config/dot-bridge');fs.mkdirSync(legacy,{recursive:true});
+  const legacyFile=path.join(legacy,'workers.json');fs.writeFileSync(legacyFile,hidden,{mode:0o600});
+  assert.deepEqual(run({DALAN_WORKERS_FILE:'',DOT_BRIDGE_WORKERS_FILE:workers}),{
+   workers_file:row(legacyFile,'legacy_config_root'),
+   migration_journal:row(path.join(legacy,'workers-repos.json'),'workers_file_basename','absent'),
+   audit_log:row(path.join(legacy,'workers-audit.jsonl'),'workers_file_directory','absent'),
+   audit_checkpoint:row(path.join(legacy,'workers-audit-checkpoint.sqlite'),'workers_file_directory','absent'),
+  });
+
+  const link=path.join(folder,'link.json');fs.symlinkSync(workers,link);
+  const unresolved=run({DALAN_WORKERS_FILE:link});
+  assert.deepEqual(unresolved.workers_file,row(link,'DALAN_WORKERS_FILE','unresolved'));
+  assert.deepEqual(unresolved.migration_journal,row(path.join(folder,'link-repos.json'),'workers_file_basename','absent'));
+  const rejected=run({DALAN_WORKERS_FILE:'https://example.invalid/'+hidden});
+  assert.deepEqual(rejected.workers_file,row(null,'DALAN_WORKERS_FILE','unresolved'));
+  assert.deepEqual(rejected.audit_checkpoint,row(null,'workers_file_directory','unresolved'));
+  assert.equal(fs.existsSync(path.join(home,'.local/share')),false,'a diagnostic never opens or creates bridge storage');
+ } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
