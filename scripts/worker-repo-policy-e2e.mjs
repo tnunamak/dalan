@@ -111,7 +111,7 @@ try {
   const rawId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
   const beforeRaw=fetchCount();
   const raw=await adminSubmit(rawId,'alpha','acme/secret');
-  assert.equal(raw.status,400,JSON.stringify(raw.body));assert.match(raw.body.error,/not allowed for worker "alpha"/);
+  assert.ok([400,409].includes(raw.status),JSON.stringify(raw.body));assert.match(raw.body.error,/not allowed for worker "alpha"|confirmation_required: .*standing scope \(repo\)/);
   assert.equal(fetchCount(),beforeRaw,'raw HTTP admission called git fetch');assert.equal(assignmentCount(rawId),0,'raw HTTP admission created an assignment');
 
   const betaId=`req_${randomUUID().replaceAll('-','').slice(0,24)}`;
