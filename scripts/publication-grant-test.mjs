@@ -66,7 +66,7 @@ try {
         mutation==='base-ref'?'other-base':'main',mutation==='closed'?'closed':'open',mutation==='ready'?'false':'true'].join(' '));
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
@@ -183,10 +183,10 @@ try {
     assert.equal(git(root, 'ls-remote', bare, 'refs/heads/*'), refsBefore, `${worker}: remote refs unchanged`);
   }
   // A per_pr owner who approves still needs the work grant.
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const refused = await publish(makeRow('pubgrant_perpr_1', { publication_authority: null }), undefined, { approve: true });
   assert.equal(refused.published, false); assert.equal(refused.reason, 'no_work_grant'); assert.equal(pushes(), 1);
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
 
   // A patch outside the work's scope is kept as a patch and never pushed.
   const outsideRow = makeRow('pubgrant_scope_1'); outsideRow.assignment.scope_paths = ['b.txt'];
