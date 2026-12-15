@@ -43,9 +43,7 @@ try {
   fs.chmodSync(file, 0o600);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).workers.extra, undefined);
 
-  // remove: refuses while claimed, else removes and records the grants it dropped.
-  assert.throws(() => removeWorker(file, 'muse', 2), /worker_has_claims: 2 jobs claimed; wait or abandon them/);
-  assert.ok(loadOwnerWorkers(file).workers.has('muse'), 'a refused remove changes nothing');
+  // remove: never waits for claimed jobs (the service fences them, scripts/w6a-worker-removal-fences-claims.test.mjs), and records the grants it dropped.
   assert.throws(() => removeWorker(file, 'nobody'), /unknown worker "nobody"/);
   assert.equal(removeWorker(file, 'muse'), true);
   assert.equal(loadOwnerWorkers(file).workers.has('muse'), false);
@@ -55,7 +53,7 @@ try {
   assert.deepEqual(loadOwnerWorkers(file).repoPolicy('muse').repos, [], 're-adding a removed name starts with no grants');
   assert.throws(() => removeWorker(file, 'dot') && removeWorker(file, 'muse'), /cannot remove the only worker/);
 
-  // The CLI: add, claims refusal, remove, and the restart command.
+  // The CLI: add, remove with a claimed job on the queue, and the restart command.
   const cliHome = path.join(root, 'home'), cliConfig = defaultPath(cliHome, '.config/dot-bridge'), cliData = defaultPath(cliHome, '.local/share/dot-bridge');
   fs.mkdirSync(cliConfig, { recursive: true, mode: 0o700 }); fs.mkdirSync(cliData, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(cliConfig, 'workers.json'), JSON.stringify({ workers: { dot: { repos: [] } } }) + '\n', { mode: 0o600 });
@@ -73,10 +71,7 @@ try {
   const db = new DatabaseSync(path.join(cliData, 'bridge.db'));
   db.exec("CREATE TABLE assignments (request_id TEXT PRIMARY KEY, target_worker TEXT, status TEXT); INSERT INTO assignments VALUES ('r1','muse','claimed'),('r2','muse','done')");
   db.close();
-  run = dalan('worker', 'remove', 'muse');
-  assert.notEqual(run.status, 0); assert.match(run.stderr, /worker_has_claims: 1 job claimed; wait or abandon them/);
-  assert.ok(JSON.parse(fs.readFileSync(path.join(cliConfig, 'workers.json'), 'utf8')).workers.muse);
-  const db2 = new DatabaseSync(path.join(cliData, 'bridge.db')); db2.exec("UPDATE assignments SET status='done'"); db2.close();
+  // A claimed job does not stop the removal: revoking a worker never depends on settling its work (v3 W6.1).
   run = dalan('worker', 'remove', 'muse', '--json');
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).worker, 'muse');

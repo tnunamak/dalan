@@ -6972,20 +6972,35 @@ export class Store {
   }); }
   // Owner removed a worker (v3 W6.1 revocation): every job still queued for it settles `worker_authority_revoked`, through the
   // same cancel path as an owner cancel but with actor system, so the requester reads the reason. Pass `worker` for one removed
-  // name, or `keep` (the loaded worker names) to settle queued jobs bound to any name not in it. Claimed rows are never touched.
-  // Returns the settled request ids; settleRevokedWorkerJobsReport also returns the jobs it could not settle.
+  // name, or `keep` (the loaded worker names) to settle queued jobs bound to any name not in it. A job that name has already
+  // claimed is fenced the same way (W6.1: in-flight revoke fences the claim's mediated rights): its status becomes cancelled, so every
+  // later call on that claim is refused as assignment_cancelled. cancelInTransaction decides the lane, per Amendment 6: the fence
+  // is never stop evidence, so a job with outside effects is held and keeps charging its lane until stop proof or retirement.
+  // Finished jobs are not touched, so a result committed before the removal stays the original result.
+  // Returns the settled (queued) request ids; settleRevokedWorkerJobsReport also returns the fenced (claimed) ids and the held jobs.
   settleRevokedWorkerJobs(scope) { return this.settleRevokedWorkerJobsReport(scope).settled; }
-  // Each job settles in its own transaction. A job whose cancel throws stays queued (no worker can claim it, since its
-  // worker is gone) and is returned in `held` with the error, so one bad row can neither undo the others nor stop a boot.
+  // Each job settles in its own transaction. A job whose cancel throws stays as it was (a queued job cannot be claimed, since its
+  // worker is gone; a claimed job's claim is still the only run) and is returned in `held` with its status and the error, so one
+  // bad row can neither undo the others nor stop a boot. Ending again, or the next boot, retries a held job.
   settleRevokedWorkerJobsReport({worker,keep}) {
-    const rows=this.db.prepare("SELECT request_id,target_worker FROM assignments WHERE status='queued' AND target_worker IS NOT NULL").all()
-      .filter(row=>worker!==undefined?row.target_worker===worker:!keep.includes(row.target_worker));
-    const settled=[], held=[];
-    for(const {request_id,target_worker} of rows) {
-      try { this.transaction(()=>this.cancelInTransaction(request_id,'worker_authority_revoked','system')); settled.push(request_id); }
-      catch(error) { held.push({request_id,worker:target_worker,error:String(error?.message??error).slice(0,300)}); }
+    const gone=name=>worker!==undefined?name===worker:!keep.includes(name);
+    const queued=this.db.prepare("SELECT request_id,target_worker AS worker FROM assignments WHERE status='queued' AND target_worker IS NOT NULL").all()
+      .filter(row=>gone(row.worker));
+    const claimed=this.db.prepare("SELECT a.request_id,c.worker FROM assignments a JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.worker IS NOT NULL").all()
+      .filter(row=>gone(row.worker));
+    const settled=[], fenced=[], held=[];
+    for(const [status,rows,done] of [['queued',queued,settled],['claimed',claimed,fenced]]) for(const {request_id,worker:name} of rows) {
+      try {
+        // A job that finished or was cancelled since the scan is not this sweep's to settle.
+        const moved=this.transaction(()=>{
+          if(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(request_id)?.status!==status) return true;
+          this.cancelInTransaction(request_id,'worker_authority_revoked','system'); return false;
+        });
+        if(!moved) done.push(request_id);
+      }
+      catch(error) { held.push({request_id,worker:name,status,error:String(error?.message??error).slice(0,300)}); }
     }
-    return {settled,held};
+    return {settled,fenced,held};
   }
   cancelIfQueuedInTransaction(id) {
     if(!this.db.isTransaction)throw new Error('transaction_required');

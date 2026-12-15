@@ -288,9 +288,9 @@ const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
 // A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
 // The request log is created further down, so this block only records the outcome; it is logged once `log` exists.
-let bootRevokedSettled=[], bootRevokedHeld=[];
+let bootRevokedSettled=[], bootRevokedFenced=[], bootRevokedHeld=[];
 if(!legacyProfile) {
-  try { ({settled:bootRevokedSettled,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
+  try { ({settled:bootRevokedSettled,fenced:bootRevokedFenced,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
   catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
 }
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
@@ -331,10 +331,11 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
 if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
+if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
 for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
 if(bootRevokedHeld.length) {
-  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}: ${h.error}`);
-  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} queued job(s) for a removed worker could not be settled at startup and stay queued. No worker can claim them. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
+  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
+  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
     `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
 }
 const guardArtifactDownload = createArtifactDownloadGuard({log});
@@ -1265,13 +1266,15 @@ function sweepSkipped() {
   for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
   return ids;
 }
-// A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs: they settle worker_authority_revoked.
+// A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs, which settle worker_authority_revoked,
+// and its claimed jobs, which are fenced with the same reason (a fence is not stop evidence; see Store.settleRevokedWorkerJobsReport).
 function settleRevokedWorkerJobs(scope) {
-  const {settled:ids,held}=store.settleRevokedWorkerJobsReport(scope);
+  const {settled:ids,fenced,held}=store.settleRevokedWorkerJobsReport(scope);
   if(ids.length) log({kind:'worker_authority_revoked',count:ids.length,request_ids:ids.slice(0,20)});
+  if(fenced.length) log({kind:'worker_authority_revoked_fenced',count:fenced.length,request_ids:fenced.slice(0,20)});
   for(const item of held) log({kind:'worker_authority_revoked_held',...item});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
-  return ids;
+  for(const requestId of [...ids,...fenced]) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  return {settled:ids,fenced,held};
 }
 function notifyStalePrCancellation(requestId) {
   log({kind:'pr_head_mismatch_cancelled',request_id:requestId});
@@ -3661,7 +3664,14 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(typeof body.worker!=='string'||!body.worker) throw new Error('worker name required');
       if(loadWorkers(workersFile,{builtin:builtinMode}).workers.has(body.worker)) throw new Error('worker is still in workers.json; remove it with dalan worker remove');
-      return json(res,200,{worker:body.worker,settled:settleRevokedWorkerJobs({worker:body.worker})});
+      const outcome=settleRevokedWorkerJobs({worker:body.worker});
+      // The worker is already removed; a job that cannot be settled now is the owner's to act on, so tell the owner.
+      if(outcome.held.length) {
+        const lines=outcome.held.map(h=>`${h.request_id} [${h.status}]: ${h.error}`);
+        try { await ownerNotices.alert('Worker removed; '+outcome.held.length+' job(s) still pending',`${body.worker} is removed. These jobs could not be settled yet; a service restart retries them, or cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,`worker_removed_held:${body.worker}:${outcome.held.map(h=>h.request_id).join(',')}`); }
+        catch(error) { log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}); }
+      }
+      return json(res,200,{worker:body.worker,...outcome});
     }
     if(url.pathname.startsWith('/connect/')) {
       adminOperator(req);

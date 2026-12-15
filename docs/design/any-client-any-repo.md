@@ -119,7 +119,7 @@ The real control is the owner's standing grant, not `dry_run`. Without `dry_run`
 
 ## Design 6: add a worker after install
 
-`dalan worker add NAME` adds the name to `workers.json`, keeping a backup and an audit line. It enrolls the worker's relationship and tells the running service to reload its worker set. With no reload endpoint, it prints the single restart command. `dalan worker remove NAME` reverses it, but refuses while that worker holds claims. Then `dalan connect start --worker NAME` works for any name added this way.
+`dalan worker add NAME` adds the name to `workers.json`, keeping a backup and an audit line. It enrolls the worker's relationship and tells the running service to reload its worker set. With no reload endpoint, it prints the single restart command. `dalan worker remove NAME` reverses it; it never waits for that worker's claims, which are fenced. Then `dalan connect start --worker NAME` works for any name added this way.
 
 ## Review response
 
