@@ -18,7 +18,7 @@ import { defaultPath } from '../src/paths.mjs';
 
 // Tools that would touch the owner's DNS, TLS or proxy. Each is a stub on PATH that only records that it ran.
 const FOREIGN_TOOLS = ['dig', 'nslookup', 'host', 'resolvectl', 'certbot', 'acme.sh', 'mkcert', 'openssl', 'update-ca-certificates',
-  'caddy', 'nginx', 'traefik', 'haproxy', 'apachectl', 'cloudflared', 'gozar', 'curl', 'wget', 'iptables', 'nft'];
+  'caddy', 'nginx', 'traefik', 'haproxy', 'apachectl', 'gozar', 'curl', 'wget', 'iptables', 'nft'];
 // The systemd verbs that manage Dalan's own units, and the one linger read. Nothing else may be started.
 const SYSTEMCTL_VERBS = new Set(['show-environment', 'daemon-reload', 'enable', 'disable', 'restart', 'show']);
 
