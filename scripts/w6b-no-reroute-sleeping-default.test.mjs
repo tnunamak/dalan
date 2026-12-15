@@ -17,7 +17,6 @@ const repo = path.resolve(new URL('..', import.meta.url).pathname);
 fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6b-reroute-'));
 const config = path.join(home, '.config/dalan'), data = path.join(home, '.local/share/dalan');
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'reroute-fixture', alg: 'RS256', use: 'sig' };
 const jwks = http.createServer((_q, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ keys: [jwk] })); });
@@ -77,9 +76,12 @@ test.before(async () => {
     beta: { connections: [{ issuer, subject: 'owner', client_id: 'beta' }], repos: [] } } }), { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=owner\n`, { mode: 0o600 });
   server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let out = ''; server.stdout.on('data', x => { out += x; const m = /MCP listening on (?:0\.0\.0\.0|127\.0\.0\.1):(\d+)/.exec(out); if (m) port = Number(m[1]); });
-  server.stderr.on('data', x => stderr += x); server.once('exit', () => { exited = true; });
-  for (let i = 0; i < 200 && !port && !exited; i++) await sleep(25);
+  server.stderr.on('data', x => stderr += x);
+  // Wait for the listening line or the exit, not a fixed time: a loaded host can take many seconds to start a bridge.
+  port = await new Promise(resolve => {
+    let out = ''; server.stdout.on('data', x => { out += x; const m = /MCP listening on (?:0\.0\.0\.0|127\.0\.0\.1):(\d+)/.exec(out); if (m) resolve(Number(m[1])); });
+    server.once('exit', () => { exited = true; resolve(null); });
+  });
   assert.ok(port, stderr);
   secret = fs.readFileSync(path.join(config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   db = new DatabaseSync(path.join(data, 'bridge.db'), { readOnly: true });
@@ -116,7 +118,6 @@ test('RerouteSleepingDefault: a job named for the sleeping worker waits for it; 
     assert.match(pulls.byId.error ?? '', /assignment not found/, 'beta claim by id must be refused');
     assert.deepEqual(pulls.batch.claims, [], 'beta batch pull took the job');
     assert.match((await rpc('beta', 'get', { request_id: id })).error ?? '', /not found/, 'beta read the job');
-    await sleep(100);
   }
   assert.equal(rows('SELECT status FROM assignments WHERE request_id=?', id)[0].status, 'queued');
   assert.equal(assignmentsNamingBeta(id), 0, 'assignments or claims name beta');
