@@ -936,34 +936,45 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
     }
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
-    let named, refFields, link=null;
+    let named, refFields, link=null, unresolved=null;
     const selectedEffect=draft||requireDraft?'draft':'branch';
     const fieldsFor=generation=>[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,baseSha,id,generation,preparedHead];
     try {
       refFields=fieldsFor(generationFor(preparedHead));
       named=encodePublicationRef(refFields);
-      // W3-18: a later owner selection (another --base, or branch-only for a draft) that meets an earlier intent of this job on the same
-      // number is not a collision: it is a new intent under the next free number, linked to the earlier one. The earlier one is only read.
+      // W3-18: a later owner selection (another --base, or branch-only for a draft) is a new intent under the next free number, linked to the
+      // earlier one. An earlier intent of this job that is this very intent is adopted, so the ledger's own state rules apply and nothing is
+      // minted again. A new one is made only when every earlier intent is resolved. The earlier ones are only read.
       if(ledger&&typeof ledger.peek==='function'&&declaredEffect) {
         const earlier=[];
-        for(let n=refFields[9];earlier.length<8;n++) {
+        for(let n=1;earlier.length<16;n++) {
           const reply=await budget.read(signal=>ledger.peek({op_id:publicationOperationId(id,n)},{signal}));
           if(!reply?.op) break;
           earlier.push(reply.op);
         }
-        const first=earlier[0];
-        if(first) {
-          const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
-          const was=first.binding?.effect?.selected;
-          const reason=!sameBase?'owner_base':first.intent_sha256===named.sha256&&was==='draft'&&selectedEffect==='branch'?'owner_narrowed':null;
-          if(reason) {
-            link={from:first.op_id,reason,declared:declaredEffect,selected:selectedEffect};
-            refFields=fieldsFor(refFields[9]+earlier.length);
-            named=encodePublicationRef(refFields);
+        if(earlier.length) {
+          let adopted=null, narrowing=false;
+          for(const op of earlier) {
+            if(op.intent_sha256!==encodePublicationRef(fieldsFor(op.generation)).sha256) continue;
+            if(op.binding?.effect?.selected==='draft'&&selectedEffect==='branch') narrowing=true;
+            else { adopted=op.generation; break; }
+          }
+          if(adopted!==null) { refFields=fieldsFor(adopted); named=encodePublicationRef(refFields); }
+          else {
+            const first=earlier[0];
+            const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
+            const reason=!sameBase?'owner_base':narrowing?'owner_narrowed':null;
+            if(reason) {
+              unresolved=earlier.find(op=>!op.terminal)?.generation??null;
+              link={from:first.op_id,reason,declared:declaredEffect,selected:selectedEffect};
+              refFields=fieldsFor(Math.max(earlier.length+1,refFields[9]));
+              named=encodePublicationRef(refFields);
+            }
           }
         }
       }
     } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
+    if(unresolved!==null) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+unresolved+') is not settled, so a later selection is not started; nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
     if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }

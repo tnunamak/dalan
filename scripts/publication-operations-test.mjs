@@ -580,6 +580,66 @@ test('W3-18 materialize: --base chosen later after a first publication creates a
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('W3-44 a destination whose relationship ended is undeliverable and gets no event', async () => {
+  const root = tmp('w3-44c-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    admitJob(store, 'ledger_ended_1');
+    store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES('rel_ended','[]','x','outbound_only','inbox_only','none',?,?)").run('2026-12-14T09:00:00Z', '2026-12-14T09:30:00Z');
+    store.db.prepare("UPDATE assignments SET relationship_id='rel_ended' WHERE request_id='ledger_ended_1'").run();
+    const opId = uncertain(store, 'ledger_ended_1');
+    clock.t += PUBLICATION_RECONCILE_MS + 1; store.sweepPublications();
+    const before = store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n;
+    const late = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(late.op.observations.at(-1).notice, 'undeliverable');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 a retry of an uncertain linked run adopts its number, and a selection made while an earlier publication is unsettled writes nothing', async () => {
+  const root = tmp('w3-18c-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    gitIn(f.bare, 'branch', 'release', f.base);
+    const dyingAfterReserve = () => { const inner = ledgerOver(store, { trace: f.trace }); let reserved = false;
+      return { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+        settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } }; };
+    // Run 1 publishes fully (main). Run 2 chooses another base and dies after its push: generation 2, linked, uncertain.
+    const row = f.makeRow('ledger_adopt_1');
+    await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    await f.publish(row, { ledger: dyingAfterReserve(), prBase: 'release', branchOnly: true }).catch(() => {});
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    assert.equal(store.publication.show('ledger_adopt_1~2').stage, 'dispatch_uncertain');
+    const pushes = f.pushes();
+    // Run 3 asks for the same thing: it adopts generation 2 (the ledger's own rules apply), and mints no generation 3.
+    await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }), prBase: 'release', branchOnly: true }).catch(() => {});
+    assert.equal(store.publication.forRequest('ledger_adopt_1').length, 2, 'no third generation');
+    assert.equal(f.pushes(), pushes, 'read-only: nothing sent again');
+
+    // The log-absent path: run 1 never succeeded, so no publication-log row exists. A later --base meets an unsettled run 1 and writes nothing.
+    const g = fixture(tmp('w3-18d-')); const s2 = openStore(g.root, clock);
+    gitIn(g.bare, 'branch', 'release', g.base);
+    const dying2 = () => { const inner = ledgerOver(s2, { trace: g.trace }); let reserved = false;
+      return { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+        settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } }; };
+    const rowG = g.makeRow('ledger_adopt_2');
+    await refused(g.publish(rowG, { ledger: dying2() }));
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    const before = g.pushes();
+    const baseRefusal = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), prBase: 'release' }));
+    assert.equal(baseRefusal.refusal, 'earlier_publication_unresolved'); assert.match(baseRefusal.message, /generation 1/);
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
+    // Narrowing a draft whose first attempt is unsettled is refused the same way, with nothing sent.
+    const narrow = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), branchOnly: true }));
+    assert.equal(narrow.refusal, 'earlier_publication_unresolved');
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
+    assert.equal(s2.publication.forRequest('ledger_adopt_2').length, 1, 'no new intent was made');
+    s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('W3-45 the owner settles an uncertain stage with three commands, each with its refusals', async () => {
   const root = tmp('w3-45-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {
