@@ -886,6 +886,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (structured&&!nonblank(a.stop_rule))&&'assignment.stop_rule (a nonblank string)',
         ].filter(Boolean);
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
+        // The bridge reads only the top-level action; one inside the assignment is dropped, and a version 2 job is then
+        // refused as action_required. Say where it belongs before anything is sent.
+        if(isRecord(args.assignment)&&args.assignment.action!==undefined)
+          throw unavailable('action_required','assignment.action is not read. Move action to the top level of the tool call, beside assignment. No request was submitted.');
       }
 
       if(name==='dalan_work_offer'&&a?.execution_scope==='implementation'&&

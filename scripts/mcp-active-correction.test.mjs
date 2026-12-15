@@ -99,3 +99,22 @@ test('a version 2 correction carries its action, and a missing action is refused
   assert.equal(refused.structuredContent.request_certainty,'declined');
   assert.equal(refused.structuredContent.requester_advice[0].acceptable,'yes_after_fix');
 });
+
+test('an action inside the assignment is refused before sending, with where it belongs',async t=>{
+  // Two lanes put action inside assignment on 12-15; the bridge dropped it and the reply had no reason.
+  const sent=[];
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(path); return {};
+  }});
+  const misplaced={...assignment('fixture-misplaced-action','Choose Birch.'),schema_version:2,action:'Read the label.'};
+  for(const [name,extra] of [['dalan_work_offer',{}],['dalan_work_correct',{subagent_id:handle,prior_request_id:old}]]) {
+    const r=(await handleFrame({jsonrpc:'2.0',id:9,method:'tools/call',params:{name,arguments:{...extra,assignment:misplaced}}},{requesterWork:route})).result;
+    assert.equal(r.isError,true,name);
+    assert.equal(r.structuredContent.code,'action_required',name);
+    assert.equal(r.structuredContent.request_certainty,'not_sent',name);
+    assert.match(r.structuredContent.error,/top level/,name);
+  }
+  assert.deepEqual(sent.filter(p=>p==='/submit'),[]);
+});
