@@ -202,5 +202,8 @@ export function poolsView(store) {
   const names=new Set([...store.workers.workers.keys(),...store.db.prepare('SELECT pool FROM w1_pools').all().map(r=>r.pool)]);
   const audit=store.db.prepare('SELECT seq,pool,kind,generation,actor,at,previous,next FROM w1_pool_audit ORDER BY seq DESC LIMIT 20').all()
     .map(r=>({...r,previous:r.previous===null?null:JSON.parse(r.previous),next:JSON.parse(r.next)}));
-  return {pools:[...names].sort().map(pool=>poolStatus(store,pool)),audit};
+  // W1-42: the owner's check that every seat is accounted for. Counts for every state; the names only of what is a violation
+  // (unmarked, unaccounted), so a long history does not flood the view.
+  const accounting=pool=>{ const a=store.chargeAccounting(pool); return {counts:Object.fromEntries(Object.entries(a).map(([k,v])=>[k,v.length])),unmarked:a.unmarked,unaccounted:a.unaccounted}; };
+  return {pools:[...names].sort().map(pool=>({...poolStatus(store,pool),charge_accounting:accounting(pool)})),audit};
 }
