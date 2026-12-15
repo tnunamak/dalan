@@ -239,16 +239,24 @@ try {
   assert.doesNotMatch(lostPushReply, /dalan apply|push only|Published head SHA:/);
 
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
-  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft identity or state changed; publication not verified/);
+  const movedLedger = testLedger();
+  await assert.rejects(publish(makeRow('pubgrant_moved_1'), undefined, { ledger: movedLedger }), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'move-head'));
+  // W3-43: the draft at this ref has another head, so the live path records the contradiction and the lineage ends.
+  const moved = (await movedLedger.peek({ op_id: 'pubgrant_moved_1~1' })).op;
+  assert.equal(moved?.terminal, 'observed_conflict', 'a draft with another head ends the publication as observed_conflict');
   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'foreign-pr'));
   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
-    const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>row});
+    const mutationLedger=testLedger();
+    const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:mutationLedger,cwd:work,getCurrent:async()=>row});
     assert.match(reply,/Publication unverified:.*draft identity or state changed/);
+    // W3-43: only another head or base contradicts the intent; a closed or ready draft is a state change, not a conflict.
+    const mutated=(await mutationLedger.peek({op_id:row.request_id+'~1'})).op;
+    assert.equal(mutated?.terminal==='observed_conflict',['base-repo','base-ref'].includes(mutation),'conflict recorded for '+mutation);
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
     assert.doesNotMatch(reply,/Published head SHA:/);

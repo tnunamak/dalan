@@ -992,7 +992,11 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
            (prState==='open'||prState==='closed') && (isDraft==='true'||isDraft==='false')) {
           draftReadback = 'different_identity_or_state';
         }
-        if(ledger) await evidence('observe',{kind:'draft',exact:false,state:prState});
+        // A parsed pull request at this ref with another head or base contradicts the intent and ends its lineage (W3-43).
+        const contradicts = draftReadback==='different_identity_or_state' &&
+          (headSha!==expectedHead || baseRef!==targetBase || baseRepo.toLowerCase()!==repo.toLowerCase());
+        if(ledger) await evidence('observe',{kind:'draft',exact:false,state:prState,
+          ...(contradicts?{contradicts:true,pr_url,head:headSha,base:baseRef}:{})});
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
