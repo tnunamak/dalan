@@ -2,6 +2,12 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.82
+
+Status, owner calls and submits answer again on a busy bridge. In 0.9.81, a bridge with tens of thousands of finished jobs recounted them for every status call, so the bridge stayed fully busy and owner calls timed out. 0.9.82 keeps those counts for up to a minute, so the job counts that status shows can be up to a minute old.
+
+- Nothing else changes from 0.9.81. The database stays at schema 86, and older Dalan callers keep working as in 0.9.81.
+
 ## 0.9.81
 
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
