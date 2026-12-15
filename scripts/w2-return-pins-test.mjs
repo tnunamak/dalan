@@ -141,3 +141,18 @@ test('owner events never reach worker wakes and worker wakes never use owner eve
     assert.doesNotMatch(text(m),/dev\.dalan\.owner\./,`${m} must not name an owner event type`);
   assert.match(text('store.mjs'),/assignment\.available/,'the worker wake producer this pin guards is still in the store');
 });
+
+// W2a-43: the owner event comes from the result journal (continuing_events) and from nowhere else; owner alerts never send one.
+test('owner events are built only by the journal adapter and owner-attention is never a sender',()=>{
+  const files=readdirSync(src).filter(f=>f.endsWith('.mjs')&&!/\.test\.mjs$/.test(f));
+  const text=name=>readFileSync(new URL(name,src),'utf8');
+  const strip=code=>code.replace(/\/\*[\s\S]*?\*\//g,'').replace(/^\s*\/\/.*$/gm,'');
+  const importers=files.filter(f=>/from\s+['"]\.\/owner-wake-envelope\.mjs['"]/.test(text(f)));
+  assert.deepEqual(importers,['owner-feed-cloud-events.mjs'],'only the adapter imports the envelope');
+  const adapter=strip(text('owner-feed-cloud-events.mjs'));
+  assert.match(adapter,/store\.continuingEvents\(/,'the adapter reads the journal page');
+  assert.match(adapter,/continuing_events/);
+  assert.doesNotMatch(adapter,/\b(?:FROM|JOIN)\s+(?!continuing_events\b|bridge_state\b)\w+/i,'the adapter reads no event table but the journal (bridge_state is only its source id)');
+  const attention=strip(text('owner-attention.mjs'));
+  assert.doesNotMatch(attention,/owner-wake-envelope|owner-feed-cloud-events|ownerWakeEnvelope|cloudevents/i);
+});
