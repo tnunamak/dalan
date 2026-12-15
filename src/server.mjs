@@ -126,6 +126,7 @@ const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsume
 import { WORKER_QUESTION_GUIDANCE, WORKER_QUESTION_GUIDANCE_DIRECT, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue } from './claim-internal-error.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
@@ -690,7 +691,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
   const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
-  const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
+  const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
@@ -2710,8 +2711,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     let terminal;
     const tracksClaim=rpc.method==='tools/call'&&rpc.params?.name==='claim';
     if(tracksClaim)outcome.state.claim_boundary='sdk_before_dispatch';
+    const claimArgs=rpc.params?.arguments??{};
+    // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
+    const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
+    const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
+      internalErrorFrame:tracksClaim?claimTraceFrame:undefined,
       recoverDispatch:tracksClaim?message=>{
         const args=message.params?.arguments??{};
         const e=observeClaimFailure('sdk_dispatch',()=>sealing()?null:claimObservation(args,principal));
@@ -2726,7 +2732,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;
-        } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+        } catch(error) { if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
       if(!terminal&&sdkErrorCode!==undefined) {

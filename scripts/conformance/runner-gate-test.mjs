@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,28 +14,73 @@ function fails(input, message) {
   assert.ok(result.errors.includes(message), `expected ${JSON.stringify(result.errors)} to include ${message}`);
   assert.equal(result.exitStatus, 1);
 }
-// A known v3 divergence passes only at its own expire step, only by the extra stop observation, and only for listed traces.
-const ev = (type, seq, over = {}) => ({ v: 0, source: 'urn:fixture:job-store', id: `J:${seq}`, job: 'J', seq, revision: seq, epoch: 1, type, ...(type === 'expired' ? { state: 'queued' } : {}), ...over });
-const diverged = (id, step, types = ['stop_observed', 'expired'], extra = [], { revision = step + 1, expiredOver = {}, otherSteps = [], unsupportedSteps = 0 } = {}) => ({
-  id, status: 'FAIL', invariantViolations: 0, unsupportedSteps, semanticDivergences: [step, ...extra],
-  steps: [{ index: step, kind: 'command', status: 'FAIL', input: { command: { op: 'expire' } },
-    expected: { reply: { ok: true, value: { revision: step } }, events: [ev('expired', step)] },
-    actual: { reply: { ok: true, value: { revision } }, events: types.map((type, i) => ev(type, step + i, type === 'expired' ? expiredOver : {})) } }, ...otherSteps],
-});
+// Use the immutable golden expire event and the adjacent command history.
+const stopState = { T08: 'leased', T20: 'awaiting_input', T26: 'result_staged' };
+function diverged(id) {
+  const trace = JSON.parse(readFileSync(new URL(`./fixtures/traces/${id}.json`, import.meta.url), 'utf8'));
+  const index = KNOWN_V3_DIVERGENCES[id].step;
+  const steps = trace.steps.map((s, i) => ({
+    index: i, kind: s.control ? 'control' : 'command',
+    input: s.control ?? s.input, expected: s.expect, actual: structuredClone(s.expect),
+    invariants: [], status: 'PASS', ...(s.control ? {} : { semanticMatch: true }),
+  }));
+  const step = steps[index];
+  const [want] = step.expected.events;
+  const fence = steps.at(-1);
+  Object.assign(step, {
+    status: 'FAIL', semanticMatch: false,
+    actual: {
+      reply: { ok: true, value: { revision: step.expected.reply.value.revision + 1 } },
+      events: [{ ...want, type: 'stop_observed', state: stopState[id] },
+        { ...want, id: `${want.job}:${want.seq + 1}`, seq: want.seq + 1, revision: want.revision + 1 }],
+    },
+  });
+  // The fence op's failed reply is semantically correct; a projected
+  // revision offset can make the full comparison fail without a divergence.
+  Object.assign(fence, { status: 'FAIL', semanticMatch: true });
+  fence.actual.reply = { ...fence.actual.reply, revision: 100 };
+  return { id, status: 'FAIL', invariantViolations: 0, unsupportedSteps: 0,
+    semanticDivergences: [index], firstDivergingStep: index, failedSteps: 2, totalSteps: steps.length, steps };
+}
 const withResult = r => ({ ...good, results: good.results.map(x => x.id === r.id ? r : x) });
-for (const [id, { step }] of Object.entries(KNOWN_V3_DIVERGENCES)) assert.deepEqual(evaluateGate(withResult(diverged(id, step))), { exitStatus: 0, errors: [] }, id);
-fails(withResult(diverged('T08', 3, ['expired'])), 'trace or storage invariant failure');
-fails(withResult(diverged('T08', 3, ['stop_observed', 'expired', 'expired'])), 'trace or storage invariant failure');
-// The fence step after the expiry must actually run: an unsupported step or a failed control step is not a known divergence.
-fails(withResult(diverged('T08', 3, undefined, [], { unsupportedSteps: 1, otherSteps: [{ index: 5, kind: 'command', status: 'UNSUPPORTED' }] })), 'trace or storage invariant failure');
-fails(withResult(diverged('T08', 3, undefined, [], { otherSteps: [{ index: 4, kind: 'control', status: 'FAIL' }] })), 'trace or storage invariant failure');
-// The expiry itself must match the fixture apart from the extra event: same epoch, and exactly one revision later.
-fails(withResult(diverged('T08', 3, undefined, [], { expiredOver: { epoch: 2 } })), 'trace or storage invariant failure');
-fails(withResult(diverged('T08', 3, undefined, [], { revision: 5 })), 'trace or storage invariant failure');
-fails(withResult(diverged('T08', 3, undefined, [4])), 'trace or storage invariant failure');
-fails(withResult(diverged('T08', 4)), 'trace or storage invariant failure');
-fails(withResult(diverged('T01', 3)), 'trace or storage invariant failure');
-fails(withResult({ ...diverged('T08', 3), invariantViolations: 1 }), 'trace or storage invariant failure');
+for (const id of Object.keys(KNOWN_V3_DIVERGENCES)) assert.deepEqual(evaluateGate(withResult(diverged(id))), { exitStatus: 0, errors: [] }, id);
+const mutations = {
+  'missing stop': (_, s) => s.actual.events.shift(),
+  'extra expiry': (_, s) => s.actual.events.push(s.actual.events[1]),
+  'unsupported step alone': r => { r.steps.at(-1).status = 'UNSUPPORTED'; },
+  'control step failure alone': r => { r.steps.find(s => s.kind === 'control').status = 'FAIL'; },
+  'invariant failure alone': r => { r.invariantViolations = 1; },
+  'second semantic divergence': r => { r.semanticDivergences.push(4); },
+  'unexpected trace': r => { r.id = 'T01'; },
+  'wrong expire step': (_, s) => { s.index += 1; },
+  'wrong expire epoch': (_, s) => { s.actual.events[1].epoch += 1; },
+  'wrong reply revision': (_, s) => { s.actual.reply.value.revision += 1; },
+  'wrong stop version': (_, s) => { s.actual.events[0].v += 1; },
+  'wrong stop source': (_, s) => { s.actual.events[0].source = 'wrong'; },
+  'wrong stop job': (_, s) => { s.actual.events[0].job = 'other'; },
+  'wrong stop epoch': (_, s) => { s.actual.events[0].epoch += 1; },
+  'wrong stop state': (_, s) => { s.actual.events[0].state = 'queued'; },
+  'wrong expired state': (_, s) => { s.actual.events[1].state = 'running'; },
+  'swapped event order': (_, s) => { s.actual.events.reverse(); },
+  'error reply': (_, s) => { s.actual.reply.ok = false; },
+  'wrong stop seq': (_, s) => { s.actual.events[0].seq += 1; },
+  'wrong stop revision': (_, s) => { s.actual.events[0].revision += 1; },
+  'expiry seq jump of +2': (_, s) => { s.actual.events[1].seq += 1; },
+  'expiry revision jump of +2': (_, s) => { s.actual.events[1].revision += 1; },
+  'missing expected step result': (_, s) => { delete s.expected; },
+};
+const missed = [];
+for (const [name, mutate] of Object.entries(mutations)) {
+  const run = diverged('T08');
+  mutate(run, run.steps[3]);
+  try {
+    const result = evaluateGate(withResult(run));
+    if (result.exitStatus !== 1 || !result.errors.includes('trace or storage invariant failure')) missed.push(name);
+  } catch (error) {
+    missed.push(`${name} (threw ${error.name})`);
+  }
+}
+assert.deepEqual(missed, [], 'unexpected outcomes from single-clause negatives');
 fails({ ...good, selectedIds: ids.slice(0, 1), results: good.results.slice(0, 1) }, 'incomplete trace selection: expected all 42 manifest traces');
 fails({ ...good, results: [] }, 'incomplete trace results: expected one result for each of 42 manifest traces');
 const wrongCorpusIds = ids.map((id, index) => index === 41 ? 'T99' : id);

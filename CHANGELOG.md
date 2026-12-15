@@ -2,6 +2,15 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.85
+
+Workers that report back late are told what to fix, claim errors can be traced, and hosted workers see the question tool in more places.
+
+- When a worker reports back on a job after its deadline, and that report would be sent back with advice ("read the workspace, then finish again" or "you have a sealed change: finish as completed"), the worker now gets that advice instead of a bare error, and the job stays held as it was. A late report that is cut off because the job is being withdrawn is now recorded as a cancel together with its output.
+- When a worker's claim fails with an internal error, the error now carries a trace id. The bridge's request log keeps one entry under that id with the job's state before and after the call, the worker's free lanes and queue count, and the redacted error. Normal claims and typed refusals log nothing new and are no slower.
+- Hosted workers on the batch catalog see the question and answer tools directly, and a worker's view of its active job names the question tool. Strict protocol jobs no longer get question guidance in their claim reply.
+- The database stays at schema 88, so going back to 0.9.84 needs no restore. The W1 fair claim order still ships switched off (`DALAN_W1_LIVE`).
+
 ## 0.9.84
 
 Callers that name no reader for a job are now refused, as announced in 0.9.83. The bridge also stops spending CPU on old wake history, restore catches a deleted newest backup record, and workers get a fix for a finish they sent with an extra field.

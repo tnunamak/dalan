@@ -432,7 +432,7 @@ try {
     const scans=[...statements].filter(sql=>/^\s*SELECT/i.test(sql)&&/notifications/.test(sql)).map(sql=>[sql,prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail)]).filter(([,plan])=>plan.some(d=>/^SCAN notifications\b/.test(d)));
     assert(scans.length===0,'re-wake statements scan notifications: '+JSON.stringify(scans));
     console.log(`  timings: not-due tick ${worst.toFixed(1)} ms, due tick ${due.ms.toFixed(1)} ms, re-wake send check ${send.ms.toFixed(1)} ms (100 queued, 100k notifications)`);
-    // A named route counts recent delivered wakes on every drain tick, which the tick above does not reach.
+    // A named built-in callback route counts recent delivered wakes on every drain tick, which the tick above does not reach.
     // Its plan must bound the index range by time, not walk every delivered wake of the subscription (a SEARCH on
     // subscription_id and state alone read 100k rows, about 80 ms, twice a second on the live store).
     const timeBounded=sql=>prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail).some(d=>/^SEARCH n USING INDEX notifications_wake_time \(subscription_id=\? AND state=\? AND <expr>>\?\)/.test(d));

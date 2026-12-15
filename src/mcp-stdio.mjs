@@ -13,8 +13,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { redactOutput, redactSinkText } from './redaction.mjs';
+import { redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
+import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
@@ -1242,6 +1243,13 @@ export async function main({ input = process.stdin, output = process.stdout, max
     }
     const work=handleFrame(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
+      if(message?.method==='tools/call'&&message.params?.name==='claim'){
+        try {
+          const trace_id=recordClaimInternalError({log:row=>process.stderr.write(`dalan mcp: ${safeDiagnostic(JSON.stringify(redactLogEntry(row)),8000)}\n`),
+            args:message.params.arguments??{},error,transport:'stdio'});
+          return send(rpcError(message?.id??null,-32603,`internal error (trace_id ${trace_id})`,{trace_id}));
+        } catch { /* the plain internal error below */ }
+      }
       return send(rpcError(message?.id??null,-32603,'internal error'));
     }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});
     inflight.add(work);

@@ -57,6 +57,8 @@ try {
   assert.ok(batch.value?.claims?.[0]?.claim_id, JSON.stringify(batch));
   const grant = batch.value.claims[0];
   assert.equal(grant.request_id, id);
+  assert.ok(Buffer.byteLength(JSON.stringify(grant)) < 600, 'the compact grant fits below 600 bytes');
+  assert.doesNotMatch(JSON.stringify(grant), /ask_question|release your claim/i, 'the compact grant carries no question guidance');
   // The compact grant stays small and points at get; the get reply for the claim names the direct question tool.
   const read = await adapter.mcp('W1', 'get', { request_id: id, claim_id: grant.claim_id });
   assert.match(read.value?.guidance ?? '', /ask the owner with ask_question/, JSON.stringify(read.value?.guidance));
@@ -86,3 +88,19 @@ try {
   assert.equal(consumed.value?.answer, 'Use option A.', JSON.stringify(consumed));
   console.log('PASS batch-claim-v1 direct question parks, requester answers, next claim consumes');
 } finally { await adapter.close(); }
+
+// Strict protocol jobs must be admitted by their own server catalog.
+const strictAdapter = new DotBridgeAdapter({ serverEnv: { DOT_BRIDGE_CATALOG_PROFILE: 'protocol-v0' } });
+try {
+  await strictAdapter.init(); await strictAdapter.reset();
+  const submitted = await strictAdapter.invoke('owner', {
+    v: 0, op: 'submit', job: 'J', key: 'strict-submit',
+    body: {source:'git:BASE',scope:'read:fixture',policy:'P0',destination:'owner-inbox',retainUntil:1000},
+  });
+  assert.equal(submitted.reply?.ok, true, JSON.stringify(submitted));
+  const strict = await strictAdapter.mcp('W2', 'claim', {
+    request_id: strictAdapter.requestId('J'), claimant: 'W2', command_key: 'strict-claim', expected_revision: 1,
+  });
+  assert.ok(strict.value?.claim_id, JSON.stringify(strict));
+  assert.doesNotMatch(strict.value.guidance ?? '', /ask_question|release your claim/i);
+} finally { await strictAdapter.close(); }
