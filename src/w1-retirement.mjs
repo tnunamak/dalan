@@ -144,13 +144,15 @@ function retirementBlocker(store,review,hold,policy) {
   if(policy.require_physical_headroom) return {reason:'physical_ceiling_unproven',message:'This pool requires proof of physical headroom before a retirement, and none is recorded.'};
   // v3: refuse if the old epoch can still obtain mediated writes or a shared credential might authorize overlapping
   // work. The claim must still be the held, expired epoch (not revived). A live write or command tool grant of the worker
-  // or of this job (fenceRefusal outside_effect_tools) is such a credential: revoking it lets the bridge release the lane
-  // on the fenced-epoch basis, which is a release basis and not stop proof.
+  // or of this job (fenceRefusal outside_effect_tools) is such a credential, so retirement is refused until it is revoked.
+  // Revoking it does not free the lane by itself (W1-20): a run that was shown the tool, or called it, carries the disclosure mark
+  // (fenceRefusal exposed_unproven), which a revoke does not take back. The lane then leaves only by the host's stop proof or by
+  // retirement, as the held_stop_unproved notice (src/alerts.mjs) says. Only a run never shown the tool is freed on the fence.
   const claim=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(review.request_id,review.claim_id);
   const refusal=claim?store.fenceRefusal(claim):null;
   if(!claim||claim.epoch!==review.epoch||!store.leaseExpired(claim)||!hold||refusal?.startsWith('outside_effect_tools'))
     return {reason:'old_epoch_unfenced',message:refusal?.startsWith('outside_effect_tools')
-      ?`The old run can still use ${refusal.slice('outside_effect_tools: '.length)}. Revoke that grant; the bridge then releases the lane because the old epoch is fenced and has no outside effect. That is not proof the run stopped, and it needs no retirement.`
+      ?`The old run can still use ${refusal.slice('outside_effect_tools: '.length)}. Revoke that grant first: no charge is retired while the run can still use a tool that acts outside the claim. Revoking it does not free the lane by itself. The lane is freed when the host shows the run stopped, or when you retire the charge (retirement is off by default: dalan retire policy set, then dalan retire decide). Only a run that was never shown the tool is freed on the revoke alone, and that is not proof it stopped.`
       :'The held epoch is not fenced (it is live again or no longer held).',...(refusal?{fence_refused:refusal}:{})};
   return null;
 }
