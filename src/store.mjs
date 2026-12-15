@@ -74,6 +74,7 @@ import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeRe
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
+import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkJobBytes} from './job-delete.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
@@ -1554,6 +1555,7 @@ export class Store {
       migrateLocalAttachmentRoute(this.db);
       migrateLocalAttachmentVerifications(this.db);
       migrateW2ReturnJournal(this.db);
+      migrateJobDeletion(this.db);
       migrateW1Exchanges(this.db);
       migrateW2InboxPositions(this.db);
       migrateW2OwnerPolicy(this.db);
@@ -2227,7 +2229,7 @@ export class Store {
     return homeOwnerTokens(secret, id, validHandle).some(candidate => candidate.length === token.length &&
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
-  owner(id, token) {
+  owner(id, token, {deleted=false}={}) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id)??heldOwnerRow(this.db,id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
@@ -2243,7 +2245,7 @@ export class Store {
         throw error;
       }
     }
-    this.assertProtocolAvailable(id);
+    if(!deleted)this.assertProtocolAvailable(id);
   }
   ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
     return this.transaction(()=>{
@@ -2562,7 +2564,9 @@ export class Store {
     return projected?{...projected,mode:w2ReturnRecord(this.db,id)?.mode??W2_DEFAULT_RETURN_MODE}:null;
   }
   readW2Inbox(id,ownerToken) {
-    this.owner(id,ownerToken);
+    this.owner(id,ownerToken,{deleted:true});
+    const gone=jobDeletion(this.db,id);
+    if(gone)return {state:'deleted',deleted_at:gone.deleted_at};
     return this.w2Projection(id);
   }
   readW2Report(id,ownerToken,reference) {
@@ -2848,7 +2852,28 @@ export class Store {
     return out;
   }); }
   isProtocolJob(id) { return !!this.db.prepare('SELECT 1 FROM protocol_jobs WHERE request_id=?').get(id); }
-  assertProtocolAvailable(id) { return checkProtocolAvailable(this,id); }
+  assertProtocolAvailable(id) {
+    if(jobDeletion(this.db,id))throw deletedError(id);
+    return checkProtocolAvailable(this,id);
+  }
+  // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Bytes go at once, whatever the retention.
+  // Owner revocation must call removeJobBytesInTransaction/unlinkJobBytes (src/job-delete.mjs) too: one place takes the bytes.
+  deleteJob(id,ownerToken) {
+    this.owner(id,ownerToken,{deleted:true});
+    const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+    if(!row)throw Object.assign(new Error('only a stored job can be deleted'),{code:'delete_not_stored'});
+    const prior=jobDeletion(this.db,id);
+    if(prior)return {request_id:id,deleted:true,deleted_at:prior.deleted_at,replayed:true};
+    if(!['finished','cancelled'].includes(row.status))
+      throw Object.assign(new Error(`job ${id} is ${row.status}; cancel it first, then delete it`),{code:'delete_not_terminal'});
+    const at=this.stamp();
+    const paths=this.transaction(()=>{
+      this.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(id,at,row.status);
+      return removeJobBytesInTransaction(this.db,id);
+    });
+    const failed=unlinkJobBytes(paths);
+    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
+  }
   protocolListingLive(id) {
     const protocol=this.getProtocol(id);
     return !protocol||protocol.retain_until_ms>this.nowMs()&&!!this.db.prepare('SELECT 1 FROM job_retention_policy WHERE job=?').get(id)&&!this.db.prepare('SELECT 1 FROM job_retention_tombstones WHERE job=?').get(id);

@@ -1,6 +1,7 @@
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
+import {deletedArtifactJob,deletedError} from './job-delete.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute } from './requester-route.mjs';
@@ -808,7 +809,7 @@ function attachmentReply(res,run) {
     throw error;
   }
 }
-function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-capability']); }
+function adminOwner(req,idValue,options) { store.owner(id(idValue),req.headers['x-owner-capability'],options); }
 // Cancel names its two non-owner outcomes instead of the generic denial: an
 // unknown job is unknown_request, and a job this home's owner credentials
 // cannot be attributed to says why in one sentence naming the fix. A foreign
@@ -3321,7 +3322,7 @@ const adminServer=http.createServer(async(req,res)=>{
         owner:req.headers['x-owner-capability'],res}))return;
       const artifactId=id(url.searchParams.get('id'),'artifact_id');
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
-      if(!row) throw new Error('artifact not found');
+      if(!row) { const gone=deletedArtifactJob(store.db,artifactId); if(gone) { adminOwner(req,gone,{deleted:true}); throw deletedError(gone); } throw new Error('artifact not found'); }
       adminOwner(req,row.request_id);
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
@@ -3769,6 +3770,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
       const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
     }
+    if(url.pathname==='/delete'&&req.method==='POST') {
+      const requestId=id(body.id);
+      return json(res,200,store.deleteJob(requestId,req.headers['x-owner-capability']));
+    }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);
       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
@@ -3849,6 +3854,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
     if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});

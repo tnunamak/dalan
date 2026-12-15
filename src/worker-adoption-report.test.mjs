@@ -157,12 +157,12 @@ test('daily evidence: a finish alone is neither a read nor a use; reads and uses
   const uses=[...rows('read-then-used','dot','2026-12-06T09:00:00.000Z')];
   const day1=releaseAdoptionReport({...base,day:'2026-12-05',reads,uses});
   const day2=releaseAdoptionReport({...base,day:'2026-12-06',reads,uses});
-  assert.equal(day1.workers.dot.exact_reads,2);       // read-twice once, read-then-used once; finished-only in neither
-  assert.equal(day1.workers.dot.use_receipts,0);
+  assert.equal(day1.workers['dot'].exact_reads,2);       // read-twice once, read-then-used once; finished-only in neither
+  assert.equal(day1.workers['dot'].use_receipts,0);
   assert.equal(day1.workers.muse.exact_reads,1);      // 23:59:59.999 is day 1
   assert.equal(day2.workers.muse.exact_reads,1);      // 00:00:00.000 is day 2
-  assert.equal(day2.workers.dot.exact_reads,0);
-  assert.equal(day2.workers.dot.use_receipts,1);      // used the next day
+  assert.equal(day2.workers['dot'].exact_reads,0);
+  assert.equal(day2.workers['dot'].use_receipts,1);      // used the next day
   assert.deepEqual(Object.keys(day1.workers),['dot','muse']);
   assert.match(day1.reads_and_use_coverage,/finish alone counts in neither/);
   assert.deepEqual(releaseAdoptionReport({...base,day:'2026-12-05',reads,uses}),day1,'replay is identical');
@@ -187,9 +187,9 @@ test('daily evidence from the real tables: the finishing worker, receipts only, 
     store.db.prepare("INSERT INTO owner_use_receipts(request_id,revision,receipt,actor,at) VALUES(?,?,?,?,?)").run('fixture_used',null,null,'o','2026-12-06T01:00:00.000Z');
     const opts={now:Date.parse('2026-12-07T00:00:00.000Z'),handoffs:[]};
     const one=collectReleaseAdoption(store.db,{...opts,day:'2026-12-05'}),two=collectReleaseAdoption(store.db,{...opts,day:'2026-12-06'});
-    assert.equal(one.workers.dot.exact_reads,2);assert.equal(one.workers.dot.use_receipts,0);
-    assert.equal(two.workers.dot.exact_reads,0);assert.equal(two.workers.dot.use_receipts,1);
-    assert.equal(one.workers.dot.claimed_slot_hours,one.workers.dot.claimed_ms/3_600_000,'existing fields stay');
+    assert.equal(one.workers['dot'].exact_reads,2);assert.equal(one.workers['dot'].use_receipts,0);
+    assert.equal(two.workers['dot'].exact_reads,0);assert.equal(two.workers['dot'].use_receipts,1);
+    assert.equal(one.workers['dot'].claimed_slot_hours,one.workers['dot'].claimed_ms/3_600_000,'existing fields stay');
     assert.doesNotMatch(JSON.stringify(one),/fixture_|inert|fixture output/);
   }finally{store.db.close();}
 });
