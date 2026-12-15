@@ -111,7 +111,7 @@
   },
   "src/consumer.mjs": {
     "imports": [],
-    "tokens": 1
+    "tokens": 5
   },
   "src/consumers.mjs": {
     "imports": [],
@@ -467,7 +467,7 @@
   },
   "src/server.mjs": {
     "imports": [],
-    "tokens": 45
+    "tokens": 48
   },
   "src/service-auto-update.mjs": {
     "imports": [],
