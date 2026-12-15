@@ -9,6 +9,12 @@ class FinishResultInputError extends Error {
     this.action=action;
   }
 }
+export function finishUnknownFieldError(field) {
+  const action=field==='epoch'
+    ?'finish takes no epoch; your claim_id already names the epoch. Call finish again with the same claim_id and without epoch. Nothing was recorded, and your claim is still open.'
+    :`finish takes no ${field}. Call finish again with the same claim_id and without ${field}. Nothing was recorded, and your claim is still open.`;
+  return new FinishResultInputError('finish_unknown_field',action);
+}
 export function blockedReportReason(summary) {
   if(typeof summary!=='string')return null;
   const match=/^reason: ([a-z_]+),? ([\s\S]+)$/.exec(summary);

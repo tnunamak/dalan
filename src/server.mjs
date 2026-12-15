@@ -1,4 +1,4 @@
-import {checkFinishResult,finishResultWorkerReply} from './finish-result.mjs';
+import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
@@ -1101,7 +1101,12 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
   const s=definition.inputSchema;
   if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true});
-  for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) throw new Error(name==='run_check'?`unknown field ${field}: ${argumentFixes.run_check.check_id}`:`unknown field ${field}`);
+  for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) {
+    if(name==='finish') throw finishUnknownFieldError(field);
+    if(name==='run_check') throw new Error(`unknown field ${field}: ${argumentFixes.run_check.check_id}`);
+    const epochNote=field==='epoch'&&Object.hasOwn(s.properties,'claim_id')?' Your claim_id already names the epoch.':'';
+    throw new Error(`unknown field ${field}: ${name} does not take ${field}; call ${name} again without it.${epochNote} Nothing was recorded.`);
+  }
   for(const field of s.required) if(!Object.hasOwn(args,field)) throw refuse('missing',field);
   if(name==='claim'&&batchClaimProfile) {
     if(Object.hasOwn(args,'next')===Object.hasOwn(args,'request_id')) throw new Error('supply exactly one of request_id or next');
