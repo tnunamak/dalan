@@ -5,7 +5,7 @@
 // the way T3 does). The thread states come from the R4 measurement on T3 4643: scripts/fixtures/t3-r4-thread-states.mjs.
 import { rejects } from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join, resolve } from 'node:path';
@@ -59,6 +59,9 @@ async function waitFor(fn, label, timeout = 10000) {
   while (Date.now() - start < timeout) { if (await fn()) return; await sleep(50); }
   throw new Error(`timeout: ${label}`);
 }
+// How many times the bridge has read a thread from T3 (every call is logged by the fake): a restarted bridge that has
+// re-read the parent has evaluated its held wakes, so a "nothing was sent" check after it is not a guess about timing.
+const inspectCalls = () => { try { return readFileSync(join(home, 't3-argv.jsonl'), 'utf8').split('\n').filter(l => /"(inspect|read)"/.test(l)).length; } catch { return 0; } };
 async function start(crash, requestId) {
   env.DOT_BRIDGE_CRASH_AT = crash || ''; env.DOT_BRIDGE_CRASH_REQUEST_ID = requestId || '';
   service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -361,7 +364,7 @@ if(sub==='inspect'||sub==='read') {
   const offFinished = await tool('finish', { request_id: offDone, claim_id: offDoneClaim.claim_id, outcome: 'completed', summary: 'off done', result: 'off done' });
   assert(!offFinished.error, `finish while paused: ${JSON.stringify(offFinished)}`);
   await finishRefused(offRefused, offRefusedClaim.claim_id, 'off');
-  await sleep(600);
+  await waitFor(() => questionNotice(offQuestion) && resultNotice(offDone) && resultNotice(offRefused), 'each event is recorded while the wake is off');
   const offKeys = { question: questionNotice(offQuestion)?.id, completion: resultNotice(offDone)?.id, refusal: resultNotice(offRefused)?.id };
   assert(Object.values(offKeys).every(Boolean), `an event was not recorded while the wake was off: ${JSON.stringify(offKeys)}`);
   assert(tickets === offTickets && (await transcript()).length === offLines, 'a wake was sent while delivery was paused');
@@ -377,7 +380,6 @@ if(sub==='inspect'||sub==='read') {
   assert((await cli('resume')).code === 0, 'resume');
   await waitFor(async () => (await Promise.all(Object.values(offKeys).map(async id => (await marked(id)).length))).every(n => n === 1), 'each event is delivered once after resume');
   assert(questionNotice(offQuestion).id === offKeys.question && resultNotice(offDone).id === offKeys.completion && resultNotice(offRefused).id === offKeys.refusal, 'resume changed an event key');
-  await sleep(300);
   assert(tickets === offTickets + 3, `resume dispatched ${tickets - offTickets} times for three events`);
   log('wake off: question, completion and refusal are each recoverable from inbox and get with zero wakes; resume sends each once under its original key');
 
@@ -484,8 +486,9 @@ if(sub==='inspect'||sub==='read') {
   // T14, stale generation: the key is presented again after a restart while the parent is still on a superseded
   // generation. The wake stays held under the same key and nothing reaches the thread.
   const staleTickets = tickets, staleLines = (await transcript()).length, staleNotice = questionNotice(rewound);
+  const inspectsBefore = inspectCalls();
   await stop(); await start();
-  await sleep(800);
+  await waitFor(() => inspectCalls() > inspectsBefore, 'the restarted bridge re-read the rewound parent');
   assert(questionNotice(rewound).id === staleNotice.id && questionNotice(rewound).kind === 'wait' && questionNotice(rewound).state === 'pending' && tickets === staleTickets && (await transcript()).length === staleLines, 'a stale generation was woken after a restart');
   assert((await marked(staleNotice.id)).length === 0, 'the held wake reached the thread');
   // The same run count with a different run id is a superseded generation too (the thread was rewound, then run again).
@@ -498,7 +501,6 @@ if(sub==='inspect'||sub==='read') {
   await ask(replaced, 'QREPLACED', 'Question after the run was replaced?');
   await waitFor(() => questionNotice(replaced)?.kind === 'wait', 'replaced run held');
   assert(/parent run changed since submit/.test(questionNotice(replaced).last_error), questionNotice(replaced).last_error);
-  await sleep(500);
   assert(tickets === replacedTickets && (await transcript()).length === replacedLines && (await marked(questionNotice(replaced).id)).length === 0, 'a replaced run was woken');
   log('stale generation: a rewound or replaced parent run holds the wake under the same key; a restart sends nothing');
 
