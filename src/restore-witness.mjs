@@ -165,7 +165,7 @@ export function latestWitness(witnessRoot, homeId) {
     // existed, so its absence is a deletion, not an upgrade. A checkpoint that does not verify is damaged, not legacy.
     for (const name of names) {
       const present = readRecord(dir, name, key);
-      if (!present) throw unverifiedRestore('restore_witness_invalid', `a witness checkpoint in ${dir} is damaged or not signed by the witness key, and there is no signed head record; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
+      if (!present) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoint ${name} in ${dir} is damaged or not signed by the witness key, and there is no signed head record; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
       if (present.record.head_required) throw unverifiedRestore('restore_witness_invalid', `the signed head record is missing from ${dir}, though checkpoints written since the head was introduced exist there; which checkpoint is latest cannot be shown, so an older copy cannot be shown to be the latest state. Nothing was changed. ${repairHint}`);
     }
   }
