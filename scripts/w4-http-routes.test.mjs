@@ -22,12 +22,12 @@ import { until, childOutput, directoryChanges } from '../src/test-support/until.
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const HOUR = 3_600_000;
 
-export async function startBridge(label) {
+export async function startBridge(label, limits = {}) {
   const home = mkdtempSync(join(tmpdir(), `dalan-w4-http-${label}-`));
   const config = join(home, '.config/dot-bridge'), clockFile = join(home, 'clock'), ackFile = join(home, 'tick-ack');
   mkdirSync(config, { recursive: true });
   // One hour is the shortest settlement horizon limits.json accepts.
-  writeFileSync(join(config, 'limits.json'), JSON.stringify({ settlement_horizon_ms: HOUR }), { mode: 0o600 });
+  writeFileSync(join(config, 'limits.json'), JSON.stringify({ settlement_horizon_ms: HOUR, ...limits }), { mode: 0o600 });
   writeFileSync(clockFile, '0'); writeFileSync(ackFile, '0');
   const baseMs = Date.now();
   const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1',
@@ -84,6 +84,12 @@ export async function startBridge(label) {
       const r = await admin('/submit', { delivery: 'none', owner_token: owner, assignment });
       assert.equal(r.status, 200, JSON.stringify(r.body));
       return { id, owner };
+    },
+    async rawSubmit(owner = randomBytes(32).toString('hex')) {
+      const id = `req_${randomUUID()}`;
+      const assignment = { schema_version: 1, request_id: id, brief: 'w4 http route fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only' };
+      const r = await admin('/submit', { delivery: 'none', owner_token: owner, assignment });
+      return { id, owner, ...r };
     },
     async stop() {
       if (child.exitCode === null) { child.kill('SIGTERM'); await new Promise(r => child.once('exit', r)); }
@@ -154,7 +160,7 @@ test('W4 POST /settlement takes the operator key and refuses owners and unknown 
     const op = { 'x-operator-key': b.operatorKey };
     const bad = await b.admin('/settlement', { action: 'extend' }, op);
     assert.equal(bad.status, 400);
-    assert.match(bad.body.error, /settlement action must be ack, attest-clock or reconcile-version/);
+    assert.match(bad.body.error, /settlement action must be ack, attest-clock, reconcile-version, reconcile or attest-unable/);
     // A verified clock needs no attestation; the call is still answered.
     await b.tick();
     const attest = await b.admin('/settlement', { action: 'attest-clock' }, op);
@@ -324,5 +330,47 @@ test('W4-42 `dalan submit` binds an upload from the requester\'s own earlier job
     assert.notEqual(refused.code, 0);
     assert.match(refused.stdout + refused.stderr, /input_ref_required/);
     assert.deepEqual(b.read('SELECT 1 FROM assignments WHERE request_id=?', third), []);
+  } finally { await b.stop(); }
+});
+
+test('Repair-held capacity refusal carries typed fields, and the operator path repairs the held row', async () => {
+  const b = await startBridge('repair-held', { settlement_capacity: 3 });
+  try {
+    const held = await b.submit(), gone = await b.submit();
+    b.write("UPDATE assignments SET payload='{' WHERE request_id=?", held.id);
+    b.advance(HOUR + 10 * 60_000);
+    await b.tick();
+    assert.equal(envelope(b, held.id).state, 'isolated');
+    assert.equal(envelope(b, gone.id).state, 'settled');
+    // The operator repairs the original record; the row stays isolated and charged until reconcile.
+    const original = JSON.stringify({ schema_version: 1, request_id: held.id, brief: 'w4 http route fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only' });
+    b.write('UPDATE assignments SET payload=? WHERE request_id=?', original, held.id);
+    assert.equal(envelope(b, held.id).state, 'isolated');
+    // Fill whatever capacity remains (a server submit may charge more than the job envelope alone).
+    let refused = await b.rawSubmit();
+    for (let i = 0; i < 8 && refused.status === 200; i++) refused = await b.rawSubmit();
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, 'settlement_capacity_full', 'the refusal code is a field a program can test');
+    assert.equal(refused.body.subreason, 'repair_held_capacity', 'the repair-held subreason is a field, not only text');
+    assert.match(refused.body.error, /held for repair/);
+    const op = { 'x-operator-key': b.operatorKey };
+    // An owner capability is not operator authority for the repair path.
+    const asOwner = await b.admin('/settlement', { action: 'attest-unable', request_id: held.id }, { 'x-owner-capability': held.owner });
+    assert.match(asOwner.body.error, /invalid operator key/);
+    // Attest-unable records non-resolution and releases nothing.
+    const attest = await b.admin('/settlement', { action: 'attest-unable', request_id: held.id }, op);
+    assert.equal(attest.status, 200, JSON.stringify(attest.body));
+    assert.deepEqual([attest.body.state, attest.body.administrative_non_resolution], ['isolated', true]);
+    assert.equal((await b.rawSubmit()).body.subreason, 'repair_held_capacity', 'the charge is kept after attest-unable');
+    // Reconcile through the real CLI: the charge is released once.
+    const reconciled = await cli(b, 'settlement', 'reconcile', held.id, '--json');
+    assert.equal(reconciled.code, 0, reconciled.stderr);
+    const receipt = JSON.parse(reconciled.stdout);
+    assert.deepEqual([receipt.action, receipt.state, receipt.disposition], ['reconcile', 'settled', 'capacity_timeout']);
+    assert.equal(b.read('SELECT count(*) n FROM settlement_repair_receipts WHERE request_id=? AND action=?', held.id, 'reconcile')[0].n, 1);
+    const replay = await cli(b, 'settlement', 'reconcile', held.id, '--json');
+    assert.equal(JSON.parse(replay.stdout).at, receipt.at, 'a replay returns the same receipt');
+    assert.equal(b.read('SELECT count(*) n FROM settlement_repair_receipts WHERE request_id=? AND action=?', held.id, 'reconcile')[0].n, 1);
+    assert.equal((await b.rawSubmit()).status, 200, 'the released charge admits the next submit');
   } finally { await b.stop(); }
 });
