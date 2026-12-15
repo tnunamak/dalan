@@ -174,6 +174,13 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   let refreshTail = Promise.resolve();
   class BridgeProvider extends Provider {
     registerGrantType(name, handler, params, dupes) {
+      // A code exchange completes a new pairing: fresh authority, held during a clock fault. A refresh of an existing grant is not
+      // fresh authority (the grant and token keep their own strict recorded expiry), so it proceeds: after a reboot the clock is
+      // unverified for a while and every connected client would otherwise lose its session.
+      if (name === 'authorization_code') return super.registerGrantType(name, async ctx => {
+        try { assertClock('completes no new pairing'); } catch (error) { throw Object.assign(new errors.OIDCProviderError(503, 'temporarily_unavailable'), { error_description: error.message, expose: true }); }
+        return handler(ctx);
+      }, params, dupes);
       if (name !== 'refresh_token') return super.registerGrantType(name, handler, params, dupes);
       return super.registerGrantType(name, async ctx => {
         let release;
@@ -249,7 +256,6 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       return;
     }
     if (route === '/token' && ctx.method === 'POST') {
-      try { assertClock('issues no new access or refresh token'); } catch (error) { ctx.status = 503; ctx.body = { error: 'temporarily_unavailable', error_description: error.message, reason: 'clock_unverified' }; return; }
       await next();
       // Names and shapes only, never a value of a secret: what a client sent and what it was given back.
       // Names come from fixed lists: a caller chooses the text of grant_type and the names of its parameters, so neither is logged as sent.

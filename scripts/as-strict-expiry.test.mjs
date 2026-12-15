@@ -101,30 +101,36 @@ try {
     t = opened;
   });
 
-  await check('C1', 'v3 W6.6: while the clock is unverified, a pairing window, a pairing approval, a new grant and a refresh are all refused as clock_unverified; a still-valid token keeps working', async () => {
+  await check('C1', 'v3 W6.6: while the clock is unverified, a pairing window, a pairing approval and a code exchange are refused as clock_unverified; a refresh of an existing grant and a still-valid token keep working, and a refresh still refuses at its recorded expiry', async () => {
     as.store.db.prepare("DELETE FROM oidc WHERE model='Interaction'").run(); as.ops.stop(); as.ops.start({ worker: 'lark', minutes: 10 });
     const id = await register(), second = await authorize(id), flow = await begin(id), plan = digestOf(flow.pairing);
     const exchange = () => token({ grant_type: 'authorization_code', client_id: id, code: second.code, redirect_uri: callback, code_verifier: second.verifier, resource });
     fault = { status: 'unverified', reason: 'wall_below_high_water' };
     const refused = await exchange();
-    assert.equal(refused.status, 503); assert.equal(refused.body.reason, 'clock_unverified'); assert.match(refused.body.error_description, /^clock_unverified: /);
+    assert.equal(refused.status, 503); assert.equal(refused.body.error, 'temporarily_unavailable'); assert.match(refused.body.error_description, /^clock_unverified: /);
     fault = null;
     const first = await exchange(); // the refusal did not spend the code
-    assert.equal(first.status, 200, JSON.stringify(first.body)); assert.ok(first.body.refresh_token, 'a refresh token was issued');
+    assert.equal(first.status, 200, JSON.stringify(first.body)); assert.ok(first.body.refresh_token, 'a refresh token was issued'); let head = first.body;
     for (const state of [{ status: 'unverified', reason: 'wall_below_high_water' }, { status: 'draining', reason: 'overdue_draining' }]) {
       fault = state;
       await refusedWith(as.ops.approve({ code: flow.pairing, worker: 'lark', replace: true, plan_digest: plan }), 'clock_unverified');
       assert.equal(as.store.pairingByCode(flow.pairing).state, 'pending', 'the refused approval consumed the pairing');
-      const refresh = await token({ grant_type: 'refresh_token', client_id: id, refresh_token: first.body.refresh_token, resource });
-      assert.equal(refresh.status, 503); assert.equal(refresh.body.reason, 'clock_unverified');
+      const refresh = await token({ grant_type: 'refresh_token', client_id: id, refresh_token: head.refresh_token, resource });
+      assert.equal(refresh.status, 200, 'a refresh of an existing grant must proceed during a clock fault: ' + JSON.stringify(refresh.body));
+      assert.ok(refresh.body.refresh_token); head = refresh.body;
       assert.equal(await bearerOk(first.body.access_token), true, 'an unexpired token stopped working');
+      assert.equal(await bearerOk(refresh.body.access_token), true, 'the refreshed token does not work');
     }
     for (const state of [{ status: 'unverified', reason: 'wall_below_high_water' }, { status: 'draining', reason: 'overdue_draining' }]) {
       as.ops.stop(); fault = state;
       await refusedWith((async () => as.ops.start({ worker: 'lark', minutes: 5 }))(), 'clock_unverified'); assert.equal(as.store.window(), null, 'a window opened');
     }
-    fault = null; as.ops.start({ worker: 'lark', minutes: 5 });
-    assert.equal((await token({ grant_type: 'refresh_token', client_id: id, refresh_token: first.body.refresh_token, resource })).status, 200, 'refresh after recovery');
+    // After its own recorded expiry a refresh token refuses even during a fault: a fault never extends anything.
+    const expiry = as.store.find('RefreshToken', head.refresh_token).exp * 1000, issued = t;
+    fault = { status: 'unverified', reason: 'boot_changed' };
+    for (const at of [expiry, expiry + 1]) { t = at; const late = await token({ grant_type: 'refresh_token', client_id: id, refresh_token: head.refresh_token, resource }); assert.equal(late.status, 400, `refresh at ${at - expiry} ms past expiry: ${JSON.stringify(late.body)}`); }
+    t = issued; fault = null;
+    assert.equal((await token({ grant_type: 'refresh_token', client_id: id, refresh_token: head.refresh_token, resource })).status, 200, 'refresh after recovery');
   });
 } finally {
   Date.now = realNow;
