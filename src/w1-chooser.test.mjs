@@ -44,6 +44,9 @@ const pointers = store => store.db.prepare('SELECT domain,next_index,generation 
 const charges = store => store.db.prepare("SELECT count(*) n FROM claims WHERE state='active'").get().n;
 const domainKey = store => w1Domain(store.db.prepare("SELECT target_worker,execution,required_capabilities FROM assignments LIMIT 1").get()).key;
 const free = (store, id) => store.transaction(() => store.cancelInTransaction(id, 'fixture frees the lane'));
+// The release just before the legacy cutover and the cutover itself, so moving the constant moves these tests with it.
+const CUTOVER = W1_LEGACY_ADMISSION_CUTOVER_RELEASE;
+const BEFORE_CUTOVER = (([major, minor, patch]) => `${major}.${minor}.${patch - 1}`)(CUTOVER.split('.').map(Number));
 const classOf = id => id.startsWith('L') ? 'L' : 'H';
 
 test('constants are the amendment names', () => {
@@ -161,18 +164,18 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   assert.equal(w1LegacyAdmissionClosed('0.9.84'), true);
   assert.equal(w1LegacyAdmissionClosed('0.10.0'), true);
   const { open, tick } = fixture(t);
-  const before = open({ release: '0.9.80' });
+  const before = open({ release: BEFORE_CUTOVER });
   // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
   submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'H3'); tick();
   before.db.prepare("UPDATE assignments SET consumer='owner-digest' WHERE request_id='H3'").run();
   const held = claim(before, 'H1', 'acq-legacy');
   assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
   before.db.close();
-  const after = open({ release: '0.9.84' });
+  const after = open({ release: CUTOVER });
   const pointer = pointers(after);
   assert.throws(() => claim(after, 'H2'), error => {
     assert.equal(error.code, 'legacy_admission_closed');
-    assert.equal(JSON.parse(error.message).cutover_release, '0.9.84');
+    assert.equal(JSON.parse(error.message).cutover_release, CUTOVER);
     return true;
   });
   assert.deepEqual(pointers(after), pointer, 'a refused legacy claim moves nothing');
@@ -192,26 +195,47 @@ const withW1 = (t, on) => {
   t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
 };
 for (const on of [false, true]) {
-  test(`a held legacy claim keeps resume and takeover after the cutover; a queued legacy job does not start (W1 ${on ? 'on' : 'off'})`, t => {
+  test(`a held legacy claim stays held after the cutover and continues only by its holder or after stop proof (W1 ${on ? 'on' : 'off'})`, t => {
     withW1(t, on);
     const { open, tick } = fixture(t, { resumeIdleMs: 1 });
-    const before = open({ release: '0.9.83' });
+    const before = open({ release: BEFORE_CUTOVER });
     // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
     submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'Q1'); tick();
     const h1 = claim(before, 'H1', 'acq-h1'), h2 = claim(before, 'H2', 'acq-h2');
     before.db.close();
-    const after = open({ release: '0.9.84' });
+    const after = open({ release: CUTOVER });
     // Falsifier guard (v3 line 64): the queued legacy job gets no fresh grant.
     assert.throws(() => claim(after, 'Q1'), error => error.code === 'legacy_admission_closed');
-    assert.equal(row(after, 'Q1').status, 'queued');
     const again = claim(after, 'H1', 'acq-h1');
     assert.deepEqual([again.claim_id, again.duplicate], [h1.claim_id, true], 'the live holder continues');
+    // Both leases lapse and the bridge's lease sweep runs: neither job is freed into the queue, where it could never start.
     tick(limits.leaseMs + 60000);
+    const swept = after.sweepStaleLeases();
+    assert.deepEqual(swept, []);
+    assert.deepEqual([...swept.held].sort(), ['H1', 'H2']);
+    for (const [id, c] of [['H1', h1], ['H2', h2]]) {
+      assert.equal(row(after, id).status, 'claimed');
+      assert.equal(after.stopUnprovedHold(id, c.claim_id).fence_refused, 'legacy_held_claim');
+    }
+    assert.deepEqual(after.sweepStaleLeases(), [], 'a later sweep does not free it either');
+    // The holder comes back under its own claim and continues the same epoch.
+    const back = claim(after, 'H1', 'acq-h1');
+    assert.deepEqual([back.claim_id, back.epoch, back.duplicate], [h1.claim_id, h1.epoch, true]);
+    // Without stop proof no new epoch starts: not a resume by the same credential, not another credential's takeover.
+    const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+    assert.equal(code(() => claim(after, 'H2', 'acq-h2-new')), 'stop_unproved');
+    assert.equal(code(() => after.claim('H2', 'second-run', 'second-principal', after.capacity, null, worker, 'acq-take')), 'stop_unproved');
+    // With stop proof the held claim may be resumed under a new epoch or taken over, with the switch off or on.
+    after.transaction(() => after.resolveStopUnprovedInTransaction('H2', h2.claim_id, 'stop_proved', 'fixture: stop proved'));
     const resumed = claim(after, 'H2', 'acq-h2-resume');
-    assert.ok(resumed.claim_id && resumed.resumed, 'the same credential resumes its idle legacy claim under a new epoch');
-    assert.ok(resumed.epoch > h2.epoch);
-    const taken = after.claim('H1', 'second-run', 'second-principal', after.capacity, null, worker, 'acq-take');
-    assert.ok(taken.claim_id && taken.claim_id !== h1.claim_id, 'another credential takes the lapsed legacy claim over');
+    assert.ok(resumed.claim_id && resumed.resumed && resumed.epoch > h2.epoch, 'the same credential resumes it under a new epoch');
+    tick(limits.leaseMs + 60000);
+    after.sweepStaleLeases();
+    const hold = after.stopUnprovedHold('H2', resumed.claim_id);
+    assert.equal(hold?.fence_refused, 'legacy_held_claim', 'the resumed epoch is held again when its lease lapses');
+    after.transaction(() => after.resolveStopUnprovedInTransaction('H2', resumed.claim_id, 'stop_proved', 'fixture: stop proved'));
+    const taken = after.claim('H2', 'second-run', 'second-principal', after.capacity, null, worker, 'acq-take');
+    assert.ok(taken.claim_id && taken.claim_id !== resumed.claim_id, 'another credential takes the stopped legacy claim over');
     assert.equal(row(after, 'Q1').status, 'queued');
     // Falsifier guard: a new contract-v1 submit with no consumer is refused at admission (the server's own check).
     assert.throws(() => admissionConsumer(undefined, 1, !w1LegacyAdmissionClosed(after.w1Release)), error => error.code === 'consumer_required');
@@ -223,9 +247,11 @@ test('with the W1 switch off, the returning poll writes nothing for an idle clai
   withW1(t, false);
   const { open, tick } = fixture(t, { resumeIdleMs: 1 });
   const store = open();
-  submit(store, 'H1'); tick(); submit(store, 'H2'); tick();
+  // Nothing else is queued, so hasWakeFor reaches the idle-claim check instead of answering from the queue.
+  submit(store, 'H1'); tick();
   claim(store, 'H1', 'acq-h1');
   tick(limits.leaseMs + 60000);
+  assert.equal(store.hasQueuedFor([worker]), false);
   assert.equal(store.idleClaims(worker).length, 1);
   const writes = [];
   const exec = store.db.exec.bind(store.db), prepare = store.db.prepare.bind(store.db);
@@ -233,7 +259,7 @@ test('with the W1 switch off, the returning poll writes nothing for an idle clai
   store.db.exec = sql => { record(sql); return exec(sql); };
   store.db.prepare = sql => { record(sql); return prepare(sql); };
   t.after(() => { store.db.exec = exec; store.db.prepare = prepare; });
-  store.hasWakeFor(worker);
+  assert.equal(store.hasWakeFor(worker), true, 'the idle claim is a wake');
   store.listPending(worker, { generation: pollGeneration({ subject }) });
   assert.deepEqual(writes, []);
 });
