@@ -10,7 +10,7 @@ import { Store } from './store.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
-const home = scratchDir('dalan-charge-completeness-');
+const home = scratchDir('dalan-charge-completeness-'), worker = 'dot';
 const MIN = 60000, HOUR = 3600000;
 const limits = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: HOUR, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 2 * HOUR,
   breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN, maxClaimsPerHour: 30, maxToolCallsPerHour: 330, maxResponseBytesPerHour: 2500000 };
@@ -34,8 +34,8 @@ test('every claim is marked before its reply and sits in exactly one accounted s
   // The worker uses an outside-effect tool on 'held' only: the tool edge commits the mark before dispatch.
   s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('pub','t','{}','write',?,?,1,?)")
     .run(JSON.stringify({ kind: 'command' }), '0'.repeat(64), s.stamp());
-  s.db.prepare("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES('pub','@dot',?,NULL,?)")
-    .run(s.stamp(), JSON.stringify({ request_id: 'held', expires_at: new Date(clock.now + 30 * 86400000).toISOString() }));
+  s.db.prepare("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES('pub',?,?,NULL,?)")
+    .run('@' + worker, s.stamp(), JSON.stringify({ request_id: 'held', expires_at: new Date(clock.now + 30 * 86400000).toISOString() }));
   assert.equal(s.markWorkerExposure('dot', 'call_tool_write'), 1);
   assert.ok(seen('held').effect_exposed_at, 'the effect-capable mark was committed before the dispatch');
   assert.equal(seen('fenced').effect_exposed_at, null);

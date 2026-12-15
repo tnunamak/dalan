@@ -49,7 +49,9 @@ export function classifyDisposition({ok,disposition}) {
   return 'abandon';
 }
 
-const OPEN_UNSENT=`FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id
+// W1-38: an episode stays open on a row that closed as not_eligible until the job is woken again (PickupEvidence.resume
+// moves it to the new row), so only rows still open are paged.
+const OPEN_UNSENT=`FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id AND p.closed_at IS NULL
   WHERE e.audience='${AUDIENCE}' AND e.family='${FAMILY}' AND e.closed_at IS NULL AND e.alerted_at IS NULL`;
 const keyOf=m=>[m.pickup_id,m.audience,m.family,m.stage,m.episode];
 const bytes=text=>Buffer.byteLength(text);
@@ -199,6 +201,10 @@ export function pickupDigestView(db,worker,nowMs) {
       scan_capped:capped,orphan_unsent:orphans};
   }
   return out;
+}
+// The notice episodes the next digest would page (open episodes of open pickup rows, not yet sent), oldest first.
+export function openUnsentEpisodes(db) {
+  return db.prepare(`SELECT e.* ${OPEN_UNSENT} ORDER BY e.opened_at,e.pickup_id,e.stage`).all();
 }
 // Notices whose pickup row is gone are never silently dropped from the readback.
 export function orphanUnsent(db) {

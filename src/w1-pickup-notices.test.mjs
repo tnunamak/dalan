@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DispatchDeadlines, migrateDispatchDeadlines } from './dispatch-deadlines.mjs';
 import { PICKUP_NOTICE_THRESHOLDS_MS, FRESH_CAPACITY_MS, eligibleWaitMs } from './pickup-evidence.mjs';
 import { checkAlerts } from './alerts.mjs';
+import { openUnsentEpisodes } from './pickup-digest.mjs';
 import { Store } from './store.mjs';
 
 const origin=Date.parse('2026-12-14T08:00:00Z'), S=1000, BOUND=3_600_000;
@@ -121,6 +122,53 @@ test('a push ACK is a receipt, never started work; grant and start close with th
   assert.equal(h.row().last_stage,'granted','a later poll never regresses a grant');
   h.d.started('c1',h.at(),'workspace_work');
   assert.equal(h.row().last_stage,'started');
+});
+
+// v3 W1.3: "Pause appropriate accumulation on ineligibility; don't reset" and "brief untrusted flaps do not re-arm". A job whose
+// pickup row closed as not_eligible and comes back is the same stall: A, B, the episode and its sent mark carry to the new row.
+test('ineligibility pauses A, B and the notice episodes; the job coming back continues the same stall',t=>{
+  const h=fixture(t);
+  h.wake();h.poll(2);h.advance(190*S);h.poll(2);h.scan();
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s']);
+  const [sent]=openUnsentEpisodes(h.db);
+  h.db.prepare('UPDATE pickup_notice_episodes SET alerted_at=? WHERE pickup_id=? AND stage=? AND episode=?').run(h.at(),sent.pickup_id,sent.stage,sent.episode);
+  const firstRow=h.row(),bBefore=h.B();
+  h.d.closePickup('job1','not_eligible',h.at());
+  assert.equal(h.episodes()[0].closed_at,null,'ineligibility is a pause, not a terminal closure of the episode');
+  h.advance(600*S);
+  h.wake();
+  assert.equal(h.db.prepare('SELECT count(*) n FROM pickup_deadlines').get().n,2,'a new pickup row for the new wake');
+  const row=h.row();
+  assert.notEqual(row.id,firstRow.id);
+  assert.equal(h.A(),190*S,'A carries over: the 600 s of ineligibility counted for nothing');
+  assert.ok(h.B()>=bBefore,'B carries over');
+  h.scan();
+  assert.equal(h.episodes().length,1,'the flap opened no second 180 s episode');
+  assert.equal(h.episodes()[0].pickup_id,row.id,'the open episode follows the job to its new row');
+  assert.ok(h.episodes()[0].alerted_at,'and its sent mark, so the owner is not paged twice');
+  assert.equal(openUnsentEpisodes(h.db).length,0);
+  h.advance(171*S);h.scan();
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s','360s'],'the 360 s stage is reached at A=360 s, not 360 s after the return');
+  assert.equal(openUnsentEpisodes(h.db).length,1,'only the new stage is unsent');
+});
+
+// An episode belongs to one pickup attempt (the pickup row), not to the request: a job that was granted, lapsed and was queued
+// again is a new attempt, so its old healthy closure never hides the new stall and the old notice is never reused.
+test('a re-queued job is a new pickup attempt with its own episodes',t=>{
+  const h=fixture(t);
+  h.wake();h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  const first=h.row();
+  h.d.claim({requestId:'job1',claimId:'c1',worker:'dot',at:h.at(),bound:BOUND,observable:true});
+  assert.equal(h.row().closed_reason,'claimed');
+  h.advance(5*S);
+  h.wake(); // the grant lapsed and the job is queued again
+  const second=h.row();
+  assert.notEqual(second.id,first.id);
+  assert.equal(second.carried_wait_ms,0,'a granted attempt carries nothing into the next');
+  h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
+  const rows=h.episodes();
+  assert.deepEqual(rows.map(e=>[e.pickup_id,e.closed_reason]),[[first.id,'healthy'],[second.id,null]]);
+  assert.equal(openUnsentEpisodes(h.db).map(e=>e.pickup_id).join(),String(second.id),'the second attempt pages on its own; the first closed healthy');
 });
 
 test('terminal settlement closes open episodes without a healthy mark',t=>{

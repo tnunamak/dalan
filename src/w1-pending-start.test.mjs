@@ -33,7 +33,7 @@ test('an unqualified route keeps today\'s start bound and reports pending-start 
 
 test('a route record with pending_start_ms bounds the start of the next grant on that route (go-live switch on)', t => {
   const f = fixture(t);
-  const set = f.store.setRoutePendingStart(worker, 45_000, { evidence: 'measured: dot starts within 20 s on 40 of 40 runs', expectedGeneration: 0, actor: 'operator' });
+  const set = f.store.setRoutePendingStart(worker, 45_000, { evidence: 'measured: this route starts within 20 s on 40 of 40 runs', expectedGeneration: 0, actor: 'operator' });
   assert.deepEqual([set.qualified, set.pending_start_ms, set.generation], [true, 45_000, 1]);
   const row = f.claim('job-2');
   if (live) assert.deepEqual({ ...row }, { bound_ms: 45_000, policy: `qualified:${worker}` });
