@@ -176,8 +176,8 @@ try {
   // ACP builds in this fixture return patches without host checks. The legacy
   // host default now refuses implementation jobs while the executor is disabled.
   await writeFile(join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
-    dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
-    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], repos:['acme/packer'] },
+    dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], unmediated_effects: false, repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
+    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], unmediated_effects: false, repos:['acme/packer'] },
   } }), { mode: 0o600 });
   await writeFile(join(home, 'bin', 't3code'), `#!/usr/bin/env node
 const args=process.argv.slice(2);
