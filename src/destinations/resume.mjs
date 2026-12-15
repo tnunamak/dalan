@@ -113,6 +113,8 @@ function runOwnerCommand(argv,args) {
 }
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
+/** The digest of the result a wake points to: outcome, summary and result text. Never the text itself. */
+export const resultDigest=row=>createHash('sha256').update(JSON.stringify([row?.report?.outcome??null,row?.report?.summary??null,row?.report?.result??null])).digest('hex');
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
   inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
@@ -168,7 +170,13 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       try { handle=store.db?.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(item.request_id)?.subagent_id; }
       catch { handle=undefined; }
     }
-    return promptFor(item,row,handle);
+    const text=promptFor(item,row,handle);
+    // v3:474: the queued wake carries the work reference and the digest of the exact result it points to, never the result.
+    // The turn-start re-read compares these bytes, so a result that changed after the wake was reserved is caught there.
+    if(text===null||text===undefined) return text;
+    // The digest line goes just before the closing call line, so the prompt still ends with the exact recover arguments.
+    const line=`Result digest: sha256:${resultDigest(row)}`, last=text.lastIndexOf('\n');
+    return last<0?`${line}\n${text}`:`${text.slice(0,last)}\n${line}${text.slice(last)}`;
   };
   const effectFor=item=>JSON.stringify([item.request_id,item.id]);
   const ackKey=(item,row,prompt)=>ledger.key(item.id,prompt,
