@@ -124,6 +124,8 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     // A damaged head names nothing, so it is ignored here (and rewritten below).
     const head = readHead(dir, key), headGeneration = head && head !== 'invalid' && head.home_id === homeId ? head.witness_generation : 0;
     const lastGeneration = last?.record.witness_generation ?? 0;
+    // Heal a head that lags the newest checkpoint (a crash between the two writes) before writing on, so two crashes in a row can never leave it two behind.
+    if (last && headGeneration && headGeneration < lastGeneration) writeHead(dir, key, last.record, last.text);
     const record = { v: 1, home_id: homeId, witness_generation: Math.max(lastGeneration, headGeneration) + 1, prev: last ? sha(last.text) : null, at: new Date().toISOString(), kind,
       schema: state.schema, issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest, copy,
       ...(headGeneration > lastGeneration ? { lost_through: headGeneration } : {}) };
@@ -160,7 +162,7 @@ export function latestWitness(witnessRoot, homeId) {
   if (head && head.witness_generation === generation && head.checkpoint_sha !== sha(newest.text)) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is not the one the signed head names for generation ${head.witness_generation}; it is not trusted. Nothing was changed. ${repairHint}`);
   // A head BEHIND the newest checkpoint is accepted only for the one crash that explains it: the checkpoint was written and the head was not yet.
   // Then the head is exactly one generation behind and the checkpoint chains from it. Any other distance is an old head put back (or a rolled-back folder).
-  if (head && head.witness_generation < generation && !((head.witness_generation === generation - 1 && head.checkpoint_sha === newest.record.prev) || lostThrough === head.witness_generation)) {
+  if (head && head.witness_generation < generation && !((head.witness_generation === generation - 1 && head.checkpoint_sha === newest.record.prev) || (lostThrough === head.witness_generation && generation === head.witness_generation + 1))) {
     throw unverifiedRestore('restore_witness_invalid', `the signed head in ${dir} is older than the newest checkpoint by more than a crash can explain; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
   }
   // A checkpoint with a predecessor is trusted only with that predecessor present, because writing keeps far more than two. Only the first one has none,

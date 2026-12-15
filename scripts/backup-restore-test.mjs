@@ -518,6 +518,18 @@ test('the signed head: an old head put back is refused, a one-generation crash g
   crashWrite();
   fs.writeFileSync(path.join(crashDir, 'home1/head.json'), crashHead, { mode: 0o600 });
   assert.equal(latestWitness(crashDir, 'home1').witness_generation, 3, 'head one behind, chained: a crash gap');
+  // Two crashes in a row (checkpoint written, head not): the next write heals a lagging head before writing on, so the head is never two behind.
+  // (This test pins the accepted end state; the heal itself is not isolated by it.)
+  const twiceDir = fs.mkdtempSync(path.join(scratch, 'witness-twice-'));
+  const twiceHead = path.join(twiceDir, 'home1/head.json');
+  const twiceWrite = () => writeWitness(twiceDir, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  twiceWrite(); const headAt1 = fs.readFileSync(twiceHead, 'utf8');
+  twiceWrite(); const headAt2 = fs.readFileSync(twiceHead, 'utf8');
+  fs.writeFileSync(twiceHead, headAt1, { mode: 0o600 }); // crash 1: checkpoint 2 exists, head still names 1
+  twiceWrite(); // heals the head to 2, then writes checkpoint 3 and head 3
+  assert.equal(JSON.parse(fs.readFileSync(twiceHead, 'utf8')).witness_generation, 3);
+  fs.writeFileSync(twiceHead, headAt2, { mode: 0o600 }); // crash 2 right after checkpoint 3: the healed head (2) is what is left
+  assert.equal(latestWitness(twiceDir, 'home1').witness_generation, 3, 'one behind and chained after the second crash');
   // Tail deleted, then an ordinary backup: the new checkpoint skips the lost generation, the gap is recorded, and the chain still verifies.
   const tailDir = fs.mkdtempSync(path.join(scratch, 'witness-tail-'));
   const tailWrite = () => writeWitness(tailDir, 'home1', { kind: 'backup', state, issuer: null, copy: null });
