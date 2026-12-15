@@ -20,7 +20,7 @@ try {
   const initial=body('req_routed_before');assert((await a.admin('POST','/submit',initial)).value);
   // Persist the exact pre-migration intent shape, which contains no relationships map.
   const legacy=body('req_routed_legacy'),identity=renderAssignment(legacy.assignment),routing=routingPolicy(legacy.routing,identity);
-  const options={delivery:{mode:'none',threadId:null},environmentId:'',execution:'worker',review:false,priority:'normal',meta:normalizeMeta(undefined)};
+  const options={delivery:{mode:'none',threadId:null},environmentId:'',execution:'worker',review:false,priority:'normal',meta:normalizeMeta(undefined),consumer:'owner-digest',action:'Read the fixture result.'};
   const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
   const digest=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
   const db=new DatabaseSync(a.dbFile);
@@ -41,6 +41,12 @@ try {
   const deniedClaim=await a.mcp('W1','claim',{request_id:mixed.assignment.request_id,claimant:'W1',acquisition_id:'ended-candidate'});
   assert.match(deniedClaim.error,/invalid policy relationship binding/);
   assert.equal(a.q('SELECT count(*) n FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].n,0);
+  // v3 W1.1 (line 191): a worker is granted its pull orders in FIFO order, so the older orders (before the relationship ended,
+  // and the pre-relationships one) are claimed before the live candidate.
+  const claim=await a.mcp('W1','claim',{request_id:initial.assignment.request_id,claimant:'W1',acquisition_id:'after-end'});assert(claim.value,JSON.stringify(claim));
+  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].relationship_id,rel);
+  const legacyClaim=await a.mcp('W1','claim',{request_id:legacy.assignment.request_id,claimant:'W1',acquisition_id:'legacy-after-end'});assert(legacyClaim.value,JSON.stringify(legacyClaim));
+  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',legacy.assignment.request_id)[0].relationship_id,null);
   const liveClaim=await a.mcp('W2','claim',{request_id:mixed.assignment.request_id,claimant:'W2',acquisition_id:'live-candidate'});
   assert(liveClaim.value,JSON.stringify(liveClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].relationship_id,mixedOptions.relationships.beta);
@@ -49,10 +55,6 @@ try {
   assert.deepEqual(preview.value.excluded_workers,['alpha']);
   assert.equal(a.q('SELECT count(*) n FROM policy_work_orders WHERE request_id=?','req_routed_preview')[0].n,0);
   assert.match((await a.admin('POST','/submit',{...body('req_routed_explicit'),relationship_id:rel})).error,/routing/);
-  const claim=await a.mcp('W1','claim',{request_id:initial.assignment.request_id,claimant:'W1',acquisition_id:'after-end'});assert(claim.value,JSON.stringify(claim));
-  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].relationship_id,rel);
-  const legacyClaim=await a.mcp('W1','claim',{request_id:legacy.assignment.request_id,claimant:'W1',acquisition_id:'legacy-after-end'});assert(legacyClaim.value,JSON.stringify(legacyClaim));
-  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',legacy.assignment.request_id)[0].relationship_id,null);
   const {routing:ignoredRouting,...direct}=body('req_direct_ended');
   const directReply=await a.admin('POST','/submit',{...direct,worker:'alpha'});
   assert.match(directReply.error,/relationship_ended/);

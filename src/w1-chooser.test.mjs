@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
-import { admissionConsumer } from './consumer.mjs';
+import { admissionConsumer, UNNAMED_LEGACY } from './consumer.mjs';
+import { withConsumer } from './test-support/fixture-consumer.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
 import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
@@ -33,6 +34,9 @@ function fixture(t, options = {}) {
   });
   return { open, tick: (ms = 1000) => { now += ms; } };
 }
+// A job admitted before the cutover with no consumer: stored unnamed-legacy on purpose (the test runner names null ones).
+const submitLegacy = (store, id) => store.submit(...withConsumer(Store, [{ schema_version: 1, request_id: id, brief: `W1 chooser ${id}`, inputs: [],
+  expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'], UNNAMED_LEGACY));
 function submit(store, id, priority = 'normal') {
   store.submit({ schema_version: 1, request_id: id, brief: `W1 chooser ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' },
     { mode: 'none' }, null, 'owner', false, null, priority);
@@ -166,7 +170,7 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   const { open, tick } = fixture(t);
   const before = open({ release: BEFORE_CUTOVER });
   // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
-  submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'H3'); tick();
+  submitLegacy(before, 'H1'); tick(); submitLegacy(before, 'H2'); tick(); submitLegacy(before, 'H3'); tick();
   before.db.prepare("UPDATE assignments SET consumer='owner-digest' WHERE request_id='H3'").run();
   const held = claim(before, 'H1', 'acq-legacy');
   assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
@@ -200,7 +204,7 @@ for (const on of [false, true]) {
     const { open, tick } = fixture(t, { resumeIdleMs: 1 });
     const before = open({ release: BEFORE_CUTOVER });
     // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
-    submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'Q1'); tick();
+    submitLegacy(before, 'H1'); tick(); submitLegacy(before, 'H2'); tick(); submitLegacy(before, 'Q1'); tick();
     const h1 = claim(before, 'H1', 'acq-h1'), h2 = claim(before, 'H2', 'acq-h2');
     before.db.close();
     const after = open({ release: CUTOVER });

@@ -580,6 +580,15 @@ function refuseDefaultHomeMigration(file, authorized) {
 // A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
 const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
 
+// Delivered named wakes for still-queued jobs inside the cadence window. It runs on every drain tick (500 ms) while the
+// queue is non-empty, so it must read only the window. The repeated wake_kind term is not redundant for SQLite: a partial
+// index is usable only when the query repeats its WHERE terms, and notifications_wake_time (the index with the time
+// column) is partial on IN ('submit','rewake','owner_note'). Without it the planner walks every delivered wake of the
+// subscription (100k rows on the live store, about 80 ms per tick). scripts/wake-test.mjs holds the plan.
+export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id)
+  WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
+    AND n.wake_kind IN ('submit','rewake','owner_note')
+    AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
 export class Store {
   // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
   // task registers itself here, because the remote task, not a new claim, continues after the answer.
@@ -4170,9 +4179,7 @@ export class Store {
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");
-    const recentNamedWakes=this.db.prepare(`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id)
-      WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
-        AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`);
+    const recentNamedWakes=this.db.prepare(RECENT_NAMED_WAKES_SQL);
     const lastWake=this.db.prepare(`SELECT max(at) at FROM (SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE subscription_id=?1 AND state='delivered' AND wake_kind IN ('submit','rewake','owner_note')
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
@@ -7556,11 +7563,16 @@ export class Store {
   deadlineCapacity(worker) {
     return this.workerCapacityEvidence(worker,this.activeSubscriptions().filter(sub=>sub.worker===worker),this.limits,this.capacity);
   }
-  openPickupDeadlines(worker,wakeId) {
+  // Eligible jobs for this worker that have no open pickup row yet (read-only).
+  unopenedPickupJobs(worker) {
+    const open=this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE request_id=? AND worker=? AND closed_at IS NULL');
+    return this.deadlineEligibleJobs(worker).filter(row=>!open.get(row.request_id,worker));
+  }
+  openPickupDeadlines(worker,wakeId,{unopenedOnly=false}={}) {
     if(!this.db.isTransaction) throw new Error('pickup deadlines must be recorded with wake acceptance');
     const capacity=this.deadlineCapacity(worker);
     if(capacity.state!=='known'||!(capacity.free_lanes>0))return;
-    const jobs=this.deadlineEligibleJobs(worker),at=this.stamp();
+    const jobs=unopenedOnly?this.unopenedPickupJobs(worker):this.deadlineEligibleJobs(worker),at=this.stamp();
     // When a route changes, a fresh wake must not collide with the old route's ledger row.
     const current=this.db.prepare('SELECT worker FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL');
     for(const row of jobs) {
@@ -7643,10 +7655,29 @@ export class Store {
     });
   }
   // An authenticated worker poll: records the poll stage and fresh capacity. It must never fail the poll.
+  // Poll-only is a qualified authenticated pull (v3 W1.3), so a poll that lists queued work with
+  // known free lanes opens the pickup rows a delivered push wake would have opened; otherwise a
+  // worker with no subscription could list forever without claiming and the owner is never told.
+  // Opening rows only records evidence: the due scan raises notices and never moves work.
   recordPickupPoll({worker,freeSlots}) {
     try {
-      if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
-      this.inTransaction(()=>this.deadlines.evidence.poll(worker,freeSlots,this.stamp()));
+      // Read first: a poll with nothing to record takes no write transaction (the poll path stays read-only).
+      // Rows open only for eligible jobs that lack one, so a job queued while another row is open still
+      // gets its own row, and an idle poll (no such job) never takes the writer lock.
+      const openRow=()=>this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker);
+      const roomReported=!(Number.isInteger(freeSlots)&&freeSlots<=0);
+      const needsRows=()=>{
+        if(!roomReported)return false;
+        const capacity=this.deadlineCapacity(worker);
+        return capacity.state==='known'&&capacity.free_lanes>0&&this.unopenedPickupJobs(worker).length>0;
+      };
+      // The queue scan runs here, before the write lock; inside it, openPickupDeadlines re-reads only when rows may open.
+      const hadRow=!!openRow(),missing=needsRows();
+      if(!hadRow&&!missing)return;
+      this.inTransaction(()=>{
+        if(missing) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`,{unopenedOnly:true});
+        if(openRow()) this.deadlines.evidence.poll(worker,freeSlots,this.stamp());
+      });
     } catch { /* evidence is observation, never admission */ }
   }
   dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }

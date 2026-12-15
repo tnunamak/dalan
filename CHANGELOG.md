@@ -2,6 +2,21 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.84
+
+Callers that name no reader for a job are now refused, as announced in 0.9.83. The bridge also stops spending CPU on old wake history, restore catches a deleted newest backup record, and workers get a fix for a finish they sent with an extra field.
+
+- A job that names no consumer is refused when it is sent, with "update the Dalan plugin and the dalan command". Name one with `--consumer`, `DALAN_CONSUMER` or `--thread`. Jobs from older callers that are already waiting get no new claim; a job a worker already holds keeps running and finishes as before.
+- The bridge no longer re-reads every wake it ever sent while a job waits in the queue. On a store with 100,000 delivered wakes that check took about 80 ms twice a second; it now reads only the recent window, with the same result.
+- Restore refuses an older copy when the newest backup record has been deleted or hidden from the witness folder: a signed head record names the latest checkpoint, and a missing tail is refused as `restore_witness_tail_missing`. Witness folders written by 0.9.83 have no head record; they still restore as before and gain one on the next `dalan backup`. A checkpoint written by 0.9.84 or later carries a signed flag, so deleting the head together with the newest checkpoint is refused (`restore_witness_invalid`); a fresh `dalan backup` repairs it.
+- Restore's check of a stopped service's own folder refuses leftover write-ahead files that are orphaned, stale or from a different store, never writes into that folder, and refuses a restore whose staged copy and live folder are the same folder.
+- A worker that sends an extra field to finish is told which field and how to fix it, and its result is kept for the retry. Every client reads that refusal as an error, and the message never echoes an odd field name.
+- The owner is told when a worker that only polls lists queued work with free lanes but never claims it, with the same 3-minute and 6-minute pickup-stall notices that push-woken workers get. The notices only inform. A poll with nothing to record stays cheap and takes no write lock.
+- A hosted worker that needs a decision can ask a question instead of writing a note that looks like one. Asking pauses the job and shows the question to the person who asked for the work; the answer goes to whoever picks the job up next. Connected hosted workers refresh their tool list once after the update.
+- A build delegated from T3 with a plain decision id now reaches the worker, and a Claude `dalan` subagent given a first task with no job ids picks its own id instead of declining.
+- The W1 fair claim order and pool cap still ship switched off (`DALAN_W1_LIVE`).
+- The database stays at schema 88, so going back to 0.9.83 needs no restore.
+
 ## 0.9.83
 
 Owners see which alerts they have not read and whose finished results nobody has collected, while `dalan status` stays fast. Backups are encrypted, updates survive a busy bridge, and woken sessions find their results. Agents that hand over work get a reason and a fix for every refusal.

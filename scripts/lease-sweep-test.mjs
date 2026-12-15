@@ -10,7 +10,8 @@ import { Store } from '../src/store.mjs';
 import { lifecycleMetrics, explainMetrics } from '../src/lifecycle.mjs';
 import { registerSecret } from '../src/redaction.mjs';
 
-const home=await mkdtemp(join(tmpdir(),'dalan-bridge-lease-'));
+import { scratchDir } from '../src/test-support/scratch.mjs';
+const home=scratchDir('dalan-bridge-lease-');
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const log=message=>console.log(`PASS ${message}`);
 const MIN=60000,HOUR=3600000,key=`whsec_${randomBytes(32).toString('base64')}`;

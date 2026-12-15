@@ -961,7 +961,7 @@ test('a local clone can be granted: an exact clone override given to try reaches
     assert.equal(dalan(['worker', 'allow', 'local', 'local/my-clone']).status, 0);
     const file = path.join(tmp, 'local-clone-job.json');
     fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: `req_${randomUUID()}`, brief: 'Read README.md at the pinned commit and report its title.', inputs: [{ github_repo: 'local/my-clone', base_sha: sha }], expected_output: 'README title.', scope_paths: ['README.md'], execution_scope: 'read-only' }));
-    const submitted = dalan(['submit', '--worker', 'local', '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+    const submitted = dalan(['submit', '--worker', 'local', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
     assert.equal(submitted.status, 0, scrub(submitted.stderr + submitted.stdout));
   } finally { await run.stop(); }
 });

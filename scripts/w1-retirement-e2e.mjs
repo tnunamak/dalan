@@ -10,7 +10,8 @@ import { randomUUID } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
-const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-w1-retire-'));
+const repo=resolve(new URL('..',import.meta.url).pathname),home=scratchDir('dalan-w1-retire-');
+import { scratchDir } from '../src/test-support/scratch.mjs';
 let port=null;
 const pass=message=>console.log(`PASS ${message}`);
 const payload=id=>({schema_version:1,request_id:id,brief:'retirement e2e',inputs:[],expected_output:'one result',execution_scope:'read-only'});

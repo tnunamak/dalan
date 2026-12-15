@@ -140,6 +140,13 @@ async function readRow(rid, signal, admission = false, matchingWorkerOnly = fals
   }
   catch (e) {
     if (e.message === 'message not found' || e.message === 'assignment not found') return null;
+    if (e.code === 'unknown_request') {
+      // A first dispatch whose id is outside the acp-/dec_ namespace (e.g. a plain uuid decision token) is
+      // answered unknown_request, not "assignment not found", so acquire() can submit it. Keep the
+      // secret-mismatch guard: if fresh ids are refused too, this adapter's secret is wrong, not absent.
+      if (admission && await bridgeRefusesFreshIds(signal)) throw new Refusal(SECRET_MISMATCH,'adapter_error',{failure_type_source:'dot_acp_config'});
+      return null;
+    }
     if (e.owner_access_unavailable===true||e.message === 'invalid owner capability') {
       // The bridge names a never-used id as absent only when this adapter's token derives from the secret the bridge
       // reads. If a fresh random id is refused too, every new offer would be refused: report that configuration fault.

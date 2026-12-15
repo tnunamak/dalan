@@ -3,6 +3,7 @@
 // read-only and decrypts what the bridge's own start would decrypt. It starts no server and no delivery loop and opens no network socket,
 // so a restored webhook subscription or pending notice cannot be sent from here. It also never creates a key.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SubscriptionCodec } from './subscription-storage.mjs';
@@ -10,13 +11,24 @@ import { openAsValue } from './as-store.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
 
-const fail = message => { process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
+// Scratch folders hold a copy of an owner store; every exit path removes them (process.exit skips `finally`).
+const scratchDirs = new Set();
+const removeScratch = () => { for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true }); scratchDirs.clear(); };
+const fail = message => { removeScratch(); process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
 // `--live-config` says CONFIG_ROOT is the owner's own config folder of a service that has been stopped, not a detached copy. A service stopped with a
-// signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so they are read (read-only) and not refused. A `-journal`
+// signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so they are validated against the store and checked from a private copy, never opened in place. A `-journal`
 // is an unfinished write and still is.
-const args = process.argv.slice(2), liveConfig = args.includes('--live-config');
-const [dataRoot, configRoot, requestId, extra] = args.filter(arg => arg !== '--live-config');
-if (!dataRoot || !configRoot || extra !== undefined || requestId?.startsWith('-')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+// The flag is only a flag before the positionals, and only once: a path or request id literally named `--live-config` later is data, not eaten.
+const args = process.argv.slice(2);
+let liveConfig = false;
+if (args[0] === '--live-config') { liveConfig = true; args.shift(); if (args[0] === '--live-config') fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]'); }
+const [dataRoot, configRoot, requestId, extra] = args;
+if (!dataRoot || !configRoot || extra !== undefined || (requestId?.startsWith('-') && requestId !== '--live-config')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+// The sidecar relaxation keys on the config root; if both roots are one folder it would relax the staged candidate too.
+if (liveConfig) {
+  const canon = r => { try { return fs.realpathSync(r); } catch { return path.resolve(r); } };
+  if (canon(dataRoot) === canon(configRoot)) fail('--live-config refuses DATA_ROOT == CONFIG_ROOT: the staged copy and the live config folder must be different folders');
+}
 
 // Lost keys cannot be repaired by the operator: say what that means, and give scripts a field to branch on.
 const failLostKeys = detail => {
@@ -42,11 +54,92 @@ if (!fs.existsSync(file)) fail(`no bridge.db in ${dataRoot}`);
 for (const [root, basename] of [[dataRoot, 'bridge.db'], [configRoot, 'as.sqlite'], [configRoot, 'workers-audit-checkpoint.sqlite']]) {
   for (const suffix of ['-journal', '-wal', '-shm']) {
     const name = basename + suffix;
+    // Live-config -wal/-shm are validated against their store in openConfigStore below; -journal and every data-root sidecar stay refused.
     if (liveConfig && root === configRoot && suffix !== '-journal') continue;
     if (fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })) {
       fail(`archive-sqlite-sidecar: ${name}; use a fresh detached SQLite backup, not a live directory copy`);
     }
   }
+}
+// A live-config sidecar is trusted only when shown to belong to its store: WAL header, salts and the frame checksum chain must
+// validate against the main file's page size, a committed page-1 frame must agree with the main header, and replaying the WAL
+// must not change the schema (a stale/foreign WAL from another store does). The store is copied to a private scratch folder and
+// only the copy is opened, so SQLite never writes or creates sidecar state in the config root; -shm is never copied (rebuilt).
+function walChecksum(buf, s0, s1, bigEndian) {
+  for (let i = 0; i + 8 <= buf.length; i += 8) {
+    const x = bigEndian ? buf.readUInt32BE(i) : buf.readUInt32LE(i);
+    const y = bigEndian ? buf.readUInt32BE(i + 4) : buf.readUInt32LE(i + 4);
+    s0 = (s0 + x + s1) >>> 0; s1 = (s1 + y + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+function validateWal(main, wal, name) {
+  const bad = why => fail(`archive-sqlite-sidecar: ${name} does not belong to its store (${why}); refusing to bless or replay it`);
+  if (wal.length < 32) bad('truncated WAL header');
+  const magic = wal.readUInt32BE(0);
+  if (magic !== 0x377f0682 && magic !== 0x377f0683) bad('bad WAL magic');
+  if (wal.readUInt32BE(4) !== 3007000) bad('unsupported WAL format');
+  const pageSize = wal.readUInt32BE(8);
+  const mainPageSize = main.length >= 18 ? (main.readUInt16BE(16) === 1 ? 65536 : main.readUInt16BE(16)) : 0;
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0 || pageSize !== mainPageSize) bad('WAL page size does not match the store');
+  const bigEndian = magic === 0x377f0683;
+  let [s0, s1] = walChecksum(wal.subarray(0, 24), 0, 0, bigEndian);
+  if (s0 !== wal.readUInt32BE(24) || s1 !== wal.readUInt32BE(28)) bad('WAL header checksum mismatch');
+  const salt1 = wal.readUInt32BE(16), salt2 = wal.readUInt32BE(20);
+  // A transaction may write page 1 in any frame and commit in another, so page 1 is remembered per transaction and counts once its commit frame validates.
+  let commits = 0, page1 = null, pending = null;
+  for (let off = 32; off + 24 + pageSize <= wal.length; off += 24 + pageSize) {
+    const frame = wal.subarray(off, off + 24 + pageSize);
+    if (frame.readUInt32BE(8) !== salt1 || frame.readUInt32BE(12) !== salt2) break;
+    [s0, s1] = walChecksum(frame.subarray(0, 8), s0, s1, bigEndian);
+    [s0, s1] = walChecksum(frame.subarray(24), s0, s1, bigEndian);
+    if (s0 !== frame.readUInt32BE(16) || s1 !== frame.readUInt32BE(20)) break;
+    if (frame.readUInt32BE(0) === 1) pending = frame.subarray(24);
+    if (frame.readUInt32BE(4) !== 0) { commits++; if (pending) page1 = pending; pending = null; }
+  }
+  // A WAL with a valid header and no committed frame holds nothing SQLite would use (a service stopped inside its first write): the main file is the state.
+  if (commits === 0) return false;
+  if (page1 && main.length >= 100) {
+    // Identity fields of page 1 must agree, and a committed page 1 must not be older than the store's (change counter or schema cookie).
+    for (const [a, b] of [[16, 18], [18, 20], [20, 21], [21, 24], [56, 60], [68, 72]])
+      if (!page1.subarray(a, b).equals(main.subarray(a, b))) bad('WAL page 1 identity does not match the store header');
+    const walCounter = page1.readUInt32BE(24), mainCounter = main.readUInt32BE(24);
+    // In WAL mode a commit leaves the change counter alone while it can still change page 1 (database size), so equal counters with a different header are legitimate.
+    if (walCounter < mainCounter && !page1.subarray(0, 100).equals(main.subarray(0, 100))) bad('stale WAL: older than the store');
+    if (page1.readUInt32BE(40) < main.readUInt32BE(40)) bad('stale WAL: older schema cookie than the store');
+  }
+  return true;
+}
+function openConfigStore(file, basename) {
+  const walFile = `${file}-wal`, shmFile = `${file}-shm`;
+  const walStat = fs.lstatSync(walFile, { throwIfNoEntry: false });
+  const shmStat = fs.lstatSync(shmFile, { throwIfNoEntry: false });
+  for (const [stat, name] of [[walStat, `${basename}-wal`], [shmStat, `${basename}-shm`]]) if (stat && !stat.isFile()) fail(`archive-sqlite-sidecar: ${name} is not a regular file; refusing`);
+  if (!fs.existsSync(file)) {
+    if (walStat || shmStat) fail(`archive-sqlite-sidecar: orphan ${basename}${walStat ? '-wal' : '-shm'} with no ${basename} store; refusing`);
+    return null;
+  }
+  const walSize = walStat?.size ?? 0;
+  // A -shm beside an empty or missing -wal is what a cleanly closed WAL store leaves behind (the index is rebuilt on open and holds no committed data), so it is accepted; only a non-empty -wal carries data to validate.
+  const main = fs.readFileSync(file);
+  let wal = walSize > 0 ? fs.readFileSync(walFile) : null;
+  if (wal && !validateWal(main, wal, `${basename}-wal`)) wal = null;
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-restore-check-'));
+  fs.chmodSync(scratch, 0o700);
+  scratchDirs.add(scratch);
+  const cleanup = () => { fs.rmSync(scratch, { recursive: true, force: true }); scratchDirs.delete(scratch); };
+  try {
+    const copy = path.join(scratch, basename);
+    fs.writeFileSync(copy, main, { mode: 0o600 });
+    if (wal) {
+      // Schema binding: replay must not change sqlite_master, or the WAL came from another (or an older-schema) store.
+      const schemaOf = dbFile => { const d = new DatabaseSync(dbFile); try { return JSON.stringify(d.prepare('SELECT type,name,rootpage,sql FROM sqlite_master ORDER BY type,name').all()); } finally { d.close(); } };
+      const mainSchema = schemaOf(copy);
+      fs.writeFileSync(`${copy}-wal`, wal, { mode: 0o600 });
+      if (schemaOf(copy) !== mainSchema) fail(`archive-sqlite-sidecar: ${basename}-wal changes the store schema; it is stale or foreign and is refused`);
+    }
+    return { db: new DatabaseSync(copy, { readOnly: true }), cleanup };
+  } catch (error) { cleanup(); throw error; }
 }
 const db = new DatabaseSync(file, { readOnly: true });
 try {
@@ -96,9 +189,9 @@ try {
     report.assignments = db.prepare('SELECT count(*) n FROM assignments').get().n;
   }
   // The authorization store keeps its own key beside as.sqlite; its marker table says whether the key is required.
-  const authFile = path.join(configRoot, 'as.sqlite');
-  if (fs.existsSync(authFile)) {
-    const auth = new DatabaseSync(authFile, { readOnly: true });
+  const authOpened = openConfigStore(path.join(configRoot, 'as.sqlite'), 'as.sqlite');
+  if (authOpened) {
+    const auth = authOpened.db;
     try {
       const integrityAuth = auth.prepare('PRAGMA integrity_check').get().integrity_check;
       if (integrityAuth !== 'ok') fail(`as.sqlite integrity_check: ${integrityAuth}`);
@@ -116,17 +209,17 @@ try {
         report.as_sqlite = 'ok, key verified';
       }
       else report.as_sqlite = 'ok';
-    } finally { auth.close(); }
+    } finally { auth.close(); authOpened.cleanup(); }
   }
   // Persistent audit state: the checkpoint must open, or the worker audit fails closed at the next start.
-  const checkpointFile = path.join(configRoot, 'workers-audit-checkpoint.sqlite');
-  if (fs.existsSync(checkpointFile)) {
-    const checkpoint = new DatabaseSync(checkpointFile, { readOnly: true });
+  const checkpointOpened = openConfigStore(path.join(configRoot, 'workers-audit-checkpoint.sqlite'), 'workers-audit-checkpoint.sqlite');
+  if (checkpointOpened) {
+    const checkpoint = checkpointOpened.db;
     try {
       const integrityAudit = checkpoint.prepare('PRAGMA integrity_check').get().integrity_check;
       if (integrityAudit !== 'ok') fail(`workers-audit-checkpoint.sqlite integrity_check: ${integrityAudit}`);
       report.audit_checkpoint = hasTable(checkpoint, 'checkpoint') && checkpoint.prepare('SELECT 1 FROM checkpoint WHERE id=1').get() ? 'ok, recorded' : 'ok, empty';
-    } finally { checkpoint.close(); }
+    } finally { checkpoint.close(); checkpointOpened.cleanup(); }
   }
   process.stdout.write(`${JSON.stringify(report)}\n`);
 } finally { db.close(); }

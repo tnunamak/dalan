@@ -9,7 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
 import { W1_PROTECTED_WRITES } from './w1-store-witness.mjs';
 
-const home=await mkdtemp(join(tmpdir(),'dalan-w1-witness-'));
+import { scratchDir } from './test-support/scratch.mjs';
+const home=scratchDir('dalan-w1-witness-');
 const MIN=60000,HOUR=3600000;
 const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,maxDispatchPerHour:30};
 const payload=id=>({schema_version:1,request_id:id,brief:`witness ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only'});

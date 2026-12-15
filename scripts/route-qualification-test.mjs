@@ -17,7 +17,7 @@ import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
   adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES,
 } from '../qualification/route-records.mjs';
-import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes} from './live-trial/route-wave.mjs';
+import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
 import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
 
@@ -178,10 +178,39 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   assert(!gap.decisions.find(d => d.route === 'muse-hosted').qualified);
   for (const r of gap.records) { assert(validate(r), JSON.stringify(validate.errors)); assert.deepEqual(stateProblems(r), []); }
   // An unknown or oddly cased outcome is refused at ingest, and never reads as passed.
-  assert.throws(() => ingest({observation: observation({runs: [{...runs[0], outcome: 'Passed'}]}), dbFile}), /outcome must be one of/);
+  const {outcome: _outcome, ...missing} = runs[0];
+  for (const run of [missing, ...[null, 1, ['passed'], 'Passed', 'PASSED', ' passed', 'passed '].map(outcome => ({...runs[0], outcome}))]) {
+    assert.throws(() => ingest({observation: observation({runs: [run]}), dbFile}),
+      /outcome must be one of passed, failed, blocked, inconclusive/);
+  }
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: {description: 'x', evidence_ref: runs[0].evidence_ref}}]}), dbFile}), /red run must be recorded apart/);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], scenario_id: 'T5'}]}), dbFile}), /scenario_id must be T1 for submit/);
   assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, runs[0].red_mutation);
+});
+
+test('route outcomes include every live receipt and cannot qualify a mixed run', () => {
+  const live = byId(qualifiedRecords(), 'claude-code-terminal');
+  const passed = live.receipts.find(r => r.outcome_kind === 'live' && r.outcome === 'passed');
+  assert.ok(passed);
+  for (const [outcomes, expected] of [
+    [[], 'not_run'], [['passed'], 'passed'], [['passed', 'blocked'], 'blocked'],
+    [['passed', 'failed'], 'failed'], [['passed', 'inconclusive'], 'inconclusive'],
+  ]) {
+    const receipts = outcomes.map((outcome, i) => ({...passed, outcome, receipt_id: `mix-${i}`}));
+    const record = settle({...live, receipts});
+    assert.equal(record.route.outcomes.live, expected);
+  }
+  // Start from the complete evidence set so missing receipts cannot explain the refusal.
+  assert.equal(qualificationDecision(live).qualified, true);
+  for (const outcome of ['blocked', 'failed', 'inconclusive']) {
+    const receipts = live.receipts.map(r => r.receipt_id === passed.receipt_id ? {...r, outcome} : r);
+    const mixed = settle({...live, receipts});
+    assert.equal(mixed.route.outcomes.live, outcome);
+    assert.equal(mixed.qualification.state, outcome);
+    const verdict = qualificationDecision(mixed);
+    assert.equal(verdict.qualified, false);
+    assert.ok(verdict.reasons.some(reason => reason.endsWith(`live outcome ${outcome}`)));
+  }
 });
 
 test('adapter cases come from the adapter record and are pinned in code', () => {
@@ -427,8 +456,14 @@ test('worker names are pinned, and one job cannot stand in for several scenarios
 
 test('a live receipt cannot be replaced by a later wave reusing its id', () => {
   const failed = ingest({observation: observation({runs: runs.map((r, i) => i === 0 ? {...r, outcome: 'failed'} : r)}), dbFile}).records;
-  assert.throws(() => mergeReceipts(byId(failed, 'claude-code-terminal'),
-    liveReceipts(records, observation(), new DatabaseSync(dbFile, {readOnly: true})).get('claude-code-terminal')), /appears twice with different content|already exists with different content/);
+  const record = byId(failed, 'claude-code-terminal');
+  const original = record.receipts.find(r => r.outcome_kind === 'live' && r.outcome === 'failed');
+  assert.ok(original);
+  assert.throws(
+    () => mergeReceipts(record, [{...original, outcome: 'passed'}]),
+    {message: `receipt ${original.receipt_id} already exists with different content`},
+  );
+  assert.equal(record.receipts.find(r => r.receipt_id === original.receipt_id).outcome, 'failed');
 });
 
 test('release notes cannot call a route supported or qualified without receipts', () => {

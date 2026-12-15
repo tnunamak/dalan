@@ -8,7 +8,7 @@ test('owner v1 routes reuse job authority and preserve withdrawal and legacy beh
     await h.start();
     const job='fixture_owner_v1', owner='synthetic scoped owner';
     const submitted={assignment:{schema_version:1,request_id:job,brief:'Inert owner fixture',inputs:[],
-      expected_output:'A short observation',execution_scope:'read-only'},owner_token:owner};
+      expected_output:'A short observation',execution_scope:'read-only'},owner_token:owner,consumer:'owner-digest'};
     const good={'x-owner-capability':owner};
     const preview=await h.admin('/owner/v1/job/preview',submitted);
     assert.equal(preview.status,200);

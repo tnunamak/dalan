@@ -128,7 +128,8 @@ const block=(text,open,close)=>{const at=text.indexOf(open);assert(at>=0,`${open
 }
 
 // ---- part 2: a previous-epoch claim is refused at every claim edge's entry point ------------------------------------
-const home=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-w1-edge-inventory-'));
+import { scratchDir } from '../src/test-support/scratch.mjs';
+const home=scratchDir('dalan-w1-edge-inventory-');
 process.env.HOME=home;
 process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
 const {Store}=await import('../src/store.mjs');

@@ -227,7 +227,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
       if (configRoot) {
-        // Verify the staged copy with the same detached, read-only check a restored home gets, before the current database moves.
+        // Verify the staged copy against the owner's live (stopped-service) config root with the read-only restore check, before the current database moves.
         const keyFile = `${path.join(fs.realpathSync(dir), base)}.secrets/storage.key`;
         if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
         const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8' });

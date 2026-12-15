@@ -159,3 +159,74 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   assert.equal(pages.length,1,'the episode pages once');
   assert.match(pages[0].message,/pickup_stall 180s: request job-wait/);
 });
+
+test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and stall notices from polling alone',t=>{
+  const openStore=()=>{
+    const root=mkdtempSync(join(tmpdir(),'dalan-pickup-poll-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+    let now=origin,free=2;
+    const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
+    const job={schema_version:1,request_id:'job-poll',brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+    store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');
+    // No subscription and no push wake: capacity evidence is the only input, as for a signal-poll worker.
+    store.deadlineCapacity=()=>({state:'known',free_lanes:free});
+    store.allDeadlineLanesStarted=()=>false;
+    return {store,advance:ms=>{now+=ms;},setFree:n=>{free=n;},at:()=>new Date(now).toISOString(),
+      poll:()=>store.recordPickupPoll({worker:'dot',freeSlots:free}),
+      row:()=>store.db.prepare('SELECT * FROM pickup_deadlines WHERE request_id=? ORDER BY id DESC LIMIT 1').get('job-poll'),
+      rows:()=>store.db.prepare('SELECT count(*) n FROM pickup_deadlines').get().n,
+      episodes:()=>store.db.prepare('SELECT * FROM pickup_notice_episodes ORDER BY stage,episode').all()};
+  };
+  const h=openStore();
+  assert.equal(h.rows(),0,'no wake, no pickup row yet');
+  h.poll();
+  assert.equal(h.rows(),1,'the first poll with free lanes opens the pickup row');
+  assert.ok(h.row().wake_id.startsWith('poll:'));assert.equal(h.row().worker,'dot');
+  assert.equal(h.row().last_stage,'polled');
+  const openedAt=h.row().opened_at;
+  // The worker keeps listing with free lanes and never claims.
+  for(let i=0;i<3;i++){h.advance(60*S);h.poll();h.store.sweepDispatchDeadlines();}
+  h.advance(S);h.poll();h.store.sweepDispatchDeadlines();
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s'],'one 180 s notice episode');
+  // Repeated polls and scans neither re-arm the row nor duplicate the notice.
+  h.poll();h.store.sweepDispatchDeadlines();h.poll();h.store.sweepDispatchDeadlines();
+  assert.equal(h.rows(),1);
+  assert.equal(h.row().opened_at,openedAt,'repeated polls do not re-arm');
+  assert.equal(h.episodes().length,1);
+  for(let i=0;i<3;i++){h.advance(60*S);h.poll();h.store.sweepDispatchDeadlines();}
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s','360s'],'then one 360 s notice episode');
+  assert.deepEqual(h.episodes().map(e=>e.episode),[1,1]);
+  // A grant (claim) closes both episodes as healthy.
+  h.store.deadlines.claim({requestId:'job-poll',claimId:'c-poll',worker:'dot',at:h.at(),bound:BOUND,observable:true});
+  assert.equal(h.row().last_stage,'granted');
+  assert.deepEqual(h.episodes().map(e=>e.closed_reason),['healthy','healthy']);
+  // Zero free lanes: the open row reads 'full' and no notice opens, however long it waits.
+  const full=openStore();
+  full.poll();
+  assert.equal(full.rows(),1);
+  full.setFree(0);full.poll();
+  full.advance(PICKUP_NOTICE_THRESHOLDS_MS['360s']+S);full.poll();full.store.sweepDispatchDeadlines();
+  assert.equal(full.row().stage_state,'full');
+  assert.equal(full.episodes().length,0,'a full worker claims no pickup miss');
+  // And a first poll that already has zero free lanes opens nothing.
+  const neverFree=openStore();
+  neverFree.setFree(0);neverFree.poll();
+  assert.equal(neverFree.rows(),0);
+  // A job queued while another row is open still gets its own row on the next poll.
+  const second=openStore();
+  second.poll();
+  assert.equal(second.rows(),1);
+  const job2={schema_version:1,request_id:'job-poll-2',brief:'second waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+  second.advance(60*S);
+  second.store.submit(job2,{mode:'none'},null,'owner',false,null,'normal',null,job2,null,'dot');
+  second.poll();
+  assert.equal(second.rows(),2,'the second job opens its own row while the first is open');
+  assert.equal(second.store.db.prepare('SELECT opened_at FROM pickup_deadlines WHERE request_id=?').get('job-poll').opened_at,new Date(origin).toISOString(),'the first row is not re-armed');
+  // An idle poll (free lanes, nothing eligible, no open row) takes no write transaction.
+  const idle=openStore();
+  idle.store.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id='job-poll'").run(idle.at());
+  let writes=0;const inTransaction=idle.store.inTransaction.bind(idle.store);
+  idle.store.inTransaction=fn=>{writes++;return inTransaction(fn);};
+  for(let i=0;i<3;i++){idle.advance(60*S);idle.poll();}
+  assert.equal(idle.rows(),0);
+  assert.equal(writes,0,'an idle poll stays read-only');
+});

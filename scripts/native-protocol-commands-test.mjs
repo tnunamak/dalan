@@ -33,6 +33,9 @@ try{
  assert.throws(()=>claim(rollbackPayload.request_id,'claim-rollback',1),/claim-rollback/);
  store.protocolEventInTransaction=originalEvent;
  assert.equal(snapshot(rollbackPayload.request_id),beforeClaim);
+ // v3 W1.1 (line 191): protocol jobs are granted in their own FIFO; an exact-ID claim cannot pass an older queued one.
+ // The rollback job is older than the next one, so it is claimed first (the claim now commits).
+ claim(rollbackPayload.request_id,'claim-after-rollback',store.protocolRevision(rollbackPayload.request_id),'rollback-acquisition');
  const p=payload('strict');submit(p);
  assert.equal(store.isProtocolJob(p.request_id),true);assert.deepEqual(store.getProtocol(p.request_id),protocol);
  assert.equal(store.protocolRevision(p.request_id),1);
