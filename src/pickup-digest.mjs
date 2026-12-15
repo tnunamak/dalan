@@ -34,12 +34,15 @@ export function migratePickupDigest(db) {
 
 // What a settled owner-attention result means for one attempt key.
 //   sent       the page was accepted (a replay of an accepted key included).
-//   uncertain  the page may have been delivered: mark, never resend that key.
+//   uncertain  the page may have been delivered: mark, never resend that key. A replayed `reserved` row (crash between
+//              reserve and markSending) also lands here, so such a page's jobs are marked though it may never have been sent.
 //   retry      definite non-send: the same key may be tried again.
 //   abandon    this key can never send: drop it unmarked; a fresh attempt pages the still-open rows.
 export function classifyDisposition({ok,disposition}) {
   if(ok) return 'sent';
-  const d=String(disposition??'');
+  // Owner attention reports a ledger refusal as `${state}:${reason}`; a cap reason already starts with its state
+  // ('suppressed:suppressed:attention_cap_owner'), so fold the repeated state once.
+  const d=String(disposition??'').replace(/^([a-z_]+):\1:/,'$1:');
   if(['uncertain','sending','reserved','not_sending'].includes(d)||/^(uncertain|sending|reserved):/.test(d)) return 'uncertain';
   if(['no_channel','rejected_before_accept','suppressed','unconfirmed','refused:retry_backoff'].includes(d)||
     d.startsWith('suppressed:attention_cap')||d.startsWith('inbox_only:')) return 'retry';

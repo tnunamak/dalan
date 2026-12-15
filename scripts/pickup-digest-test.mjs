@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
+import { ownerAttention } from '../src/owner-attention.mjs';
 import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
 
 process.env.DALAN_ALERTS_FILE=join(tmpdir(),'pickup-digest-test-no-alerts.env');
@@ -335,9 +336,9 @@ test('disposition map: every value owner attention can return settles by one pri
   for(const r of sent) assert.equal(classifyDisposition(r),'sent');
   for(const d of ['uncertain','uncertain:x','sending','sending:x','reserved','reserved:x','not_sending'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'uncertain',d);
-  for(const d of ['no_channel','rejected_before_accept','suppressed','suppressed:attention_cap_owner','suppressed:attention_cap_binding','suppressed:attention_cap_chain','inbox_only:no_binding','refused:retry_backoff','unconfirmed'])
+  for(const d of ['no_channel','rejected_before_accept','suppressed','suppressed:attention_cap_owner','suppressed:attention_cap_binding','suppressed:attention_cap_chain','suppressed:suppressed:attention_cap_owner','inbox_only:no_binding','refused:retry_backoff','unconfirmed'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'retry',d);
-  for(const d of ['suppressed:other','held','held:inbox_only:quiet_hours','expired','retired','refused:occurrence_conflict','refused:retry_attempts_exhausted','refused:retry_window_expired'])
+  for(const d of ['suppressed:other','suppressed:suppressed:other','held','held:inbox_only:quiet_hours','expired','retired','refused:occurrence_conflict','refused:retry_attempts_exhausted','refused:retry_window_expired'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'abandon',d);
 });
 
@@ -370,6 +371,18 @@ test('a held page (quiet hours) is tried at most once per 10 minutes, not on eve
   await h.tick(3);
   assert.equal(h.attempts().filter(a=>a.stage==='180s').length,2,'the next try after the spacing');
   assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0,'a held page marks nothing');
+});
+
+// The real owner-attention path formats a ledger refusal as `${state}:${reason}`, and a cap reason already starts with the state.
+test('a first cap suppression through real owner attention settles as retry, a quiet-hours hold as abandon',async t=>{
+  const h=fixture(t);
+  const ledgerRefusal={state:'suppressed',reason:'suppressed:attention_cap_owner'};
+  const effects={reserve:()=>ledgerRefusal,markSending:()=>true,transition:()=>{}};
+  const attention=ownerAttention({db:h.store.db,threadId:'owner-thread',send:async()=>({accepted:true}),log:()=>{},
+    sanitize:(title,message)=>({title,message}),effects});
+  assert.equal(classifyDisposition(await attention.alertResult('Dalan attention','page','alert:pickup-digest:1')),'retry');
+  ledgerRefusal.state='held';ledgerRefusal.reason='inbox_only:quiet_hours';
+  assert.equal(classifyDisposition(await attention.alertResult('Dalan attention','page','alert:pickup-digest:2')),'abandon');
 });
 
 test('a cap suppression retries the same key and marks only when it sends',async t=>{
