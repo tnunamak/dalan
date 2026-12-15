@@ -557,10 +557,36 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const sensitiveRefusal=file=>sensitivePathError(`sensitive scope path: ${file}; owner sensitive_paths entry ${policyEntry(file)}; leave it out of scope_paths`,file);
   const priorOmittedPaths=new Set(inheritedExclusions.map(entry=>entry.path));
   const priorExcluded=new Set([...priorOmittedPaths].map(outputPathKeys[3]));
+  // The tree at the pinned revision is read once, and only when a configured name term hits a path that might be tracked.
+  let loadedScan,trackedAtBase;
+  const loadScan=()=>{
+    loadedScan??=scanInput?scanInput(input):(()=>{
+      let mirror;
+      try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT') throw error;throw infrastructureError(error.message); }
+      const revision=input.head_sha||input.base_sha;
+      const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
+      const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
+      const diff=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-textconv','--binary',input.base_sha,input.head_sha]):'';
+      const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
+      const regularFiles=tree.filter(entry=>entry.mode==='100644'||entry.mode==='100755').map(entry=>entry.path);
+      return {files,diff,diffFiles,symlinks,regularFiles};
+    })();
+    return loadedScan;
+  };
+  // Name terms never withhold a file tracked at the pinned revision, nor a directory that holds one (v3 sensitive-path rule).
+  const isTrackedAtBase=file=>{
+    if(!input) return false;
+    if(!trackedAtBase) {
+      const files=new Set(loadScan().files),dirs=new Set();
+      for(const f of files) for(let i=f.indexOf('/');i>=0;i=f.indexOf('/',i+1)) dirs.add(f.slice(0,i));
+      trackedAtBase=p=>files.has(p)||dirs.has(p.replace(/\/+$/,''));
+    }
+    return trackedAtBase(file);
+  };
   function inspectPath(file,{directory=false}={}) {
     // A router group cannot hide a sensitive name: `(x).env` is also checked as `.env`.
     if(hardSensitiveRepoPath(file,{directory})) throw sensitivePathError(`hard sensitive path exclusion: ${file}`,file);
-    if(matchesCredentialPathTerm(file,denyTerms)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
+    if(matchesCredentialPathTerm(file,denyTerms)&&!isTrackedAtBase(file)) throw sensitivePathError(`sensitive scope path: ${file}; configured credential path term`,file);
     const parts=outputPathKeys[3](file).split('/');
     if(priorExcluded.size&&parts.some((_,i)=>priorExcluded.has(parts.slice(0,i+1).join('/'))))
       throw sensitivePathError(`sensitive scope path: ${file}; the prior assignment excluded this path`,file);
@@ -664,17 +690,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     inspectPath(file);
   }
   if(input) {
-    const scan=scanInput?scanInput(input):(()=>{
-      let mirror;
-      try { mirror=prepareGithubRepo(input,{worker}); } catch(error) { if(error.code==='DOT_BRIDGE_INVALID_INPUT') throw error;throw infrastructureError(error.message); }
-      const revision=input.head_sha||input.base_sha;
-      const tree=git(mirror,['ls-tree','-r','-z',revision]).split('\0').filter(Boolean).map(entry=>{const tab=entry.indexOf('\t');if(tab<0) throw infrastructureError('submission scope scanner failed');return {mode:entry.slice(0,6),path:entry.slice(tab+1)};});
-      const files=tree.map(entry=>entry.path),symlinks=tree.filter(entry=>entry.mode==='120000').map(entry=>entry.path);
-      const diff=input.head_sha?git(mirror,['diff','--no-ext-diff','--no-textconv','--binary',input.base_sha,input.head_sha]):'';
-      const diffFiles=input.head_sha?git(mirror,['diff','--no-ext-diff','--name-only','-z',input.base_sha,input.head_sha]).split('\0').filter(Boolean):[];
-      const regularFiles=tree.filter(entry=>entry.mode==='100644'||entry.mode==='100755').map(entry=>entry.path);
-      return {files,diff,diffFiles,symlinks,regularFiles};
-    })();
+    const scan=loadScan();
     if(!scan||!Array.isArray(scan.files)||!Array.isArray(scan.diffFiles)||typeof scan.diff!=='string') throw infrastructureError('submission scope scanner failed');
     // A free-form read-only or review assignment may grow its scope by the files its own brief names and its PR changes: the
     // submitter asked for them, each still passes inspectPath, and the workspace enforces the result. Implementation work,
@@ -826,9 +842,6 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     // Named paths and patch paths still refuse above and below.
     for(const file of scan.files.filter(f=>within(f,scope)&&!scope.includes(f))) {
       if(priorOmittedPaths.has(file)) continue;
-      if(withholdImplementation&&matchesCredentialPathTerm(file,denyTerms)) {
-        dropped.push({path:file,reason:'refused: configured credential path term'});continue;
-      }
       if((physicalWithholding||defaultsToRepository)&&withheldRepoPath(file,p.sensitive_paths)) {
         dropped.push({path:file,reason:isSensitiveRepoPath(file,p.sensitive_paths)?sensitiveReason(file):'refused: sensitive ancestor directory'});continue;
       }

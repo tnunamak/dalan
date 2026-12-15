@@ -10,7 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { workGrantProblem } from './publication-authority.mjs';
 import { adviceFor } from './requester-advice.mjs';
-import { writableScope } from './workspace.mjs';
+import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-verification.mjs';
 import { publicationOperationId } from './publication-operations.mjs';
@@ -321,7 +321,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     result.files=listPatchFiles(temp,body,undefined,budget.git);
     // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
-    const outside=inScope?result.files.filter(file=>!inScope(file)):[];
+    const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
@@ -358,7 +358,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
             throw publicationError('selection','materialize result changed before publication; '+after);
           }
           const currentlyWritable=current.assignment.execution_scope?writableScope(current.assignment):null;
-          if(currentlyWritable && result.files.some(file=>!currentlyWritable(file))) {
+          if(currentlyWritable && result.files.some(file=>!currentlyWritable(file,patchEditedFiles(body.toString('utf8'))))) {
             throw publicationError('selection','materialize scope changed before publication; '+after);
           }
           const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority,draftRoute);
@@ -1085,7 +1085,7 @@ export function listPatchFiles(dir, body, env, runGit=git) {
 }
 
 export function resolveUploadedApplyPatch(got, inspectionDir, fetch) {
-  const allowsPath=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null;
+  const writable=got.assignment?.execution_scope==='implementation'?writableScope(got.assignment):null,allowsPath=writable?(file,text)=>writable(file,patchEditedFiles(text)):null;
   return selectUploadedPatch(got,{fetch,parseFiles:patch=>listPatchFiles(inspectionDir,patch),allowsPath});
 }
 

@@ -148,7 +148,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const selected = { ...row, ...initial };
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
-    'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
+    'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
@@ -160,7 +160,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       realpathSync: path => path, rmSync: () => {},
     },
     { tmpdir: () => '/fixture-root' }, path, createHash,
-    () => ['item.txt'], assignment => file => assignment.scope_paths.includes(file),
+    () => ['item.txt'], assignment => file => assignment.scope_paths.includes(file), () => new Set(),
     async ({ recheck, commitDate }) => {
       commitDates.push(commitDate);
       await recheck('push');

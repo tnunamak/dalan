@@ -305,7 +305,7 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
 // the excluded file is excluded too. On case-sensitive Linux this over-excludes a differently-cased sibling: that fails closed.
 export const canonicalPath=p=>p.split('/').map(part=>part.normalize('NFC').toLowerCase()).join('/');
 export const isExcludedPath=(p,excluded)=>{const parts=canonicalPath(p).split('/');return parts.some((_,i)=>excluded.has(parts.slice(0,i+1).join('/')));};
-function scopeOf(assignment) {
+function scopeOf(assignment,tracked=null) {
   const raw=assignment.scope_paths, excluded=new Set((assignment.scope_excluded||[]).map(d=>canonicalPath(d.path)));
   const scope=Array.isArray(raw)&&raw.length?raw.map(p=>String(p).replace(/^\.\//,'').replace(/\/$/,'')):[];
   if(assignment.paged_read_scope===true) {
@@ -325,7 +325,7 @@ function scopeOf(assignment) {
   const denyTerms=assignment.deny_path_terms;
   const sensitive=(assignment.execution_scope==='implementation'||isFilteredHostRead(assignment))&&(excluded.size||denyTerms)?sensitivePolicyPaths():null;
   if(sensitive?.error) throw new Error(refusalText('sensitive_policy_unavailable'));
-  return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms}:null;
+  return paths||excluded.size||outputs.size||denyTerms?{paths,excluded,outputs,sensitive,denyTerms,tracked}:null;
 }
 // output_paths: new files the job may create. They are readable and writable once they exist, and are the only writable
 // files of a read-only assignment. Submit proved they are absent at the pinned revision and not sensitive.
@@ -338,7 +338,10 @@ function existsAtHead(dir,file) {
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
-const inScope=(p,scope,{directory=false}={})=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!matchesCredentialPathTerm(p,scope.denyTerms)&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths,{directory}));
+// Name terms never withhold a path tracked at the checkout's HEAD (the pinned base): only new, untracked paths meet them.
+// One lookup per path; a git failure throws, so an unreadable tree withholds rather than exposes.
+const trackedAtHead=dir=>{const seen=new Map();return p=>{if(!seen.has(p)) seen.set(p,existsAtHead(dir,p));return seen.get(p);};};
+const inScope=(p,scope,{directory=false}={})=>!scope||(scope.files?scope.files.has(p):!scope.paths||scope.outputs.has(p)||scope.paths.some(s=>p===s||p.startsWith(`${s}/`)))&&!isExcludedPath(p,scope.excluded)&&!(matchesCredentialPathTerm(p,scope.denyTerms)&&!scope.tracked?.(p))&&(!scope.sensitive||scope.paths?.includes(p)||!isSensitiveRepoPath(p,scope.sensitive.paths,{directory}));
 // A directory that holds a scope entry may be listed so the walk can reach it.
 const leadsToScope=(p,scope)=>!scope||!isExcludedPath(p,scope.excluded)&&
   (scope.files?scope.dirs.has(p)||inScope(p,scope):!scope.paths||inScope(p,scope,{directory:true})||scope.paths.some(s=>s.startsWith(`${p}/`))||[...scope.outputs].some(o=>o.startsWith(`${p}/`)));
@@ -376,7 +379,7 @@ function patchPaths(patch) {
 }
 export function validateIntegrationPatch(dir,patch,assignment) {
   const files=patchPaths(Buffer.from(patch).toString('utf8'));
-  const scope=scopeOf(assignment);
+  const scope=scopeOf(assignment,trackedAtHead(dir));
   for(const file of files) {
     requireScope(file,scope);
     safePath(dir,file);
@@ -589,8 +592,19 @@ async function treePathsChanged(dir,scratch,common,a,b) {
 // What a job may change, as a yes/no on a repository path. null means everything (an implementation job without a narrower scope_paths).
 // Implementation: scope_paths and output_paths (minus scope_excluded). Read-only: output_paths only. This is the set apply_patch enforces.
 export function writableScope(assignment) {
-  if(assignment.execution_scope==='implementation') {const scope=scopeOf(assignment);return scope?p=>inScope(p,scope):null;}
+  // `existing` (a Set of paths the patch edits in place, so they exist at the base) stands in for the checkout's tree, which a requester-side apply lacks.
+  if(assignment.execution_scope==='implementation') {const scope=scopeOf(assignment);return scope?(p,existing)=>inScope(p,{...scope,tracked:q=>existing?.has(q)===true}):null;}
   const outputs=outputsOf(assignment);return p=>outputs.has(p);
+}
+// The files a patch edits or deletes in place: they exist at the base, since the patch must apply there. New files are not in it.
+export function patchEditedFiles(patch) {
+  const edited=new Set();
+  for(const section of String(patch).split(/^(?=diff --git )/m)) {
+    const match=/^diff --git a\/(.+) b\/\1$/.exec(section.split('\n',1)[0]);
+    const body=section.search(/^(?:@@ |GIT binary patch)/m);
+    if(match&&!/^(?:new file mode|--- \/dev\/null)/m.test(body<0?section:section.slice(0,body))) edited.add(match[1]);
+  }
+  return edited;
 }
 // git with a write to its stdin (checkout-index --stdin), never blocking the live server.
 function gitAsyncInput(dir,args,env,input,timeout=60000) { return new Promise(resolve=>{ let err='';const child=spawn('git',['-C',dir,...args],{stdio:['pipe','ignore','pipe'],timeout,env});child.stderr.on('data',b=>{if(err.length<300)err+=b;});child.on('error',e=>resolve({status:null,stderr:e.message}));child.on('close',status=>resolve({status,stderr:err}));child.stdin.on('error',()=>{});child.stdin.end(input); }); }
@@ -818,7 +832,7 @@ export function pinnedScopedSource(mirror,assignment,maxBytes=SCOPED_SOURCE_MAX_
   if(typeof pin!=='string'||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)||
     !Array.isArray(assignment.scope_paths)||!assignment.scope_paths.length)
     throw new Error('validated pinned source scope required');
-  const scope=scopeOf({...assignment,output_paths:[]});
+  const scope=scopeOf({...assignment,output_paths:[]},()=>true);
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error(refusalText('sensitive_policy_unavailable'));
   const env={...gitEnv(),GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_OPTIONAL_LOCKS:'0',GIT_LITERAL_PATHSPECS:'1'};
@@ -1024,7 +1038,7 @@ export class Workspace {
       const {dir,input}=prepared;
       if(patch!==undefined) {
         assertAssignedPatchPaths(requestId,dir,assignment,patch);
-        checkPatchToTree(dir,patch,scopeOf(assignment),assignment.execution_scope==='implementation');
+        checkPatchToTree(dir,patch,scopeOf(assignment,trackedAtHead(dir)),assignment.execution_scope==='implementation');
         return true;
       }
       if(typeof checkId!=='string'||current.execution!=='host'||
@@ -1072,14 +1086,14 @@ export class Workspace {
     if(!row.initial_patch_applied) {
       if(ctx.input.input_patch) {
         const reverse=spawnSync('git',['-C',dir,'apply','--reverse','--check','-'],{input:ctx.input.input_patch,encoding:'utf8',timeout:10000,env:gitEnv()});
-        if(reverse.status!==0) applyPatchToTree(dir,ctx.input.input_patch,scopeOf(ctx.a.assignment));
+        if(reverse.status!==0) applyPatchToTree(dir,ctx.input.input_patch,scopeOf(ctx.a.assignment,trackedAtHead(dir)));
       }
       this.store.db.prepare('UPDATE workspaces SET initial_patch_applied=1 WHERE request_id=?').run(requestId);
     }
     return {...ctx,dir};
   }
   list(requestId,claimId,subject,p='',limit=200,worker='dot',cursor='') {
-    const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment);
+    const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment,trackedAtHead(dir));
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
     const start=p?safePath(dir,p):null;
@@ -1101,7 +1115,7 @@ export class Workspace {
     if(creatable) reply.creatable=creatable;
     return reply;
   }
-  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
+  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
     const {text:clean,redacted}=redactSecrets(whole);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
@@ -1184,7 +1198,7 @@ export class Workspace {
       const current=this.store.get(requestId);
       this.store.assertClaim(requestId,claimId,subject,worker);
       if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
-      const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment),a.assignment.execution_scope==='implementation',()=>{
+      const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment,trackedAtHead(dir)),a.assignment.execution_scope==='implementation',()=>{
         // The validation above may have taken time. Check the lease again before writing.
         this.store.assertClaim(requestId,claimId,subject,worker);
         if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
@@ -2079,7 +2093,7 @@ export class Workspace {
       // Only host jobs get a bridge check; say so before materializing a worktree whose errors would hide this reason.
       if(a.execution!=='host') return skipped('execution_not_host');
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
-      const diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));
+      const diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));
       // Covered means a check ran to its check phase on this diff: a job that ended in the install phase, or never completed, shows no test result.
       diffSha=diff.sha256;
       if(covered()) return null;
@@ -2299,7 +2313,7 @@ export class Workspace {
   // The files a diff of this assignment may carry: null (all) for implementation, the output_paths for read-only.
   diffFilter(assignment) { return assignment.execution_scope!=='implementation'&&outputsOf(assignment).size?outputsOf(assignment):null; }
   // The scope an implementation diff must stay inside (null: unrestricted, a read-only job, which diffFilter handles, or a review: its worktree is the PR head, so its diff against base is the PR's files).
-  diffScope(request) { return request.assignment.execution_scope==='implementation'&&!request.review?scopeOf(request.assignment):null; }
+  diffScope(request,dir) { return request.assignment.execution_scope==='implementation'&&!request.review?scopeOf(request.assignment,trackedAtHead(dir)):null; }
   result(requestId,claimId,subject,worker='dot') {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
     const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
@@ -2309,7 +2323,7 @@ export class Workspace {
     if(!a.assignment.inputs?.some(input=>input.github_repo)) return {checks:[],artifacts:artifacts};
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
-    let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
+    let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
       const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
@@ -2586,7 +2600,7 @@ export class Workspace {
     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(!row)return null;
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
-    const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request));
+    const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
     const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
     // For a bound job the bridge, not the worker, builds the result envelope from this sealed delta.
     const envelope=row.input_commit&&this.store.localAttachmentResults
