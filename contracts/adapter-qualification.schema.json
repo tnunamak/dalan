@@ -231,7 +231,16 @@
             "t3-child-worker-a",
             "t3-child-worker-b",
             "mcp-stdio",
-            "cli"
+            "cli",
+            "gemini",
+            "goose",
+            "amp",
+            "kiro",
+            "factory",
+            "cursor",
+            "copilot",
+            "opencode",
+            "pi"
           ]
         },
         "product_surface": {

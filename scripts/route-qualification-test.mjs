@@ -15,7 +15,7 @@ import {Store, loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
-  adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES,
+  adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES, RESERVED_ROUTES,
 } from '../qualification/route-records.mjs';
 import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
@@ -85,12 +85,12 @@ test('committed route records are valid, one per selected route, and unqualified
 test('a complete live wave bound to the store qualifies every route, and the records validate', () => {
   const out = ingest({observation: observation(), dbFile});
   for (const r of out.records) assert(validate(r), JSON.stringify(validate.errors));
-  for (const r of out.records.filter(r => r.route.route_id !== 'codex-lane')) {
+  for (const r of out.records.filter(r => !RESERVED_ROUTES[r.route.route_id])) {
     assert.equal(r.qualification.state, 'passed_for_declared_scope');
     assert.equal(r.qualification.evidence_level, 'live_host');
     assert.equal(r.route.outcomes.live, 'passed');
   }
-  assert.deepEqual(out.decisions.filter(d => d.qualified).map(d => d.route).sort(), [...ROUTE_IDS].filter(id => id !== 'codex-lane').sort());
+  assert.deepEqual(out.decisions.filter(d => d.qualified).map(d => d.route).sort(), [...ROUTE_IDS].filter(id => !RESERVED_ROUTES[id]).sort());
   // The Codex caller stays visibly unqualified, with the reason a reader understands.
   assert.match(out.decisions.find(d => d.route === 'codex-lane').reasons[0], /^reserved: no Codex caller run is allowed/);
   // The same records stay qualified when the store is read again, and without a store (structural check).
@@ -248,8 +248,8 @@ test('adapter cases come from the adapter record and are pinned in code', () => 
   assert.match(qualificationDecision(unknownAdapter).reasons.join(), /adapter_id must be mcp/);
   assert.deepEqual(adapterCases(loadAdapterRecord('t3-acp-facade')), [], 'an adapter with no record file declares no case');
   // A receipt that names a case the adapter does not declare is refused.
-  assert.match(qualificationDecision(live[0]).reasons.join(), /^$/);
-  assert.match(qualificationDecision({...live[0], receipts: [...live[0].receipts, {...live[0].receipts[0], receipt_id: 'x', adapter_case: 'lan_denied'}]}).reasons.join(), /adapter case lan_denied is not declared by the mcp adapter/);
+  assert.match(qualificationDecision(byId(live, 'chatgpt-dots')).reasons.join(), /^$/);
+  assert.match(qualificationDecision({...byId(live, 'chatgpt-dots'), receipts: [...byId(live, 'chatgpt-dots').receipts, {...byId(live, 'chatgpt-dots').receipts[0], receipt_id: 'x', adapter_case: 'lan_denied'}]}).reasons.join(), /adapter case lan_denied is not declared by the mcp adapter/);
 });
 
 test('the ingest sends a case run only to the routes that list the case, and a qualified record keeps its case receipts', () => {
@@ -313,11 +313,11 @@ test('a route that claims activation needs a live activated run bound to the ori
   const quiet = ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns({wake_enabled: false})]}), dbFile});
   assert(quiet.records.every(r => !qualificationDecision(r).qualified));
   const earned = ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns()]}), dbFile});
-  assert(earned.decisions.filter(d => d.route !== 'codex-lane').every(d => d.qualified), JSON.stringify(earned.decisions));
+  assert(earned.decisions.filter(d => !RESERVED_ROUTES[d.route]).every(d => d.qualified), JSON.stringify(earned.decisions));
   for (const r of earned.records) { assert(validate(r), JSON.stringify(validate.errors)); assert.equal(r.activation, 'native_endpoint'); }
   // The activated run must be on the original submitted work and the claimed target.
   const wrongTarget = ingest({observation: observation({routes: claimed('t3:other'), runs: [...runs, ...activationRuns()]}), dbFile});
-  assert.match(qualificationDecision(wrongTarget.records[0]).reasons.join(), /differs from "t3:other"/);
+  assert.match(qualificationDecision(byId(wrongTarget.records, 'chatgpt-dots')).reasons.join(), /differs from "t3:other"/);
   const otherWork = activationRuns().map((r, i, all) => ({...r, activated_run: {...r.activated_run, work_id: all[(i + 1) % all.length].work_id}}));
   const rebound = ingest({observation: observation({routes: claimed(), runs: [...runs, ...otherWork]}), dbFile});
   assert(rebound.records.every(r => !qualificationDecision(r).qualified));
@@ -413,20 +413,20 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
   assert.deepEqual(written.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
   for (const r of written) {
     assert(validate(r), JSON.stringify(validate.errors));
-    const reserved = r.route.route_id === 'codex-lane'; // no fixture or live run is made for the reserved Codex caller
+    const reserved = Boolean(RESERVED_ROUTES[r.route.route_id]); // no fixture or live run is made for a reserved caller (Codex, hosts)
     assert.equal(r.route.outcomes.fixture, reserved ? 'not_run' : 'passed');
     assert.equal(r.route.outcomes.live, 'not_run');
     assert.equal(r.qualification.state, 'not_run');
     assert.equal(r.qualification.evidence_level, reserved ? 'documentation' : 'actual_store_integration');
     for (const x of r.receipts) { assert.equal(x.scenario_id, SCENARIO_T_IDS[x.scenario]); assert.equal(x.red_mutation, null); assert.equal(x.adapter_case, null); }
-    assert.equal(r.receipts.length, r.route.route_id === 'codex-lane' ? 0 : PACKET.length * r.route.pairing.length);
+    assert.equal(r.receipts.length, reserved ? 0 : PACKET.length * r.route.pairing.length);
     assert(r.receipts.every(x => x.outcome_kind === 'fixture' && x.issuer.startsWith('fixture:') && x.store_binding.method === 'fixture_db_copy'));
     if (r.receipts.length) assert.deepEqual(new Set(r.receipts.map(x => x.paired_route)), new Set(r.route.pairing));
     assert.deepEqual(stateProblems(r), []);
     assert(!qualificationDecision(r).qualified);
   }
   // The fixtures carried a distinct fixture per scenario, so the receipts name more than one run of work.
-  assert(new Set(written[0].receipts.map(x => x.work_id)).size > 1);
+  assert(new Set(byId(written, 'chatgpt-dots').receipts.map(x => x.work_id)).size > 1);
 });
 
 test('required scope is pinned in code, not read from the record', () => {
@@ -447,7 +447,7 @@ test('worker names are pinned, and one job cannot stand in for several scenarios
   assert.match(qualificationDecision(relabelled).reasons.join(), /worker_name must be muse/);
   const clar = Object.fromEntries(runs.filter(r => r.scenario === 'clarification').map(r => [`${r.requester}+${r.worker}`, r]));
   const oneJob = observation({runs: runs.map(r => ({...r, work_id: clar[`${r.requester}+${r.worker}`].work_id, attempt_id: clar[`${r.requester}+${r.worker}`].attempt_id}))});
-  for (const r of ingest({observation: oneJob, dbFile}).records.filter(r => r.route.route_id !== 'codex-lane')) assert.match(qualificationDecision(r).reasons.join(), /cited for more than one scenario/);
+  for (const r of ingest({observation: oneJob, dbFile}).records.filter(r => !RESERVED_ROUTES[r.route.route_id])) assert.match(qualificationDecision(r).reasons.join(), /cited for more than one scenario/);
   const lonely = runs.find(r => r.scenario === 'submit');
   assert.throws(() => ingest({observation: observation({runs: [{...lonely, scenario: 'clarification'}]}), dbFile}), /no answered question/);
   const dup = liveReceipts(records, observation(), new DatabaseSync(dbFile, {readOnly: true})).get('claude-code-terminal');

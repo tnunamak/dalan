@@ -705,6 +705,8 @@
   "node scripts/scope-confirmation-test.mjs",
   "node --test scripts/w2-effects-rows-test.mjs",
   "node scripts/caller-route-status-test.mjs",
+  "node --test scripts/host-route-records.test.mjs",
+  "node --test scripts/opencode-setup-shape.test.mjs",
   "node --test scripts/transport-session-t10-test.mjs",
   "node scripts/cancel-route-propagation-test.mjs",
   "node scripts/inbox-uncertain-delivery-e2e.mjs",

@@ -1,0 +1,278 @@
+{
+  "schema_version": 1,
+  "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
+  "adapter_id": "mcp",
+  "observed_on": "2026-12-14",
+  "pins": {
+    "dalan_commit": "b02f97859044836ba84099577065f4dc9711d761",
+    "requester_ref": "not run: installed client and version are recorded by the wave",
+    "worker_host_ref": "not run: the paired worker is named by each receipt",
+    "protocol": "mcp",
+    "sdk": null,
+    "catalog_fingerprint": null
+  },
+  "roles": [
+    "requester"
+  ],
+  "continuity": "unknown",
+  "activation": "unknown",
+  "capabilities": [
+    {
+      "name": "private_loopback",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "host_loopback_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "lan_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "unix_sockets_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "credential_services_denied",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "closed_inherited_fds",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "read_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "write_scope_enforced",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "full_tree_cancel_verified",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "offline_transition_revokes_connections",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "artifact_export_no_follow",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "runner_observed_evidence",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "native_darwin_execution",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "immutable_input_snapshot",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    },
+    {
+      "name": "identified_questions",
+      "declared": "unknown",
+      "observed": "not_tested",
+      "required": false
+    }
+  ],
+  "qualification": {
+    "state": "not_run",
+    "evidence_level": "documentation",
+    "run_refs": [
+      "cs53-opencode-qual-1214 (OpenCode v2.5.0 caller, Dalan 0.9.79, 2026-12-14): load, offer and recover passed; not a receipt"
+    ]
+  },
+  "limits": [
+    "Unqualified: observed, not qualified. The 2026-12-14 caller run (OpenCode v2.5.0, Dalan 0.9.79) passed load, offer and recover, but no qualification receipt exists yet.",
+    "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
+  ],
+  "cancellation": {
+    "2024-11-05": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2024-11-05/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2024-11-05/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-03-26": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-03-26/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-03-26/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-06-18": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-06-18/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-06-18/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2025-11-25": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2025-11-25/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2025-11-25/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    },
+    "2026-07-28": {
+      "disconnect_before_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-before-commit"
+      },
+      "disconnect_after_commit": {
+        "state": "observed",
+        "case": "2026-07-28/disconnect-after-commit"
+      },
+      "explicit_cancel": {
+        "state": "observed",
+        "case": "2026-07-28/explicit-cancel"
+      },
+      "shared_stream_loss": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      },
+      "resumption": {
+        "state": "unqualified",
+        "reason": "the endpoint serves POST only (GET answers 405): there is no server-held stream to lose or resume"
+      }
+    }
+  },
+  "route": {
+    "route_id": "opencode",
+    "product_surface": "OpenCode caller",
+    "role": "requester",
+    "client_version": null,
+    "client_source_pin": null,
+    "transport": "stdio MCP (dalan mcp --client opencode) through the OpenCode helper package in integrations/harnesses/opencode",
+    "mcp_revision": null,
+    "feature_flags": [],
+    "auth_mode": "unknown: recorded by the wave",
+    "adapter_version": "mcp",
+    "activation_claimed": false,
+    "activation_mechanism": null,
+    "activation_target": null,
+    "input_stop_recovery": {
+      "input": "the OpenCode helper calls dalan_work_offer from a host session",
+      "stop": "dalan_cancel; a closed host session leaves the work running",
+      "recovery": "a new host session recovers the original work by its saved handle (dalan_work_recover); each host loads and completes in its own mode, so each needs its own receipt"
+    },
+    "required_scenarios": [
+      "submit",
+      "end_turn",
+      "recover",
+      "clarification",
+      "restart_recovery"
+    ],
+    "pairing": [
+      "chatgpt-dots",
+      "muse-hosted"
+    ],
+    "adapter_cases": [],
+    "worker_name": null,
+    "serving_release_id": null,
+    "outcomes": {
+      "source": "not_run",
+      "fixture": "not_run",
+      "live": "not_run"
+    },
+    "unresolved_assumptions": [
+      "Installed host version, permission mode and negotiated MCP revision are filled from the wave run.",
+      "Activation of the parent turn is not claimed."
+    ]
+  },
+  "receipts": []
+}
