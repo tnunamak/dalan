@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, stampOf } from './pre-migration-backup.mjs';
-import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
+import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
@@ -36,7 +36,10 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   } finally { db?.close(); }
 }
 
-// `dalan backup`: a consistent copy of the live database at `out`, mode 0600.
+// `dalan backup`: a consistent copy of the live database at `out`, mode 0600, sealed to the owner's storage key like a pre-upgrade copy
+// (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
+// never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
+// checked there, sealed to `out`, then overwritten and removed. `dalan restore` opens sealed copies with the same key.
 export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null } = {}) {
   if (!fs.existsSync(dbFile)) throw fail('no_database', `there is no bridge database at ${dbFile}; check DALAN_HOME`);
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
@@ -49,26 +52,41 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   let archived = false;
   try { archived = isArchive(source); } catch { /* an unreadable file fails below, in VACUUM */ }
   if (archived) { source.close(); throw archiveRefusal(); }
+  let key;
+  try { key = snapshotKey(readOwnerKey(dbFile)); }
+  catch (error) {
+    source.close();
+    const detail = String(error.message).replace(/^owner_key_required: /, '').split(' The pre-upgrade copy')[0];
+    throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
+  }
+  const scratch = path.join(dir, `.${base}.backup-sealing-${process.pid}-${now}`);
+  let info, state, issuer;
   try {
-    source.exec('PRAGMA busy_timeout=30000');
-    // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
-    fs.closeSync(fs.openSync(dest, 'wx', 0o600));
-    source.prepare('VACUUM INTO ?').run(dest);
-  } catch (error) {
-    try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
-    throw fail('backup_failed', `could not copy the database to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
-  } finally { source.close(); }
-  fs.chmodSync(dest, 0o600);
-  const info = inspectDatabase(dest, { integrity: true });
-  if (info.error || info.integrity !== 'ok') {
-    try { fs.unlinkSync(dest); } catch { /* ignore */ }
-    throw fail('backup_failed', `the copy at ${dest} did not pass its own check (${info.error ?? info.integrity}); it was removed. Try again.`);
+    try {
+      source.exec('PRAGMA busy_timeout=30000');
+      // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
+      fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
+      source.prepare('VACUUM INTO ?').run(scratch);
+    } catch (error) {
+      throw fail('backup_failed', `could not copy the database to ${dest}: ${error.message}. Check that ${dir} has free space for one copy of the database and that the folder is writable.`);
+    } finally { source.close(); }
+    info = inspectDatabase(scratch, { integrity: true });
+    if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
+    state = historyState(scratch);
+    issuer = issuerGeneration(configRoot);
+    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    catch (error) {
+      try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+      throw fail('backup_failed', `could not write the encrypted copy to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
+    }
+  } finally {
+    try { const size = fs.statSync(scratch).size; fs.writeFileSync(scratch, Buffer.alloc(size)); fs.unlinkSync(scratch); } catch { /* none */ }
   }
   // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
   let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile), homeIdOf(dbFile), { kind: 'backup', state: historyState(dest), issuer: issuerGeneration(configRoot), copy: path.basename(dest) }); }
+  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
   catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
-  return { path: dest, size: info.size, schema: info.schema, witness_generation: witness.witness_generation };
+  return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
 
 // Pre-upgrade copies and manual backups beside the database (and in `extraDirs`), newest first.

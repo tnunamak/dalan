@@ -37,7 +37,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out'] });
     if (opts.positional.length) throw new Error(usage.backup);
     const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot, configRoot });
-    const note = `This is the bridge database only, and it is not encrypted. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${witnessRoot} (generation ${copy.witness_generation}); a restore needs it.`;
+    const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${witnessRoot} (generation ${copy.witness_generation}); a restore needs it.`;
     return json ? { result: { ...copy, note }, plain: false }
       : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}`, plain: true };
   }

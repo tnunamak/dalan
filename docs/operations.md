@@ -353,7 +353,7 @@ The owner defines what a tool may name in `lent-exec.json` next to `checks.json`
 
 ## Backups
 
-`dalan backup` writes a complete, consistent copy of the bridge database while the bridge runs. The copy is mode 0600 and not encrypted (it is for another disk you control), and the command prints its path, size and schema version and records a witness checkpoint. It never overwrites a file.
+`dalan backup` writes a complete, consistent copy of the bridge database while the bridge runs. The copy is mode 0600 and encrypted and authenticated with the same key as a pre-upgrade copy (derived from `bridge.db.secrets/storage.key`), so it is safe to keep on another disk; while it is made, a plain scratch copy exists for a moment beside the database, never at `--out`, and is overwritten and removed. Without a usable storage key the command stops with `owner_key_required` and writes nothing. Keep the storage key backed up apart from the copies: a copy cannot be opened without it. Copies made by earlier releases are plain and still restore. The command prints its path, size and schema version and records a witness checkpoint. It never overwrites a file.
 
 ```sh
 dalan backup                              # bridge.db.backup-<UTC time>.bak beside the database

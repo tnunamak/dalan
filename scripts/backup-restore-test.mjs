@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
+import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -32,6 +33,14 @@ function addJobs(file, ids) {
 }
 const readUserVersion = file => { const d = new DatabaseSync(file, { readOnly: true }); try { return d.prepare('PRAGMA user_version').get().user_version; } finally { d.close(); } };
 const jobIds = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('SELECT request_id FROM assignments ORDER BY request_id').all().map(r => r.request_id); } finally { db.close(); } };
+// A backup is sealed to the owner's storage key: open it with that key to read the jobs it holds.
+const sealedJobIds = (file, db) => {
+  assert.ok(isSealed(file), `${file} is sealed`);
+  assert.ok(!fs.readFileSync(file).includes(Buffer.from('SQLite format 3')), 'no plain database bytes in the copy');
+  const plain = path.join(fs.mkdtempSync(path.join(scratch, 'opened-')), 'copy.db');
+  openSealed(file, snapshotKey(readOwnerKey(db)), plain);
+  return jobIds(plain);
+};
 function setVersion(file, version) { const db = new DatabaseSync(file); db.exec(`PRAGMA user_version=${version}`); db.close(); }
 const cli = (home, ...args) => new Promise(resolve => execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(repo, 'bin/dot-worker.mjs'), ...args],
   { env: { ...process.env, HOME: home, DALAN_HOME: home }, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
@@ -247,12 +256,17 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   assert.equal(made.schema, SUPPORTED_SCHEMA_VERSION);
   assert.equal(made.size, fs.statSync(made.path).size);
   assert.equal(fs.statSync(made.path).mode & 0o777, 0o600);
-  assert.deepEqual(jobIds(made.path), ['live-1', 'live-2']);
+  assert.equal(made.encrypted, true);
+  assert.deepEqual(sealedJobIds(made.path, db), ['live-1', 'live-2']);
+  assert.deepEqual(fs.readdirSync(path.dirname(db)).filter(name => name.includes('sealing')), [], 'the plain scratch copy is removed');
   open.db.close();
   const other = fs.mkdtempSync(path.join(scratch, 'other-disk-'));
   const out = path.join(other, 'nightly.bak');
-  assert.equal((await cli(home, 'backup', '--out', out)).status, 0);
-  assert.deepEqual(jobIds(out), ['live-1', 'live-2']);
+  const written = await cli(home, 'backup', '--out', out);
+  assert.equal(written.status, 0);
+  assert.match(written.stdout, /encrypted to this bridge's storage key/);
+  assert.deepEqual(sealedJobIds(out, db), ['live-1', 'live-2']);
+  assert.deepEqual(fs.readdirSync(other), ['nightly.bak'], 'no plain copy, not even for a moment, on the other disk');
   const again = await cli(home, 'backup', '--out', out);
   assert.notEqual(again.status, 0);
   assert.match(again.stderr, /already exists/);
@@ -262,7 +276,15 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   // --list shows manual backups beside the database and, with --dir, those on another disk.
   const text = (await cli(home, 'restore', '--list', '--dir', other)).stdout;
   assert.match(text, /nightly\.bak/);
-  assert.match(text, /bridge\.db\.backup-/);
+  assert.match(text, /bridge\.db\.backup-.*\(encrypted\)|\(encrypted\).*bridge\.db\.backup-/);
+  // With no storage key there is no copy at all, never a plain one.
+  const keyFile = path.join(`${db}.secrets`, 'storage.key'), keyAside = `${keyFile}.aside`;
+  fs.renameSync(keyFile, keyAside);
+  const nokey = await cli(home, 'backup', '--out', path.join(other, 'no-key.bak'));
+  fs.renameSync(keyAside, keyFile);
+  assert.notEqual(nokey.status, 0);
+  assert.match(nokey.stderr, /owner_key_required: .*storage key .* is missing\. A backup is encrypted/);
+  assert.equal(fs.existsSync(path.join(other, 'no-key.bak')), false);
   void data;
 });
 
