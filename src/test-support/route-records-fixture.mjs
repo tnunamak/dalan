@@ -6,8 +6,8 @@ import {loadRouteRecords, PACKET, SCENARIO_T_IDS} from '../../qualification/rout
 
 const RELEASE = 'a'.repeat(64);
 
-const qualify = (record, callers) => {
-  const route = record.route, partners = route.role === 'worker' ? callers : [];
+const qualify = (record, callers, requesters) => {
+  const route = record.route, partners = route.role === 'worker' ? callers : requesters.includes(route.route_id) ? route.pairing : [];
   const receipts = [];
   for (const paired_route of partners) for (const scenario of PACKET)
     receipts.push({receipt_id: `fx-${paired_route}-${scenario}`, wave_id: 'fx-wave', serving_release_id: RELEASE, scenario, scenario_id: SCENARIO_T_IDS[scenario],
@@ -27,10 +27,10 @@ const qualify = (record, callers) => {
   return {...record, qualification: {...record.qualification, state: 'passed_for_declared_scope'}, route: {...route, serving_release_id: RELEASE}, receipts};
 };
 
-/** Writes one record per route into dir. Each worker route carries live receipts for the listed callers only. */
-export function writeRouteRecords(dir, {callers = []} = {}) {
+/** Writes one record per route into dir. Each worker route carries live receipts for the listed callers only, and each listed requester route (e.g. a T3 child route) for its own paired worker. */
+export function writeRouteRecords(dir, {callers = [], requesters = []} = {}) {
   fs.mkdirSync(dir, {recursive: true});
   for (const record of loadRouteRecords())
-    fs.writeFileSync(path.join(dir, `${record.route.route_id}.json`), JSON.stringify(callers.length ? qualify(record, callers) : record));
+    fs.writeFileSync(path.join(dir, `${record.route.route_id}.json`), JSON.stringify(callers.length || requesters.length ? qualify(record, callers, requesters) : record));
   return dir;
 }

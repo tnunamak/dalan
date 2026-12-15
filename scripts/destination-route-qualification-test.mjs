@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {spawn,spawnSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
+import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {get} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -11,6 +13,9 @@ import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {registerDestination,routeQualification,routeQualifications} from '../src/destinations/index.mjs';
 import {formatStatusSummary} from '../src/status-summary.mjs';
+import {t3ConsumerReachable} from '../qualification/route-decision.mjs';
+import {loadRouteRecords} from '../qualification/route-records.mjs';
+import {writeRouteRecords} from '../src/test-support/route-records-fixture.mjs';
 
 const root=new URL('../',import.meta.url);
 
@@ -33,7 +38,32 @@ test('none is the qualified inbox floor; t3 and resume are notification-only com
     assert.equal(r.readback,'transport');
     assert.equal(r.notification_only,true);
   }
+  assert.deepEqual(routeQualification('t3').pairings,[
+    {worker:'dot',route_id:'t3-child-worker-a',decision:'unqualified'},
+    {worker:'muse',route_id:'t3-child-worker-b',decision:'unqualified'},
+  ]);
   assert.equal(routeQualification('nope'),null);
+});
+
+test('the t3 route reads qualified only when both pairings are proven on the named release',()=>{
+  const RELEASE='a'.repeat(64);
+  const dir=mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP||os.homedir()+'/.tmp','t3-route-'));
+  try {
+    const records=callers=>loadRouteRecords(new URL(`file://${writeRouteRecords(path.join(dir,callers.join('-')||'none'),{callers:['cli'],requesters:callers})}/`));
+    const both=records(['t3-child-worker-a','t3-child-worker-b']);
+    assert.equal(routeQualification('t3',{records:both}).qualification,'compatibility','no release named: unqualified');
+    assert.equal(routeQualification('t3',{records:both,serving_release_id:'b'.repeat(64)}).qualification,'compatibility','another release');
+    const named=routeQualification('t3',{records:both,serving_release_id:RELEASE});
+    assert.deepEqual(named.pairings.map(p=>p.decision),['qualified','qualified']);
+    assert.equal(named.qualification,'qualified');
+    const onlyDot=routeQualification('t3',{records:records(['t3-child-worker-a']),serving_release_id:RELEASE});
+    assert.deepEqual(onlyDot.pairings.map(p=>p.decision),['qualified','unqualified']);
+    assert.equal(onlyDot.qualification,'compatibility','one pairing is not enough');
+    assert.equal(t3ConsumerReachable('dot',records(['t3-child-worker-a']),{serving_release_id:RELEASE}),true);
+    assert.equal(t3ConsumerReachable('muse',records(['t3-child-worker-a']),{serving_release_id:RELEASE}),false);
+    assert.equal(t3ConsumerReachable('someone-else',both,{serving_release_id:RELEASE}),false,'a worker no route names has no t3 route');
+    assert.equal(t3ConsumerReachable('dot',loadRouteRecords(),{serving_release_id:RELEASE}),false,'committed records qualify nothing');
+  } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
 test('a registration without a declared qualification or readback is refused',()=>{

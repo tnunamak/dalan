@@ -31,3 +31,26 @@ export function routeDecision(input) {
     return no(`route decision unavailable: ${String(error?.message ?? error)}`);
   }
 }
+
+// The T3 thread route is two pairings (Amendment 10): a job for worker `dot` rides t3-child-worker-a paired with
+// chatgpt-dots, a job for `muse` rides t3-child-worker-b paired with muse-hosted. Any other worker has no T3 route record.
+export const T3_PAIRINGS = Object.freeze({
+  dot: Object.freeze({route_id: 't3-child-worker-a', paired_route: 'chatgpt-dots'}),
+  muse: Object.freeze({route_id: 't3-child-worker-b', paired_route: 'muse-hosted'}),
+});
+
+/**
+ * {route_id, decision} for one worker's T3 pairing: 'qualified', 'unqualified' or 'none' (no route record names the worker).
+ * Qualified only when the caller says which serving release and bridge database to trust (evidence); without that context
+ * the answer is 'unqualified', which is the safe default and the one /status shows.
+ */
+export function t3RouteState(worker, records, evidence = {}) {
+  const pairing = Object.hasOwn(T3_PAIRINGS, worker) ? T3_PAIRINGS[worker] : null;
+  if (!pairing) return {route_id: null, decision: 'none'};
+  if (!evidence?.serving_release_id) return {route_id: pairing.route_id, decision: 'unqualified'};
+  const answer = routeDecision({...pairing, serving_release_id: evidence.serving_release_id, records, db: evidence.db ?? null});
+  return {route_id: pairing.route_id, decision: answer.qualified ? 'qualified' : 'unqualified'};
+}
+
+/** Whether a t3:THREAD consumer is reachable for a job whose target worker is `worker` (Amendment 5). */
+export const t3ConsumerReachable = (worker, records, evidence) => t3RouteState(worker, records, evidence).decision === 'qualified';
