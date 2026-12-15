@@ -309,7 +309,7 @@ test('a named wake carries the free-lane count the bridge sees for the worker',t
   assert.match(data.title,/you have 7 free lanes/);
   assert.ok(data.title.length<=160);
   assert.deepEqual(Object.keys(data).sort(),['free_lanes','request_id','title']);
-  // The delivery guard sends this body: a wake it refused would be suppressed, and Dot would never wake.
+  // The delivery guard sends this body: a wake it refused would be suppressed, and the worker would never wake.
   for(const id of ['slot_job_a','slot_job_b']){
     const body=f.store.db.prepare("SELECT body FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid DESC LIMIT 1").get(id).body;
     assert.equal(workerWakeBodyRefusal(body),null,body);
