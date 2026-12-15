@@ -155,6 +155,8 @@ const usedAllowance=(store,pool)=>store.db.prepare("SELECT count(*) n FROM w1_de
 function retirementBlocker(store,review,hold,policy) {
   const now=store.nowMs();
   if(!policy.enabled) return {reason:'disabled',message:`Retirement is off for ${review.pool} (it is off by default). The lane stays charged until the run releases or comes back.`};
+  // v3 W1.3 "One clock": while the clock cannot bound the current time, no seat is released. This applies with the switch off too.
+  if(!store.clockAllowsRelease()) return {reason:'clock_unverified',message:'The bridge cannot trust its clock, so no seat is released: the lane stays charged until the clock is verified again.'};
   // Audit ruling R1 (W1-27): Amendment 1 defers two-principal approval until a second tenant enrolls. With two or more enrolled
   // tenants (src/w1-tenants.mjs) the one-owner-both-roles path is not enough and nothing builds the second principal: refuse.
   const tenants=w1Live()?tenantPartitionsUnbuilt(store):null;
@@ -325,6 +327,8 @@ export function sweepDebtReviews(store,limit=50) {
       // review at once as retained with that resolution; nothing was retired.
       if(!hold) { closeReviewInTransaction(store,review,`charge_resolved: ${resolved?.resolution??'unknown'}`,{lane:'released by its own resolution'}); done.retained.push(review.review_id); continue; }
       if(store.nowMs()<ms(review.cutoff_at)) continue;
+      // v3 W1.3: an untrusted clock cannot say the cutoff passed. The review stays open and the clock fault stays visible (settlement.clock).
+      if(!store.clockAllowsRelease()) continue;
       // At the cutoff: retained with why it was not retired. Reaching the cutoff never frees the lane.
       const blocker=retirementBlocker(store,review,hold,retirementPolicy(store,review.pool));
       closeReviewInTransaction(store,review,blocker?.reason??review.disposition??'consent_missing',{lane:'still charged'});

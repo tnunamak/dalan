@@ -150,3 +150,28 @@ test('the schema number refuses an older binary that cannot register the witness
   const {s}=fixture();
   assert.ok(s.db.prepare('PRAGMA user_version').get().user_version>=88);
 });
+
+test('every W1 table is in the inventory with a guard, and route widths are witnessed', ()=>{
+  const {s,file}=fixture();
+  const listed=new Set(W1_PROTECTED_WRITES.flatMap(e=>e.table.split(' / ')));
+  const tables=s.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'w1\\_%' ESCAPE '\\'").all().map(r=>r.name);
+  assert.deepEqual(tables.filter(name=>!listed.has(name)),[],'a W1 table with no inventory entry');
+  // Route widths (seat/profile enrollment): the owner witness, one generation step, no backdating, no raw write.
+  const set=s.setRouteWidth('dot',2,{evidence:'measured: two starts from one poll',expectedGeneration:0,actor:'operator'});
+  assert.equal(set.width,2);
+  refused(s.db,"UPDATE w1_route_widths SET width=8 WHERE worker='dot'");
+  refused(s.db,"INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at) VALUES('zz',8,1,'x','operator','2026-12-14T00:00:00.000Z')");
+  refused(s.db,"INSERT INTO w1_route_width_audit(worker,generation,width,evidence,actor,at) VALUES('dot',9,8,'x','operator','2026-12-14T00:00:00.000Z')");
+  s.withPoolWitness(()=>{
+    refused(s.db,"UPDATE w1_route_widths SET width=8,generation=generation+1,set_by='worker:x' WHERE worker='dot'");
+    refused(s.db,"UPDATE w1_route_widths SET width=8,generation=generation+5,set_by='operator' WHERE worker='dot'");
+    refused(s.db,"UPDATE w1_route_widths SET width=8,generation=generation+1,set_by='operator',set_at='2020-01-01T00:00:00.000Z' WHERE worker='dot'");
+  });
+  assert.throws(()=>s.setRouteWidth('dot',8,{evidence:'x',expectedGeneration:1,actor:'worker:x'}),/config_authority_required/);
+  assert.equal(s.setRouteWidth('dot',null,{expectedGeneration:1,actor:'operator'}).width,1,'the owner write still works');
+  // A second connection reaches neither.
+  const other=raw(file);
+  try {
+    refused(other,"UPDATE w1_route_widths SET width=8");
+  } finally { other.close(); }
+});

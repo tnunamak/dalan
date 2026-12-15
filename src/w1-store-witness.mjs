@@ -31,6 +31,10 @@ export const W1_PROTECTED_WRITES=[
   {table:'w1_debt_reviews',guard:'store_witness',rules:'witnessed; append-only (no delete); decided row immutable; decided_at not before opened_at',writers:['openDebtReviewInTransaction','retire / retirementDecisionInTransaction','sweepDebtReviews','openLinkedReview (retirement and audit)']},
   {table:'w1_retirement_policy',guard:'pool_config',rules:'owner authority only; generation advances by one; updated_at never moves back; no delete',writers:['setRetirementPolicy (retirement-policy/risk-budget generation)']},
   {table:'w1_pools / w1_tenants / w1_pool_audit',guard:'pool_config',rules:'see src/w1-pool.mjs: witness, generation +1, append-only audit',writers:['setPoolCap','enrollTenant','recordDefaultPools (K/C_t, seat assignment, capability/profile enrollment)']},
+  {table:'w1_route_widths / w1_route_width_audit',guard:'pool_config',rules:'owner authority only, inside the configuration witness; generation advances by one; set_at never moves back; append-only audit; no delete',
+    writers:['setRouteWidth (seat/profile enrollment: the route reservation width)']},
+  {table:'lifecycle_events',guard:'not_guarded',rules:'append-only already (no update, no delete outside authorized retention). The retirement notice intent and the fence/stop audit are revoke_grant events written only by Store methods. A witness trigger would call a connection-local function, so every second connection that seeds a legacy row (scripts/decision-test.mjs) would fail with "no such function"; W1 v3-silent: a raw second connection can still append an event, it cannot change or delete one',
+    writers:['Store.lifecycle (retirementDecisionInTransaction notice, holdStopUnprovedInTransaction fence, stop proof)']},
   {table:'w1_exchanges',guard:'store_witness',rules:'witnessed; no delete; a disposed exchange is immutable',writers:['W1Exchanges.open / dispose (finish/settlement)']},
   {table:'w1_domain_pointer / w1_scan',guard:'store_witness',rules:'witnessed; the pointer generation never moves back; the pointer is not deleted',writers:['Store chooser: w1GateInTransaction (allocator pointer and scan)']},
   {table:'w1_service_counter',guard:'not_guarded',rules:'assignment and work-order admission triggers advance it for every writer by design (an enqueue or an admitted pull order by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
@@ -145,6 +149,18 @@ export function installStoreWitness(db) {
       BEGIN ${refuse('w1_retirement_policy needs the owner witness and advances one generation without backdating')}; END;
     CREATE TRIGGER IF NOT EXISTS w1_retirement_policy_no_delete BEFORE DELETE ON w1_retirement_policy
       BEGIN ${refuse('w1_retirement_policy rows are retained history')}; END;`);
+
+  // Route widths are seat/profile enrollment configuration: the pool configuration witness and owner authority, one generation
+  // step, no backdating (the generation and delete triggers are in src/w1-route-width.mjs); an audit row only with the witness.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_insert BEFORE INSERT ON w1_route_widths
+      WHEN w1_pool_witness()=0 OR NEW.set_by NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_widths requires the owner configuration witness')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_update BEFORE UPDATE ON w1_route_widths
+      WHEN w1_pool_witness()=0 OR NEW.set_by NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_widths requires the owner configuration witness and one generation step')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_width_audit_witness_insert BEFORE INSERT ON w1_route_width_audit
+      WHEN w1_pool_witness()=0 OR NEW.actor NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_width_audit requires the owner configuration witness')}; END;`);
 
   db.exec(`${guard('w1_exchanges')}
     CREATE TRIGGER IF NOT EXISTS w1_exchanges_disposed BEFORE UPDATE ON w1_exchanges

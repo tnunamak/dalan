@@ -347,3 +347,34 @@ test('W1-31: due decisions are taken in order of original cutoff, then stable se
   tie.clock.now+=25*HOUR;
   assert.deepEqual(tie.s.sweepDebtReviews().retained.map(rid=>tie.s.db.prepare('SELECT request_id FROM w1_debt_reviews WHERE review_id=?').get(rid).request_id),journaled);
 });
+
+test('W1-29: an untrusted clock releases nothing and cannot say the cutoff passed; a trusted one retains at the cutoff', ()=>{
+  const {s,clock}=fixture(); held(s,clock,'a'); enable(s); clock.now+=HOUR;
+  const id=review(s,'a').review_id;
+  const trusted=s.assessClock;
+  s.assessClock=()=>({state:'unverified',verified:false,releasable:false,reason:'wall_below_high_water',lower_ms:null});
+  assert.equal(typed(()=>s.retire(id,{actor:'operator',generation:1})),'clock_unverified');
+  assert.equal(hold(s,'a').resolved_at,null);
+  clock.now=Date.parse(review(s,'a').cutoff_at)+MIN;
+  assert.deepEqual(s.sweepDebtReviews().retained,[],'no decision on an untrusted clock');
+  assert.equal(review(s,'a').state,'open');
+  s.assessClock=trusted;
+  assert.deepEqual(s.sweepDebtReviews().retained,[id]);
+  assert.equal(review(s,'a').state,'retained'); assert.equal(lane(s),2,'the lane stays charged');
+});
+
+test('W1-30: a retained terminal unknown can be re-reviewed once, linked, and an older review cannot be reopened', ()=>{
+  const {s,clock}=unknown();
+  const first=review(s,'a');
+  clock.now=Date.parse(first.cutoff_at)+MIN;
+  assert.deepEqual(s.sweepDebtReviews().retained,[first.review_id]);
+  const retained=s.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(first.review_id);
+  assert.equal(typed(()=>s.retire(first.review_id,{actor:'operator',generation:1})),'review_retained','the retained decision is not reopened');
+  const linked=s.openLinkedReview(first.review_id,{actor:'operator',reason:'late_consent'});
+  assert.equal(linked.previous_review_id,first.review_id);
+  assert.equal(typed(()=>s.openLinkedReview(first.review_id,{actor:'operator',reason:'new_evidence'})),'review_open','one open review at a time');
+  assert.deepEqual(s.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(first.review_id),retained,'the earlier decision is unchanged');
+  assert.equal(s.retire(linked.review_id,{actor:'operator',generation:1}).review.state,'retired_risk_accepted');
+  assert.deepEqual(job(s,'a'),{status:'cancelled',cancelled_reason:'execution_unknown'});
+  assert.equal(lane(s),3);
+});
