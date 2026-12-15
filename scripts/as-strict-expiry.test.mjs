@@ -108,8 +108,11 @@ try {
     fault = { status: 'unverified', reason: 'wall_below_high_water' };
     const refused = await exchange();
     assert.equal(refused.status, 503); assert.equal(refused.body.error, 'temporarily_unavailable'); assert.match(refused.body.error_description, /^clock_unverified: /);
+    fault = { get status() { throw new Error('SQLITE_BUSY: database is locked (private detail)'); } };
+    const unreadable = await exchange();
+    assert.equal(unreadable.status, 503); assert.match(unreadable.body.error_description, /^clock_unverified: /); assert.doesNotMatch(unreadable.body.error_description, /SQLITE|private detail/, 'a clock read failure leaked its text');
     fault = null;
-    const first = await exchange(); // the refusal did not spend the code
+    const first = await exchange(); // the refusals did not spend the code
     assert.equal(first.status, 200, JSON.stringify(first.body)); assert.ok(first.body.refresh_token, 'a refresh token was issued'); let head = first.body;
     for (const state of [{ status: 'unverified', reason: 'wall_below_high_water' }, { status: 'draining', reason: 'overdue_draining' }]) {
       fault = state;
@@ -122,8 +125,9 @@ try {
       assert.equal(await bearerOk(refresh.body.access_token), true, 'the refreshed token does not work');
     }
     for (const state of [{ status: 'unverified', reason: 'wall_below_high_water' }, { status: 'draining', reason: 'overdue_draining' }]) {
-      as.ops.stop(); fault = state;
+      as.ops.stop(); const pending = as.store.pendingPairings().length; fault = state;
       await refusedWith((async () => as.ops.start({ worker: 'lark', minutes: 5 }))(), 'clock_unverified'); assert.equal(as.store.window(), null, 'a window opened');
+      assert.equal(as.store.pendingPairings().length, pending, 'a refused start removed pending pairings');
     }
     // After its own recorded expiry a refresh token refuses even during a fault: a fault never extends anything.
     const expiry = as.store.find('RefreshToken', head.refresh_token).exp * 1000, issued = t;

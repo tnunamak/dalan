@@ -178,7 +178,8 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       // fresh authority (the grant and token keep their own strict recorded expiry), so it proceeds: after a reboot the clock is
       // unverified for a while and every connected client would otherwise lose its session.
       if (name === 'authorization_code') return super.registerGrantType(name, async ctx => {
-        try { assertClock('completes no new pairing'); } catch (error) { throw Object.assign(new errors.OIDCProviderError(503, 'temporarily_unavailable'), { error_description: error.message, expose: true }); }
+        // Any failure to read the clock also refuses, but only a clock refusal's own text is shown to the client.
+        try { assertClock('completes no new pairing'); } catch (error) { throw Object.assign(new errors.OIDCProviderError(503, 'temporarily_unavailable'), { error_description: error.code === 'clock_unverified' ? error.message : 'clock_unverified: the bridge could not read its clock, so it completes no new pairing.', expose: true }); }
         return handler(ctx);
       }, params, dupes);
       if (name !== 'refresh_token') return super.registerGrantType(name, handler, params, dupes);
@@ -509,8 +510,8 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
       // An owner action: attempts left over from earlier windows are dropped. A window that is already open keeps its attempts.
+      assertClock('opens no pairing window'); // before the purge: a refused start changes nothing
       if (!store.window()) store.purgeUnapproved();
-      assertClock('opens no pairing window');
       const window = store.openWindow(worker, minutes);
       return { worker, window_open: true, expires_at: new Date(window.expires_at).toISOString(), minutes };
     },
