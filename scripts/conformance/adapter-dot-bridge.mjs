@@ -116,7 +116,9 @@ export class DotBridgeAdapter {
     const cfg = path.join(this.home, '.config/dot-bridge');
     fs.mkdirSync(cfg, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(cfg, 'oauth.env'), `OAUTH_ISSUER=http://127.0.0.1:${this.jwksPort}/realms/fake\nOAUTH_AUDIENCE=${AUDIENCE}\nOAUTH_JWKS_URI=http://127.0.0.1:${this.jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=W1,W2,W3\n`, { mode: 0o600 });
-    fs.writeFileSync(path.join(cfg, 'limits.json'), JSON.stringify({ claim_lease_ms: LEASE_MS, max_claimed_outer_assignments: 10, worker_lane_capacity: 10 }), { mode: 0o600 });
+    // This legacy-profile bridge has no workers.json, so lanes are per principal and W1's pool cap K would fall back to 8
+    // (src/store.mjs workerClaimLimit). worker_max_claims sets K to the bridge's own claim limit of 10.
+    fs.writeFileSync(path.join(cfg, 'limits.json'), JSON.stringify({ claim_lease_ms: LEASE_MS, max_claimed_outer_assignments: 10, worker_lane_capacity: 10, worker_max_claims: { dot: 10 } }), { mode: 0o600 });
     this.baseMs = Date.now(); this.clockFile = path.join(this.home, 'clock'); this.ackFile = path.join(this.home, 'tick-ack');
     fs.writeFileSync(this.clockFile, '0'); fs.writeFileSync(this.ackFile, '0');
     this.now = 0; this.tickCount = 0;
