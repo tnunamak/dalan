@@ -15,10 +15,23 @@ function fails(input, message) {
   assert.equal(result.exitStatus, 1);
 }
 // A known v3 divergence passes only at its own expire step, only by the extra stop observation, and only for listed traces.
-const diverged = (id, step, types = ['stop_observed', 'expired'], extra = []) => ({ id, status: 'FAIL', invariantViolations: 0, semanticDivergences: [step, ...extra], steps: [{ index: step, input: { command: { op: 'expire' } }, actual: { reply: { ok: true }, events: types.map(type => ({ type })) } }] });
+const ev = (type, seq, over = {}) => ({ v: 0, source: 'urn:fixture:job-store', id: `J:${seq}`, job: 'J', seq, revision: seq, epoch: 1, type, ...(type === 'expired' ? { state: 'queued' } : {}), ...over });
+const diverged = (id, step, types = ['stop_observed', 'expired'], extra = [], { revision = step + 1, expiredOver = {}, otherSteps = [], unsupportedSteps = 0 } = {}) => ({
+  id, status: 'FAIL', invariantViolations: 0, unsupportedSteps, semanticDivergences: [step, ...extra],
+  steps: [{ index: step, kind: 'command', status: 'FAIL', input: { command: { op: 'expire' } },
+    expected: { reply: { ok: true, value: { revision: step } }, events: [ev('expired', step)] },
+    actual: { reply: { ok: true, value: { revision } }, events: types.map((type, i) => ev(type, step + i, type === 'expired' ? expiredOver : {})) } }, ...otherSteps],
+});
 const withResult = r => ({ ...good, results: good.results.map(x => x.id === r.id ? r : x) });
 for (const [id, { step }] of Object.entries(KNOWN_V3_DIVERGENCES)) assert.deepEqual(evaluateGate(withResult(diverged(id, step))), { exitStatus: 0, errors: [] }, id);
 fails(withResult(diverged('T08', 3, ['expired'])), 'trace or storage invariant failure');
+fails(withResult(diverged('T08', 3, ['stop_observed', 'expired', 'expired'])), 'trace or storage invariant failure');
+// The fence step after the expiry must actually run: an unsupported step or a failed control step is not a known divergence.
+fails(withResult(diverged('T08', 3, undefined, [], { unsupportedSteps: 1, otherSteps: [{ index: 5, kind: 'command', status: 'UNSUPPORTED' }] })), 'trace or storage invariant failure');
+fails(withResult(diverged('T08', 3, undefined, [], { otherSteps: [{ index: 4, kind: 'control', status: 'FAIL' }] })), 'trace or storage invariant failure');
+// The expiry itself must match the fixture apart from the extra event: same epoch, and exactly one revision later.
+fails(withResult(diverged('T08', 3, undefined, [], { expiredOver: { epoch: 2 } })), 'trace or storage invariant failure');
+fails(withResult(diverged('T08', 3, undefined, [], { revision: 5 })), 'trace or storage invariant failure');
 fails(withResult(diverged('T08', 3, undefined, [4])), 'trace or storage invariant failure');
 fails(withResult(diverged('T08', 4)), 'trace or storage invariant failure');
 fails(withResult(diverged('T01', 3)), 'trace or storage invariant failure');

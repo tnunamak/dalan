@@ -32,8 +32,8 @@ export const EXPECTED_TRACE_COUNT = EXPECTED_TRACE_IDS.length;
 // Frozen v0 traces that v3 changes on purpose. v3 W1.2 (6d4f324d, rows W1-15/W1-21, Lead ruling C): lease expiry alone never
 // frees a native protocol job; it is held until a qualified observer confirms the stop. The adapter's `expire` therefore adds
 // a real stop_observed event before the expiry. Each listed trace may differ from its fixture ONLY at that expire step, and
-// only by that extra event: every other step must match semantically (takeover, fencing of the old epoch, later results),
-// with no invariant violation. Anything else is a failure.
+// only by that extra event and the +1 revision/seq it causes: every other step must run and match semantically (takeover,
+// fencing of the old epoch, later results), with no unsupported step and no invariant violation. Anything else is a failure.
 export const KNOWN_V3_DIVERGENCES = Object.freeze({
   T08: { step: 3, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
   T20: { step: 4, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry; 06f5e6c1 W2b-17 stale_question text mapped' },
@@ -43,9 +43,16 @@ export function knownV3Divergence(r) {
   const known = KNOWN_V3_DIVERGENCES[r.id];
   if (!known || r.status !== 'FAIL' || (r.invariantViolations ?? 0) !== 0) return false;
   if (r.semanticDivergences?.length !== 1 || r.semanticDivergences[0] !== known.step) return false;
+  // Every other step ran: none unsupported and every control step passed (control steps never count as semantic divergences).
+  if ((r.unsupportedSteps ?? 0) !== 0 || r.steps?.some(s => s.status === 'UNSUPPORTED' || (s.kind === 'control' && s.status !== 'PASS'))) return false;
   const step = r.steps?.find(s => s.index === known.step);
-  const types = step?.actual?.events?.map(e => e.type);
-  return step?.input?.command?.op === 'expire' && step.actual.reply?.ok === true && JSON.stringify(types) === JSON.stringify(['stop_observed', 'expired']);
+  if (step?.input?.command?.op !== 'expire' || step.actual?.reply?.ok !== true) return false;
+  const [stop, expired, ...rest] = step.actual.events ?? [];
+  const [want] = step.expected?.events ?? [];
+  // Exactly [stop_observed, expired]; the expiry matches the fixture's (same job, epoch and state) and lands one revision later.
+  return !rest.length && stop?.type === 'stop_observed' && expired?.type === 'expired' && step.expected.events.length === 1
+    && same(semEvents([want], false), semEvents([expired], false)) && stop.job === want.job && stop.epoch === want.epoch
+    && same(stripNum(step.expected.reply), stripNum(step.actual.reply)) && step.actual.reply.value?.revision === step.expected.reply.value?.revision + 1;
 }
 export function evaluateGate({ manifestTraceCount, manifestIds, loadedIds, selectedIds, results, variants }) {
   const errors = [];
