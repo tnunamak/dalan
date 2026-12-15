@@ -18,6 +18,7 @@ const { checkSummary } = await import('../src/projects.mjs');
 const { Workspace, comparePinnedDependencyInput } = await import('../src/workspace.mjs');
 const { gitEnv } = await import('../src/git-env.mjs');
 const { resolvePreparedNodeModules, prepareNodeModulesInChild, prepareInChild } = await import('../src/prepared-node-modules.mjs');
+const { until, every } = await import('../src/test-support/until.mjs');
 
 try {
   // What a check runs, in one line.
@@ -246,10 +247,24 @@ try {
     packages: { '': slowManifest, 'node_modules/stalled': { version: '1.0.0', resolved: `http://127.0.0.1:${stalled.address().port}/stalled.tgz`, integrity: 'sha512-AAAA' } } }));
   const survivors = () => fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => { try { return fs.readlinkSync(`/proc/${pid}/cwd`).startsWith(home); } catch { return false; } });
   const stages = () => fs.readdirSync(store).filter(name => name.startsWith('.stage-'));
+  const describeProcess = pid => {
+    const read = file => { try { return fs.readFileSync(`/proc/${pid}/${file}`, 'utf8'); } catch { return null; } };
+    const stat = read('stat')?.replace(/^.*\) /, '').split(' ') ?? [];
+    return { pid, state: stat[0] ?? null, pgid: stat[2] ?? null, cmdline: read('cmdline')?.split('\0').join(' ').trim().slice(0, 160) ?? null };
+  };
   for (const attempt of [1, 2]) {
     await assert.rejects(prepareNodeModulesInChild(slow, { timeoutMs: 2500, env: stalledRegistry }), { code: 'dependencies_install_failed', message: /timed out/ }, `attempt ${attempt} times out`);
-    assert.deepEqual(stages(), [], `attempt ${attempt} leaves no staging directory`);
-    assert.deepEqual(survivors(), [], `attempt ${attempt} leaves no process running in the store`);
+    // The timeout settles at most STOP_CLEANUP_GRACE_MS (100 ms) after SIGKILL goes to the install's whole process group, even
+    // if the child has not closed yet; its stage is removed when it closes. On a loaded runner a killed process can still be
+    // exiting, and its stage still present, at settlement. Wait for both to be gone; a process or stage that outlives the bound
+    // was not cleaned up, and the failure names what was left (a process with its state, process group and command line).
+    const seen = { stages: stages(), processes: survivors().map(describeProcess) };
+    if (process.env.DALAN_TEST_TRACE_SURVIVORS) console.log('left at settlement', attempt, JSON.stringify(seen));
+    await until(() => stages().length === 0 && survivors().length === 0, every(25), { timeoutMs: 15000, label: `attempt ${attempt} cleanup` })
+      .catch(() => {
+        assert.deepEqual(stages(), [], `attempt ${attempt} leaves no staging directory (at settlement: ${JSON.stringify(seen)})`);
+        assert.deepEqual(survivors().map(describeProcess), [], `attempt ${attempt} leaves no process running in the store (at settlement: ${JSON.stringify(seen)})`);
+      });
   }
   stalled.close();
 

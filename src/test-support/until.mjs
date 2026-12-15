@@ -28,3 +28,9 @@ export const directoryChanges = dir => listener => {
   const watcher = fs.watch(dir, listener);
   return () => watcher.close();
 };
+
+// Events: a tick every `ms` milliseconds, for state that has no change event (such as another process exiting).
+export const every = ms => listener => {
+  const timer = setInterval(listener, ms);
+  return () => clearInterval(timer);
+};
