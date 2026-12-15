@@ -27,10 +27,27 @@ fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({v
 
 const originalSpawn=childProcess.spawn;
 let hook=null;const launches=[];
+// The host check's supervisor frames on stdout: the install phase's own output, and whether the launch ended. Each frame or exit
+// wakes the waiters, so the install-cancellation case cancels once the install phase is really running, not after a fixed pause.
+const host={installOutput:'',ended:false,listeners:new Set()};
+const hostActivity=listener=>{host.listeners.add(listener);return()=>host.listeners.delete(listener);};
+function watchHostCheck(child) {
+  let buffer='';
+  const wake=()=>{for(const listener of [...host.listeners])listener();};
+  child.stdout.on('data',chunk=>{
+    buffer+=chunk.toString('utf8');
+    for(let end;(end=buffer.indexOf('\n'))>=0;buffer=buffer.slice(end+1)) {
+      try{const frame=JSON.parse(buffer.slice(0,end));if(frame.event==='partial'&&frame.phase==='install')host.installOutput+=Buffer.from(frame.output,'base64').toString('utf8');}catch{}
+    }
+    wake();
+  });
+  child.once('close',()=>{host.ended=true;wake();});
+}
 childProcess.spawn=function(command,args=[],options={}) {
   const argv=Array.isArray(args)?args:[];
   if(command==='/usr/bin/systemd-run') launches[launches.length-1]=(launches.at(-1)??0)+1;
   const child=originalSpawn(command,args,options);
+  if(command==='/usr/bin/systemd-run') watchHostCheck(child);
   if(hook?.kind==='digest'&&command==='git'&&argv.includes('ls-files')&&argv.includes('-v')) {
     const current=hook;hook=null;queueMicrotask(current.action);
   }
@@ -38,6 +55,7 @@ childProcess.spawn=function(command,args=[],options={}) {
 };
 syncBuiltinESMExports();
 const {Store}=await import('../src/store.mjs');
+const {until}=await import('../src/test-support/until.mjs');
 const {Workspace}=await import('../src/workspace.mjs');
 const run=(cmd,args,cwd)=>{const r=childProcess.spawnSync(cmd,args,{cwd,encoding:'utf8'});if(r.status!==0)throw new Error(r.stderr||r.stdout);return r.stdout.trim();};
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -93,10 +111,14 @@ try {
 
   // Cancellation while the install phase runs: the one launch is stopped and the check phase never starts.
   {
-    const gap=assignment();launches.push(0);
-    const pending=ws.check(gap.id,gap.claim,'subject','install');
-    for(let i=0;i<600&&launches.at(-1)===0;i++) await sleep(25);
-    await sleep(1500);
+    const gap=assignment();launches.push(0);host.installOutput='';host.ended=false;
+    const pending=ws.check(gap.id,gap.claim,'subject','install');pending.catch(()=>{});
+    const installRunning=()=>{
+      if(host.installOutput.includes('INSTALL_PHASE_RAN')) return true;
+      if(host.ended) throw new Error('install cancellation: the host check ended before its install phase wrote output');
+      return false;
+    };
+    await until(installRunning,hostActivity,{timeoutMs:20000,label:'the install phase to start'});
     store.cancel(gap.id,'cancelled during install');
     const gapResult=await pending;
     await sleep(50);

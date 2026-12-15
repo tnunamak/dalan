@@ -12,6 +12,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
+import {until,directoryChanges} from '../src/test-support/until.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import os from 'node:os';
 import {spawn,execFileSync} from 'node:child_process';
@@ -152,7 +153,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     return {reply,before,after:snapshot(id),revoked:revokedFacts(id)};
   }
   const claimArgs=id=>({request_id:id,claimant:'run',acquisition_id:'acq',...(native?{command_key:'claim-'+id,expected_revision:1}:{})});
-  return {connect,submit,rpc,snapshot,held,claimArgs,auth,native,
+  return {connect,submit,rpc,snapshot,held,claimArgs,auth,native,data,
     row:(sql,...p)=>{const d=db();try {return d.prepare(sql).get(...p);}finally{d.close();}}};
 }
 
@@ -207,7 +208,8 @@ test('a held native implementation job past its deadline cannot continue but its
   const applied=await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch});
   assert.equal(applied.error,undefined,JSON.stringify(applied));
   const held=()=>f.row('SELECT resolved_at,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
-  for(let i=0;i<600&&!held();i++)await delay(25);
+  // The server's lease sweep writes the hold; every bridge database write changes the data directory.
+  await until(()=>held(),directoryChanges(f.data),{timeoutMs:15000,label:'the server sweep to hold the expired native epoch'});
   assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
   const revision=()=>f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
   const progress=await f.rpc(a,'progress',{request_id:id,claim_id:claim.claim_id,note:'still here',command_key:'late-progress',expected_revision:revision()});
@@ -243,7 +245,8 @@ test("a held native implementation job's late finish is accepted with a failed o
   const patch='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+late work\n';
   assert.equal((await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch})).error,undefined);
   const held=()=>f.row('SELECT resolved_at,resolved_by,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
-  for(let i=0;i<600&&!held();i++)await delay(25);
+  // The server's lease sweep writes the hold; every bridge database write changes the data directory.
+  await until(()=>held(),directoryChanges(f.data),{timeoutMs:15000,label:'the server sweep to hold the expired native epoch'});
   assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
   const revision=f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
   const reply=await f.rpc(a,'finish',{...finishArgs(id,{...claim,revision},true),outcome});
