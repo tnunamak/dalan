@@ -29,6 +29,24 @@ const semEventPointer = v => JSON.parse(JSON.stringify(v, (k, x) => (k === 'even
 export const semanticMatch = (exp, act) => same(stripNum(semEventPointer(exp.reply)), stripNum(semEventPointer(act.reply))) && same(semEvents(exp.events, true), semEvents(act.events, false));
 export const REQUIRED_VARIANTS = ['V01-T05-concurrent-claims', 'V02-T09-T28-lost-reply-replay', 'V03-T21-T22-cancel-finish-race', 'V04-T23-T24-crash-barriers', 'V05-T30-T31-waiter-vs-finish', 'V06-T34-T35-delivery-uncertainty', 'V07-inbox-ack-crash', 'V08-deadline-boundaries-and-sweep-races'];
 export const EXPECTED_TRACE_COUNT = EXPECTED_TRACE_IDS.length;
+// Frozen v0 traces that v3 changes on purpose. v3 W1.2 (6d4f324d, rows W1-15/W1-21, Lead ruling C): lease expiry alone never
+// frees a native protocol job; it is held until a qualified observer confirms the stop. The adapter's `expire` therefore adds
+// a real stop_observed event before the expiry. Each listed trace may differ from its fixture ONLY at that expire step, and
+// only by that extra event: every other step must match semantically (takeover, fencing of the old epoch, later results),
+// with no invariant violation. Anything else is a failure.
+export const KNOWN_V3_DIVERGENCES = Object.freeze({
+  T08: { step: 3, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
+  T20: { step: 4, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry; 06f5e6c1 W2b-17 stale_question text mapped' },
+  T26: { step: 5, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
+});
+export function knownV3Divergence(r) {
+  const known = KNOWN_V3_DIVERGENCES[r.id];
+  if (!known || r.status !== 'FAIL' || (r.invariantViolations ?? 0) !== 0) return false;
+  if (r.semanticDivergences?.length !== 1 || r.semanticDivergences[0] !== known.step) return false;
+  const step = r.steps?.find(s => s.index === known.step);
+  const types = step?.actual?.events?.map(e => e.type);
+  return step?.input?.command?.op === 'expire' && step.actual.reply?.ok === true && JSON.stringify(types) === JSON.stringify(['stop_observed', 'expired']);
+}
 export function evaluateGate({ manifestTraceCount, manifestIds, loadedIds, selectedIds, results, variants }) {
   const errors = [];
   const unique = xs => new Set(xs).size === xs.length;
@@ -38,7 +56,7 @@ export function evaluateGate({ manifestTraceCount, manifestIds, loadedIds, selec
   if (selectedIds.length !== manifestTraceCount || !unique(selectedIds) || manifestIds.some(id => !selectedIds.includes(id))) errors.push(`incomplete trace selection: expected all ${manifestTraceCount} manifest traces`);
   const resultIds = results.map(r => r.id);
   if (resultIds.length !== manifestTraceCount || !unique(resultIds) || manifestIds.some(id => !resultIds.includes(id))) errors.push(`incomplete trace results: expected one result for each of ${manifestTraceCount} manifest traces`);
-  if (results.some(r => r.status !== 'PASS' || (r.invariantViolations ?? 0) !== 0)) errors.push('trace or storage invariant failure');
+  if (results.some(r => !(r.status === 'PASS' || knownV3Divergence(r)) || (r.invariantViolations ?? 0) !== 0)) errors.push('trace or storage invariant failure');
   if (!variants) errors.push('variant evidence missing');
   else {
     const variantIds = variants.map(v => v.id);
