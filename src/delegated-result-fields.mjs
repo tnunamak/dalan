@@ -81,7 +81,7 @@ const checkStates = new Set(['failed', 'not_run', 'passed']);
 // grant_ended_before_finish comes first: a result that arrived after its job's deadline had nothing applied or checked.
 export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
   'grant_ended_before_finish','dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
-  'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
+  'check_not_allowlisted','host_busy','check_still_running','inputs_withheld','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
 // The owner leg's reason when the candidate tree tracks hard-sensitive files or paths in the owner's sensitive-paths policy.
 // Owner verification runs without masks, so no read grant lets it run (v3 Amendment 3 item 4).
@@ -97,6 +97,7 @@ function classifiedBridgeEvent(event) {
   if(/^(?:no_default_check|no_check_for_changed_paths|check_path_not_covered)(?::|$)/.test(error))
     return 'no_check_for_changed_paths';
   if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';
+  if(error==='inputs_withheld') return 'inputs_withheld';
   if(event.status==='busy'||/^check_busy(?::|$)/.test(error)) return 'host_busy';
   // Intake does not wait for a check (v3 W5.3 item 2); one still running at the commit never attaches.
   if(event.status==='running') return 'check_still_running';

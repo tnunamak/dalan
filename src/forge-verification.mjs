@@ -145,6 +145,7 @@ const FIXES = {
   credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
+  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
   host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
   check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',

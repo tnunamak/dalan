@@ -937,10 +937,12 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
 }
 // What stopped a host check from being a test result, or null when its check phase ran and its exit is the result.
 // A check phase that exits with the owner's declared no_tests_exit_code selected no tests: not run, never a failed test.
-export function hostCheckBlocker(hosted,check,spec) {
+// A check phase that ran on a tree missing files the bridge withheld (withheld>0) cannot test the change: not run, reason inputs_withheld.
+export function hostCheckBlocker(hosted,check,spec,withheld=0) {
   if(hosted.error) return redactSecrets(hosted.error).text;
   if(!hosted.stop.verified) return 'host_stop_unverified';
   if(check&&Number.isInteger(spec?.no_tests_exit_code)&&check.exit?.code===spec.no_tests_exit_code&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'no_tests_selected';
+  if(check&&withheld>0&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'inputs_withheld';
   return null;
 }
 export class Workspace {
@@ -1914,7 +1916,8 @@ export class Workspace {
       const installInput=install?firstSnap:null;
       const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
       const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
-      const blocker=hostCheckBlocker(hosted,check,spec);
+      const withheldCount=a.assignment.execution_scope==='implementation'?a.assignment.scope_excluded?.length??0:0;
+      const blocker=hostCheckBlocker(hosted,check,spec,withheldCount);
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
       const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};
@@ -1948,6 +1951,7 @@ export class Workspace {
       const detailParsed=detail?JSON.parse(detail.toString('utf8')):null,detailTruncated=detailParsed&&!detailParsed.complete?detailParsed.truncated:null;
       const evidence=redactOutput(this.buildEvidence({...evidenceArgs,detailArtifact,detailTruncated}));
       evidence.host_budget={dependencies:hosted.dependencies,limits:hosted.budgets,usage:hosted.usage,usage_complete:hosted.usage_complete,error:blocker,stop:hosted.stop};
+      if(blocker==='inputs_withheld') evidence.inputs_withheld={count:withheldCount};
       evidence.execution_storage='private_tmpfs_copy_not_exported';
       if(build) evidence.first_party_build={state:build.exit.code===0&&!hosted.error?'rebuilt':'failed',reuse:'not_attempted',stop:build.stop};
       evidence.claims.source_observation='Host candidate observed before copying. Install/check mutations in the private execution copy are not exported or hashed by this receipt.';

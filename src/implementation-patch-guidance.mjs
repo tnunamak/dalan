@@ -31,9 +31,13 @@ export function implementationGuidance(base,assignment,{workspaceReads=false,pub
 }
 
 export function implementationSubmissionWarnings(assignment) {
-  return assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
-    Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
-    ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[];
+  const withheld=assignment?.execution_scope==='implementation'?assignment.scope_excluded?.length??0:0;
+  return [
+    ...(assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
+      Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
+      ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[]),
+    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} tracked file(s) will be withheld from the worker's checkout as sensitive. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.`}]:[]),
+  ];
 }
 
 // True when finish evidence holds a nonempty patch that the bridge itself captured from the workspace.
