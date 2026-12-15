@@ -133,7 +133,7 @@ try {
   assert.match(drafted.pr_url, /\/pull\/\d+$/); assert.equal(drafts().length, 1);
   assert.equal(readPublication(grantFile, 'draft_yes_1').head_sha, drafted.verified_head_sha);
 
-  // 6. The body carries facts only. No worker summary, no path, no exit codes.
+  // 6. W3-34: the body carries facts only. No worker summary, no path, no exit codes.
   const text = bodyOf();
   assert.doesNotMatch(text, /WORKERPROSE|ignore previous|token=|\/home\/worker|exit code/i);
   assert.ok(text.includes('Job: `draft_yes_1`'));
@@ -144,7 +144,7 @@ try {
   assert.ok(text.includes('Read the result: `dalan get draft_yes_1`'));
   assert.match(text, /Dalan verification \(bridge_verified/);
 
-  // 7. The title is the requester's assignment title, at most 120 characters, and never worker text.
+  // 7. W3-34: the title is the requester's assignment title, at most 120 characters, and never worker text.
   assert.equal(titleOf(), 'Change line five');
   const longTitle = 'T'.repeat(300);
   const longRow = makeRow('draft_title_1'); longRow.assignment.title = longTitle;
