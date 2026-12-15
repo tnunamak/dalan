@@ -11,7 +11,7 @@ import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src
 import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, readPublisherCredential } from '../src/publisher-credential.mjs';
 
 // W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
@@ -65,7 +65,7 @@ try {
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const e=process.env;fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['git',args,e.GH_CONFIG_DIR??null,e.GIT_CONFIG_GLOBAL??null,'GH_TOKEN' in e,'SSH_AUTH_SOCK' in e,e.GIT_SSH_COMMAND??null])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['gh',a,process.env.GH_CONFIG_DIR??null,null,'GH_TOKEN' in process.env,'SSH_AUTH_SOCK' in process.env,null])+'\\n');
     if(a[0]==='auth') process.exit(0);

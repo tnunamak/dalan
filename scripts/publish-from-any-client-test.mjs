@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { materialize, materializeDecision, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
 const saved = { ...process.env };
@@ -53,7 +53,7 @@ try {
   executable(process.env.DALAN_SSH, `const fs=require('node:fs');
     const alias=process.argv.at(-1);
     console.log('hostname '+(alias!=='work-gh'?alias:fs.existsSync(${JSON.stringify(aliasHost)})?fs.readFileSync(${JSON.stringify(aliasHost)},'utf8'):'github.com'));`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root, 'signed-out'))})) { console.error('You are not logged into any GitHub hosts. To log in, run: gh auth login'); process.exit(1); } process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') { fs.writeFileSync(${JSON.stringify(path.join(root, 'pull'))},a[a.indexOf('--head')+1]); console.log('https://github.com/example-owner/example-repo/pull/1'); }

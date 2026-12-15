@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, publicationFailureText as publicationFailure } from '../src/patch-apply.mjs';
 import { Store } from '../src/store.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { continuingPage } from '../src/continuing-events.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
@@ -39,7 +39,7 @@ function fixture(root) {
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main');

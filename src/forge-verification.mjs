@@ -29,10 +29,10 @@ function readLog(file) {
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
 // A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
 // the head is still the original verified commit. archive_only marks it stale.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, base_moved, stale }, now = new Date()) {
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
-  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
 }
 
 // Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
@@ -61,19 +61,43 @@ export function readPublicationByBranch(grantFile, branch, { repo = null } = {})
   return found ? { request_id: found.request_id, repo: found.repo, patch_sha256: found.patch_sha256, head_sha: found.head_sha, generation: found.generation ?? null } : null;
 }
 
-// Two reads by commit SHA with the requester's own gh. Throws a forge_ci_unreadable error with gh's (redacted) words.
+// One read of the forge with the requester's own gh. Throws a forge_ci_unreadable error with gh's (redacted) words.
+function forgeApi(route, { gh, timeoutMs }) {
+  const r = spawnSync(gh, ['api', '-H', 'Accept: application/vnd.github+json', route], { env: { ...ghEnv(), GH_HOST: 'github.com' },
+    encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.error || r.status !== 0) {
+    const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(-300);
+    throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' failed' + (said ? ': ' + said : '')), { code: 'forge_ci_unreadable' });
+  }
+  try { return JSON.parse(r.stdout); }
+  catch { throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' did not return JSON'), { code: 'forge_ci_unreadable' }); }
+}
+
+// Two reads by commit SHA with the requester's own gh.
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
-  const api = route => {
-    const r = spawnSync(gh, ['api', '-H', 'Accept: application/vnd.github+json', route], { env: { ...ghEnv(), GH_HOST: 'github.com' },
-      encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (r.error || r.status !== 0) {
-      const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(-300);
-      throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' failed' + (said ? ': ' + said : '')), { code: 'forge_ci_unreadable' });
-    }
-    try { return JSON.parse(r.stdout); }
-    catch { throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' did not return JSON'), { code: 'forge_ci_unreadable' }); }
-  };
+  const api = route => forgeApi(route, { gh, timeoutMs });
   return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+}
+
+// Where the published branch is now (v3:480: a link is today's observation, not the published candidate). Returns the head SHA.
+export function readPublishedHead({ repo, branch, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
+  const sha = forgeApi(`repos/${repo}/git/ref/heads/${branch}`, { gh, timeoutMs })?.object?.sha;
+  if (!sha40.test(sha ?? '')) throw Object.assign(new Error('forge_ci_unreadable: the branch ref had no commit'), { code: 'forge_ci_unreadable' });
+  return sha;
+}
+
+// Compare the published head with the branch's head now. Never "verified": current, stale (it moved or is gone) or unknown (not readable).
+export function headObservation(publication, readHead, now = Date.now()) {
+  const base = { published: publication.head_sha, branch: publication.branch ?? null, observed_at: new Date(now).toISOString() };
+  if (typeof publication.branch !== 'string' || !publication.branch) return { state: 'unknown', ...base, detail: 'no branch is recorded for this publication' };
+  let current;
+  try { current = readHead({ repo: publication.repo, branch: publication.branch }); }
+  catch (error) {
+    // A branch the forge says is gone has moved on from the published head; any other failure only means Dalan could not look.
+    return /HTTP 404|Not Found/i.test(String(error?.message)) ? { state: 'stale', ...base, current: null, detail: 'the branch is gone' }
+      : { state: 'unknown', ...base, detail: String(error?.message ?? error).slice(0, 200) };
+  }
+  return current === publication.head_sha ? { state: 'current', ...base, current } : { state: 'stale', ...base, current };
 }
 
 const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped']);
@@ -180,7 +204,7 @@ export function readJobVerification(job, options = {}) {
   try { return answerJob(job, options); }
   catch { return null; } // A malformed record must not cost the requester the result it is reading.
 }
-function answerJob(job, { grantFile, read = readForgeChecks, now = Date.now() }) {
+function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now() }) {
   if (job?.status !== 'finished') return null;
   const patch = jobPatchSha256(job), repo = jobRepo(job);
   if (!patch) return verificationEvidence(job, { repo });
@@ -189,7 +213,7 @@ function answerJob(job, { grantFile, read = readForgeChecks, now = Date.now() })
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
   catch (error) { forge = { reason: 'forge_ci_unreadable', detail: String(error?.message ?? error).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
-  return verificationEvidence(job, { forge, repo, publication });
+  return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now) };
 }
 
 // The terminal lines of `dalan get`: who checked it, or why nobody did and what to do.
@@ -206,6 +230,11 @@ export function verificationLines(view) {
     lines.push(`Checked: ${view.label} ${view.state} by ${view.by}${counts.length ? ': ' + counts.map(([s, n]) => n + ' ' + s).join(', ') : ''}`);
     for (const check of decisive.checks.filter(c => c.state === 'failed').slice(0, 5)) lines.push(`  failed: ${check.name}${check.url ? ' ' + check.url : ''}`);
   }
+  // The published link is today's observation of a branch, not the candidate Dalan verified, and never a merge check.
+  const head = view.published_head;
+  if (head?.state === 'current') lines.push('Published head: still ' + head.published.slice(0, 12) + ' (a draft link, not a merge check)');
+  else if (head?.state === 'stale') lines.push('Published head: stale; ' + (head.current ? 'the branch is now at ' + head.current.slice(0, 12) + ', not the published ' + head.published.slice(0, 12) : 'the branch is gone') + '; the checks above describe the published head only');
+  else if (head) lines.push('Published head: unknown (' + head.detail + '); the checks above describe the published head only');
   // Worker runs already print above with their own worker_reported label (src/worker-runs.mjs).
   return lines;
 }

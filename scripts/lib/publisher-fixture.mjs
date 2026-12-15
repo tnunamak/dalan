@@ -13,3 +13,14 @@ export function installFixturePublisher(grantFile, repositories = ['example-owne
     credential_kind: 'github_fine_grained_pat', credential_id: 'sha256:0123456789abcdef', generation: 1, repositories, reserved_namespace: 'refs/heads/dalan/', ...extra }), { mode: 0o600 });
   return dir;
 }
+
+// Source for a fake gh script: answers the publication target reads (publisher login, repository visibility, branch rules, who opened a
+// pull request). Paste it where `a` is the gh argument list; it exits when it answered. A test steers the answers through a JSON file named
+// by DALAN_FIXTURE_TARGET: {user, visibility, rules, author, fail}. `fail` makes every target read fail.
+export const ghTargetStub = (args = 'a') => `{const _a=${args},_f=process.env.DALAN_FIXTURE_TARGET;if(_a[0]==='api'){let _t={};try{_t=JSON.parse(require('node:fs').readFileSync(_f,'utf8'))}catch{}
+const _jq=_a.includes('--jq')?_a[_a.indexOf('--jq')+1]:'',_say=v=>{if(_t.fail){console.error('HTTP 502');process.exit(1)}console.log(v);process.exit(0)};
+if(_a[1]==='user'&&_jq==='.login')_say(_t.user??'fixture');
+if(/^repos\\/[^/]+\\/[^/]+$/.test(_a[1])&&_jq==='.visibility')_say(_t.visibility??'public');
+if(/^repos\\/[^/]+\\/[^/]+\\/rules\\/branches\\//.test(_a[1])&&_jq==='length')_say(_t.rules??0);
+if(/\\/pulls\\/\\d+$/.test(_a[1])&&_jq==='.user.login')_say(_t.author??'fixture');}}
+`;

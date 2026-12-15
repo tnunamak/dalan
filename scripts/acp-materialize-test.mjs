@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
 const saved={...process.env};
 const work=path.join(root,'work'), bare=path.join(root,'remote.git');
@@ -42,7 +42,7 @@ try {
     const args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
     if(args.some(a=>['push','fetch','ls-remote'].includes(a))&&!args.includes(${JSON.stringify(remote)})) process.exit(91);
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(forgeTrace)},JSON.stringify(a)+'\\n');
     if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main');
@@ -73,7 +73,7 @@ try {
   const publishedBranch=published.match(/Branch: (dalan\/v1\/[0-9a-f]{40})/)[1];
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   const tip=git(root,'--git-dir='+bare,'rev-parse','refs/heads/'+publishedBranch);
-  assert.ok(published.includes('Verified head SHA: '+tip));
+  assert.ok(published.includes('Published head SHA: '+tip));
   const receiptSecond=String(Math.floor(Date.parse(reportTime)/1000));
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%at %ct',tip),receiptSecond+' '+receiptSecond);
   const introduction='The requester can review the changes a worker made and decide whether to merge them.';
@@ -88,7 +88,7 @@ try {
   // The publication binding that later forge reads use: this job's sealed patch became this exact head SHA.
   const audit=fs.readFileSync(path.join(path.dirname(grant),'materialize-audit.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
   assert.deepEqual(audit.map(({at,...rest})=>rest),[{request_id:'materialize_acp_1',repo:'example-owner/example-repo',
-    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:publishedBranch,generation:1,pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip}]);
+    patch_sha256:row.report.workspace_evidence.patch_artifact.sha256,branch:publishedBranch,generation:1,pr_url:'https://github.com/example-owner/example-repo/pull/1',head_sha:tip,visibility:'public'}]);
   assert.equal(git(root,'--git-dir='+bare,'show','-s','--format=%b',tip),introduction);
   const pushCount=()=>fs.readFileSync(trace,'utf8').split('\n').filter(l=>l.includes('"push"')).length;
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
@@ -113,7 +113,7 @@ try {
   assert.match(failed,/Publication unverified: draft pull request not confirmed/);
   assert.match(failed,/Push command succeeded; remote head not independently verified: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(failed,/A draft pull request may already exist/);
-  assert.doesNotMatch(failed,/push only|dalan apply|Verified head SHA/);
+  assert.doesNotMatch(failed,/push only|dalan apply|Published head SHA/);
   assertSealedFetch(failed, 'materialize_acp_fail');
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
@@ -136,7 +136,7 @@ try {
   const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
   assert.match(stale,/Publication unverified: sealed publication inputs changed/);
   assert.ok(stale.includes('Readback found the prepared commit: '+publishedBranch));
-  assert.doesNotMatch(stale,/push only|dalan apply|Verified head SHA/);
+  assert.doesNotMatch(stale,/push only|dalan apply|Published head SHA/);
   assertSealedFetch(stale, row.request_id);
   assert.match(stale,/No draft creation was attempted in this run; an earlier draft is not ruled out\./);
   assert.match(stale,/A missing readback is not permission to retry\./);
@@ -148,10 +148,10 @@ try {
   const uncertain=projected({...branch,draft_attempted:true,draft_readback:'unconfirmed'});
   assert.match(uncertain,/A draft pull request may already exist\./);
   assert.match(uncertain,/A missing readback is not permission to retry\./);
-  assert.doesNotMatch(uncertain,/No draft creation was attempted|Verified head SHA|Or apply it for you/);
+  assert.doesNotMatch(uncertain,/No draft creation was attempted|Published head SHA|Or apply it for you/);
   const older=projected({...branch,draft_readback:'unconfirmed'});
   assert.match(older,/Draft creation history for this run is unverified\./);
-  assert.doesNotMatch(older,/No draft creation was attempted|Verified head SHA|Or apply it for you/);
+  assert.doesNotMatch(older,/No draft creation was attempted|Published head SHA|Or apply it for you/);
   // A new-path install keeps the policy in the same resolved root as the CLI.
   fs.unlinkSync(grant);
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
@@ -160,7 +160,7 @@ try {
   fs.writeFileSync(currentGrant,JSON.stringify({mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
   const migrated=await answer({...row,request_id:'materialize_acp_newroot'});
   assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);
-  assert.match(migrated,/Verified head SHA: [a-f0-9]{40}/);
+  assert.match(migrated,/Published head SHA: [a-f0-9]{40}/);
 
   const priorPushes=pushCount();
   assert.match(await answer({...row,request_id:'materialize_acp_newroot'}),/Draft PR:/);
@@ -169,7 +169,7 @@ try {
     const retained=await answer({...row,request_id:'materialize_'+outcome,
       report:{...row.report,outcome}});
     assert.match(retained,/Not published: report_not_completed/);
-    assert.doesNotMatch(retained,/Verified head SHA|Or apply it for you/);
+    assert.doesNotMatch(retained,/Published head SHA|Or apply it for you/);
     assert.ok(retained.includes('artifact-test'));
   }
   assert.equal(pushCount(),priorPushes,'typed unsuccessful results never publish automatically');

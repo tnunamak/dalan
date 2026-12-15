@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -322,7 +322,7 @@ try {
   `);
   executable(ghBin,`
     const fs=require('node:fs'),{execFileSync}=require('node:child_process');
-    const args=process.argv.slice(2);
+    const args=process.argv.slice(2);${ghTargetStub('args')}
     if(args[0]==='auth') process.exit(0);
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {

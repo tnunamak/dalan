@@ -760,10 +760,11 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
   const lines = [];
   if (published) {
-    lines.push('Published and verified by Dalan.',
+    // A draft link is a reading taken at publication, never a verified or mergeable pull request (v3:480).
+    lines.push('Published by Dalan: the branch head matched the sealed patch and pinned base when it was read back.',
       `Branch: ${publication.branch}`, `Draft PR: ${publication.pr_url}`,
-      `Verified head SHA: ${publication.verified_head_sha} (remote head matches the sealed patch and pinned base)`,
-      '', 'Worker report (before publication verification):');
+      `Published head SHA: ${publication.verified_head_sha} (read back at publication; the branch may have moved since, so check dalan get ${rid})`,
+      '', 'Worker report (before publication readback):');
   }
   lines.push(text, '', `--- worker build evidence (request ${rid}) ---`, `base: ${input.github_repo ?? '?'}@${ev.base_sha ?? input.base_sha ?? '?'}`);
   const checks = (ev.checks ?? []).map(c => `${c.check_id} ${c.status}${c.exit_code === null || c.exit_code === undefined ? '' : ` exit ${c.exit_code}`} on diff ${String(c.diff_sha256 ?? '').slice(0, 12)}${c.check_summary?`; ${c.check_summary}`:''}`);

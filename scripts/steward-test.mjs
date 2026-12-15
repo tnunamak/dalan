@@ -14,7 +14,7 @@ import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsoluteP
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
-import { installFixturePublisher } from './lib/publisher-fixture.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-test-'));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1561,7 +1561,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     if(flag('fail-base-fetch')&&args.some(a=>a.startsWith('+refs/heads/'))) process.exit(1);
     process.exit(spawnSync('git',mapped,{stdio:'inherit'}).status??1);`);
   executable(path.join(dir, 'gh'), `
-    const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);
+    const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);${ghTargetStub('args')}
     if(args[0]==='auth') process.exit(0);
     else if(args[0]==='repo'&&args[1]==='view') console.log('main');
     else if(args[0]==='pr'&&args[1]==='create'){ fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
