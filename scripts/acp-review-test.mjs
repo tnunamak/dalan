@@ -48,7 +48,7 @@ async function fixture(test) {
       if (await hook({ req, res, url, body, rid, json })) return;
       const row = rows.get(rid);
       if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',...row}) : json(res, { error: 'assignment not found' }, 400);
-      if (url.pathname === '/status') return json(res, { counts: [], throttle: {} });
+      if (url.pathname === '/status') return json(res, { default_worker: 'dot', counts: [], throttle: {} });
       if (url.pathname === '/submit-preview') return json(res, { dry_run: true, stored: false, verdict: 'admissible', reasons: [] });
       if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, target_worker: body.worker ?? 'dot', status: 'queued' }); return json(res, { status: 'queued' }); }
       if (url.pathname === '/cancel') {
@@ -808,7 +808,7 @@ registerCase(28, async () => {
     await fixture(async ({ home, socket }) => {
       assert.ok(home.startsWith(longBase), 'fixture state still belongs to the requested temp directory');
       assert.ok(Buffer.byteLength(socket) <= 100, 'Unix socket must stay below the path budget');
-      assert.deepEqual(await adminRequest(socket, '/status'), { counts: [], throttle: {} });
+      assert.deepEqual(await adminRequest(socket, '/status'), { default_worker: 'dot', counts: [], throttle: {} });
     });
   } finally {
     if (previous === undefined) delete process.env.TMPDIR;
