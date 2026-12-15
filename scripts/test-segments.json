@@ -237,6 +237,7 @@
   "node --test scripts/target-holds-listener-test.mjs",
   "node scripts/claim-hint-test.mjs",
   "node scripts/claim-hint-server-test.mjs",
+  "node scripts/advice-not-authority-test.mjs",
   "node scripts/full-lanes-server-test.mjs",
   "node scripts/worker-starvation-live-test.mjs",
   "node scripts/post-start-hold-test.mjs",
