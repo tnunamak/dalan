@@ -28,7 +28,14 @@ function grantTool(s, name) {
     .run(name, 'fixture tool', '{}', JSON.stringify({ kind: 'command' }), '0'.repeat(64), s.stamp());
   s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,NULL)').run(name, 'dot', s.stamp());
 }
-const publisher = sent => ({ alert: (title, message, key) => { if (message.startsWith('held_stop_unproved:')) sent.push({ title, message, key }); return true; } });
+// Like the owner-attention ledger: a key already delivered is replayed as delivered and sends nothing (src/owner-attention.mjs).
+const delivered = new WeakMap();
+const publisher = sent => ({ alert: (title, message, key) => {
+  if (!message.startsWith('held_stop_unproved:')) return true;
+  const keys = delivered.get(sent) ?? new Set(); delivered.set(sent, keys);
+  if (keys.has(key)) return true;
+  keys.add(key); sent.push({ title, message, key }); return true;
+} });
 
 test('a held job gets exactly one owner notice naming the job, the reason and the retire action; a fenced release gets none', async () => {
   const { s, clock } = fixture();
@@ -57,7 +64,7 @@ test('a held job gets exactly one owner notice naming the job, the reason and th
   for (const part of ['held_job', 'dot', 'epoch 1', 'exposed_unproven', 'dalan retire decide', review.review_id, 'host shows the run stopped'])
     assert.ok(message.includes(part), part);
   assert.ok(!message.includes('private brief'), 'no job content');
-  assert.equal(key, `alert:held_stop_unproved:held_job:${granted.claim_id}:1`);
+  assert.equal(key, `alert:held_stop_unproved:held_job:${granted.claim_id}:1:${open.held_at}`);
   assert.ok(s.db.prepare('SELECT alerted_at FROM stop_unproved_holds WHERE request_id=?').get('held_job').alerted_at);
 
   await checkAlerts(s, () => {}, publisher(sent));
@@ -78,10 +85,15 @@ test('a notice the owner channel declines is retried; a reopened hold is a new e
   clock.now += HOUR + MIN;
   assert.deepEqual(s.sweepStaleLeases().held, ['retry_job']);
   const declined = [];
-  await checkAlerts(s, () => {}, { alert: (_t, message) => { if (message.startsWith('held_stop_unproved:')) declined.push(1); return false; } });
-  await checkAlerts(s, () => {}, { alert: (_t, message) => { if (message.startsWith('held_stop_unproved:')) declined.push(1); return false; } });
-  assert.equal(declined.length, 2, 'not marked when delivery is not confirmed');
+  const decline = { alert: (_t, message) => { if (message.startsWith('held_stop_unproved:')) declined.push(1); return false; } };
+  await checkAlerts(s, () => {}, decline);
+  await checkAlerts(s, () => {}, decline);
+  assert.equal(declined.length, 1, 'a declined notice is not marked, and waits before it is tried again');
+  clock.now += 10 * MIN;
+  await checkAlerts(s, () => {}, decline);
+  assert.equal(declined.length, 2, 'it is tried again after the retry wait');
   const sent = [];
+  clock.now += 10 * MIN;
   await checkAlerts(s, () => {}, publisher(sent));
   assert.equal(sent.length, 1);
   // The run comes back (holder_returned) and expires again: same row reopened, mark cleared.
@@ -91,10 +103,26 @@ test('a notice the owner channel declines is retried; a reopened hold is a new e
   s.transaction(() => s.holdStopUnprovedInTransaction(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('retry_job'), 'lease_expired'));
   assert.equal(s.db.prepare('SELECT alerted_at FROM stop_unproved_holds WHERE request_id=?').get('retry_job').alerted_at, null);
   await checkAlerts(s, () => {}, publisher(sent));
-  assert.equal(sent.length, 2, 'the new episode is notified');
+  assert.equal(sent.length, 2, 'the new episode is notified even through a channel that replays delivered keys');
   // A resolved hold is not notified.
   s.transaction(() => s.resolveStopUnprovedInTransaction('retry_job', h.claim_id, 'stop_proved', 'observer:fixture'));
   s.db.prepare('UPDATE stop_unproved_holds SET alerted_at=NULL WHERE request_id=?').run('retry_job');
   await checkAlerts(s, () => {}, publisher(sent));
   assert.equal(sent.length, 2);
+});
+
+test('a parked question is not paged as a held run, and a cancel reason shows only its code', async () => {
+  const { s, clock } = fixture();
+  for (const id of ['parked_job', 'cancel_job']) submit(s, id);
+  const parked = claim(s, 'parked_job', 'acq-q');
+  const cancelled = claim(s, 'cancel_job', 'acq-c');
+  s.transaction(() => s.holdStopUnprovedInTransaction(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('parked_job'), 'question_parked'));
+  s.transaction(() => s.holdStopUnprovedInTransaction(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('cancel_job'), 'cancelled: the requester typed private words here'));
+  assert.ok(parked.claim_id && cancelled.claim_id);
+  clock.now += 1;
+  const sent = [];
+  await checkAlerts(s, () => {}, publisher(sent));
+  assert.deepEqual(sent.map(n => n.message.split(' ')[2]), ['cancel_job'], 'only the cancelled run is paged');
+  assert.ok(sent[0].message.includes(': cancelled'), sent[0].message);
+  assert.ok(!sent[0].message.includes('private words'), 'the requester text stays out of the page');
 });
