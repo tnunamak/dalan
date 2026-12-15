@@ -312,3 +312,40 @@ test('bound: a target with b ahead in its class is selected within 4(b+1) grants
   assert.ok(grants <= 4 * (b + 1));
   assert.equal(domainKey(store), pointers(store)[0].domain);
 });
+
+// W1-19 row (b): a direct Store submit with no consumer, bypassing the test runner's fixture default (its unwrapped method).
+const submitUnnamed = (store, id) => {
+  const raw = Store.prototype.submitInTransaction.unwrapped ?? Store.prototype.submitInTransaction;
+  return store.transaction(() => raw.call(store, { schema_version: 1, request_id: id, brief: `W1 chooser ${id}`, inputs: [],
+    expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'));
+};
+test('W1-19: from the legacy cutover the Store refuses a new job with no consumer; before it, the job is stored unnamed-legacy', t => {
+  const { open } = fixture(t);
+  const before = open({ release: BEFORE_CUTOVER });
+  submitUnnamed(before, 'U0');
+  assert.equal(before.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get('U0').consumer, UNNAMED_LEGACY);
+  before.db.close();
+  const after = open({ release: CUTOVER });
+  assert.throws(() => submitUnnamed(after, 'U1'), error => error.code === 'consumer_required');
+  assert.equal(after.hasAssignment('U1'), false, 'nothing is stored');
+  assert.doesNotThrow(() => submitUnnamed(after, 'U0'), 'an exact retry of a job admitted before the cutover still answers');
+});
+
+// W1-19 P2: after the cutover a queued legacy job is never granted, so it is not offered either, with the W1 switch off or on.
+const listed = store => store.listPending(worker).filter(item => item.kind === 'assignment').map(item => item.request_id);
+for (const on of [false, true]) {
+  test(`W1-19: after the legacy cutover a queued legacy job is not listed or counted as pending (W1 ${on ? 'on' : 'off'})`, t => {
+    withW1(t, on);
+    const { open, tick } = fixture(t);
+    const before = open({ release: BEFORE_CUTOVER });
+    submitLegacy(before, 'Q0'); tick(); submit(before, 'H1'); tick();
+    assert.deepEqual(listed(before), ['Q0', 'H1'], 'before the cutover the legacy job is still offered');
+    before.db.close();
+    const after = open({ release: CUTOVER });
+    assert.deepEqual(listed(after), ['H1']);
+    assert.equal(head(after), 'H1');
+    assert.deepEqual(after.listPending(worker, { batch: true }).filter(item => item.kind === 'assignment').map(item => item.request_id), ['H1'], 'the batch listing that claim-next uses agrees');
+    assert.throws(() => claim(after, 'Q0'), error => error.code === 'legacy_admission_closed');
+    assert.ok(claim(after, 'H1').claim_id);
+  });
+}
