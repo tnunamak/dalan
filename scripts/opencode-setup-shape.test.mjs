@@ -27,7 +27,9 @@ test('merging keeps the user\'s other keys and servers, and drops a stale legacy
     theme: 'dark',
     mcp: { other: { type: 'local', command: ['x'] }, dalan: { type: 'local', command: ['old'] }, servers: { keep: { type: 'remote', url: 'https://e.example' } } },
   });
-  const merged = mergeClientConfig(existing, profile, entry, 'opencode.json');
+  assert.equal(mergeClientConfig(existing, profile, entry, 'opencode.json').action, 'conflict',
+    'a legacy mcp.dalan that differs from ours may hold user edits; it is not dropped silently');
+  const merged = mergeClientConfig(existing, profile, entry, 'opencode.json', { replaceExisting: true });
   const doc = JSON.parse(merged.text);
   assert.equal(doc.theme, 'dark');
   assert.deepEqual(doc.mcp.other, { type: 'local', command: ['x'] }, 'another legacy-shaped server is not ours to touch');
@@ -40,7 +42,16 @@ test('a second merge is unchanged, and a stale entry alone forces a rewrite', ()
   const first = mergeClientConfig('', profile, entry, 'f');
   assert.equal(mergeClientConfig(first.text, profile, entry, 'f').action, 'unchanged');
   const stale = JSON.parse(first.text); stale.mcp.dalan = { type: 'local', command: ['old'] };
-  const again = mergeClientConfig(JSON.stringify(stale), profile, entry, 'f');
+  assert.equal(mergeClientConfig(JSON.stringify(stale), profile, entry, 'f').action, 'conflict');
+  const again = mergeClientConfig(JSON.stringify(stale), profile, entry, 'f', { replaceExisting: true });
   assert.notEqual(again.action, 'unchanged');
   assert.equal(Object.hasOwn(JSON.parse(again.text).mcp, 'dalan'), false);
+});
+
+test('a legacy mcp.dalan equal to ours moves to mcp.servers without a conflict', () => {
+  const moved = mergeClientConfig(JSON.stringify({ mcp: { dalan: entry } }), profile, entry, 'f');
+  assert.equal(moved.action, 'added');
+  const doc = JSON.parse(moved.text);
+  assert.deepEqual(doc.mcp.servers.dalan, entry);
+  assert.equal(Object.hasOwn(doc.mcp, 'dalan'), false);
 });

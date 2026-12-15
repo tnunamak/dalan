@@ -377,7 +377,7 @@ export function routeClaimViolations(markdown, records, opts = {}) {
         if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160)});
       for (const [id, name] of Object.entries(UNRECORDED_SURFACES))
         if (name.test(text)) out.push({line, route: `unrecorded:${id}`, text: text.slice(0, 160),
-          message: `calls ${id} supported or qualified, but no route record exists for it (v3:284: other surfaces stay unqualified)`});
+          message: `calls ${id} supported or qualified, but it has no qualified route record (v3:284: other surfaces stay unqualified)`});
     }
   }
   return out;
