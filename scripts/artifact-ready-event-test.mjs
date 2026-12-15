@@ -32,8 +32,11 @@ try {
   const b=seal('art_ready_second','second artifact, longer bytes');
   const got=ready();
   assert.equal(got.length,2);
+  // The event names the listed artifact id the requester reads with, not the worker's upload alias.
+  const listed=alias=>store.db.prepare('SELECT id FROM artifacts WHERE request_id=? AND client_artifact_id=?').get(id,alias).id;
+  assert.notEqual(listed('art_ready_first'),'art_ready_first','fixture must tell the listed id from the alias');
   assert.deepEqual(got.map(e=>[e.artifact_id,e.sha256,e.size,e.request_id,e.epoch]),
-    [['art_ready_first',sha(a),a.length,id,grant.epoch],['art_ready_second',sha(b),b.length,id,grant.epoch]]);
+    [[listed('art_ready_first'),sha(a),a.length,id,grant.epoch],[listed('art_ready_second'),sha(b),b.length,id,grant.epoch]]);
   assert.ok(got.every(e=>'revision' in e));
   // Replay of the final chunk (same bytes) is idempotent.
   workspace.chunk(id,grant.claim_id,subject,'art_ready_first',a.length-Math.floor(a.length/2),a.subarray(Math.ceil(a.length/2)).toString('base64'),true,sha(a),worker);

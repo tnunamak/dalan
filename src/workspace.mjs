@@ -2673,7 +2673,8 @@ export class Workspace {
       verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
       this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
-      artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
+      // The listed artifact id (the one the requester reads with), not the worker's upload alias.
+      artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:row.id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {
