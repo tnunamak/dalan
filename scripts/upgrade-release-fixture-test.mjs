@@ -11,6 +11,7 @@ import {pathToFileURL} from 'node:url';
 import {loadOwnerWorkers,readWorkerRepoHistory,workerRepoMigrationFile} from '../src/workers.mjs';
 import {skipCheck} from '../src/test-support/skipped-check.mjs';
 import {prepublicSkip,readPrepublicFixture} from '../src/test-support/prepublic-fixtures.mjs';
+import {w1LegacyAdmissionClosed,W1_LEGACY_ADMISSION_CUTOVER_RELEASE} from '../src/w1-chooser.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 // v0.3.0 is a pre-public release. Its source archive is kept outside the repository; see prepublic-fixtures.mjs.
@@ -48,6 +49,15 @@ async function rpcAt(port,secret,name,args){
     body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
   const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));
   assert.equal(body.result?.isError,false,body.result?.content?.[0]?.text??JSON.stringify(body));
+  return JSON.parse(body.result.content[0].text);
+}
+
+// The tool call's refusal, parsed (rpcAt asserts there is none).
+async function rpcRefusedAt(port,secret,name,args){
+  const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
+  const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));
+  assert.equal(body.result?.isError,true,`expected a refusal: ${JSON.stringify(body)}`);
   return JSON.parse(body.result.content[0].text);
 }
 
@@ -200,15 +210,27 @@ test('repository migration boots the v0.3.0 release fixture and preserves its li
     fs.writeFileSync(receiptFile,JSON.stringify({request_id:runnableId,token:reportToken,body:JSON.stringify(runnable),delivery:'none'})+'\n',{mode:0o600});
     const inflightReceiptFile=path.join(receiptDir,`${(await import('node:crypto')).createHash('sha256').update(inflightId).digest('hex')}.json`);
     fs.writeFileSync(inflightReceiptFile,JSON.stringify({request_id:inflightId,token:reportToken,body:JSON.stringify({...runnable,request_id:inflightId}),delivery:'none'})+'\n',{mode:0o600});
-    const runnableClaim=await call('claim',{request_id:runnableId,claimant:'upgrade-claimant'});
-    assert.ok(runnableClaim.claim_id,'the new server claims the exact queued request seeded by the old Store');
-    const workerRead=await call('get',{request_id:runnableId});assert.equal(workerRead.status,'claimed');
-    assert.equal(workerRead.assignment.request_id,runnableId);
-    const finished=await call('finish',{request_id:runnableId,claim_id:runnableClaim.claim_id,outcome:'completed',summary:'upgrade finished once',result:'upgrade report'});
-    const duplicateFinish=await call('finish',{request_id:runnableId,claim_id:runnableClaim.claim_id,outcome:'completed',summary:'upgrade finished once',result:'upgrade report'});
-    assert.equal(duplicateFinish.receipt_id,finished.receipt_id,'a retry returns the same finish receipt');
-    const ownerGet=JSON.parse(run(process.execPath,['bin/dalan.mjs','get',runnableId,'--json'],{cwd:repo,env,timeout:30000}));
-    assert.equal(ownerGet.status,'finished');assert.equal(ownerGet.report.result,'upgrade report','dalan get reads the finished report after the upgrade');
+    // v3 Amendment 5: from the cutover release a queued job admitted without a named consumer (everything the v0.3.0 Store queued) gets no fresh
+    // claim. The migration still keeps it queued and readable. Amendment 6: a claim already held keeps its rights, which is the in-flight job the
+    // drain finished above. Before the cutover release the old queued job is still claimable and the original claim, finish and report checks run.
+    const legacyClosed=w1LegacyAdmissionClosed();
+    if(legacyClosed){
+      const refusal=await rpcRefusedAt(currentServer.port,secret,'claim',{request_id:runnableId,claimant:'upgrade-claimant'});
+      assert.equal(refusal.error,'legacy_admission_closed','a queued legacy job gets no fresh claim');
+      assert.equal(refusal.request_id,runnableId);assert.equal(refusal.cutover_release,W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+      const stillQueued=await call('get',{request_id:runnableId});
+      assert.equal(stillQueued.status,'queued','the refused job stays queued and readable');assert.equal(stillQueued.assignment.request_id,runnableId);
+    } else {
+      const runnableClaim=await call('claim',{request_id:runnableId,claimant:'upgrade-claimant'});
+      assert.ok(runnableClaim.claim_id,'the new server claims the exact queued request seeded by the old Store');
+      const workerRead=await call('get',{request_id:runnableId});assert.equal(workerRead.status,'claimed');
+      assert.equal(workerRead.assignment.request_id,runnableId);
+      const finished=await call('finish',{request_id:runnableId,claim_id:runnableClaim.claim_id,outcome:'completed',summary:'upgrade finished once',result:'upgrade report'});
+      const duplicateFinish=await call('finish',{request_id:runnableId,claim_id:runnableClaim.claim_id,outcome:'completed',summary:'upgrade finished once',result:'upgrade report'});
+      assert.equal(duplicateFinish.receipt_id,finished.receipt_id,'a retry returns the same finish receipt');
+      const ownerGet=JSON.parse(run(process.execPath,['bin/dalan.mjs','get',runnableId,'--json'],{cwd:repo,env,timeout:30000}));
+      assert.equal(ownerGet.status,'finished');assert.equal(ownerGet.report.result,'upgrade report','dalan get reads the finished report after the upgrade');
+    }
     const drainedOwnerGet=JSON.parse(run(process.execPath,['bin/dalan.mjs','get',inflightId,'--json'],{cwd:repo,env,timeout:30000}));
     assert.equal(drainedOwnerGet.status,'finished');assert.equal(drainedOwnerGet.report.result,'drained report','the pre-upgrade finished report remains readable');
     const {Store:CurrentStore}=await withProcessEnv(env,()=>import(pathToFileURL(path.join(repo,'src/store.mjs')).href));
@@ -216,16 +238,22 @@ test('repository migration boots the v0.3.0 release fixture and preserves its li
     assert.equal(upgraded.get(requestId).status,'queued');
     assert.equal(upgraded.get(requestId).assignment.inputs[0].github_repo,queuedRepo);
     assert(policy.allowsRepo('dot',queuedRepo),'the queued repository remains eligible under the migrated grant');
-    assert.equal(upgraded.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(runnableId).n,1,'exactly one report is stored');
-    assert.equal(upgraded.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(runnableId).n,1,'the exact queued request is claimed once');
+    assert.equal(upgraded.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(runnableId).n,legacyClosed?0:1,legacyClosed?'the refused queued job has no report':'exactly one report is stored');
+    assert.equal(upgraded.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(runnableId).n,legacyClosed?0:1,legacyClosed?'the refused queued job was never claimed':'the exact queued request is claimed once');
     assert.equal(upgraded.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(inflightId).n,1,'the in-flight request finishes once');
-    // The repository-bearing job remains claimable under the migrated grant, with no duplicate claimant.
-    const queuedClaim=upgraded.claim(requestId,'upgrade-claimant','local-principal',2,null,'dot');
-    assert.ok(queuedClaim.claim_id,'the new build can claim the job queued by v0.3.0');
-    assert.throws(()=>upgraded.claim(requestId,'second-claimant','local-principal',3,null,'dot'),/claim_busy/);
-    upgraded.finish(requestId,queuedClaim.claim_id,'completed','done','result');
-    assert.equal(upgraded.get(requestId).status,'finished');
-    assert.equal(upgraded.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(requestId).n,1,'one claim, no duplicate');
+    // The repository-bearing job keeps its migrated grant. Before the cutover release it is claimable; from it the claim is refused and the job stays queued.
+    if(legacyClosed){
+      assert.throws(()=>upgraded.claim(requestId,'upgrade-claimant','local-principal',2,null,'dot'),error=>error.code==='legacy_admission_closed');
+      assert.equal(upgraded.get(requestId).status,'queued','the refused repository job stays queued');
+      assert.equal(upgraded.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(requestId).n,0,'no claim was recorded');
+    } else {
+      const queuedClaim=upgraded.claim(requestId,'upgrade-claimant','local-principal',2,null,'dot');
+      assert.ok(queuedClaim.claim_id,'the new build can claim the job queued by v0.3.0');
+      assert.throws(()=>upgraded.claim(requestId,'second-claimant','local-principal',3,null,'dot'),/claim_busy/);
+      upgraded.finish(requestId,queuedClaim.claim_id,'completed','done','result');
+      assert.equal(upgraded.get(requestId).status,'finished');
+      assert.equal(upgraded.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed'").get(requestId).n,1,'one claim, no duplicate');
+    }
     assert.equal(upgraded.get(inflightId).status,'finished');
     upgraded.db.close();
     assert.equal(fs.readFileSync(sentinelWorkers,'utf8'),'{"workers":{"dot":{}}}\n','the developer workers profile was not read or modified');
