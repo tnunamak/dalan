@@ -44,3 +44,19 @@ test('after the cutover a queued unnamed-legacy job is not queued-live, not list
   assert.equal(status.by_worker['dot'].queued_live, 1);
   assert.deepEqual(after.deadlineEligibleJobs('dot').map(row => row.request_id), ['NAMED'], 'no pickup deadline opens for a job no grant can follow');
 });
+
+test('after the cutover only unnamed-legacy work queued: no wake, no admission slot used, no unclaimed alarm', t => {
+  const { open, tick } = fixture(t);
+  const before = open(BEFORE);
+  for (const id of ['LEG1', 'LEG2']) { before.submit(...withConsumer(Store, [body(id), { mode: 'none' }, null, 'owner'], UNNAMED_LEGACY)); tick(); }
+  assert.equal(before.hasWakeFor('dot'), true, 'before the cutover legacy work wakes the worker');
+  assert.equal(before.admissionQueueCounts('dot', 'normal', false).queued, 2);
+  before.db.close();
+
+  const after = open(CUTOVER);
+  tick(3 * 3600000);
+  assert.equal(after.hasWakeFor('dot'), false, 'a worker is not woken for work no claim can start');
+  assert.equal(after.admissionQueueCounts('dot', 'normal', false).queued, 0, 'refused work takes no admission room');
+  assert.equal(after.unclaimedAfterReannounce(limits, 'dot').count, 0, 'refused work is not reported as unclaimed');
+  assert.ok(!after.liveness(limits, undefined, 'dot').items.some(i => i.request_id.startsWith('LEG')), 'refused work is not classified as waiting on the worker');
+});
