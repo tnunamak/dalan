@@ -336,10 +336,13 @@ try {
       assert.deepEqual(order,['rank_older_skipped','rank_same_before','rank_subject','rank_same_after']);
       for(const createdBefore of [null,iso(at)]) {
         const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
-        assert.deepEqual(result.ahead,{count:1,oldest_age_ms:0});
+        // The skipped row keeps its FIFO place (line 104, W1-10), so it is ahead of rank_subject with rank_same_before.
+        assert.deepEqual(result.ahead,{count:2,oldest_age_ms:1000});
       }
-      assert.equal(rank.admissionAnswer('dot','review','background').ahead.count,4);
-      assert.equal(rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_older_skipped']}).ahead.count,3);
+      // A new background job is the fourth grant of the H,H,H,L ring (5b49394b, v3 W1.1), so three jobs are ahead of it, not four.
+      assert.equal(rank.admissionAnswer('dot','review','background').ahead.count,3);
+      // The skipped row is first in FIFO order (line 104, W1-10), so no job is ahead of it.
+      assert.equal(rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_older_skipped']}).ahead.count,0);
     } finally {rank.db.close();}
   }
 
@@ -362,14 +365,15 @@ try {
       assert.deepEqual(normal.latency,snapshot.admissionEvidence('dot','review'));
       assert.deepEqual(snapshot.admissionAnswer('dot','review','background').ahead,{count:2,oldest_age_ms:3000});
       assert.deepEqual(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_normal']}).ahead,{count:0,oldest_age_ms:null});
-      // A job submitted in the same millisecond is ahead; a job the worker passed over is behind a new job of its class
-      // but still ahead of any background job.
+      // A job submitted in the same millisecond is ahead. A job the worker passed over keeps its FIFO place (v3 line 104,
+      // W1-10: no aging or demotion), so it stays ahead of a new job of its class.
       add('answer_same','normal');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').ahead.count,2);
       snapshot.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'answer_normal');
-      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:1,oldest_age_ms:0});
+      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:2,oldest_age_ms:2000});
       assert.equal(snapshot.admissionAnswer('dot','review','background').ahead.count,3);
-      assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,0);
+      // With answer_same excluded, the passed-over answer_normal is still ahead in FIFO order.
+      assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,1);
       snapshot.setPause('fixture pause');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').worker_state,'paused');
     } finally { snapshot.db.close(); }
@@ -479,7 +483,8 @@ try {
       finish(otherWorker,'completed','done',900000,'muse');
       record.decide(otherWorker,'accepted');
       assert.equal(record.trackRecord('muse','review').accepted,1);
-      add('still_queued');
+      // Same rule as recent_still_queued (v3 line 104): this row stays queued in its own profile so later rows can be claimed.
+      record.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',add('still_queued'));
       // Each finish above recorded a typed result that the bridge did not verify, so none counts as tested.
       const typed=record.trackRecord('dot','review');
       assert.equal(typed.check_passed,0);
