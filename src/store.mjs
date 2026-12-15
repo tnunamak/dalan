@@ -58,6 +58,7 @@ import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-questio
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
+import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {assertSameConsumer,shownDecision} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
@@ -1559,6 +1560,7 @@ export class Store {
       migrateW2OwnerPolicy(this.db);
       migrateW2Installation(this.db);
       migrateW2Effects(this.db);
+      migrateW2ClarifyAuthority(this.db);
       backfillAttentionReceipts(this.db,Date.now());
       migrateW2HostReceipt(this.db);
       migrateQuestionParks(this.db);
@@ -4586,10 +4588,31 @@ export class Store {
   assertAnswerAuthority(id,questionId,authority) {
     if(authority!==undefined&&!ANSWER_AUTHORITIES.includes(authority)) throw new Error(`invalid answer authority: use ${ANSWER_AUTHORITIES.join(' or ')}`);
     const purpose=this.questionPurpose(id,questionId);
+    if(purpose==='clarification'&&authority!=='operator'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
     if(purpose===null||purpose==='clarification'||authority==='operator') return;
     throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`);
   }
-  answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined) {
+  // v3 W2.3: a model answer to an ordinary clarification needs the owner's opt-in, a budget and exact authority. The requester tool
+  // marks its answer `answered_by:'model'` with that authority; an owner or operator answer carries no marker. The gate runs in
+  // assertAnswerAuthority (first step of every answer path, before any receipt) and the effect row is written with the stored answer.
+  modelAnswerOptIn() { return modelClarificationOptedIn(this.db); }
+  setModelClarificationOptIn(enabled) { return setModelClarificationOptIn(this.db,enabled,{now:Date.now()}); }
+  assertModelAnswerAllowed(id,questionId) {
+    const question=this.db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId);
+    if(!question) return;
+    assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
+  }
+  recordModelAnswerEffect(id,question,authority) {
+    if(!this.modelAnswer||authority==='operator'||(question.purpose??'clarification')!=='clarification') return;
+    recordModelAnswer(this.db,{requestId:id,questionId:question.question_id,rootId:this.clarificationChain(id).root,epoch:question.epoch,digest:this.modelAnswer.digest});
+  }
+  answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined,model=undefined) {
+    if(model===undefined) return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
+    if(model?.answered_by!==MODEL_ANSWER_ORIGIN) throw new Error(`invalid answer origin: use ${MODEL_ANSWER_ORIGIN} or omit it`);
+    this.modelAnswer={authority:model.authority,digest:hash(text)};
+    try { return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority); } finally { this.modelAnswer=null; }
+  }
+  answerQuestionUnmarked(id,questionId,text,ctx=null,ownerToken=null,authority=undefined) {
     if(this.isProtocolJob(id)) return answerProtocolQuestion(this,id,questionId,text,ownerToken,ctx,authority);
     // The HTTP owner boundary supplies the command envelope (possibly without a key). Retain the
     // unwrapped Store primitive for internal callers that ask for its existing exception behavior.
@@ -4663,6 +4686,7 @@ export class Store {
       if(park.state!=='parked'||this.nowMs()>=park.expires_ms) throw staleQuestion();
       const result=answerParkedInTransaction(this,park,text,hash(text));
       this.notifyQuestionDecision(id,questionId,{worker:question.worker,epoch:park.epoch},false);
+      this.recordModelAnswerEffect(id,question,authority);
       // The answered job is ready again. If it already waits in the queue (the fence freed its asking run), wake the workers.
       if(assignment.status==='queued') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
       return result;
@@ -4674,6 +4698,7 @@ export class Store {
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=?,answer_digest=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),answerDigest,id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
+    this.recordModelAnswerEffect(id,question,authority);
     return {request_id:id,question_id:questionId,answered:true,answer_digest:answerDigest};
   }
   notifyQuestionDecision(id,questionId,claim,declined) {
@@ -4741,9 +4766,10 @@ export class Store {
     for(const {question_id,claim_id,epoch} of open)
       continuingEvent(this.db,id,'question_retired',at,{claim_id,epoch},'question:retire:'+question_id);
   }
-  assertOrdinaryQuestionBudget(id) {
-    // Each accepted correction or follow-up has one durable predecessor. Count
-    // every issued clarification on that root, even across a sibling or regrant.
+  // The rooted chain of a job and the distinct clarification ids it has used. Each accepted correction or follow-up has one durable
+  // predecessor, so every issued clarification on that root counts, even across a sibling or regrant. The same id asked again on a
+  // later job of the chain is one clarification (v3 SOUND P3-3/P3-4: two DISTINCT clarifications per rooted chain).
+  clarificationChain(id) {
     const roots=this.db.prepare(`WITH RECURSIVE ancestors(id) AS (
         VALUES(?) UNION
         SELECT r.prior_id FROM job_revisions r JOIN ancestors a ON r.request_id=a.id UNION
@@ -4754,14 +4780,23 @@ export class Store {
         AND NOT EXISTS (SELECT 1 FROM job_follows f WHERE f.request_id=a.id)
       LIMIT 2`).all(id);
     if(roots.length!==1) throw questionError('question_chain_unavailable','the clarification chain has no unique root');
-    const issued=this.db.prepare(`WITH RECURSIVE chain(id) AS (
+    const ids=this.db.prepare(`WITH RECURSIVE chain(id) AS (
         VALUES(?) UNION
         SELECT r.request_id FROM job_revisions r JOIN chain c ON r.prior_id=c.id UNION
         SELECT f.request_id FROM job_follows f JOIN chain c ON f.prior_id=c.id
       )
-      SELECT 1 FROM chain c JOIN job_questions q ON q.request_id=c.id
-      WHERE q.purpose='clarification' LIMIT 2`).all(roots[0].id);
-    if(issued.length===2)
+      SELECT DISTINCT q.question_id FROM chain c JOIN job_questions q ON q.request_id=c.id
+      WHERE q.purpose='clarification' ORDER BY q.question_id`).all(roots[0].id).map(r=>r.question_id);
+    return {root:roots[0].id,ids};
+  }
+  /** The one count the refusal and every advertised figure use: {limit,used,remaining} for this job's rooted chain. */
+  questionLimit(id) {
+    const {ids}=this.clarificationChain(id);
+    return {limit:CLARIFICATION_LIMIT,used:ids.length,remaining:Math.max(0,CLARIFICATION_LIMIT-ids.length)};
+  }
+  assertOrdinaryQuestionBudget(id,questionId) {
+    const {ids}=this.clarificationChain(id);
+    if(!ids.includes(questionId)&&ids.length>=CLARIFICATION_LIMIT)
       throw questionError('question_limit_reached','this job chain has already used its two clarifications');
   }
   questionWakeCurrent(row) {
@@ -6454,7 +6489,7 @@ export class Store {
         return {recorded:true,question_id:question.questionId,duplicate:true};
       }
       if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification')
-        this.assertOrdinaryQuestionBudget(id);
+        this.assertOrdinaryQuestionBudget(id,question.questionId);
       if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification'&&
         this.db.prepare(`SELECT 1 FROM job_questions q
           LEFT JOIN continuing_question_declines d USING (request_id,question_id)

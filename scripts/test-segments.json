@@ -759,5 +759,7 @@
   "node --test scripts/status-attention-once-test.mjs",
   "node scripts/restore-check-live-config-test.mjs",
   "node scripts/batch-claim-question-test.mjs",
-  "node scripts/w2-route-qualification-test.mjs"
+  "node scripts/w2-route-qualification-test.mjs",
+  "node --test scripts/w2b-clarify-authority-test.mjs",
+  "node scripts/w2b-clarify-authority-e2e.mjs"
 ]

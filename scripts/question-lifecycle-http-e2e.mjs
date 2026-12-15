@@ -158,6 +158,8 @@ try {
     const subscriber='fixture-stdio-wake';
     const store=new Store(adapter.dbFile,{now:()=>adapter.baseMs+adapter.now});
     try {
+      // v3 W2.3: dalan_answer is a model's route; the owner's opt-in lets it answer this clarification.
+      store.setModelClarificationOptIn(true);
       store.subscribe(subscriber,'https://fictional-wake.invalid/disabled','whsec_'+'x'.repeat(44),
         new Date(adapter.baseMs+adapter.now+60_000).toISOString(),'W1');
     } finally {store.db.close();}
