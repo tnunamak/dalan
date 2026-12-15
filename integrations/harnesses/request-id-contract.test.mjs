@@ -32,12 +32,12 @@ test('generated Claude and Codex offer/follow examples match the real MCP schema
 });
 
 test('a plain first task with no IDs tells the agent to pick the work ID itself and validates',async()=>{
-  const sentence=/On a first task with no IDs, pick the work ID yourself \(8-128 letters, digits, _ or -, not starting with a dash\), reuse it on any retry of the same task, and never decline because IDs are missing\./;
+  const sentence=/On a first task with no IDs, pick a work ID unique to this task yourself \(8-128 letters, digits, _ or -, not starting with a dash; add a random suffix\), reuse it on any retry of the same task, and never decline because IDs are missing\./;
   assert.match(claudeFiles()['agents/dalan.md'],sentence);
   assert.match(codexFiles()['.codex/agents/dalan.toml'],sentence);
   const {result}=await handleFrame({jsonrpc:'2.0',id:2,method:'tools/list'});
   const tools=new Map(result.tools.map(({name,inputSchema})=>[name,inputSchema]));
   const offerSchema=new Ajv({strict:false}).compile(tools.get('dalan_work_offer'));
-  const offer={assignment:{schema_version:1,request_id:'first-task-chosen-001',brief:'Return the text sample receipt.',inputs:[],expected_output:'The exact text sample receipt.',execution_scope:'read-only'}};
+  const offer={assignment:{schema_version:1,request_id:'review-retry-logic-7f3k9q2m',brief:'Return the text sample receipt.',inputs:[],expected_output:'The exact text sample receipt.',execution_scope:'read-only'}};
   assert.ok(offerSchema(offer),JSON.stringify(offerSchema.errors));
 });
