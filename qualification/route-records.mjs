@@ -396,7 +396,7 @@ export const ROUTE_NAMES = {
   't3-child-worker-a': /^(?=[\s\S]*(?:\bT3\b|\bACP\s+facade\b|\bdot-acp-agent\b))(?:(?=[\s\S]*\b(?:Chat[\s-]?GPT|Dots?)\b)|(?![\s\S]*\bMuse\b))/i,
   't3-child-worker-b': /^(?=[\s\S]*(?:\bT3\b|\bACP\s+facade\b|\bdot-acp-agent\b))(?:(?=[\s\S]*\bMuse\b)|(?![\s\S]*\b(?:Chat[\s-]?GPT|Dots?)\b))/i,
   // The command line requester and the MCP stdio server. "Gemini CLI" and the like stay with their own surface.
-  'cli': /\b(?:the|our|Dalan(?:'s)?)\s+(?:Dalan\s+)?(?:CLI|command[\s-]line)\b|\bdot-worker\b/i,
+  'cli': /\b(?:the|our|Dalan(?:'s)?)\s+(?:Dalan\s+)?(?:CLI|command[\s-]line)\b(?!\s+(?:flags?|options?|arguments?|switch(?:es)?|parameters?|output|help|completions?))|\bdot-worker\b(?!\s+(?:protocol|flags?|options?))/i,
   'mcp-stdio': /\bMCP[\s-]+stdio\b|\bdalan\s+mcp\b/i,
 };
 // v3:284: other surfaces (Cursor, Devin, other Claude and Codex modes, ChatGPT surfaces, the Muse gadget) stay unqualified
@@ -457,10 +457,13 @@ export function routeClaimViolations(markdown, records, opts = {}) {
     for (const m of text.matchAll(CLAIM)) {
       const before = text.slice(Math.max(0, m.index - 40), m.index).replace(/not only/gi, ''), after = text.slice(m.index + m[0].length, m.index + m[0].length + 14);
       if (HEDGED.test(text.slice(0, m.index)) || NEGATION.test(before) || /^\W*(?:is|are)?\s*(?:not|never)\b/i.test(after)) continue;
+      // "supported", "qualified", "works with", "runs on" and "ready for" judge the surfaces on either side of them. The active
+      // "supports" judges only what follows: "The CLI now supports --json" is a feature line, "Dalan supports the CLI" is a claim.
+      const scope = /^support(?:s|ing)$/i.test(m[0]) ? text.slice(m.index + m[0].length) : text;
       for (const [id, name] of Object.entries(ROUTE_NAMES))
-        if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160), ...(!opts.db && qualifiedIds.has(id) ? {hint: NO_DB_HINT} : {})});
+        if (name.test(scope) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160), ...(!opts.db && qualifiedIds.has(id) ? {hint: NO_DB_HINT} : {})});
       for (const [id, name] of Object.entries(UNRECORDED_SURFACES))
-        if (name.test(text)) out.push({line, route: `unrecorded:${id}`, text: text.slice(0, 160),
+        if (name.test(scope)) out.push({line, route: `unrecorded:${id}`, text: text.slice(0, 160),
           message: `calls ${id} supported or qualified, but it has no qualified route record (v3:284: other surfaces stay unqualified)`});
     }
   }
