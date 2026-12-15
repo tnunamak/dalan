@@ -7664,9 +7664,11 @@ export class Store {
         const capacity=this.deadlineCapacity(worker);
         return capacity.state==='known'&&capacity.free_lanes>0&&this.unopenedPickupJobs(worker).length>0;
       };
-      if(!openRow()&&!needsRows())return;
+      // The queue scan runs here, before the write lock; inside it, openPickupDeadlines re-reads only when rows may open.
+      const hadRow=!!openRow(),missing=needsRows();
+      if(!hadRow&&!missing)return;
       this.inTransaction(()=>{
-        if(needsRows()) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`,{unopenedOnly:true});
+        if(missing) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`,{unopenedOnly:true});
         if(openRow()) this.deadlines.evidence.poll(worker,freeSlots,this.stamp());
       });
     } catch { /* evidence is observation, never admission */ }
