@@ -17,7 +17,8 @@ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheld
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
-import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
+import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
+import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
@@ -646,6 +647,19 @@ export async function restoreOutsideWritable({dir,scratch,preTree,writable}) {
   if(remaining===null) errors.push(`restore_unverified: ${after.reason||'diff_tree_failed'}`);
   else if(remaining.length) errors.push(`restore_incomplete: ${remaining.slice(0,10).join(', ')}`);
   return {paths:[...new Set(outside.map(e=>e.path))].sort(),error:errors.length?errors.join('; ').slice(0,500):null,before,after};
+}
+// v1 owner verification runs with no masks, so a checkout that tracks sensitive paths (hard-sensitive files, or paths in the
+// owner's sensitive-paths policy) cannot be verified, and no read grant changes that. Such a refusal has its own reason (v3 Amendment 3 item 4).
+// Masked owner verification is an open row after v1.
+export function ownerVerificationScopeReason(refusal,assignment) {
+  if(!refusal.startsWith('scope_paths')) return 'host_execution_unavailable';
+  // A scope that is not narrowed was refused for its scope_excluded entries, which the bridge adds only for sensitive paths.
+  return readScopeNarrowed(assignment)?'scope_paths_read_isolation_unavailable':OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT;
+}
+// sensitiveMasks throws when the policy is unavailable, so only the paths it found matter here.
+export function ownerVerificationMaskReason(mask) {
+  // A source exemption names a tracked sensitive path too; verification has no masks to apply it with.
+  return mask.paths.length||mask.sourceExemptions.length?OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT:null;
 }
 // Tracked (and untracked, not ignored) sensitive files in the checkout. The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
@@ -2348,7 +2362,7 @@ export class Workspace {
         const executionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution,spec);
         if(executionRefusal) return notRun(executionRefusal);
         const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
-        if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
+        if(refusal) return notRun(ownerVerificationScopeReason(refusal,assignment));
         // What the result says about its dependencies (v3 Amendment 3 item 3) and where its output is kept.
         Object.assign(facts,{dependencies:spec.setup?VERIFICATION_DEPENDENCIES.owner_setup:VERIFICATION_DEPENDENCIES.none});
         const keepOutput=(phase,bytes,cap)=>{
@@ -2361,8 +2375,8 @@ export class Workspace {
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
         try {
           const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
-          if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
-            return notRun('scope_paths_read_isolation_unavailable');
+          const maskReason=ownerVerificationMaskReason(mask);
+          if(maskReason) return notRun(maskReason);
           const cancelled=()=>!stillPermitted(check_id)||
             readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
           const budgets=parseHostBudget(spec.host_budget);

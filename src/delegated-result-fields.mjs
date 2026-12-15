@@ -66,6 +66,9 @@ export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
   'grant_ended_before_finish','dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
   'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
+// The owner leg's reason when the candidate tree tracks hard-sensitive files or paths in the owner's sensitive-paths policy.
+// Owner verification runs without masks, so no read grant lets it run (v3 Amendment 3 item 4).
+export const OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT='owner_verification_sensitive_paths_present';
 const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
 const named = value => typeof value==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(value);
 function classifiedBridgeEvent(event) {
