@@ -52,7 +52,7 @@ function resolve(root, cache, file, from, to) {
   if (to > lines.length) return {problem: `${file} has ${lines.length} lines, so this is past the end of the file`};
   const cited = lines.slice(from - 1, to);
   if (!cited.some(line => line.trim())) return {problem: 'it points at a blank line'};
-  return {hash: citationHash(cited), text: shorten(cited.map(line => line.trim()).join(' | '))};
+  return {hash: citationHash(cited), text: shorten(cited.map(line => line.trim()).join(' | ')), lines, from, to};
 }
 
 function recordFiles(dir) {
@@ -89,21 +89,49 @@ export function checkCitations({root = REPO_ROOT} = {}) {
   return problems;
 }
 
+// How far from its old place a moved citation is looked for.
+export const RELOCATE_WINDOW = 60;
+
+// Where the text the stored hash was taken from now sits: the nearest same-sized span, within RELOCATE_WINDOW lines of the
+// old place, whose hash is the stored one. null when the cited text is gone or the stored hash cannot be matched.
+export function relocate({lines, from, to, stored}) {
+  if (!stored) return null;
+  const size = to - from + 1;
+  for (let distance = 1; distance <= RELOCATE_WINDOW; distance++) for (const start of [from + distance, from - distance]) {
+    if (start < 1 || start + size - 1 > lines.length) continue;
+    if (citationHash(lines.slice(start - 1, start - 1 + size)) === stored) return {from: start, to: start + size - 1};
+  }
+  return null;
+}
+
+// Refreshes hashes. A citation whose stored hash no longer matches first looks for its text nearby: when the same text is
+// found, the citation moves to that line and keeps its hash (the code moved, the claim did not). Otherwise it is hashed where it
+// stands, which is only right when the line still is the one the record means.
 export function rewriteCitations({root = REPO_ROOT} = {}) {
-  const problems = [];
+  const problems = [], moved = [];
   const changed = scan(root, (record, c) => {
     if (c.problem) { problems.push(`${record}: ${c.cite} cannot be hashed: ${c.problem}`); return c.whole; }
+    if (c.stored && c.stored !== c.hash) {
+      const found = relocate({lines: c.lines, from: c.from, to: c.to, stored: c.stored});
+      if (found) {
+        const file = c.cite.slice(0, c.cite.lastIndexOf(':'));
+        const cite = `${file}:${found.from}${found.to === found.from ? '' : `-${found.to}`}`;
+        moved.push(`${record}: ${c.cite} moved to ${cite}`);
+        return `${cite}#${c.stored}`;
+      }
+    }
     return `${c.cite}#${c.hash}`;
   });
   for (const {abs, after} of changed) fs.writeFileSync(abs, after);
-  return {files: changed.map(f => f.record), problems};
+  return {files: changed.map(f => f.record), problems, moved};
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const flags = process.argv.slice(2);
   if (flags.some(f => f !== '--rewrite')) { console.error('usage: node qualification/citations.mjs [--rewrite]'); process.exit(2); }
   if (flags.length) {
-    const {files, problems} = rewriteCitations();
+    const {files, problems, moved} = rewriteCitations();
+    for (const m of moved) console.log(m);
     console.log(files.length ? `rewrote hashes in ${files.join(', ')}` : 'every citation hash is already current');
     for (const p of problems) console.error(p);
     process.exit(problems.length ? 1 : 0);

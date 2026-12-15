@@ -974,6 +974,29 @@ test('a line inserted above a citation fails every citation it moves', () => {
   assert.match(text, /src\/a\.mjs:3-4/);
 });
 
+test('the rewrite command follows moved text instead of hashing the wrong line in place', () => {
+  const dir = citationFixture();
+  const before = readRecord(dir);
+  fs.writeFileSync(path.join(dir, 'src/a.mjs'), '// new line\n// another\n' + CITED_SOURCE);
+  assert.equal(checkCitations({root: dir}).length, 2);
+  const {problems, moved} = rewriteCitations({root: dir});
+  assert.deepEqual(problems, []);
+  assert.equal(moved.length, 2, 'both citations were found again');
+  const after = readRecord(dir);
+  assert(after.includes(`"src/a.mjs:4#${citationHash(['export const a = 1;'])}"`), 'the line moved by two and kept its hash');
+  assert(after.includes(`(src/a.mjs:5-6#${citationHash(['export const b = 2;', 'export const c = 3;'])})`), 'the range moved by two and kept its hash');
+  assert.deepEqual(checkCitations({root: dir}), []);
+  assert.notEqual(after, before);
+});
+
+test('the rewrite command hashes in place when the cited text is gone', () => {
+  const dir = citationFixture();
+  fs.writeFileSync(path.join(dir, 'src/a.mjs'), CITED_SOURCE.replace('export const a = 1;', 'export const a = 99;'));
+  const {moved} = rewriteCitations({root: dir});
+  assert.deepEqual(moved, [], 'nothing to follow');
+  assert(readRecord(dir).includes(`"src/a.mjs:2#${citationHash(['export const a = 99;'])}"`));
+});
+
 test('a citation to a missing file or a line past the end of the file fails', () => {
   const dir = citationFixture();
   fs.writeFileSync(path.join(dir, 'qualification/routes/y.json'), JSON.stringify({evidence_refs: ['src/gone.mjs:3#aaaaaaaaaaaa', 'src/a.mjs:40#aaaaaaaaaaaa', 'src/a.mjs:4-9#aaaaaaaaaaaa', 'src/a.mjs:0#aaaaaaaaaaaa']}));
