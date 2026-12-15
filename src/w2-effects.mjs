@@ -296,6 +296,13 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
       if(binding&&binding.binding_id===existing.binding_id&&binding.generation===existing.generation&&existing.body_digest===bodyDigest) {
         // Native and receiver are two callers of one reserve: only the caller that acquired the reservation may replay it.
         if(existing.caller!==caller) return {state:'refused',reason:'occurrence_taken_by_other_caller',replayed:false};
+        // A retry scheduled after a pre-accept refusal cleared the old fence (the first claimant is done with it). The next claim of
+        // the same caller, binding and digest gets a fresh one, once; any later replay gets none and cannot start.
+        if(fenced&&existing.state==='reserved'&&existing.fence_token===null&&existing.next_attempt_ms!==null) {
+          const fence=randomBytes(16).toString('hex');
+          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token IS NULL').run(fence,existing.effect_key);
+          return {...view(existing,true),fence};
+        }
         return view(existing,true);
       }
       return {state:'refused',reason:'occurrence_conflict',replayed:false};
@@ -407,7 +414,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     if(gated) return {ok:false,reason:gated.reason};
     const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
-    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
+    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,fence_token=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
       .run(next,now,effectKey).changes===1;
     return moved?{ok:true,effectKey,attempt:attemptsOf(last)+1,nextAttemptMs:next}:{ok:false,reason:'retry_not_after_rejection'};
   }
