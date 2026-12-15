@@ -1,10 +1,10 @@
 // v3 W2.3 and the 12-14 ruling on Amendment 5: the requester's own model answers a worker's question in its
-// own turn, through the inbox. The bridge may not start a requester turn by itself (a wake, a resume or any other
-// automatic continuation) until host receipt, installation/incarnation and quiet hours are live. This is the one refusal
-// every automatic-continuation path calls (Amendment 5 item 2). Parts of W2 being live on a bridge do not lift it: only
-// this release switch does, and it stays false until route qualification (W2 slice 6) gates every binding. A test may
-// pass `enabled` to drive the start path in a scratch store; production callers pass nothing.
-export const AUTO_CONTINUATION_ENABLED = false;
+// own turn, through the inbox, and the bridge may start a requester turn by itself (a wake, a resume or any other
+// automatic continuation) only when the owner has opted in. This is the one refusal every automatic-continuation path
+// calls (Amendment 5 item 2). The switch is on since this release, because host receipt, installation/incarnation and
+// quiet hours are live. The owner's `dalan wake on` is still required: nothing wakes for an owner who has not opted in
+// (the default without consent is zero). A test may pass `enabled: false` to drive the refusal in a scratch store.
+export const AUTO_CONTINUATION_ENABLED = true;
 
 export const AUTO_CONTINUATION_REFUSAL = 'auto_continuation_not_enabled';
 

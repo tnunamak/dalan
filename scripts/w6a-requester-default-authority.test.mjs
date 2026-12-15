@@ -98,8 +98,8 @@ test('(3) automatic continuation is off by default and not qualified until the o
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('(4) the automatic-continuation gate refuses by default', () => {
-  assert.throws(() => assertAutoContinuationEnabled(null, { kind: 'thread' }), error => {
+test('(4) the automatic-continuation gate refuses when the switch is off', () => {
+  assert.throws(() => assertAutoContinuationEnabled(null, { kind: 'thread' }, { enabled: false }), error => {
     assert.equal(error.code, AUTO_CONTINUATION_REFUSAL);
     assert.equal(error.code, 'auto_continuation_not_enabled');
     assert.equal(JSON.parse(error.message).error, 'auto_continuation_not_enabled');
