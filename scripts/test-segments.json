@@ -587,6 +587,7 @@
   "node --test src/worker-run-cap.test.mjs",
   "node --test scripts/w2-inbox-question-test.mjs",
   "node --test scripts/w2-return-journal-test.mjs",
+  "node --test scripts/w2-return-outbox-test.mjs",
   "node --test scripts/w1-allocation-test.mjs",
   "node --test scripts/w1-clock-hold-test.mjs",
   "node --test scripts/w1-debt-retirement-test.mjs",
