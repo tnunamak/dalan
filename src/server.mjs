@@ -2327,7 +2327,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       notifyAttachedWaiter(requestId);
       // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
       if(purpose!=='clarification'&&receipt?.duplicate===false)
-        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`));
+        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`,{requestId}));
       return receipt;
     }
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
