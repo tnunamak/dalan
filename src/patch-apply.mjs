@@ -402,7 +402,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
       const effectiveBase=prBase??jobBase??defaultPrBase;
       Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,ownerNarrowing,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
+        repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
         qualification:publicationRouteReceipt(repo,{recordFile:routeRecordFile}),
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
@@ -645,7 +645,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
+async function materializePatch({ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -936,15 +936,37 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     }
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
-    let named, refFields;
+    let named, refFields, link=null;
+    const selectedEffect=draft||requireDraft?'draft':'branch';
+    const fieldsFor=generation=>[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,baseSha,id,generation,preparedHead];
     try {
-      refFields=[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,
-        baseSha,id,generationFor(preparedHead),preparedHead];
+      refFields=fieldsFor(generationFor(preparedHead));
       named=encodePublicationRef(refFields);
+      // W3-18: a later owner selection (another --base, or branch-only for a draft) that meets an earlier intent of this job on the same
+      // number is not a collision: it is a new intent under the next free number, linked to the earlier one. The earlier one is only read.
+      if(ledger&&typeof ledger.peek==='function'&&declaredEffect) {
+        const earlier=[];
+        for(let n=refFields[9];earlier.length<8;n++) {
+          const reply=await budget.read(signal=>ledger.peek({op_id:publicationOperationId(id,n)},{signal}));
+          if(!reply?.op) break;
+          earlier.push(reply.op);
+        }
+        const first=earlier[0];
+        if(first) {
+          const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
+          const was=first.binding?.effect?.selected;
+          const reason=!sameBase?'owner_base':first.intent_sha256===named.sha256&&was==='draft'&&selectedEffect==='branch'?'owner_narrowed':null;
+          if(reason) {
+            link={from:first.op_id,reason,declared:declaredEffect,selected:selectedEffect};
+            refFields=fieldsFor(refFields[9]+earlier.length);
+            named=encodePublicationRef(refFields);
+          }
+        }
+      }
     } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
-    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null}; operation=publicationOperationId(id,refFields[9]); }
+    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
     // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
     // for this job? A branch of the old name is never given a second pull request.
     const legacyRef='refs/heads/'+legacyBranch;
@@ -970,7 +992,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     checkTarget('push');
     // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding=buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch});
+    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
     await recheck('push');
     checkTarget('push');
     requireCurrentScan();
@@ -1099,7 +1121,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     }
     budget.remaining();
     if(ledger) await evidence('complete',{});
-    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,target_base:targetBase,generation:generationFor(preparedHead),...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
+    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

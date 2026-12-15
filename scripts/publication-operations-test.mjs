@@ -84,7 +84,7 @@ function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
   };
   return { reserve: call('reserve', p => store.publication.reserve(p)), settle: call('settle', p => store.publication.settle(p)),
     observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)),
-    check: call('check', p => store.publication.check(p)) };
+    check: call('check', p => store.publication.check(p)), peek: call('peek', p => store.publication.peek(p)) };
 }
 const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
@@ -513,6 +513,69 @@ test('W3-44 an unresolved intent becomes indeterminate at its bound with no call
     assert.equal(none.op.observations.at(-1).notice, 'undeliverable');
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before, 'no event anywhere');
     assert.equal(events('ledger_sweep_3').length, 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 a later owner selection that changes the base or narrows the effect is a new linked intent, never a broader one, and the first intent is unchanged', async () => {
+  const root = tmp('w3-18-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const effect = (declared, selected) => ({ schema: 'x', base: { ref: 'refs/heads/main' }, effect: { declared, selected } });
+    const first = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1'), binding: effect('draft', 'draft') });
+    assert.equal(first.ok, true);
+    store.publication.settle({ op_id: first.op.op_id, claim: first.claim, outcome: 'unknown' });
+    const before = JSON.stringify(store.publication.show(first.op.op_id));
+    const link = (reason, declared, selected) => ({ from: first.op.op_id, reason, declared, selected });
+    // The same number with another base is a collision (never a silent second intent) unless it is linked under a new number.
+    assert.equal(store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { base: sha(3) }) }).code, 'generation_conflict');
+    const other = intent('ledger_link_1', { generation: 2, base: sha(3) });
+    const second = store.publication.reserve({ stage: 'branch', ...other, binding: effect('draft', 'draft'), link: link('owner_base', 'draft', 'draft') });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.op.generation, 2); assert.deepEqual(second.op.linked_from, link('owner_base', 'draft', 'draft'));
+    assert.equal(JSON.stringify(store.publication.show(first.op.op_id)), before, 'the original intent is unchanged');
+    // A link that names no change of base or effect is refused, and so is one that would do more than the job declared.
+    const same = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3 }), link: link('owner_base', 'draft', 'draft') });
+    assert.equal(same.code, 'link_not_a_selection');
+    const broaden = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3, base: sha(4) }), link: link('owner_base', 'branch', 'draft') });
+    assert.equal(broaden.code, 'broadens_declared_effect');
+    const strange = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3, base: sha(4) }), link: { from: 'other_job~1', reason: 'owner_base', declared: 'draft', selected: 'draft' } });
+    assert.equal(strange.code, 'intent_invalid');
+    assert.equal(store.publication.forRequest('ledger_link_1').length, 2, 'refusals created nothing');
+    // Narrowing: less than the earlier intent did, never more.
+    const narrower = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3 }), binding: effect('draft', 'branch'), link: link('owner_narrowed', 'draft', 'branch') });
+    assert.equal(narrower.ok, true); assert.equal(narrower.op.linked_from.reason, 'owner_narrowed');
+    assert.equal(store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 4 }), link: { from: second.op.op_id, reason: 'owner_narrowed', declared: 'draft', selected: 'draft' } }).code, 'link_not_a_selection');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 materialize: --base chosen later after a first publication creates a linked intent under a new number, and a draft for a branch job writes nothing', async () => {
+  const root = tmp('w3-18b-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    gitIn(f.bare, 'branch', 'release', f.base);
+    const ledger = ledgerOver(store, { trace: f.trace });
+    const row = f.makeRow('ledger_sel_1');
+    const first = await f.publish(row, { ledger });
+    assert.equal(first.generation, 1); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    const op1 = store.publication.show('ledger_sel_1~1'), before = JSON.stringify(op1);
+    // The owner chooses another base, and a branch only, on the same job later.
+    const pushes = f.pushes();
+    const later = await f.publish(row, { ledger, prBase: 'release', branchOnly: true });
+    assert.equal(later.generation, 2, 'a new generation, not generation_conflict');
+    const op2 = store.publication.show('ledger_sel_1~2');
+    assert.equal(op2.linked_from.from, 'ledger_sel_1~1'); assert.equal(op2.linked_from.reason, 'owner_base');
+    assert.deepEqual(op2.linked_from, { from: 'ledger_sel_1~1', reason: 'owner_base', declared: 'draft', selected: 'branch' });
+    assert.equal(f.pushes(), pushes + 1); assert.equal(f.creates(), 1, 'branch only: no second pull request');
+    assert.equal(JSON.stringify(store.publication.show('ledger_sel_1~1')), before, 'the original intent is unchanged');
+    // A job that declared a branch is never given a draft by a later selection: nothing is written and no intent is created.
+    const branchJob = f.makeRow('ledger_sel_2'); branchJob.report.delegated_result.requirements.publication = 'branch';
+    const writes = { pushes: f.pushes(), creates: f.creates() };
+    const refusal = await f.publish(branchJob, { ledger, requireDraft: true });
+    assert.equal(refusal.published, false); assert.equal(refusal.reason, 'draft_not_requested');
+    assert.deepEqual({ pushes: f.pushes(), creates: f.creates() }, writes);
+    assert.equal(store.publication.forRequest('ledger_sel_2').length, 0);
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

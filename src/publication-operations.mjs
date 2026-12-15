@@ -12,6 +12,8 @@ export const PUBLICATION_RECONCILE_MS = 15 * 60 * 1000; // an unresolved uncerta
 export const PUBLICATION_CLAIM_MS = 2 * 60 * 1000;      // a dispatch claim not settled this long is treated as possibly sent
 export const PUBLICATION_STAGES = Object.freeze(['reserved_branch', 'dispatched_branch', 'observed_branch', 'reserved_draft', 'dispatched_draft', 'observed_draft', 'dispatch_uncertain']);
 export const PUBLICATION_TERMINALS = Object.freeze(['published', 'refused_before_write', 'no_change', 'publication_indeterminate', 'observed_conflict']);
+// W3-18: why an owner's later selection became a new intent: a different base, or less than the earlier intent would have done.
+export const LINK_REASONS = Object.freeze(['owner_base', 'owner_narrowed']);
 export const PUBLICATION_RESOLUTIONS = Object.freeze(['accept_observed', 'proved_nonapplication', 'abandon_with_tombstone']);
 // The effect each stage has reached: 0 nothing sent, 1 branch reserved, 2 branch sent, 3 branch seen, 4 draft reserved, 5 draft sent, 6 draft seen.
 const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_branch: 3, reserved_draft: 4, dispatched_draft: 5, observed_draft: 6 });
@@ -57,6 +59,10 @@ export function migratePublicationOperations(db) {
 export function migratePublicationBinding(db) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='binding'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN binding TEXT');
   db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_binding_fixed BEFORE UPDATE OF binding ON publication_operations
+    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
+  // W3-18: a later owner selection is a new intent linked to the one it follows. The link is written once, with the new intent.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='linked_from'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN linked_from TEXT');
+  db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_link_fixed BEFORE UPDATE OF linked_from ON publication_operations
     BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
 }
 
@@ -121,7 +127,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const detail = op.terminal_detail ? JSON.parse(op.terminal_detail) : null;
     return {
       op_id: op.op_id, request_id: op.request_id, generation: op.generation, repo: op.repo, branch_ref: op.branch_ref, commit_oid: op.commit_oid,
-      intent_sha256: op.intent_sha256, intent_fields: JSON.parse(op.intent_fields), binding: op.binding ? JSON.parse(op.binding) : null, epoch: op.epoch, stage: op.stage, uncertain_stage: op.uncertain_stage,
+      intent_sha256: op.intent_sha256, intent_fields: JSON.parse(op.intent_fields), binding: op.binding ? JSON.parse(op.binding) : null, linked_from: op.linked_from ? JSON.parse(op.linked_from) : null, epoch: op.epoch, stage: op.stage, uncertain_stage: op.uncertain_stage,
       prior_effect: priorEffect(op), terminal: op.terminal, terminal_detail: detail, issue_deadline_ms: op.issue_deadline_ms,
       reconcile_deadline_ms: op.reconcile_deadline_ms, created_ms: op.created_ms, pr_url: op.pr_url, tombstone: op.tombstone === 1,
       resolution: op.resolution ? JSON.parse(op.resolution) : null,
@@ -140,7 +146,28 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The binding is optional for a caller that predates it; a caller that sends one sends a bounded record.
     const binding = input.binding ?? null;
     if (binding !== null && (typeof binding !== 'object' || Array.isArray(binding) || JSON.stringify(binding).length > 4096)) return refuse('intent_invalid', { message: 'the publication binding must be one small record' });
-    return { encoded, fields, binding };
+    // W3-18: the link to the intent an owner's later selection follows: {from, reason, declared, selected}, one small record.
+    const link = input.link ?? null;
+    const effects = ['branch', 'draft'];
+    if (link !== null && (typeof link !== 'object' || Array.isArray(link) || publicationRequestOf(link.from) !== input.request_id || !LINK_REASONS.includes(link.reason)
+      || !effects.includes(link.declared) || !effects.includes(link.selected))) return refuse('intent_invalid', { message: 'the link must name an earlier publication of this job, a reason and the two effects' });
+    return { encoded, fields, binding, link };
+  };
+
+  // W3-18: a later owner selection that changes the base or narrows the effect may start a new intent linked to the earlier one, and never
+  // broadens what the job declared. The earlier intent is only read, never written.
+  const checkLink = (link, input, fields) => {
+    if (link.selected === 'draft' && link.declared === 'branch') return refuse('broadens_declared_effect', { message: 'the job declared a branch; a draft would do more' });
+    const from = get(link.from);
+    if (!from || from.request_id !== input.request_id || from.repo.toLowerCase() !== input.repo.toLowerCase() || from.generation >= fields[9]) return refuse('link_invalid', { message: 'the earlier publication is not one of this job and repository, or is not older' });
+    const before = JSON.parse(from.intent_fields);
+    if (link.reason === 'owner_base') {
+      if (before[6] === fields[6] && before[7] === fields[7]) return refuse('link_not_a_selection', { message: 'the base is the same' });
+    } else {
+      const was = from.binding ? JSON.parse(from.binding).effect?.selected : null;
+      if (was !== 'draft' || link.selected !== 'branch') return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+    }
+    return null;
   };
 
   return {
@@ -166,16 +193,18 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
       const checked = checkIntent(input);
       if (checked.ok === false) return checked;
-      const { encoded, fields, binding } = checked;
+      const { encoded, fields, binding, link } = checked;
       const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
       const held = byRef(encoded.ref);
       let op = held ?? get(opId);
       if (!op) {
         if (stage !== 'branch') return refuse('stage_order', { message: 'a draft needs its branch first' });
+        const linkRefusal = link && checkLink(link, input, fields);
+        if (linkRefusal) return linkRefusal;
         db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
-          claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?)`)
+          claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding,linked_from) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?,?)`)
           .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
-            now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now, binding === null ? null : JSON.stringify(binding));
+            now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now, binding === null ? null : JSON.stringify(binding), link ? JSON.stringify(link) : null);
         op = get(opId);
         return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
       }
