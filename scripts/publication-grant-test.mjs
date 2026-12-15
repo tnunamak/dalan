@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -71,7 +72,7 @@ try {
   installFixturePublisher(installFile);
   fs.writeFileSync(installFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
+  const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
@@ -344,8 +345,10 @@ try {
     assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),{checkout:work,worktree:path.join(temp,'checkout')});
     assert.equal(fs.statSync(receipt).mode&0o777,0o600);
     const worktrees=()=>git(work,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
-    assert.deepEqual(worktrees(),['worktree '+work,'worktree '+path.join(temp,'checkout')]);
-    git(work,'worktree','remove','--force',path.join(temp,'checkout'));
+    // W3-21: the leftover registration lives in the private preparation repository, never in the owner's checkout.
+    assert.deepEqual(worktrees(),['worktree '+work]);
+    const privateWorktrees=git(path.join(temp,'prep.git'),'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
+    assert.ok(privateWorktrees.includes('worktree '+path.join(temp,'checkout')));
     fs.rmSync(temp,{recursive:true});
     assert.deepEqual(worktrees(),['worktree '+work]);
   }

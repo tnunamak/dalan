@@ -127,6 +127,7 @@ const reasonHelp = {
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  w4_class_missing: ['this job has no W4 disclosure record, so it may be published only to the repository its input came from; this destination is another repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or publish it to the repository the work was for'],
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
@@ -224,10 +225,42 @@ function publicationBudget(timeoutMs) {
   };
 }
 
+// W3-12 (v3:455 "verified issuer/run receipts"): a passed state string is not a receipt. The bridge's own check runner writes one receipt
+// per check run (report.delegated_result.receipts.e5_check_runs: request, report, frozen plan id and version, candidate tree digest,
+// run id, exit code), and the report names the sealed candidate (patch sha256, base, Git tree). Publication needs, for every check the
+// frozen plan names (and every frozen acceptance check), a receipt that is exactly this job's, this report's, this artifact's, this
+// base's and this candidate tree's, under the frozen plan id and version, from a run that passed. Anything else is not a receipt.
+export function checkReceiptProblem(got,{id,sha256,baseSha}) {
+  const result=got?.report?.delegated_result, verification=result?.verification, candidate=result?.candidate;
+  const receipts=result?.receipts?.e5_check_runs, plan=result?.requirements?.plan;
+  const hex=(value,length)=>typeof value==='string'&&new RegExp('^[a-f0-9]{'+length+'}$','u').test(value);
+  if(!Array.isArray(receipts)||!receipts.length||!plan||!Array.isArray(plan.checks)||!plan.checks.length) return 'check_receipt_absent';
+  if(candidate?.state!=='materialized'||candidate.request_id!==id||candidate.report_id!==got.report.receipt_id||
+     candidate.patch_sha256!==sha256||candidate.base_sha!==baseSha||!hex(candidate.git_tree,40)||!hex(candidate.tree_digest,64)) return 'check_receipt_absent';
+  if(verification?.plan?.id!==plan.id||verification.plan.version!==plan.version) return 'check_receipt_absent';
+  const rows=[...(verification.checks??[]),...(verification.acceptance??[])];
+  for(const checkId of [...plan.checks,...(result.requirements.acceptance??[])]) {
+    const row=rows.find(entry=>entry?.check_id===checkId);
+    const receipt=row?.state==='passed'?receipts.find(entry=>entry?.run_id===row.check_run_id):null;
+    if(!receipt || receipt.check_id!==checkId || receipt.request_id!==id || receipt.report_id!==candidate.report_id ||
+       receipt.plan_id!==plan.id || receipt.plan_version!==plan.version || receipt.candidate_tree_digest!==candidate.tree_digest ||
+       receipt.state!=='passed' || receipt.exit_code!==0) return 'check_receipt_absent';
+  }
+  return null;
+}
+
+// W3-19 (audit ruling R5; v3:463 "may refuse, never enlarge"): no job carries a W4 disclosure record on this build. Without one, the
+// only destination Dalan may reach is the pinned repository the job's input came from, and the result says so. Any other destination (a
+// fork, a mirror, another repository) is w4_class_missing. `destination` is the repository the caller means to publish to.
+export function w4DisclosureGate(got,{inputRepo,destination}) {
+  if(got?.report?.delegated_result?.disclosure!==undefined) return {refusal:'w4_class_missing'};
+  return String(destination).toLowerCase()===String(inputRepo).toLowerCase()?{label:'no W4 record'}:{refusal:'w4_class_missing'};
+}
+
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
+  dryRun=false, approve=false, destination=undefined, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
@@ -300,6 +333,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // Forge CI on the pull request comes on top of it, never in place of it. Checked before the draft gates, so the owner sees this first.
   const checkState=got.report?.delegated_result?.verification?.state;
   if(checkState!=='passed' && couldWrite) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
+  if(couldWrite && checkReceiptProblem(got,{id,sha256:art.sha256,baseSha:base_sha})) return refused(result,decision,'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
   // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
   const frozen=got.report?.delegated_result?.requirements;
@@ -317,6 +351,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const publisher=couldWrite?readPublisherCredential(grantFile):null;
   if(couldWrite && !publisher) return refused(result,decision,'publisher_credential_missing');
   if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
+  const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destination:destination??repo}):null;
+  if(w4?.refusal) return refused(result,decision,w4.refusal);
+  if(w4) result.disclosure=w4.label;
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
@@ -377,6 +414,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
              !originalPin||!currentPin||!originalPin.every((value,index)=>value===currentPin[index])||
              (standingOnly && !completed(current))) {
             throw publicationError('selection','materialize result changed before publication; '+after);
+          }
+          if(checkReceiptProblem(current,{id,sha256:art.sha256,baseSha:base_sha})) {
+            throw publicationError('selection','materialize check receipt changed before publication; '+after);
           }
           const currentlyWritable=current.assignment.execution_scope?writableScope(current.assignment):null;
           if(currentlyWritable && result.files.some(file=>!currentlyWritable(file,patchEditedFiles(body.toString('utf8'))))) {

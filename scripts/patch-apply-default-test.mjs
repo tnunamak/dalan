@@ -6,13 +6,15 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount } from '../src/patch-apply.mjs';
+import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget } from '../src/publication-target.mjs';
+import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { publisherRemote } from '../src/publisher-credential.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 // BEGIN isolated pre-open permission check
 {
@@ -130,7 +132,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   assert.ok(start >= 0 && end > start);
   const bytes = Buffer.from('synthetic sealed fixture patch');
   const base = 'a'.repeat(40);
-  const row = {
+  const rawRow = {
     request_id: 'materialize_fixture', status: 'finished', publication_authority: { eligible: true },
     assignment: {
       execution_scope: 'implementation', scope_paths: ['item.txt'],
@@ -145,13 +147,14 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       },
     },
   };
+  const row = bindCheckReceipts(rawRow);
   const events = [], commitDates = [];
   const selected = { ...row, ...initial };
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'checkReceiptProblem', 'w4DisclosureGate',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -174,7 +177,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => ({ dir: '/fixture-publisher', covers: () => true }),
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, checkReceiptProblem, w4DisclosureGate,
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -408,8 +411,9 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const end = source.indexOf('// git apply from a subdirectory', marker);
   assert.ok(marker >= 0 && end > marker);
   const base = 'a'.repeat(40), baseTree = 'b'.repeat(40), tree = 'c'.repeat(40);
-  const author = 'Fixture Author <author@example.invalid> 1700000000 +0530';
-  const committer = 'Fixture Committer <committer@example.invalid> 1710000000 -0600';
+  // W3 F2: the commit is the publisher login's (the attestation principal below), dated by the recorded result time.
+  const author = 'fixture <fixture@users.noreply.github.com> 1700000000 +0000';
+  const committer = author;
   const rawCommit = Buffer.from(alterCommit(
     [`tree ${tree}`,`parent ${base}`,`author ${author}`,`committer ${committer}`, '', title, '', introduction, ''].join('\n'),
   ));
@@ -423,11 +427,19 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
-  let remoteReads = 0;
+  let remoteReads = 0, disclosed = [];
   const forgeCommands = [];
   const gitReply = (args, input, env, encoding) => {
     if (args.includes('--show-object-format')) return row('sha1');
     commands.push(args);
+    if (args.includes('init')) return row('');
+    if (args.includes('--git-path')) return row('/fixture/repo/.git/' + args.at(-1));
+    // W3-27: the objects the push would newly disclose: the commit, the new tree and the changed blob.
+    if (args.includes('rev-list') && args.includes('--objects')) return row([head, tree, ...disclosed.map(id => id + ' item.txt')].join('\n') + '\n');
+    if (args.includes('cat-file') && args.includes('--batch-check') && input?.toString().split('\n').includes(head)) {
+      return row(Buffer.from(head + ' commit ' + rawCommit.length + '\n' + tree + ' tree 40\n' + disclosed.map(id => id + ' blob 1\n').join('')));
+    }
+    if (args.includes('ls-tree')) return row(Buffer.from('item.txt\0'));
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
     if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
     if (args.includes('remote')) return row('origin');
@@ -446,9 +458,13 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     if (args.includes('rev-parse') && args.some(arg => arg === base + '^{tree}')) return row(baseTree);
     if (args.includes('diff-tree')) {
       const changedPath = wrongChangedPath ? 'unapproved.txt' : 'item.txt';
-      if (actualChanges) return row(actualChanges(args, input));
-      if (!args.includes('--raw')) return row(Buffer.from(changedPath + '\0'));
-      return row(Buffer.from(rawChanges ?? materializeRawChange({ name: changedPath })));
+      if (args.includes('--raw')) {
+        const raw = actualChanges ? actualChanges(args, input) : Buffer.from(rawChanges ?? materializeRawChange({ name: changedPath }));
+        // The new-side objects the fictional push discloses (W3-27): every non-deleted entry's object.
+        disclosed = [...String(raw).matchAll(/:[0-7]{6} [0-7]{6} [0-9a-f]{40} ([0-9a-f]{40}) [AMD]/gu)].map(match => match[1]).filter(id => id !== '0'.repeat(40));
+        return row(raw);
+      }
+      return row(Buffer.from(changedPath + '\0'));
     }
     if (args.includes('cat-file') && args.some(arg => arg === '--batch' || arg === '--batch-check')) {
       assert.equal(encoding, 'buffer');
@@ -493,8 +509,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError',
-    source.slice(marker, end) + '\nreturn materializePatch;',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity',
+    source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
     (program, args) => {
@@ -519,17 +535,18 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       throw new Error('unexpected synthetic forge command');
     },
     { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}), publisherRemote, () => ({}),
-    { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
+    { writeFileSync: () => {}, mkdirSync: () => {}, existsSync: () => false, copyFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
     ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef, ghLoginCount,
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
+    publisherCommitIdentity,
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, generationFor: () => 1, draft: true,
+    commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, generationFor: () => 1, draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
@@ -783,12 +800,13 @@ test('materialize reads the exact prepared blobs with local-only Git, but deleti
   const plain = preparedCommitProbe();
   assert.equal((await plain.run()).verified_head_sha, plain.head);
   const reads = plain.commands.filter(args => args.includes('--batch-check') || args.includes('--batch'));
-  assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch']]);
+  assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch'], ['cat-file', '--batch-check']]);
   const remove = preparedCommitProbe({
     rawChanges: materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
   });
   await remove.run();
-  assert.ok(!remove.commands.some(args => args.includes('--batch-check') || args.includes('--batch')));
+  // Only the W3-27 enumeration (commit and tree) is typed; no blob is read.
+  assert.deepEqual(remove.commands.filter(args => args.includes('--batch-check') || args.includes('--batch')), [['cat-file', '--batch-check']]);
 });
 
 test('materialize retains a sealed patch when its prepared bytes are a standard LFS pointer', async () => {
@@ -869,9 +887,9 @@ test('materialize verifies the raw unsigned commit before any scoped branch oper
 
 test('materialize rejects a prepared commit that changed selected authorship, message or headers', async () => {
   for (const alterCommit of [
-    text => text.replace('1700000000 +0530', '1800000000 +0530'),
-    text => text.replace('1710000000 -0600', '1710000000 +0000'),
-    text => text.replace('Fixture Author', 'Alternate Fixture Author'),
+    text => text.replace('1700000000 +0000', '1800000000 +0000'),
+    text => text.replace('committer fixture', 'committer Alternate fixture'),
+    text => text.replace('author fixture', 'author Alternate fixture'),
     text => text.replace('Fixture patch', 'Alternate fixture title'),
     text => text.replace('\n\nFixture patch', '\nencoding ISO-8859-1\n\nFixture patch'),
   ]) {
@@ -916,7 +934,7 @@ test('native disposable Git produces the exact unsigned commit layout used for v
     const start=source.indexOf('function scanPublicationText('), end=source.indexOf('async function materializePatch(',start);
     assert.ok(start>=0&&end>start);
     const verify=new Function('createHash','publicationError','artifactSecretRule',
-      source.slice(start,end)+'\nreturn verifyPreparedCommit;')(
+      source.slice(start,end).replaceAll('export function','function')+'\nreturn verifyPreparedCommit;')(
       createHash,(code,message)=>Object.assign(new Error(message),{publicationCode:code}),artifactSecretRule);
     verify(dir,{head,tree,parent,title,introduction,env,budget:{remaining:()=>100,
       git:(_dir,args,input,local,encoding)=>{

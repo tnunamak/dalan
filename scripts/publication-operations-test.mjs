@@ -15,6 +15,7 @@ import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.m
 import { continuingPage } from '../src/continuing-events.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
@@ -59,7 +60,7 @@ function fixture(root) {
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   installFixturePublisher(grantFile);
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },

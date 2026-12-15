@@ -13,6 +13,7 @@ import { materialize, materializeDecision, publicationReasonHelp } from '../src/
 import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
 const saved = { ...process.env };
@@ -69,7 +70,7 @@ try {
   installFixturePublisher(grantFile, [repoName]);
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const row = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };

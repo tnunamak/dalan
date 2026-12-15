@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
 const saved={...process.env};
 const work=path.join(root,'work'), bare=path.join(root,'remote.git');
@@ -63,8 +64,9 @@ try {
   const grant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json'); fs.mkdirSync(path.dirname(grant),{recursive:true});
   installFixturePublisher(grant);
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({policy_revision:'fixture-1',mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
-  const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
+  const rawRow={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+  const row=bindCheckReceipts(rawRow);
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{ledger:testLedger(),cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
@@ -110,7 +112,7 @@ try {
   assert.equal(noGrant,bridge.buildResultText(row,'Changed a.txt',patch).replace('\npatch:', '\nNot published: no_standing_grant\npatch:'),'fallback preserves the original answer');
   setGrant('per_pr'); assert.ok((await answer()).includes('Not published: per_pr_approval_required')); assert.equal(pushCount(),count);
   setGrant(); fs.writeFileSync(fail,'fail');
-  const failed=await answer({...row,request_id:'materialize_acp_fail'});
+  const failed=await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_fail'}));
   assert.match(failed,/Publication unverified: draft pull request not confirmed/);
   assert.match(failed,/Push command succeeded; remote head not independently verified: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(failed,/A draft pull request may already exist/);
@@ -118,7 +120,7 @@ try {
   assertSealedFetch(failed, 'materialize_acp_fail');
   fs.unlinkSync(fail);
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
-  const fetched=await answer({...row,request_id:'materialize_acp_fetch'},behind);
+  const fetched=await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_fetch'}),behind);
   assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(fetched),fetched);
   assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
   assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
@@ -158,13 +160,13 @@ try {
   const currentGrant=path.join(process.env.HOME,'.config/dalan/materialize.json');
   fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
   installFixturePublisher(currentGrant);
-  fs.writeFileSync(currentGrant,JSON.stringify({policy_revision: 'fixture-1', mode: 'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
-  const migrated=await answer({...row,request_id:'materialize_acp_newroot'});
+  fs.writeFileSync(currentGrant,JSON.stringify({policy_revision:'fixture-1',mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
+  const migrated=await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_newroot'}));
   assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(migrated,/Published head SHA: [a-f0-9]{40}/);
 
   const priorPushes=pushCount();
-  assert.match(await answer({...row,request_id:'materialize_acp_newroot'}),/Draft PR:/);
+  assert.match(await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_newroot'})),/Draft PR:/);
   assert.equal(pushCount(),priorPushes,'migrated-root replay returns the original draft without repushing');
   for (const outcome of ['failed','blocked','refused_by_provider']) {
     const retained=await answer({...row,request_id:'materialize_'+outcome,
