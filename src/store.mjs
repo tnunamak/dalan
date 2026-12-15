@@ -3105,10 +3105,14 @@ export class Store {
     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
     if(!this.repositoryReady(payload,sub.worker)) return null;
     // Keep an exact request ID for wake routing while giving a batch worker the action to take first.
-    const wakeTitle=this.batchWorkerWakes&&this.namedWakeSubscription(sub)
-      ? 'Call list_pending first. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.'
+    // A named route also carries the lanes the bridge counts free for this worker when the wake is queued, so a
+    // worker that keeps its own count can see the bridge's. A lane this wake reserved for the named job counts as free.
+    const named=this.namedWakeSubscription(sub), freeLanes=named?this.subscriptionFreeLanes(sub,undefined,undefined,typeof names==='string'?names:id):null;
+    const wakeTitle=this.batchWorkerWakes&&named
+      ? `Call list_pending first; you have ${freeLanes} free ${freeLanes===1?'lane':'lanes'}. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.`
       : title??payload.brief;
-    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:wakeTitle.slice(0,160)},cursor:null});
+    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),
+      data:{request_id:names,title:wakeTitle.slice(0,160),...(named?{free_lanes:freeLanes}:{})},cursor:null});
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
     return eventId;
   }
@@ -4876,6 +4880,20 @@ export class Store {
     if(ms===null||!claim) return {};
     const activity=Date.parse(claim.last_claim_activity_at??claim.claimed_at);
     return {progress_due_at:iso(Math.min(activity+ms,Date.parse(this.leaseExpiresAt(claim))))};
+  }
+  // Whether the caller's own live claim holds this job, for a worker get. A worker that keeps its own list of
+  // running jobs otherwise counts a finished job, or one whose claim ended, as a full slot and stops claiming.
+  // Same ownership test as liveHeldClaim: this worker and subject, an active claim, and an unexpired lease.
+  workerSlotFacts(row,worker,subject) {
+    const c=row.status==='claimed'?this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active' AND worker=? AND subject=?").get(row.request_id,worker,subject):null;
+    const holds=!!c&&!this.leaseExpired(c);
+    if(holds) return {holds_your_slot:true};
+    const note=row.status==='queued'
+      ? 'Not yours; slot free. You hold no live claim on this job: it is queued again because your earlier claim ended. If you were working on it, claim it again to continue; otherwise leave it.'
+      : row.status==='claimed'
+        ? 'Not yours; slot free. No live claim of yours holds this job. It uses none of your slots; stop polling it.'
+        : `Not yours; slot free. This job is ${row.status} and uses none of your slots. Drop it from your active list and stop calling get on it.`;
+    return {holds_your_slot:false,slot_note:note};
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;

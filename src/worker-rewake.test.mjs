@@ -275,3 +275,66 @@ test('a never-sent wake for a job that left the queue does not hold re-wakes shu
   f.advance(100_000);f.tick();
   assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(kept.id).state,'pending');
 });
+
+// A worker that keeps its own list of running jobs must be able to tell, from get and from a wake, which jobs use its
+// slots. Otherwise it counts finished or lapsed jobs as full slots and stops claiming while work waits.
+function slotFixture(t){
+  const home=mkdtempSync(join(tmpdir(),'slot-truth-')),file=join(home,'fixture.db');
+  let now=Date.parse('2026-12-15T01:00:00.000Z');
+  const store=new Store(file,{capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>id===connection,batchWorkerWakes:true});
+  store.limits={...store.limits,laneCapacity:8};
+  t.after(()=>{store.db.close();rmSync(home,{recursive:true,force:true});});
+  store.subscribe(sub,'https://inert-slot-truth.invalid/hook','synthetic-fixture-key',
+    new Date(now+86400000).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
+  const submit=id=>{
+    const a={schema_version:1,request_id:id,expected_output:'exact fixture',brief:`synthetic work ${id}`,inputs:[],execution_scope:'read-only'};
+    store.submit(a,{mode:'none'},null,'fixture-owner',false,null,'normal',null,a,null,'dot','worker','worker',
+      null,null,null,null,null,null,null,null,null,null,true);
+  };
+  const claim=(id,leaseMs=3_600_000)=>store.claim(id,`acq-${id}`,subject,8,null,'dot',`acq-${id}`,leaseMs,null,connection);
+  const wake=id=>JSON.parse(store.db.prepare("SELECT body FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid DESC LIMIT 1").get(id).body).data;
+  return {store,submit,claim,wake,advance:ms=>{now+=ms;}};
+}
+
+test('a named wake carries the free-lane count the bridge sees for the worker',t=>{
+  const f=slotFixture(t);
+  f.submit('job_a');
+  assert.equal(f.wake('job_a').free_lanes,8);
+  assert.match(f.wake('job_a').title,/you have 8 free lanes/);
+  assert.ok(f.claim('job_a').claim_id);
+  f.submit('job_b');
+  const data=f.wake('job_b');
+  assert.equal(data.free_lanes,7);
+  assert.match(data.title,/you have 7 free lanes/);
+  assert.ok(data.title.length<=160);
+  assert.deepEqual(Object.keys(data).sort(),['free_lanes','request_id','title']);
+});
+
+test('get says whether the caller\'s own live claim holds the job, and frees the slot otherwise',t=>{
+  const f=slotFixture(t);
+  f.submit('job_live');f.submit('job_done');f.submit('job_lapsed');f.submit('job_waiting');
+  const live=f.claim('job_live'), done=f.claim('job_done');
+  f.claim('job_lapsed',60_000);
+  assert.deepEqual(f.store.workerSlotFacts(f.store.get('job_live'),'dot',subject),{holds_your_slot:true});
+  // Another session of the same worker does not hold the slot either: it cannot progress or finish this claim.
+  assert.equal(f.store.workerSlotFacts(f.store.get('job_live'),'dot','other-subject').holds_your_slot,false);
+  // Another worker never holds a slot through this claim.
+  assert.equal(f.store.workerSlotFacts(f.store.get('job_live'),'muse',subject).holds_your_slot,false);
+  assert.match(f.store.workerSlotFacts(f.store.get('job_live'),'muse',subject).slot_note,/^Not yours; slot free\. No live claim of yours/);
+
+  f.store.finish('job_done',done.claim_id,'completed','fixture','private report',subject,null,'dot',null,null,connection);
+  const finished=f.store.workerSlotFacts(f.store.get('job_done'),'dot',subject);
+  assert.equal(finished.holds_your_slot,false);
+  assert.match(finished.slot_note,/^Not yours; slot free\. This job is (completed|finished|done)/);
+  assert.match(finished.slot_note,/stop calling get/);
+
+  // A lapsed lease holds no slot even before the bridge requeues the job.
+  f.advance(10*60_000);
+  assert.equal(f.store.workerSlotFacts(f.store.get('job_lapsed'),'dot',subject).holds_your_slot,false);
+  assert.equal(f.store.workerSlotFacts(f.store.get('job_live'),'dot',subject).holds_your_slot,true);
+
+  const queued=f.store.workerSlotFacts(f.store.get('job_waiting'),'dot',subject);
+  assert.equal(queued.holds_your_slot,false);
+  assert.match(queued.slot_note,/queued again/);
+  assert.ok(live.claim_id);
+});
