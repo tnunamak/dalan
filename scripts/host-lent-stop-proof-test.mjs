@@ -175,3 +175,25 @@ test('red check: without the ended-run condition a run the records still show wo
   assert.deepEqual(await guarded.observer.sweep(), [], 'with the condition on, the same state stays held');
   assert.equal(guarded.hold().resolved_at, null);
 });
+
+// W1-22 (v3 W1.2): after exposure an epoch is released only by qualified exact-continuity evidence. A grant revoked after the
+// run started does not take the exposure back: the Store's disclosure mark keeps the epoch held, and the observer reads the
+// marked tools, so the same observed stop that frees a live-granted epoch frees this one, and nothing else does.
+test('a grant revoked after the run started still holds the epoch, and only the observed stop frees it', async t => {
+  const f = await fixture(t);
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1, 'the tool edge marked the epoch before the dispatch');
+  f.store.db.prepare("DELETE FROM tool_grants WHERE worker='@dot'").run();
+  assert.deepEqual(f.store.outsideEffectTools(f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId)), [], 'no live grant remains');
+  f.expire();
+  assert.match(f.hold().fence_refused, /^exposed_unproven: call_tool_write at \S+ \(run_fixture\)$/);
+  f.tick(60_000);
+  assert.deepEqual(await f.observer.sweep(), [], 'the run is still working: no evidence, the hold stays');
+  assert.equal(f.hold().resolved_at, null);
+  assert.equal(f.lane(), 1);
+  await f.endRun();
+  f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), [requestId]);
+  assert.equal(f.hold().resolution, 'stop_proved');
+  assert.deepEqual([...f.store.sweepStaleLeases()], [requestId]);
+  assert.equal(f.lane(), 2);
+});
