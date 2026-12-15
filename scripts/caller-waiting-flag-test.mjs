@@ -119,11 +119,20 @@ try {
     const read = store.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?');
     assert.equal(read.get(waiting.request_id).caller_waiting, 1);
     assert.ok([0, null].includes(read.get(older.request_id).caller_waiting));
-    const queued = store.listPending('dot').map(row => row.request_id);
-    assert.ok(queued.includes(older.request_id));
-    assert.ok(queued.includes(waiting.request_id));
-    // v3 W1 (2b5db453): caller_waiting is recorded but orders no job; the queue is send order.
-    assert.ok(queued.indexOf(older.request_id) < queued.indexOf(waiting.request_id));
+    // The W1 go-live switch (src/w1-chooser.mjs w1Live) decides the order, so check both modes on the same queue.
+    // Off (main 1078975b): the waiting caller's job goes first. On, v3 W1 (2b5db453): caller_waiting is recorded but
+    // orders no job, so the queue is send order.
+    const savedW1 = process.env.DALAN_W1_LIVE;
+    for (const on of [false, true]) {
+      if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+      try {
+        const queued = store.listPending('dot').map(row => row.request_id);
+        assert.ok(queued.includes(older.request_id));
+        assert.ok(queued.includes(waiting.request_id));
+        const [first, second] = on ? [older, waiting] : [waiting, older];
+        assert.ok(queued.indexOf(first.request_id) < queued.indexOf(second.request_id), `W1 ${on ? 'on' : 'off'}: ${queued.join(',')}`);
+      } finally { if (savedW1 === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = savedW1; }
+    }
 
     const preview = submit(older, '--dry-run', '--caller-waiting');
     assert.match(preview.stderr + preview.stdout, /--caller-waiting cannot be added to a saved request/);
