@@ -6,7 +6,7 @@
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-disk-test.mjs": 0.1,
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-e2e.mjs": 0.1,
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-http-e2e.mjs": 0.1,
-  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs": 0.2,
+  "node --test integrations/harnesses/amp/dalan-contract.test.mjs integrations/harnesses/goose/dalan-contract.test.mjs integrations/harnesses/kiro/dalan-contract.test.mjs integrations/harnesses/portable-contract.test.mjs integrations/harnesses/one-type-per-host.test.mjs integrations/harnesses/factory/peer-contract.test.mjs integrations/harnesses/cursor/contract.test.mjs": 0.2,
   "node --test integrations/harnesses/claude-contract.test.mjs integrations/harnesses/codex/contract.test.mjs": 0.2,
   "node --test integrations/t3/acp-kit/test/*.test.mjs": 5.4,
   "node --test packages/job-core/test/*.test.mjs": 0.3,

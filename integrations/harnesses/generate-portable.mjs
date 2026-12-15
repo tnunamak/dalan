@@ -10,6 +10,81 @@ import {pathToFileURL} from 'node:url';
 const root=import.meta.dirname;
 const read=name=>readFileSync(join(root,'shared',name),'utf8');
 
+// Static host profiles. Each host keeps exactly one dalan profile; this generator is
+// the only writer of these files.
+const copilotAgent=c=>`---
+name: dalan
+description: Delegate an approved job to Dalan and recover the original report and same-handle follow-up.
+tools: [${c.tools.map(tool=>JSON.stringify("dalan/"+tool)).join(", ")}]
+---
+
+Follow the shared Dalan skill included with this package. Select the native dalan profile in the authorized local Copilot CLI. Use only the intended Dalan server. Return original report.result and retain the request_id and subagent_id. If the host doesn't return a verified resumable native handle, preserve the same Dalan handle for ordinary MCP follow-up rather than claiming native continuation. Unconfirmed work is never a reason to execute locally or re-offer a new job.
+`;
+const cursorAgent=`---
+name: dalan
+description: Read-only help with the Dalan handoff. Running or recovering the job requires the separately authorized parent MCP surface.
+model: inherit
+readonly: true
+---
+
+Follow the shared Dalan skill when explaining which authorized parent action
+is needed. This profile is not an authorized MCP executor. Do not offer or
+follow up through shell, switch transports, or treat missing tool inheritance
+as permission. Preserve request_id and subagent_id. The approved parent can
+recover the exact report.result and receipt from the original handle. Do not
+claim that this profile resumed, submitted, or received a job.
+`;
+const factoryDroid=`---
+name: dalan
+description: Route an approved assignment to the owner-configured Dalan bridge and recover its original result.
+model: inherit
+tools: mcp
+mcpServers: ["dalan"]
+---
+
+Follow the shared Dalan skill included with this package. The parent uses native Task with subagent_type dalan and keeps the returned session ID for Task.resume. Preserve that ID and the saved Dalan subagent_id/request_id; the host session does not replace Dalan identity. Pass the full authorized brief or explicit approved relative selection, make no local substitute on uncertainty, and preserve the exact terminal report.result; do not summarize it. If native resume is unavailable, report pending with the same Dalan IDs. Use only the authorized Dalan server.
+`;
+const geminiAgent=`---
+kind: remote
+name: dalan
+description: Offer scoped work through the approved Dalan bridge and recover its original result.
+agent_card_url: https://dalan.example.invalid/a2a/agent-card
+auth:
+  type: http
+  scheme: Bearer
+  token: $DALAN_A2A_REQUESTER_BEARER
+---
+Use only the owner-configured Dalan destination. Preserve the A2A task ID,
+context ID and receipt. Do not submit a replacement while acceptance is
+uncertain. A follow-up is a new message ID on the same context, not another
+independent assignment. Do not treat cancellation as proof of physical stop.
+`;
+const opencodeAgent=`---
+description: Offer authorized work through Dalan and recover or continue on its original handles.
+mode: subagent
+permission:
+  "*": deny
+  skill:
+    "*": deny
+    dalan: allow
+  dalan_dalan_work_offer: ask
+  dalan_dalan_work_recover: allow
+  dalan_dalan_work_follow: ask
+  dalan_dalan_work_questions: allow
+  dalan_dalan_work_answer: ask
+  dalan_dalan_wait: allow
+  dalan_dalan_jobs: allow
+  dalan_dalan_cancel: allow
+---
+Load the canonical dalan skill before calling any Dalan tools. If it is not
+installed, stop. Only use the configured Dalan MCP server. Keep this native
+OpenCode child session ID and both Dalan IDs. Recover through the original
+Dalan handles after reconnect, even if the host cannot resume the old child.
+Do not summarize, reconstruct, or claim a terminal result if the host cannot
+return it unchanged; provide the original handles and receipt so the parent
+can retrieve the exact result from the tool.
+`;
+
 export function portableFiles(){
   const c=JSON.parse(read('contract.json'));
   const skill=read('SKILL.md');
@@ -76,7 +151,19 @@ export function portableFiles(){
     includeMcpJson:false,
     includePowers:false,
   },null,2)+'\n';
-  return {'goose/dalan.yaml':goose,'kiro/agents/dalan.json':kiro};
+  const json=value=>JSON.stringify(value,null,2)+'\n';
+  const stdio={command:'dalan',args:['mcp']};
+  return {'goose/dalan.yaml':goose,'kiro/agents/dalan.json':kiro,
+    'amp/skills/dalan/mcp.json':json({dalan:{...stdio,includeTools:c.tools}}),
+    'copilot/config/mcp-config.json':json({mcpServers:{dalan:{...stdio,type:'local',tools:c.tools}}}),
+    'copilot/.github/agents/dalan.agent.md':copilotAgent(c),
+    'cursor/.cursor/mcp.json':json({mcpServers:{dalan:stdio}}),
+    'cursor/.cursor/agents/dalan.md':cursorAgent,
+    'factory/.factory/mcp.json':json({mcpServers:{dalan:{...stdio,type:'stdio',enabledTools:c.tools}}}),
+    'factory/.factory/droids/dalan.md':factoryDroid,
+    'gemini/dalan.md':geminiAgent,
+    'opencode/dalan.md':opencodeAgent,
+    'opencode/mcp.example.json':json({$schema:'https://opencode.ai/config.json',mcp:{servers:{dalan:{type:'local',command:['dalan','mcp'],enabled:true,codemode:false,timeout:305000}}}})};
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const output=resolve(process.argv[2]??root);
