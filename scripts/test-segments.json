@@ -797,5 +797,10 @@
   "node --test scripts/w2-owner-event-source-test.mjs",
   "node --test scripts/resume-prompt-reference-test.mjs",
   "timeout --kill-after=5s 120s node scripts/patch-join-test.mjs",
-  "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs"
+  "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs",
+  "node --test scripts/migration-failure-rehearsal-test.mjs",
+  "node --test scripts/w6-slice-gate.test.mjs",
+  "node --test scripts/w6b-no-reroute-sleeping-default.test.mjs",
+  "node --test scripts/w6b-revoked-requester-read.test.mjs",
+  "node --test scripts/as-strict-expiry.test.mjs"
 ]
