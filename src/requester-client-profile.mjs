@@ -125,7 +125,9 @@ export const REQUESTER_CLIENTS = Object.freeze([
     id: 'opencode', name: 'OpenCode', tasks: 'off', doc: 'opencode.md',
     toolTimeoutSec: WAIT_SECONDS + 5,
     config: {
-      format: 'json', key: ['mcp'], file: ({ env }) => path.join(xdgConfig(env), 'opencode', 'opencode.json'),
+      // v2.5 reads servers from mcp.servers.<name>; the schema marks the older direct mcp.<name> shape deprecated
+      // (https://opencode.ai/config.json), so setup also removes a stale mcp.dalan it wrote earlier.
+      format: 'json', key: ['mcp', 'servers'], staleKey: ['mcp'], file: ({ env }) => path.join(xdgConfig(env), 'opencode', 'opencode.json'),
       // OpenCode takes one command array, an enable flag and a timeout in milliseconds.
       entry: ({ command, args, home }) => ({
         type: 'local', command: [command, ...args], enabled: true, timeout: (WAIT_SECONDS + 5) * 1000,
