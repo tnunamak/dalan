@@ -8,16 +8,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
-import { W1_UNQUALIFIED_RESERVATION_WIDTH } from './w1-chooser.mjs';
+import { W1_UNQUALIFIED_RESERVATION_WIDTH, w1Domain } from './w1-chooser.mjs';
+import { createHash } from 'node:crypto';
+import { pollGeneration } from './w4-returning-poll.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const subject = 'local-principal', worker = 'dot';
 const start = Date.parse('2026-12-14T00:00:00Z');
 
-function fixture(t, limits = {}) {
+function fixture(t, limits = {}, options = {}) {
   const root = mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-w1-width-'));
   let now = start;
-  const store = new Store(path.join(root, 'store.db'), { now: () => now, capacity: 8, limits: { leaseMs: 3600000, laneCapacity: 8, ...limits } });
+  const store = new Store(path.join(root, 'store.db'), { now: () => now, capacity: 8, limits: { leaseMs: 3600000, laneCapacity: 8, ...limits }, ...options });
   t.after(() => { store.db.close(); rmSync(root, { recursive: true, force: true }); });
   for (let i = 1; i <= 8; i++) {
     store.submit({ schema_version: 1, request_id: `job-${i}`, brief: `width ${i}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
@@ -119,4 +121,46 @@ test('a takeover after a lease expiry waits behind older queued work of its doma
   assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='job-1'").get().status, 'claimed', 'a refused takeover changes nothing');
   assert.equal(f.store.db.prepare("SELECT service_sequence FROM assignments WHERE request_id='job-1'").get().service_sequence, 1);
   assert.equal(code(() => f.store.claim('job-2', 'second-run', subject, 8, null, worker, 'acq-2', 60000)), 'granted');
+});
+
+// Audit ruling (W1-08, list and grant share one predicate): the returning poll offers an idle claim as resume only when the
+// chooser would grant its new epoch now (Store.w1MayRotate, the same check the claim makes).
+test('an idle claim is offered as resume only when the chooser would grant it now', t => {
+  const f = fixture(t, {}, { resumeIdleMs: 1 });
+  const resumes = () => f.store.listPending(worker, { generation: pollGeneration({ subject }) }).filter(x => x.resume).map(x => x.request_id);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-first', 60000);
+  f.tick(60000 + 1000);
+  // jobs 2..8 are older than job-1's new tail sequence: no resume offer, and the claim agrees.
+  assert.deepEqual(resumes(), []);
+  assert.equal(code(() => f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-again', 60000)), 'allocation_order');
+  for (let i = 2; i <= 8; i++) f.store.cancel(`job-${i}`);
+  // Nothing older waits: the offer appears and the claim grants it.
+  assert.deepEqual(resumes(), ['job-1']);
+  const resumed = f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-resume', 60000);
+  assert.equal(resumed.resumed, true);
+});
+
+// Audit ruling on the chooser routes (v3 line 191; line 67): a native protocol job passes the chooser in its own profile.
+test('an ordinary profile key is unchanged by the protocol profile mark', () => {
+  const row = { target_worker: 'pool-a', execution: 'host', required_capabilities: '["identified_questions"]' };
+  const old = 'p_' + createHash('sha256').update(JSON.stringify(['pool-a', 'host', '["identified_questions"]'])).digest('hex').slice(0, 16);
+  assert.equal(w1Domain(row).key, JSON.stringify(['pool-a', old]));
+  assert.equal(w1Domain({ ...row, protocol_job: 0 }).key, JSON.stringify(['pool-a', old]));
+  assert.notEqual(w1Domain({ ...row, protocol_job: 1 }).key, w1Domain(row).key);
+});
+
+test('protocol jobs are granted in their own FIFO order, apart from ordinary work of the same worker', t => {
+  const f = fixture(t);
+  const protocol = id => f.store.submit({ schema_version: 1, request_id: id, brief: `protocol ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only',
+    protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } }, { mode: 'none' }, null, 'owner');
+  protocol('proto-1'); f.tick(1000); protocol('proto-2');
+  const native = (id, acq) => f.store.claim(id, 'native', subject, 8, null, worker, acq, 3600000, { key: `claim-${acq}`, revision: 1 });
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  assert.equal(code(() => native('proto-2', 'a2')), 'allocation_order', 'the newer protocol job waits for the older one');
+  // The older protocol job is granted although eight older ordinary jobs wait: they are another profile.
+  assert.equal(code(() => native('proto-1', 'a1')), 'granted');
+  assert.equal(code(() => native('proto-2', 'a3')), 'granted');
+  assert.equal(code(() => f.store.claim('job-2', 'run', subject, 8, null, worker, 'acq-j2', 3600000)), 'allocation_order', 'ordinary FIFO is unchanged');
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-j1', 3600000)), 'granted');
 });

@@ -57,14 +57,21 @@ export const w1ClassOf = row => W1_PRIORITY_CLASS[row.priority === 'background' 
 // W1 v3-silent (owner default): pool = the target worker; profile = target worker + execution +
 // required-capabilities hash. Capabilities are hashed as stored, so differently spelled sets
 // split into separate profiles (v3: "if they differ, split profiles").
+// W1 v3-silent (audit ruling on W1 chooser routes): a native protocol job needs stop proof (v3 line 67), an effect
+// constraint ordinary work does not have, so it gets its own profile (v3 line 191: "if they differ, split profiles"). The
+// mark joins the hash only for protocol jobs, so every ordinary profile key is byte-identical to before. Protocol jobs share
+// the worker's canonical pool (and K) and keep their own FIFO and H,H,H,L ring. The caller supplies row.protocol_job.
+export const W1_PROTOCOL_PROFILE_MARK = 'protocol-v0';
 export function w1Domain(row) {
   const pool = row.target_worker ?? 'dot';
   const execution = row.execution ?? 'host';
   const capabilities = row.required_capabilities ?? null;
+  const protocol = !!row.protocol_job;
   // W1 ruling (2b): a routed work order's child has its own profile (the pull mark), so its domain is split from ordinary work.
-  const parts = row.work_order ? [pool, execution, capabilities, 'work_order'] : [pool, execution, capabilities];
+  // Each mark joins the hash only for its own kind of job, so ordinary keys are unchanged.
+  const parts = [pool, execution, capabilities, ...(protocol ? [W1_PROTOCOL_PROFILE_MARK] : []), ...(row.work_order ? ['work_order'] : [])];
   const profile = 'p_' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
-  return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities };
+  return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities, protocol };
 }
 
 // v3 W1.1: FIFO by outstanding service sequence, then stable ID, within each class.

@@ -323,7 +323,9 @@ const triageFields=(payload,row)=>{
 // job that never left the queue, so it does not count: the longest waiters must not fall behind new work.
 const queueStampSql=table=>queuedAtFor(table," AND l.reason IS NOT 'expired_requeued'");
 // The queued-row fields the pending listing and the W1 claim gate both classify.
-const PENDING_COLUMNS="request_id,consumer,payload,target_worker,execution,required_capabilities,delivery,created_at,priority,caller_waiting,review,reserve_hold,skipped_at,service_sequence,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified";
+const PENDING_COLUMNS="request_id,consumer,payload,target_worker,execution,required_capabilities,delivery,created_at,priority,caller_waiting,review,reserve_hold,skipped_at,service_sequence,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified,EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id) protocol_job";
+// The chooser refusals that mean "not now" for a resume offer (w1MayRotate).
+const W1_ROTATION_REFUSALS=new Set(['allocation_order','allocation_contended','legacy_admission_closed']);
 const listOrder=(legacy,stamp)=>`CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,${stamp??'created_at'},rowid`;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
@@ -1954,7 +1956,7 @@ export class Store {
     return {...admission,start:this.workers.legacy?'now':'queued',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
-  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false,execution=null,requiredCapabilities=null}={}) {
+  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false,execution=null,requiredCapabilities=null,protocol=false}={}) {
     const now=this.nowMs(), at=iso(now), [first=null,second=null]=excludeIds;
     const anchor=first===null?null:this.db.prepare(
       `SELECT request_id,priority,caller_waiting,skipped_at,created_at,execution,required_capabilities,service_sequence,${this.orderStamp('assignments')??'created_at'} queue_stamp,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?`
@@ -1965,10 +1967,10 @@ export class Store {
     const rankRow=anchor?.queue_rowid??'9223372036854775807';
     // W1.1 (Amendment 6 W1-10): inside the job's fairness domain the chooser grants by service sequence and the
     // H,H,H,L ring, so a job ahead there is one the chooser serves first; caller_waiting orders nothing. Jobs of
-    // other domains, and protocol and pull-queue jobs, keep their list position.
+    // other domains, and pull-queue jobs, keep their list position.
     const subject=anchor??{request_id:'\uffff',priority,target_worker:worker,execution:execution??this.workers.defaultExecution??'host',
-      required_capabilities:requiredCapabilities,service_sequence:Number.MAX_SAFE_INTEGER};
-    const domainKey=w1Domain({...subject,target_worker:worker}).key;
+      required_capabilities:requiredCapabilities,protocol_job:protocol?1:0,service_sequence:Number.MAX_SAFE_INTEGER};
+    const domainKey=this.w1DomainOf({...subject,target_worker:worker}).key;
     const queuedRows=this.db.prepare(`SELECT request_id,created_at,priority,target_worker,execution,required_capabilities,service_sequence,
       EXISTS(SELECT 1 FROM destination_blocks b WHERE b.request_id=assignments.request_id) blocked,
       (${listOrder(this.workers.legacy,this.orderStamp('assignments'))}) < (?, ?, ?, CAST(? AS INTEGER)) list_ahead FROM assignments
@@ -1980,7 +1982,7 @@ export class Store {
     const aheadRows=[], sameDomain=[];
     for(const row of queuedRows) {
       if(row.blocked&&blocked(row.request_id)) continue;
-      if(this.w1Chooses(row)&&w1Domain(row).key===domainKey) sameDomain.push(row);
+      if(this.w1Chooses(row)&&this.w1DomainOf(row).key===domainKey) sameDomain.push(row);
       else if(row.list_ahead) aheadRows.push(row);
     }
     const reservedId=this.admissionReservation(worker)?.request_id??null;
@@ -4983,7 +4985,7 @@ export class Store {
     const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     return this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
-      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker);
+      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
     });
   }
   signalPendingCount(worker) {
@@ -5257,9 +5259,11 @@ export class Store {
   }
   // W4.3: a job blocked on a revoked or unavailable input is never a queue head, so it cannot hold up later jobs.
   pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
-  // W1 v3-silent: the chooser orders ordinary queued assignments. Protocol jobs and pull-queue
-  // orders are claimed through their own routes and are not yet in its domains.
-  w1Chooses(a) { return w1Live()&&!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
+  // W1 v3-silent: the chooser orders queued assignments. Native protocol jobs pass it in their own profile (w1DomainOf);
+  // a pull-queue child is chosen among its orders (w1PullGateInTransaction), not here.
+  w1Chooses(a) { return w1Live()&&!this.pullQueue.row(a.request_id); }
+  // The fairness domain of an assignment row; protocol_job is read when the row does not carry it.
+  w1DomainOf(row) { return w1Domain({...row,protocol_job:row.protocol_job??(row.request_id&&this.isProtocolJob(row.request_id)?1:0)}); }
   w1Pointer(domainKey) { return this.db.prepare('SELECT next_index FROM w1_domain_pointer WHERE domain=?').get(domainKey)?.next_index??0; }
   // Reorder the selectable rows of each domain into the chooser's service order. Each domain keeps
   // the list positions it already had, so only the order inside a domain changes.
@@ -5267,7 +5271,7 @@ export class Store {
     const groups=new Map();
     const slots=rows.map(row=>{
       if(row.blocked||!(row.reserve_hold===1||fillerOpen)||excluded?.(row)||!this.w1Chooses(row))return null;
-      const key=w1Domain(row).key;
+      const key=this.w1DomainOf(row).key;
       if(!groups.has(key))groups.set(key,[]);
       groups.get(key).push(row);
       return key;
@@ -5282,7 +5286,7 @@ export class Store {
     const inDomain=row=>!row.blocked&&(row.reserve_hold===1||fillerOpen)&&!excluded?.(row)&&this.w1Chooses(row);
     const domains=new Map();
     for(const row of rows) {
-      const key=w1Domain(row).key;
+      const key=this.w1DomainOf(row).key;
       if(!domains.has(key))domains.set(key,{rows:[]});
       domains.get(key).rows.push(row);
     }
@@ -5322,7 +5326,7 @@ export class Store {
       const c=check(row);
       if(!c)continue;
       if(!inDomain(c)) { yield c; continue; }
-      const next=pick(domainOf(w1Domain(c).key));
+      const next=pick(domainOf(this.w1DomainOf(c).key));
       if(next)yield next;
     }
   }
@@ -5354,11 +5358,12 @@ export class Store {
     // W1 ruling (2b): a work order's child is chosen among the orders of its pull domain (w1PullGateInTransaction).
     if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker);
     if(a.status!=='queued'||!this.w1Chooses(a))return null;
-    const domain=w1Domain(a);
+    const domain=this.w1DomainOf(a);
     const {selectable,reservedId}=this.w1Selection(worker,route);
     const inDomain=`status='queued' AND target_worker=? AND execution=? AND required_capabilities IS ?
+      AND EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id)=?
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}`;
-    const keys=[domain.pool,domain.execution,domain.required_capabilities];
+    const keys=[domain.pool,domain.execution,domain.required_capabilities,domain.protocol?1:0];
     const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
     const requested=one.get(a.request_id,...keys);
     if(!requested||!selectable(requested))return null;
@@ -5460,21 +5465,41 @@ export class Store {
     if(persisted)this.db.prepare('DELETE FROM w1_scan WHERE domain=?').run(key);
     return {best};
   }
-  // v3 W1.1 (line 193): a takeover after a releasable expiry is a new authorized attempt. It "takes a new service sequence
-  // and passes the ordinary chooser", so it never jumps older queued work of its domain. The gate runs on the job as if it
-  // were requeued, inside a savepoint that is always rolled back; a granted takeover then consumes one new tail sequence.
-  w1TakeoverGateInTransaction(a,worker,route) {
-    if(!this.db.isTransaction)protocolError('transaction_required');
-    let choice;
-    this.db.exec('SAVEPOINT w1_takeover');
+  // v3 W1.1 (line 193): a takeover after a releasable expiry, or a returning holder's idle rotation, is a new authorized
+  // attempt. It "takes a new service sequence and passes the ordinary chooser", so it never jumps older queued work of its
+  // domain. The chooser's answer for it is the gate run on the job as if it were requeued (a new tail sequence), inside a
+  // savepoint that is always rolled back. This one predicate decides both the grant (w1TakeoverGateInTransaction) and the
+  // returning poll's resume offer (w1MayRotate), so a poll never offers what the claim then refuses (audit ruling, W1-08).
+  w1RequeuedChoice(a,worker,route={}) {
+    let choice, scan=null;
+    this.db.exec('SAVEPOINT w1_requeued');
     try {
       this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(a.request_id);
-      choice=this.w1GateInTransaction(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(a.request_id),worker,route);
-    } finally { this.db.exec('ROLLBACK TO w1_takeover; RELEASE w1_takeover'); }
+      const row=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(a.request_id);
+      choice=this.w1GateInTransaction(row,worker,route);
+      if(choice?.w1_scan)scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(this.w1DomainOf(row).key)??null;
+    } finally { this.db.exec('ROLLBACK TO w1_requeued; RELEASE w1_requeued'); }
+    return {choice,scan};
+  }
+  w1TakeoverGateInTransaction(a,worker,route) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    const {choice,scan}=this.w1RequeuedChoice(a,worker,route);
+    // A scan in progress keeps its cursor, so the next attempt continues the pass instead of starting it again.
+    if(scan)this.db.prepare(`INSERT INTO w1_scan(domain,high_water,cursor,best_h,best_l,slices,pass_started_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(domain) DO UPDATE SET high_water=excluded.high_water,cursor=excluded.cursor,best_h=excluded.best_h,best_l=excluded.best_l,
+        slices=excluded.slices,pass_started_at=excluded.pass_started_at`).run(scan.domain,scan.high_water,scan.cursor,scan.best_h,scan.best_l,scan.slices,scan.pass_started_at);
     if(!choice?.domain)return choice;
     const tail=this.db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1 RETURNING last').get().last;
     this.db.prepare('UPDATE assignments SET service_sequence=? WHERE request_id=?').run(tail,a.request_id);
     return {...choice,service_sequence:tail};
+  }
+  // Read only: whether the chooser would grant this idle claim's new epoch now. A refusal or a scan still in progress
+  // means no; the claim would answer the same.
+  w1MayRotate(c,worker) {
+    const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(c.request_id);
+    if(!a)return false;
+    try { return !this.w1RequeuedChoice(a,worker).choice?.w1_scan; }
+    catch(error) { if(W1_ROTATION_REFUSALS.has(error?.code))return false; throw error; }
   }
   // On a committed grant at ring position j, store (j + 1) mod 4 in the same transaction.
   w1CommitInTransaction(choice,id) {
@@ -5496,7 +5521,7 @@ export class Store {
       return domains.get(key);
     };
     for(const row of this.db.prepare("SELECT target_worker,execution,required_capabilities,count(*) n,min(service_sequence) head FROM assignments WHERE status='queued' AND cancelled_at IS NULL GROUP BY target_worker,execution,required_capabilities").all()) {
-      const d=w1Domain(row), entry=add(d.key);
+      const d=this.w1DomainOf(row), entry=add(d.key);
       entry.execution=d.execution; entry.queued+=row.n;
       entry.head_service_sequence=entry.head_service_sequence===null?row.head:Math.min(entry.head_service_sequence,row.head);
     }
@@ -5549,7 +5574,7 @@ export class Store {
     if(batch) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&
+    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),

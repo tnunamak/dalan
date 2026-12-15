@@ -521,9 +521,16 @@ test('runnable idle claims and messages precede blocked work at the list cap',t=
   const message=f.store.tell('fixture message','alpha').message_id;submit(f,queued);
   const items=f.store.listPending('alpha');
   assert.equal(items.length,50);
-  assert.deepEqual(items.slice(0,3).map(x=>x.request_id),[idle,message,queued]);
-  assert.ok(items.slice(3).every(x=>x.blocked));
+  // v3 W1.1 (lines 191, 193; audit ruling on W1-08): the idle claim's resume is a new epoch behind the job queued before it,
+  // and the poll offers only what the claim would grant, so it waits; the message and the queued job lead the list.
+  assert.deepEqual(items.slice(0,2).map(x=>x.request_id),[message,queued]);
+  assert.ok(items.slice(2).every(x=>x.blocked));
   assert.ok(items.some(x=>x.request_id===blockedIdle));
+  assert.ok(!items.some(x=>x.request_id===idle));
+  f.store.cancel(queued);
+  const next=f.store.listPending('alpha');
+  assert.deepEqual(next.slice(0,2).map(x=>x.request_id),[idle,message],'with nothing older waiting the runnable resume leads');
+  assert.ok(next.slice(2).every(x=>x.blocked));
 });
 
 test('unbound existing grant retains live duplicate but cannot gain a fresh epoch after declaration',t=>{
