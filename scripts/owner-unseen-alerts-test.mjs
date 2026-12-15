@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {attentionStatus} from '../src/owner-attention.mjs';
-import {OWNER_UNSEEN_KINDS,unseenAlerts} from '../src/owner-unseen.mjs';
+import {OWNER_UNSEEN_KINDS,UNSEEN_SQL,unseenAlerts,unseenCounts,unseenView} from '../src/owner-unseen.mjs';
 import {formatStatusSummary,ownerUnseenLine} from '../src/status-summary.mjs';
 
 const dir=mkdtempSync(join(tmpdir(),'owner-unseen-'));
@@ -77,5 +77,25 @@ test('a blocked note is a line that starts with BLOCKED:, the way the worker too
   store.progress('unseen-later-line',later.claim_id,'Progress so far.\nBLOCKED: need the fixture key',subject,false,'dot');
   const lead=open('unseen-leading-blank');
   store.progress('unseen-leading-blank',lead.claim_id,'  blocked: lower case, after blanks',subject,false,'dot');
-  assert.equal(counts().blocked_notes,before+2,'a later line, or a first line after blanks in any case, starts a blocked note');
+  const indented=open('unseen-indented-line');
+  store.progress('unseen-indented-line',indented.claim_id,'Progress so far.\n  BLOCKED: need key',subject,false,'dot');
+  const cr=open('unseen-cr-line');
+  store.progress('unseen-cr-line',cr.claim_id,'Progress so far.\rBLOCKED: need key',subject,false,'dot');
+  assert.equal(counts().blocked_notes,before+4,'every note the worker tools forward as blocked is counted');
+});
+
+test('a count the bridge could not read is unknown, never zero',()=>{
+  const failing={prepare:sql=>{ if(sql===UNSEEN_SQL.blocked_results) throw new Error('database is locked'); return store.db.prepare(sql); }};
+  const read=unseenCounts(failing,now);
+  assert.equal(read.counts.blocked_results,null);
+  assert.deepEqual(read.unknown,['blocked_results']);
+  const view=unseenView(read,now);
+  assert.deepEqual(view.unknown,['blocked_results']);
+  assert.equal(view.total,OWNER_UNSEEN_KINDS.filter(k=>k!=='blocked_results').reduce((sum,k)=>sum+read.counts[k],0));
+  assert.match(ownerUnseenLine(view),/could not count blocked results/);
+  assert.match(ownerUnseenLine(unseenView({counts:{blocked_notes:0,blocked_results:null,open_questions:0,held:0,refused_notes:0},oldest_ms:{blocked_notes:null,blocked_results:null,open_questions:null,held:null,refused_notes:null},unknown:['blocked_results']},now)),
+    /^Owner alerts not seen: could not count blocked results; run `dalan inbox`$/,'nothing counted but one kind unknown still prints a line');
+  const missing={prepare:sql=>{ if(sql===UNSEEN_SQL.held) throw new Error('no such table: held_followups'); return store.db.prepare(sql); }};
+  assert.equal(unseenCounts(missing,now).counts.held,0,'a missing table (a minimal database) counts as none');
+  assert.equal(unseenCounts(missing,now).unknown,undefined);
 });

@@ -64,8 +64,12 @@ const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_resu
 const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
 // One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
 export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
-  if(!unseen||!(unseen.total>0)) return null;
+  const unknown=Array.isArray(unseen?.unknown)?unseen.unknown.filter(kind=>UNSEEN_LABELS[kind]).map(kind=>UNSEEN_LABELS[kind][1]):[];
+  if(!unseen||!(unseen.total>0)&&!unknown.length) return null;
+  // A kind the bridge could not count is said so, never shown as none.
+  if(!(unseen.total>0)) return `Owner alerts not seen: could not count ${unknown.join(', ')}; run \`${cli} inbox\``;
   const parts=Object.entries(UNSEEN_LABELS).filter(([kind])=>unseen.counts?.[kind]>0).map(([kind,[one,many]])=>`${unseen.counts[kind]} ${unseen.counts[kind]===1?one:many}`);
+  if(unknown.length) parts.push(`could not count ${unknown.join(', ')}`);
   const age=unseen.oldest_age_seconds;
   const oldest=Number.isFinite(age)?` (oldest ${age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d'})`:'';
   return `Owner alerts not seen: ${parts.join(', ')}${oldest}${UNSEEN_WHY[unseen.reason]?` - ${UNSEEN_WHY[unseen.reason]}`:''}; run \`${cli} inbox\``;

@@ -33,12 +33,12 @@ test('one /status reads attention once, and the unseen counts once per window',a
   const service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   let output='',errors='';
   try {
-    await new Promise((resolve,reject)=>{
-      service.stdout.on('data',b=>{ output+=b; if(output.includes('admin socket')) resolve(); });
+    // The server prints where it put its admin socket; a long TMPDIR moves it, so the test reads it instead of guessing.
+    const socket=await new Promise((resolve,reject)=>{
+      service.stdout.on('data',b=>{ output+=b; const at=/admin socket (\S+)/.exec(output); if(at) resolve(at[1]); });
       service.stderr.on('data',b=>{ errors+=b; });
       service.on('exit',()=>reject(new Error(`server exited early: ${errors}`)));
     });
-    const socket=path.join(home,'.local/share/dalan/admin.sock');
     const status=()=>new Promise((resolve,reject)=>{
       const req=http.request({socketPath:socket,path:'/status',method:'GET'},res=>{ let t=''; res.on('data',b=>{t+=b;}); res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(t)})); });
       req.on('error',reject); req.end();
