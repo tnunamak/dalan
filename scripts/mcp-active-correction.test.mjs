@@ -73,3 +73,29 @@ test('CLI correct-active wrapper uses the same running MCP route and returns wit
   assert.equal(f.store.get(old).authority_revoked,true);
   assert.equal((await requesterEvidenceOffer(args,{correct:true,work:f.route})).value.duplicate,true);
 });
+
+test('a version 2 correction carries its action, and a missing action is refused with typed advice',async t=>{
+  // Job format version 2 requires an action; dalan_work_correct must accept and forward it.
+  const sent=[];
+  const v2=(request_id,brief)=>({...assignment(request_id,brief),schema_version:2});
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(o.payload);
+    if(o.payload.action===undefined) throw {kind:'http',http_status:400,request_certainty:'declined',code:'action_required',
+      error:'action_required: this job says nothing about what will be done with its result',
+      fix:['say what the consumer will do with the result: pass --action TEXT, or `action` in the tool call']};
+    return {subagent_id:handle,request_id:o.payload.assignment.request_id,status:'queued',duplicate:false,withdraw_prior:true,require_active_prior:true,selected_worker:worker};
+  }});
+  const call=args=>handleFrame({jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_correct',arguments:args}},{requesterWork:route});
+  const base={subagent_id:handle,prior_request_id:old};
+  const ok=(await call({...base,assignment:v2(next,'Choose Birch.'),action:'Read the label and record it.'})).result;
+  assert.equal(ok.isError,undefined,JSON.stringify(ok));
+  assert.equal(sent.at(-1).action,'Read the label and record it.');
+  assert.equal(sent.at(-1).revises.prior_id,old);
+  const refused=(await call({...base,assignment:v2('fixture-active-v2-none','Choose Birch.')})).result;
+  assert.equal(refused.isError,true);
+  assert.equal(refused.structuredContent.cause_code,'action_required');
+  assert.equal(refused.structuredContent.request_certainty,'declined');
+  assert.equal(refused.structuredContent.requester_advice[0].acceptable,'yes_after_fix');
+});
