@@ -3,6 +3,8 @@
 // preregistered workload. The shipped server therefore never changes a worker's pull width at runtime. This test pins
 // that behaviourally (src/server.mjs currently ignores capacity_feedback, which is schema only, so this is a regression
 // guard; capacity_feedback, retry-after and repeated outcomes leave the advice identical) and structurally
+// Not covered: claim-silence expiry (limits.json worker_claim_silence_ms, minimum 300000 ms) and idle-worker silence have no
+// test clock or short-window hook (CONFORMANCE_CLOCK_FILE only swaps the clock source), so they are not exercised here.
 // (no non-test module under src/ or bin/ outside pull-pacing.mjs references createPullPacing).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -47,16 +49,17 @@ fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
 fs.writeFileSync(path.join(home,'.config/dalan/limits.json'),JSON.stringify({max_claimed_outer_assignments:8,worker_lane_capacity:8}),{mode:0o600});
 const server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});
 let output='',errors='',exited=false,port,secret,call=0;
+const CALL_TIMEOUT_MS=15000;
 const closed=new Promise(resolve=>server.once('exit',()=>{exited=true;resolve();}));
 server.stdout.on('data',b=>{output+=b;const m=/^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(output);if(m)port=Number(m[1]);});
 server.stderr.on('data',b=>errors+=b);
 function admin(route,body,headers={}) {
   return new Promise((resolve,reject)=>{
-    const q=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve({status:r.statusCode,body:JSON.parse(b)}));});q.on('error',reject);q.end(JSON.stringify(withConsumer(route,body)));
+    const q=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method:'POST',timeout:CALL_TIMEOUT_MS,headers:{'content-type':'application/json',...headers}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve({status:r.statusCode,body:JSON.parse(b)}));});q.on('timeout',()=>q.destroy(new Error('admin call timed out: '+route)));q.on('error',reject);q.end(JSON.stringify(withConsumer(route,body)));
   });
 }
 async function rpc(name,args={}) {
-  const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
+  const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',signal:AbortSignal.timeout(CALL_TIMEOUT_MS),headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:++call,method:'tools/call',params:{name,arguments:args}})});
   const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b.result;
 }
 const parse=r=>{assert.equal(r.isError,false,JSON.stringify(r));return JSON.parse(r.content[0].text);};
@@ -67,7 +70,7 @@ const submit=id=>admin('/submit',{delivery:'none',owner_token:'synthetic-owner-c
 const advice=reply=>{
   const {evidence,...rest}=reply;
   return {
-    width:{next_action:reply.next_action,recommended_claims:reply.recommended_claims,demand_source:reply.demand_source,free_lanes:reply.free_lanes,ready_queued:reply.ready_queued,evidence},
+    width:{claim_offer:reply.claim_offer,next_action:reply.next_action,recommended_claims:reply.recommended_claims,demand_source:reply.demand_source,free_lanes:reply.free_lanes,ready_queued:reply.ready_queued,evidence},
     holds:Object.fromEntries(Object.entries(rest).filter(([key])=>/hold|retry|backoff|wait|pause|defer|until|delay/i.test(key))),
   };
 };
@@ -116,8 +119,28 @@ try {
   parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'failed',result:'rate limited',capacity_feedback:'capacity_rate_limited',retry_after_ms:900000}));
   assert.equal((await submit('req_width_refill_failed')).status,200);
   assert.deepEqual(await pulls(),baseline,`pull advice changed after a failed finish with capacity_rate_limited; ${WIRED}`);
-  console.log(`PASS ${n+1} capacity signals leave pull width, batch size and holds identical to the baseline`);
+  // Expired claims. A worker takes a job with the shortest lease the API allows (1 ms) and never reports. The maintenance
+  // tick (every 500 ms) expires the claim and requeues the job; the cycle waits for that, not for a fixed time. Pull
+  // advice after each expiry must equal the baseline, as must the reply to the claim that is going to expire.
+  const queuedCount=async()=>parse(await rpc('list_pending')).ready_queued;
+  for(let k=0;k<3;k++) {
+    const claimReply=parse(await rpc('claim',{next:1,claimant:'fixture-width',acquisition_id:'width-expiry-'+k,lease_ms:1}));
+    // The 1 ms grant is already past its deadline when the reply is built, so the receipt, not claims[], proves the grant.
+    const slot=claimReply.acquisition_receipt?.slots?.[0];
+    assert.equal(slot?.status,'granted','expiry cycle '+k+' was granted a job: '+JSON.stringify(claimReply));
+    assert.deepEqual(advice(claimReply),replyBaseline.claim,`claim reply advice changed on a 1 ms lease (expiry cycle ${k}); ${WIRED}`);
+    const until=Date.now()+10000;
+    let queued=await queuedCount();
+    while(queued<baseline.undeclared.width.ready_queued&&Date.now()<until){await new Promise(r=>setTimeout(r,100));queued=await queuedCount();}
+    assert.equal(queued,baseline.undeclared.width.ready_queued,`the bridge did not expire and requeue the 1 ms claim in expiry cycle ${k}`);
+    assert.deepEqual(await pulls(),baseline,`pull advice changed after claim expiry (expiry cycle ${k}); ${WIRED}`);
+  }
+  console.log(`PASS ${n+1} capacity signals and 3 expired claims leave pull width, batch size and holds identical to the baseline`);
 } finally {
-  if(!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;}
+  if(!exited){
+    try{process.kill(-server.pid,'SIGTERM');}catch{}
+    const grace=setTimeout(()=>{try{process.kill(-server.pid,'SIGKILL');}catch{}},5000);
+    await closed;clearTimeout(grace);
+  }
   if(process.env.KEEP_TEST_FIXTURES!=='1') fs.rmSync(home,{recursive:true,force:true});
 }
