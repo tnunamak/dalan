@@ -87,6 +87,7 @@
   },
   "limits": [
     "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
+    "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
     "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:931-940)."
   ],
   "route": {

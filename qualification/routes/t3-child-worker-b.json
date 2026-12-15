@@ -89,6 +89,7 @@
   },
   "limits": [
     "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
+    "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
     "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:90, exercised by scripts/acp-review-test.mjs:1446-1506). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:405)."
   ],
   "route": {
