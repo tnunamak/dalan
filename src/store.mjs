@@ -6666,7 +6666,7 @@ export class Store {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
       const kept=this.db.prepare('SELECT outcome,full_sha256 FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
-      if(!kept) {
+      if(!kept&&!jobDeletion(this.db,id)) {
         const s=Store.clipBytes(summary,limits.summary), r=Store.clipBytes(result,limits.result);
         this.db.prepare('INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,claim.epoch,worker,outcome,s,r,full,s!==summary||r!==result?1:0,this.stamp());
       }

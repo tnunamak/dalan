@@ -23,6 +23,8 @@ export function removeJobBytesInTransaction(db,id) {
   db.prepare('DELETE FROM artifacts WHERE request_id=?').run(id);
   db.prepare("UPDATE reports SET summary='',result='',workspace_evidence=NULL WHERE request_id=?").run(id);
   db.prepare('UPDATE notifications SET body=NULL,argv=NULL WHERE request_id=?').run(id);
+  // Output a worker filed after cancellation is stored here; it is result text too.
+  db.prepare('DELETE FROM late_evidence WHERE request_id=?').run(id);
   return artifacts.map(row=>row.path);
 }
 
