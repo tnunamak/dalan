@@ -18,13 +18,16 @@ function assertExpectedEvidence(report) {
   assert.deepEqual(report.variants?.map(({ id, status }) => [id, status]), EXPECTED_VARIANTS, 'full run variant evidence changed');
   assert.deepEqual(report.gateErrors, [], 'the conformance gate must report no errors');
   assert.equal(report.exitStatus, 0, 'the conformance gate must pass');
-  assert.equal(report.counts.PASS, 42, 'all fixture traces must have passed');
-  assert.equal(report.counts.FAIL, 0, 'fixture traces must not fail');
+  // 39 of 42 traces match exactly. T08, T20 and T26 differ only at their expire step by the stop observation v3 W1.2 requires
+  // (6d4f324d, Lead ruling C; runner.mjs KNOWN_V3_DIVERGENCES); the gate accepts nothing else.
+  assert.equal(report.counts.PASS, 39, 'all other fixture traces must have passed');
+  assert.equal(report.counts.FAIL, 3, 'only the three known v3 divergences may differ');
+  assert.deepEqual(report.traces.filter(t => t.status !== 'PASS').map(t => [t.id, t.semanticDivergences]), [['T08', [3]], ['T20', [4]], ['T26', [5]]], 'known v3 divergences, each only at its expire step');
 }
 
-const failingGate = { variants: EXPECTED_VARIANTS.map(([id, status]) => ({ id, status })), gateErrors: ['variant failure or non-run evidence'], exitStatus: 1, counts: { PASS: 42, FAIL: 0 } };
+const failingGate = { variants: EXPECTED_VARIANTS.map(([id, status]) => ({ id, status })), gateErrors: ['variant failure or non-run evidence'], exitStatus: 1, counts: { PASS: 39, FAIL: 3 }, traces: [['T08', [3]], ['T20', [4]], ['T26', [5]]].map(([id, semanticDivergences]) => ({ id, status: 'FAIL', semanticDivergences })) };
 assert.throws(() => assertExpectedEvidence(failingGate), /conformance gate must report no errors/, 'a failing gate must fail this test');
-const mutated = { variants: EXPECTED_VARIANTS.map(([id, status], i) => ({ id, status: i === 0 ? 'SAFETY_VIOLATED' : status })), gateErrors: [], exitStatus: 0, counts: { PASS: 42, FAIL: 0 } };
+const mutated = { variants: EXPECTED_VARIANTS.map(([id, status], i) => ({ id, status: i === 0 ? 'SAFETY_VIOLATED' : status })), gateErrors: [], exitStatus: 0, counts: { PASS: 39, FAIL: 3 }, traces: [['T08', [3]], ['T20', [4]], ['T26', [5]]].map(([id, semanticDivergences]) => ({ id, status: 'FAIL', semanticDivergences })) };
 assert.throws(() => assertExpectedEvidence(mutated), /full run variant evidence changed/, 'a V01 status mutation must fail for variant evidence');
 
 const result = spawnSync(process.execPath, ['scripts/conformance/runner.mjs', '--no-diagnostic', '--json'], { encoding: 'utf8', timeout: 900_000 });
