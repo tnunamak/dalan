@@ -266,6 +266,17 @@ test('a bridge restart neither repeats a wake nor resets its caps (V2 P6/T14, v3
   assert.equal(b.db.prepare("SELECT count(*) n FROM w2_effects WHERE state IN ('reserved','sending')").get().n,2);
 });
 
+test('an attention alert never shows host_accepted or turn_started: only a continue has a signed host receipt (W2a-63)', t => {
+  const {effects,state,tx,reserve}=ledger(t,{root:id=>id});
+  effects.bind({owner:'o',kind:'attention',route:'t3:thread-a',enabled:true,maxUnitCost:0});
+  const alert=tx(()=>effects.reserve({owner:'o',requestId:'job-alert',eventId:'alert-1',kind:'attention',route:'t3:thread-a',caller:'receiver',bodyDigest:digest('x'),cost:0}));
+  const cont=reserve({job:9});
+  for(const r of [alert,cont]) { assert.equal(effects.markSending(r.effectKey),true); assert.equal(effects.transition(r.effectKey,'sending','host_accepted'),true); }
+  const recent=effects.status('o',state.now).recent;
+  assert.equal(recent.find(r=>r.kind==='attention').state,'sent_unconfirmed','a T3 send outcome is not a host receipt');
+  assert.equal(recent.find(r=>r.kind==='continue').state,'host_accepted','a continue still shows the live stage');
+});
+
 test('a job sealed native_followed never gets a receiver continuation, on any binding (v3:356, W2a-26)', t => {
   const {db,reserve}=ledger(t);
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');

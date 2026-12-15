@@ -482,7 +482,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state),reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
+      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
     return out;
   }
 
