@@ -236,7 +236,10 @@ await rows('5 support status', {
     };
     const ordinary=run(['--json']);
     assert.equal(ordinary.status,0,ordinary.stderr);
-    assert.deepEqual(JSON.parse(ordinary.stdout),payload,'ordinary status is unchanged');
+    // The CLI adds owner-only local fields beside the server status: wake (3a93a829), trust (e1c27a64), caller_routes (36c189a2).
+    const {wake,trust,caller_routes:callerRoutes,...ordinaryStatus}=JSON.parse(ordinary.stdout);
+    assert(wake&&trust&&Array.isArray(callerRoutes),'owner status adds its local fields');
+    assert.deepEqual(ordinaryStatus,payload,'ordinary status is unchanged');
     const safe=run(['--support','--json']);
     assert.equal(safe.status,0,safe.stderr);
     assert.equal(safe.stderr,'');
