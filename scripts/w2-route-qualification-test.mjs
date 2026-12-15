@@ -1,103 +1,122 @@
+// W2b-48 (second half). v3 "Route records and live proof": a capability is qualified only when the route record holds passing live
+// receipts for every scenario, on the exact serving release; Amendment 10: each caller pairing qualifies its own route; v3 ~413/P3:
+// certify at most 30 days, invalidate at once on release, protocol or permission drift. The caller is the route-record decision.
 import { strict as assert } from 'node:assert';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
-  certifyRoute, describeRouteQualification, routeQualification, ROUTE_CERT_MAX_MS,
+  certifyRoute, describeRouteQualification, qualifyRoute, routeQualification, decideRoute, ROUTE_CERT_MAX_MS, ROUTE_CERT_MEANING,
 } from '../src/w2-route-qualification.mjs';
 
-const route='harness:claude', clarify='harness:claude:clarify';
+const route='harness:claude@worker-a', paired='chatgpt-dots';
 const installation={installationId:'fictional-installation', incarnation:1};
-const fingerprint={release:'fictional-release/harness-1',protocol:'fixture-v1',permission:'isolated-mode-fixture'};
+const SERVING='a'.repeat(64);
+const fingerprint={release:`${SERVING}/harness-1`,protocol:'fixture-v1',permission:'isolated-mode-fixture'};
 const stamp=Date.UTC(2026,0,1);
 const nowAt=(ms=stamp)=>({status:'verified',L:ms,U:ms});
 const timeSource='settlement.clock';
+const refs=[{receipt_id:'r1',scenario:'submit',work_id:'req_a',attempt_id:'run_a',evidence_ref:'ref-a'},
+  {receipt_id:'r2',scenario:'clarification',work_id:'req_b',attempt_id:'run_b',evidence_ref:'ref-b'}];
+const passing={qualified:true,reasons:[],receipt_refs:refs};
 
 function fixture(t) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
-  db.exec(`
-    CREATE TABLE w2_bindings(binding_id TEXT PRIMARY KEY, route TEXT, kind TEXT);
-    CREATE TABLE w2_effects(effect_key TEXT PRIMARY KEY, binding_id TEXT, installation_id TEXT, incarnation INTEGER, action_kind TEXT);
-    CREATE TABLE w2_host_receipts(receipt_id TEXT PRIMARY KEY, effect_key TEXT, installation_id TEXT,
-      incarnation INTEGER, stage TEXT, source TEXT, payload_b64 TEXT, verified_ms INTEGER);
-    INSERT INTO w2_bindings VALUES ('master-binding','harness:claude','continue'),('clarify-binding','harness:claude:clarify','continue');
-    INSERT INTO w2_effects VALUES ('master-effect','master-binding','fictional-installation',1,'continue'),
-      ('clarify-effect','clarify-binding','fictional-installation',1,'continue');
-  `);
-  // These are offline rows in an isolated in-memory test, not installed observations.
-  const seed=({id='receipt-master',effect='master-effect',observed=fingerprint,stage='turn_started',at=stamp}={})=>{
-    const payload=Buffer.from(JSON.stringify(observed?{route_fingerprint:observed}:{})).toString('base64url');
-    db.prepare('INSERT INTO w2_host_receipts VALUES (?,?,?,?,?,?,?,?)')
-      .run(id,effect,installation.installationId,installation.incarnation,stage,'receipt',payload,at);
-    return id;
-  };
-  const config={route,installation,fingerprint,now:nowAt()};
-  const certify=(options={})=>certifyRoute(db,{...config, timeSource,evidenceReceiptId:'receipt-master',...options});
+  const config={route,installation,paired_route:paired,serving_release_id:SERVING,fingerprint,now:nowAt()};
+  const certify=(options={})=>certifyRoute(db,{...config,timeSource,decision:passing,...options});
   const read=(options={})=>routeQualification(db,{...config,...options});
+  const qualify=(options={})=>qualifyRoute(db,{...config,timeSource,decide:()=>passing,...options});
   const describe=(options={})=>describeRouteQualification(db,{...config,...options});
-  return {seed,certify,read,describe};
+  return {db,certify,read,qualify,describe};
 }
 
-test('configured and offline evidence cannot qualify an unobserved route', t=>{
-  const {seed,certify,read}=fixture(t);
+test('no certificate without a passing decision: failing, empty refs, unavailable module and a host receipt alone',t=>{
+  const {db,certify,read,qualify}=fixture(t);
   assert.deepEqual(read(),{ok:false,reason:'route_unqualified',detail:'no_certificate'});
-  assert.equal(certify().ok,false);
-  seed({observed:null});
-  assert.equal(certify().ok,false,'a verified turn without a witnessed fingerprint is not exact route certification');
-});
-
-test('a different route or stage cannot certify even with the same pairing', t=>{
-  const {seed,certify,read}=fixture(t);
-  seed({effect:'clarify-effect'});
-  seed({id:'uncertain-receipt',stage:'uncertain'});
-  assert.equal(certify().ok,false);
-  assert.equal(certify({route:clarify,evidenceReceiptId:'uncertain-receipt'}).ok,false);
+  assert.equal(certify({decision:{qualified:false,reasons:['no live receipt'],receipt_refs:refs}}).ok,false);
+  assert.equal(certify({decision:{qualified:true,reasons:[],receipt_refs:[]}}).ok,false);
+  assert.equal(certify({decision:undefined}).ok,false);
+  assert.equal(qualify({decide:()=>{throw new Error('boom');}}).ok,false);
+  assert.equal(qualify({decide:undefined}).ok,false,'no route-decision module reads unqualified');
+  assert.deepEqual(decideRoute({route_id:route},undefined).reasons,['route_decision_unavailable']);
+  // a turn_started host receipt alone (the old evidence path) no longer certifies
+  assert.equal(certifyRoute(db,{route,installation,paired_route:paired,serving_release_id:SERVING,fingerprint,evidenceReceiptId:'any',now:nowAt(),timeSource}).ok,false);
   assert.equal(read().detail,'no_certificate');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_route_certificates').get().n,0);
 });
 
-test('verified equality, time source and a bounded horizon govern a certificate',t=>{
-  const {seed,certify,read}=fixture(t);
-  seed();
+test('a passing decision issues a certificate that stores its receipt refs and says what it proves',t=>{
+  const {certify,read,qualify,describe}=fixture(t);
+  const first=qualify();
+  assert.equal(first.ok,true);
+  assert.match(first.certificate.evidence_receipt_id,/^decision:[0-9a-f]{64}$/);
+  assert.equal(certify().ok,true,'a replay with the same refs keeps one certificate');
+  assert.equal(read().certificate.certificate_id,first.certificate.certificate_id);
+  assert.equal(describe().meaning,ROUTE_CERT_MEANING);
+  assert.match(ROUTE_CERT_MEANING,/no wake was observed/);
+});
+
+test('the serving release must equal the fingerprint release part',t=>{
+  const {certify}=fixture(t);
+  assert.equal(certify({serving_release_id:'b'.repeat(64)}).detail,'release_drift');
+  assert.equal(certify({serving_release_id:'unknown'}).detail,'release_drift');
+});
+
+test('a certificate on release N reads unqualified on N+1',t=>{
+  const {qualify,read}=fixture(t);
+  assert.equal(qualify().ok,true);
+  const next={...fingerprint,release:`${'c'.repeat(64)}/harness-1`};
+  assert.equal(read({fingerprint:next}).detail,'release_drift');
+  assert.equal(qualify({fingerprint:next,serving_release_id:'c'.repeat(64),decide:()=>({qualified:false,reasons:['no receipts on N+1'],receipt_refs:[]})}).detail,'release_drift');
+});
+
+test('a certificate past 30 days reads expired and the clamp holds',t=>{
+  const {certify,read}=fixture(t);
   assert.equal(certify({expiresAtMs:stamp+ROUTE_CERT_MAX_MS*2}).ok,true);
-  const accepted=read();
-  assert.equal(accepted.ok,true);
-  assert.equal(accepted.certificate.time_source,timeSource);
-  assert.equal(accepted.certificate.expires_at_ms,stamp+ROUTE_CERT_MAX_MS);
+  assert.equal(read().certificate.expires_at_ms,stamp+ROUTE_CERT_MAX_MS);
   assert.equal(read({now:{status:'verified',L:stamp+ROUTE_CERT_MAX_MS-1,U:stamp+ROUTE_CERT_MAX_MS}}).detail,'expired');
   assert.equal(read({now:{status:'unverified',L:stamp,U:stamp}}).detail,'time_unknown');
 });
 
-for (const field of ['release','protocol','permission']) {
-  test(`exact ${field} and an observed value are required`,t=>{
-    const {seed,certify,read,describe}=fixture(t);
-    seed();
-    assert.equal(certify().ok,true);
+for (const field of ['protocol','permission']) {
+  test(`a ${field} change invalidates a certificate`,t=>{
+    const {qualify,read,describe}=fixture(t);
+    assert.equal(qualify().ok,true);
     const changed={...fingerprint,[field]:'successor'};
     assert.equal(read({fingerprint:changed}).detail,`${field}_drift`);
     assert.equal(read({fingerprint:{...fingerprint,[field]:'unknown'}}).detail,`${field}_drift`);
+    assert.equal(qualify({fingerprint:changed,decide:()=>({qualified:false,reasons:[],receipt_refs:[]})}).detail,`${field}_drift`);
     assert.equal(describe({fingerprint:changed}).successor.label,'successor, uncertified');
   });
 }
 
-test('a certificate cannot be used by a different installation or incarnation',t=>{
-  const {seed,certify,read}=fixture(t);
-  seed();
-  assert.equal(certify().ok,true);
+test('a passing decision for pairing A never qualifies pairing B',t=>{
+  const {qualify,read}=fixture(t);
+  assert.equal(qualify().ok,true);
+  assert.equal(read({paired_route:'muse-hosted'}).detail,'other_pairing');
+  assert.equal(qualify({paired_route:'muse-hosted',decide:()=>({qualified:false,reasons:[],receipt_refs:[]})}).detail,'other_pairing');
   assert.equal(read({installation:{...installation,incarnation:2}}).detail,'other_pairing');
   assert.equal(read({installation:{...installation,installationId:'other-fixture'}}).detail,'other_pairing');
 });
 
-test('a superseded observation cannot re-arm the earlier route fingerprint',t=>{
-  const {seed,certify,read}=fixture(t);
-  seed();
-  const first=certify();
-  assert.equal(first.ok,true);
-  const successor={...fingerprint,permission:'successor-mode'};
-  const at=stamp+1000;
-  seed({id:'new-receipt',observed:successor,at});
-  const next=certify({evidenceReceiptId:'new-receipt',fingerprint:successor,now:nowAt(at)});
-  assert.equal(next.ok,true);
-  assert.notEqual(next.certificate.certificate_id,first.certificate.certificate_id);
-  assert.equal(certify({now:nowAt(at+1)}).ok,false);
-  assert.equal(read({fingerprint:successor,now:nowAt(at+1)}).ok,true);
+test('qualifyRoute asks the decision once with the route, pairing and serving release, and not when a certificate is valid',t=>{
+  const {qualify}=fixture(t);
+  const calls=[];
+  const decide=input=>{calls.push(input);return passing;};
+  assert.equal(qualify({decide}).ok,true);
+  assert.deepEqual(calls,[{route_id:route,paired_route:paired,serving_release_id:SERVING}]);
+  assert.equal(qualify({decide}).ok,true);
+  assert.equal(calls.length,1,'a valid certificate short-circuits');
+});
+
+test('the same receipts cannot re-issue a certificate after a permission drift or after 30 days; new receipts can',t=>{
+  const {qualify,db}=fixture(t);
+  assert.equal(qualify().ok,true);
+  const changed={...fingerprint,permission:'successor'};
+  assert.equal(qualify({fingerprint:changed}).detail,'permission_drift','the old receipts were seen under the old permission');
+  const late={status:'verified',L:stamp+ROUTE_CERT_MAX_MS+1,U:stamp+ROUTE_CERT_MAX_MS+1};
+  assert.equal(qualify({now:late}).detail,'expired');
+  const fresh={qualified:true,reasons:[],receipt_refs:[{...refs[0],receipt_id:'r9',evidence_ref:'ref-new'}]};
+  assert.equal(qualify({fingerprint:changed,decide:()=>fresh}).ok,true,'new evidence under the new permission re-certifies');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_route_certificates').get().n,2);
 });
