@@ -47,6 +47,11 @@ test('revoking an OAuth client connection stops every result read it had; the ow
   const client = await pairWithRefresh(bridge, 'lark');
   assert.ok(client.refresh, 'the client holds a refresh token');
 
+  // The OAuth MCP surface is a worker surface: it has no submit or offer tool, so an OAuth connection cannot be a requester. The
+  // requester tools (dalan_work_offer, dalan_work_recover, ...) are the local stdio MCP and CLI, which hold the owner key.
+  const listed = (await bridge.rpc(client.access, 'tools/list')).result.tools.map(tool => tool.name);
+  assert.deepEqual(listed.filter(name => /submit|offer|work_/.test(name)), [], `an OAuth connection gained a requester tool: ${listed}`);
+
   const id = 'req_w6b_38', cap = 'owner-token-w6b-38';
   const submit = await admin(bridge, 'POST', '/submit', { consumer: 'owner-digest', worker: 'lark', delivery: 'none', owner_token: cap,
     assignment: { schema_version: 1, request_id: id, brief: 'revoked read', inputs: [], expected_output: 'answer', execution_scope: 'read-only' } });
