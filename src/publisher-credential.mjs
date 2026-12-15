@@ -61,6 +61,25 @@ export function publisherGitEnv(credential, base = process.env, gh = base.DALAN_
     GIT_CONFIG_COUNT: String(config.length), ...Object.fromEntries(config.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])) };
 }
 
+// The author and committer of every publication commit (v3 Amendment: the dedicated publisher login's identity). The name is the
+// attestation's principal; the email is its optional `commit_email`, else the principal's GitHub noreply address. The checkout's own
+// user.name and user.email are never read. Returns the GIT_AUTHOR_* and GIT_COMMITTER_* variables, or null when the attestation holds
+// no usable identity (then the caller refuses git_identity_missing before any write). `date` is "<seconds> <zone>".
+export function publisherCommitIdentity(credential, date) {
+  const principal = credential?.attestation?.principal, explicit = credential?.attestation?.commit_email;
+  if (typeof principal !== 'string' || !/^[^<>\u0000-\u001f\u007f]{1,250}$/u.test(principal) || principal !== principal.trim()) return null;
+  let email;
+  if (explicit !== undefined) {
+    if (typeof explicit !== 'string' || !/^[^\s<>@\u0000-\u001f\u007f]{1,100}@[^\s<>@\u0000-\u001f\u007f]{1,150}$/u.test(explicit)) return null;
+    email = explicit;
+  } else {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(principal)) return null;
+    email = principal + '@users.noreply.github.com';
+  }
+  const when = date ?? Math.floor(Date.now() / 1000) + ' +0000';
+  return Object.fromEntries(['AUTHOR', 'COMMITTER'].flatMap(role => [['GIT_' + role + '_NAME', principal], ['GIT_' + role + '_EMAIL', email], ['GIT_' + role + '_DATE', when]]));
+}
+
 // The one URL a publication reaches the repository by, whatever the checkout's own remote says.
 export const publisherRemote = repo => 'https://github.com/' + repo + '.git';
 

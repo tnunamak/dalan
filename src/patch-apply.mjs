@@ -1,7 +1,7 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
-import { publisherGhEnv, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
+import { publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -541,7 +541,7 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
 
 // Validate the exact object the private index produced. The reported tree and
 // parent are not enough: the commit can also carry different identity, text or
-// headers. This uses the selected legacy identity, not an enrolled signer.
+// headers. This uses the publisher login's identity, not an enrolled signer.
 function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,budget}) {
   const identity=role=>env['GIT_'+role+'_NAME']+' <'+env['GIT_'+role+'_EMAIL']+'> '+env['GIT_'+role+'_DATE'];
   const expected=Buffer.from([
@@ -587,33 +587,18 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     return r.stdout.trim();
   };
   const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?publisherGitEnv(publisher):undefined);
-  // Use the established read-only identity values of the legacy operator, not a new signer.
-  // Identity lookup does not run a hook or filter. Drop any inherited Git repository/index/config redirection.
-  const identityKeys = new Set(['GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_AUTHOR_DATE',
-    'GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_COMMITTER_DATE']);
-  const identityEnv = Object.fromEntries(Object.entries(process.env)
-    .filter(([key])=>!key.startsWith('GIT_') || identityKeys.has(key)));
-  identityEnv.GIT_TERMINAL_PROMPT='0';
-  identityEnv.GIT_NO_LAZY_FETCH='1';
-  if(commitDate!=null) identityEnv.GIT_AUTHOR_DATE=identityEnv.GIT_COMMITTER_DATE=commitDate;
   const privateEnv=gitEnv();
   delete privateEnv.GIT_ASKPASS;
   privateEnv.GIT_TERMINAL_PROMPT='0';
   privateEnv.GIT_NO_REPLACE_OBJECTS='1';
   const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(process.env.DALAN_GIT||'git',cwd,
     ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],label,cleanup,env);
-  const legacyIdentity=()=>{
-    const env={...privateEnv};
-    for(const role of ['AUTHOR','COMMITTER']) {
-      const identity=prepGit(dir,['var','GIT_'+role+'_IDENT'],'read legacy local commit identity',undefined,identityEnv);
-      const parts=/^([^<>\u0000-\u001f\u007f]{1,250}) <([^<>\u0000-\u001f\u007f]{1,250})> (\d{1,16}) ([+-]\d{4})$/u.exec(identity);
-      if(!parts) throw publicationError('selection','materialize needs a bounded local commit identity');
-      const [,name,email,seconds,zone]=parts;
-      env['GIT_'+role+'_NAME']=name;
-      env['GIT_'+role+'_EMAIL']=email;
-      env['GIT_'+role+'_DATE']=commitDate??(seconds+' '+zone);
-    }
-    return env;
+  // Author and committer are the publisher login's (publisher.json principal); the checkout's own identity is never read.
+  const publisherIdentity=()=>{
+    const env=publisherCommitIdentity(publisher,commitDate??undefined);
+    if(!env) throw prerequisiteError('git_identity_missing','the publisher attestation names no usable commit identity (principal or commit_email); nothing pushed',
+      'repair publisher.json: principal must be the publisher GitHub login, and commit_email, if present, one plain email address');
+    return {...privateEnv,...env};
   };
   const ghRepo = 'github.com/' + repo;
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher));
@@ -690,13 +675,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
         'sign gh out of every github.com account but the owner\'s (gh auth logout --hostname github.com --user <other>), or publish the branch only');
       draft=false; draftRefused='draft_route_unfenced';
     }
-    try { legacyIdentity(); }
-    catch(error) {
-      if(error.publicationCode) throw error;
-      const target = shellWord(dir);
-      throw prerequisiteError('git_identity_missing','git has no author identity in this checkout'+(/\): (.+)$/.exec(error.message)?' ('+/\): (.+)$/.exec(error.message)[1]+')':''),
-        'git -C '+target+' config user.name "Your Name" && git -C '+target+' config user.email you@example.com');
-    }
+    publisherIdentity();
   }
   // The checkout's own remote only proves it is a clone of this repository. Every network step reaches GitHub over HTTPS with the
   // publisher login, so a url.insteadOf to ssh or an ssh key can never stand in for it.
@@ -802,7 +781,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     if(createHash('sha256').update(body).digest('hex')!==sha256) {
       throw publicationError('selection','materialize sealed patch changed during preparation');
     }
-    const commitEnv=legacyIdentity();
+    const commitEnv=publisherIdentity();
     // No checkout means no checkout filters and no unrelated worktree files to stage.
     // Build the one commit this publication pushes: the sealed patch applied as written in a private index on the job's own base,
     // checked and committed. A moved base never changes this commit.
@@ -833,7 +812,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     for(const name of prepared.paths) scanPublicationText(Buffer.from(name),budget);
     verifyPreparedBlobs(worktree,prepared.objects,budget,privateEnv);
     prepGit(worktree,['-c','i18n.commitEncoding=UTF-8','commit','--no-gpg-sign','--cleanup=verbatim','-m',title,'-m',introduction],
-      'commit private index with local identity',
+      'commit private index with the publisher identity',
       undefined,commitEnv);
     const [preparedHead,parent,committedTree,...preparedExtra]=prepGit(worktree,['show','-s','--format=%H %P %T','HEAD'],
       'read exact prepared commit').split(/\s+/u);

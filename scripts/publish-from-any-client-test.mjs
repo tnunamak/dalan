@@ -101,10 +101,7 @@ try {
   process.env.DALAN_SSH = path.join(root, 'ssh-stub');
   fs.unlinkSync(aliasHost);
 
-  // git has no author identity: say how to set one before anything is pushed.
-  git(work, 'config', '--unset', 'user.name'); git(work, 'config', '--unset', 'user.email'); git(work, 'config', 'user.useConfigOnly', 'true');
-  await reject(publish('anyclient_identity'), 'git_identity_missing', 'git -C ' + work + ' config user.name "Your Name" && git -C ' + work + ' config user.email you@example.com');
-  git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
+  // The checkout's own git identity is never used (W3 F2); the refusal for an unusable publisher identity is tested in apply-test.mjs.
   assert.equal(git(root, '--git-dir=' + bare, 'for-each-ref', 'refs/heads/dalan'), '', 'no refusal pushed a branch');
 
   // A failed git or gh command says what it said, redacted and bounded.

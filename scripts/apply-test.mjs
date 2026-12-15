@@ -10,6 +10,7 @@ import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { publisherAttestationFile } from '../src/publisher-credential.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -365,6 +366,16 @@ try {
   empty();
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   fs.unlinkSync(fail);
+  // W3 F2: a publisher attestation with no usable commit identity (here an invalid commit_email) refuses git_identity_missing before any write, whatever the checkout's identity is.
+  {
+    const file=publisherAttestationFile(fixtureConfig), good=fs.readFileSync(file,'utf8');
+    fs.writeFileSync(file,JSON.stringify({...JSON.parse(good),commit_email:'not an <email>'}));
+    const noIdentity=await materialize('--approve');
+    fs.writeFileSync(file,good);
+    assert.notEqual(noIdentity.code,0);
+    assert.match(noIdentity.stdout+noIdentity.stderr,/git_identity_missing/);
+    empty();
+  }
   // pr create fails after a fresh push although the draft exists: the draft is found, not stranded.
   fs.writeFileSync(createFails,'');
   const published=await materialize('--approve');
@@ -376,7 +387,8 @@ try {
   branch='refs/heads/'+publishedBranch;
   assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
   assert.equal(git(bare,'cat-file','-t',branch+':new.txt'),'blob');
-  assert.equal(git(bare,'show','-s','--format=%ae',branch),'materialize@example.test');
+  // W3 F2: the commit carries the publisher login's identity (publisher.json principal), never the checkout's own user.name/user.email.
+  assert.equal(git(bare,'show','-s','--format=%an <%ae> | %cn <%ce>',branch),'fixture <fixture@users.noreply.github.com> | fixture <fixture@users.noreply.github.com>');
   const args=JSON.parse(fs.readFileSync(trace,'utf8').trim());
   assert.ok(args.includes('--draft'));
   assert.equal(args[args.indexOf('--base')+1],'main');
