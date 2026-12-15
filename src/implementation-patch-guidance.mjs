@@ -1,6 +1,9 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
-import {publishEntry,workGrantProblem} from './publication-authority.mjs';
-export const IMPLEMENTATION_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
+import {RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
+// Every job that is not given push guidance (v3 Amendment 12): the sealed patch is the whole return and the owner publishes it.
+export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not push a branch or open a pull request: the owner publishes it.";
+export const IMPLEMENTATION_PATCH_GUIDANCE=IMPLEMENTATION_SEALED_PATCH_GUIDANCE+" "+IMPLEMENTATION_NO_PUSH_GUIDANCE;
 export const SPLIT_IMPLEMENTATION_BRIEF_BYTES=70*1024;
 
 // A read-only job on a pinned repository has that revision checked out by the bridge. A worker that clones the
@@ -12,20 +15,18 @@ export function repositoryReadJob(assignment) {
     Array.isArray(assignment.inputs)&&assignment.inputs.some(input=>typeof input?.github_repo==='string');
 }
 
-export const IMPLEMENTATION_DRAFT_PR_GUIDANCE=IMPLEMENTATION_PATCH_GUIDANCE+" Once the patch is sealed, recheck this work's publication authority before each external write. Only if it still covers the exact repository and your client independently permits publication, use your own GitHub access to create a new branch named dalan/<request_id> from this job's pinned base commit and open a draft pull request against the base branch the brief names, or the repository's default branch if it names none. Put its verified URL on the first line of the report as PR: <url>. Never push to the base or any existing branch, force-push, or merge. Do not publish private inputs. If scope, authority, or GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.";
-
-function isDraftPrEligible(assignment,authority) {
-  if(authority?.publish_restriction!==undefined||!Array.isArray(assignment.inputs)) return false;
-  const repositories=assignment.inputs.filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
-  if(!repositories.length||repositories.some(repo=>typeof repo!=='string'||!publishEntry.test('repo:'+repo))) return false;
-  const repos=new Set(repositories.map(repo=>repo.toLowerCase()));
-  return repos.size===1&&workGrantProblem(authority,repositories[0])===null;
+// Only for a job the bridge found eligible (src/worker-self-push.mjs): the worker setting is on, the job asked, the repository
+// is on the worker's allowlist and the owner's grant covers it. The branch lies outside refs/heads/dalan/v1/, which W3 publication
+// owns. The worker still returns the sealed patch, and a returned patch is published only through the owner's materialize.
+export function workerPushGuidance(branch) {
+  return IMPLEMENTATION_SEALED_PATCH_GUIDANCE+` The owner allows this worker to push for this job. Once the patch is sealed, you may use your own existing GitHub access to push a new branch named ${branch} from this job's pinned base commit and open a draft pull request against the base branch the brief names, or the repository's default branch if it names none. Put each branch or pull request URL you create on the first line of the report as PR: <url>. You still return the sealed patch. Never push to the base or any existing branch, never use a branch under dalan/v1/, never force-push, and never merge. Do not publish private inputs. Dalan labels what you report as worker published, outside its publication checks. If GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.`;
 }
 
-export function implementationGuidance(base,assignment,{workspaceReads=false,publish,publicationAuthority}={}) {
+export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush}={}) {
   if(assignment?.execution_scope==='implementation') {
-    const draft=publish==='draft_pr'&&isDraftPrEligible(assignment,publicationAuthority);
-    return base+' '+(draft?IMPLEMENTATION_DRAFT_PR_GUIDANCE:IMPLEMENTATION_PATCH_GUIDANCE);
+    const branch=workerPush?.branch;
+    const push=typeof branch==='string'&&branch&&!(`refs/heads/${branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
+    return base+' '+(push?workerPushGuidance(branch):IMPLEMENTATION_PATCH_GUIDANCE);
   }
   return workspaceReads&&repositoryReadJob(assignment)?base+' '+REPOSITORY_READ_GUIDANCE:base;
 }

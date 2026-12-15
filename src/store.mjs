@@ -9,6 +9,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
+import {workerPushDecision} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -5224,7 +5225,10 @@ export class Store {
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
       {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment)});
   }
-  // v3 Amendment 12 item 3a: the job's own ask for worker push, recorded once at submit by whoever may set it.
+  // v3 Amendment 12 item 3a: push guidance only when the worker's setting is on, this job asked, its repository is on that
+  // worker's allowlist and (for a requester who is not the owner) the owner's relationship grant covers it. Every other job,
+  // including a job to a worker whose setting is on that did not ask, is told to return the sealed patch. A job that is given
+  // the guidance is marked here, before the text leaves, so the mark and the instruction cannot disagree.
   workerPushAsk(id) {
     return this.db.prepare('SELECT * FROM worker_push_jobs WHERE request_id=?').get(id)??null;
   }
@@ -5232,11 +5236,17 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());
   }
   publicationGuidanceOptions(worker,assignment) {
-    const publish=this.workers.workers.get(worker)?.publish;
-    if(publish!=='draft_pr'||assignment?.execution_scope!=='implementation'||!assignment.request_id)return {};
-    // Preference alone cannot grant a publication effect. An unreadable grant means patch only.
-    try { return {publish,publicationAuthority:this.publicationAuthority(assignment.request_id)}; }
-    catch { return {}; }
+    const id=assignment?.request_id;
+    if(assignment?.execution_scope!=='implementation'||!id) return {};
+    try {
+      const ask=this.workerPushAsk(id);
+      const repo=assignment.inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo;
+      const decision=workerPushDecision({worker,assignment,setting:this.workers.workers.get(worker)?.workerSelfPush,ask,
+        allowed:typeof repo==='string'&&this.workers.allowsRepo?.(worker,repo)===true,authority:this.publicationAuthority(id)});
+      if(!decision) return {};
+      this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
+      return {workerPush:{branch:decision.branch}};
+    } catch { return {}; } // An unreadable fact means patch only.
   }
   // Set by the server, which alone knows whether workspace tools are enabled for a worker. Without it, no guidance
   // or finish check points a worker at tools it may not have.

@@ -1,6 +1,12 @@
 // v3 Amendment 12: a worker may be told it can push a branch and open a draft pull request under its own access,
-// only when the owner's per-worker setting is on and the job asked for it (see the rest of the rule in the guidance gate).
-// This part of the module checks the ask itself at submit. It never publishes anything.
+// only when four things hold: the owner's per-worker setting "worker push" is on (default off), this job asked for it,
+// the repository is on that worker's allowlist, and, for a requester who is not the owner, the owner's relationship
+// grant covers it. Dalan cannot confine what a worker does with credentials it holds; this module decides only what
+// Dalan's instructions say and how Dalan labels what comes back. It never publishes anything itself.
+import {workGrantProblem} from './publication-authority.mjs';
+
+// The reserved namespace W3 publication writes to. A worker's own branch is never named here, and a reported ref here is refused.
+export const RESERVED_PUBLISHER_NAMESPACE='refs/heads/dalan/v1/';
 
 const refuse=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 export const WORKER_SELF_PUSH_CODES=Object.freeze(['worker_push_invalid','worker_push_not_requester','worker_push_not_owner','worker_push_changed','worker_push_misplaced','worker_push_route_unsupported','worker_published_reserved_ref','worker_published_invalid']);
@@ -28,4 +34,25 @@ export function checkWorkerPushAsk({wanted,asker,stored,assignment,routed=false,
   // A retry of an existing job cannot add, drop or flip the ask.
   if(existing&&(wanted===true)!==Boolean(stored)) throw refuse('worker_push_changed','worker_push cannot be changed after the job was submitted');
   return wanted===true?{asked_by:asker}:null;
+}
+
+// The branch a worker is told to use. Outside the reserved publisher namespace by construction.
+export function workerPushBranch(worker,requestId) {
+  if(typeof worker!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof requestId!=='string'||!/^[-\w]{8,128}$/.test(requestId)) return null;
+  const branch=`worker/${worker}/${requestId}`;
+  return `refs/heads/${branch}`.startsWith(RESERVED_PUBLISHER_NAMESPACE)?null:branch;
+}
+
+// Whether this job gets push guidance. Fails closed: any missing fact means a sealed patch and no push.
+// setting: the worker record's worker_push; ask: the job's recorded ask; allowed: repo is on this worker's allowlist;
+// authority: the job's relationship (publication-authority.mjs).
+export function workerPushDecision({worker,assignment,setting,ask,allowed,authority}) {
+  if(assignment?.execution_scope!=='implementation'||setting!==true||!ask) return null;
+  const repos=Array.isArray(assignment.inputs)?assignment.inputs.filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo):[];
+  if(repos.length!==1||typeof repos[0]!=='string'||new Set(repos.map(r=>r.toLowerCase())).size!==1||allowed!==true) return null;
+  if(authority?.publish_restriction!==undefined) return null;
+  // The owner asking for their own job needs no grant. Anyone else needs the owner's relationship grant to cover the repository.
+  if(ask.asked_by!=='owner'&&workGrantProblem(authority,repos[0])!==null) return null;
+  const branch=workerPushBranch(worker,assignment.request_id);
+  return branch?{branch,repo:repos[0]}:null;
 }

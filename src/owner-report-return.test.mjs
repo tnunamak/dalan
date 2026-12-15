@@ -166,47 +166,10 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
   assert.equal(implementationCompletionWarning(assignment.execution_scope,'blocked',null),null);
 });
 
-test('draft PR preference is opt-in and never replaces scope or publication authority',()=>{
-  const repo='owner/example';
-  const assignment={request_id:'fixture',execution_scope:'implementation',inputs:[{github_repo:repo}]};
-  const allow={relationship_id:'rel_fixture',ended:false,publish_grant:['repo:'+repo]};
-  const base='Observe scope.';
-  const exact=base+' '+IMPLEMENTATION_PATCH_GUIDANCE;
-  assert.equal(implementationGuidance(base,assignment),exact);
-  assert.equal(implementationGuidance(base,assignment,{publish:'patch',publicationAuthority:allow}),exact);
-  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr'}),exact);
-  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,ended:true}}),exact);
-  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,publish_grant:['repo:owner/other']}}),exact);
-  assert.equal(implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:{...allow,publish_restriction:'attachment_lineage_unverified'}}),exact);
-  assert.equal(implementationGuidance(base,{...assignment,inputs:[]},{publish:'draft_pr',publicationAuthority:allow}),exact);
-  assert.equal(implementationGuidance(base,{...assignment,inputs:[...assignment.inputs,{github_repo:'owner/other'}]},{publish:'draft_pr',publicationAuthority:allow}),exact);
-  const readonly={...assignment,execution_scope:'read-only'};
-  assert.equal(implementationGuidance(base,readonly,{workspaceReads:true,publish:'draft_pr',publicationAuthority:allow}),
-    implementationGuidance(base,readonly,{workspaceReads:true}));
-  const draft=implementationGuidance(base,assignment,{publish:'draft_pr',publicationAuthority:allow});
-  assert.match(draft,/sealed patch is required/);
-  assert.match(draft,/dalan\/<request_id>/);
-  assert.match(draft,/first line.*PR: <url>/);
-  assert.match(draft,/never pushes a base or existing branch|Never push to the base or any existing branch/);
-  assert.match(draft,/grants no permission/);
-});
-
-test('worker publish preference validates and reaches store claim guidance',()=>{
-  const make=publish=>parseWorkers({workers:{helper:{repos:['owner/example'],...(publish===undefined?{}:{publish})}}},{builtin:true});
-  assert.equal(make().workers.get('helper').publish,undefined);
-  assert.equal(make('patch').workers.get('helper').publish,'patch');
-  assert.equal(make('draft_pr').workers.get('helper').publish,'draft_pr');
-  assert.throws(()=>make('merge'),/helper\.publish must be "patch" or "draft_pr"/);
-  assert.throws(()=>make(null),/helper\.publish/);
-  const assignment={request_id:'fixture',execution_scope:'implementation',inputs:[{github_repo:'owner/example'}]};
-  const facade={workers:make('draft_pr'),workerClaimGapMs:()=>0,workerHeartbeatMs:()=>null,workspaceReadsAvailable:()=>false,publicationGuidanceOptions:Store.prototype.publicationGuidanceOptions,
-    publicationAuthority(id){assert.equal(id,'fixture');return {relationship_id:'rel_fixture',ended:false,publish_grant:['repo:owner/example']};}};
-  assert.match(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
-  facade.publicationAuthority=()=>{throw new Error('unavailable');};
-  assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
-});
-
-import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker} from './worker-self-push.mjs';
+// v3 Amendment 12 (worker self-publication). A job gets push guidance only when the worker setting is on, the job asked, its
+// repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
+import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {setWorkerSelfPush} from './workers.mjs';
 
 test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
@@ -250,6 +213,64 @@ test('A12-1 the ask for worker push is refused at submit unless the job\'s own a
   assert.deepEqual(check({wanted:true,existing:true,stored:{asked_by:'requester'}}),{asked_by:'requester'},'an exact retry is accepted');
   assert.throws(()=>check({wanted:true,routed:true}),{code:'worker_push_route_unsupported'});
   assert.throws(()=>check({wanted:undefined,assignment:{worker_push:true}}),{code:'worker_push_misplaced'},'the field is not part of the assignment text');
+});
+
+// A job in each state the rule names. Store-level, so the guidance is the one a claim would carry.
+function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'],repo='owner/example',allow=['owner/example'],id='a12_push_job_0001'}={}) {
+  const workers=parseWorkers({workers:{helper:{repos:allow,...(setting===null?{}:{worker_push:setting})}}},{builtin:true});
+  const store=new Store(':memory:',{workers});
+  t.after(()=>store.db.close());
+  store.db.prepare("INSERT OR IGNORE INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_a12','[\"requester\"]','helper','outbound_only','unknown','none',?)").run(store.stamp());
+  if(grant) store.setPublishGrant('rel_a12',grant);
+  const assignment={schema_version:1,request_id:id,brief:'Change it.',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],expected_output:'patch',execution_scope:'implementation'};
+  // The repository allowlist is checked at submit by the server; the Store fixture submits the job directly.
+  store.submit(assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper');
+  if(ask) store.recordWorkerPushAsk(id,ask);
+  const stored=JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
+  return {store,id,guidance:()=>store.guidanceFor('helper',stored),mark:()=>store.workerPushAsk(id)};
+}
+const pushes=text=>/push a new branch named/.test(text);
+
+test('A12-2 push guidance names a branch outside the publisher namespace and still asks for the sealed patch',t=>{
+  const {guidance,id,mark}=pushFixture(t,{ask:'owner',grant:null});
+  const text=guidance();
+  assert.equal(pushes(text),true,'an owner job that asked, on an allowed repository, with the setting on');
+  assert.ok(text.includes(`named worker/helper/${id} `));
+  assert.match(text,/You still return the sealed patch/);
+  assert.match(text,/sealed patch is required/);
+  assert.equal(workerPushBranch('helper',id),`worker/helper/${id}`);
+  assert.equal(`refs/heads/${workerPushBranch('helper',id)}`.startsWith(RESERVED_PUBLISHER_NAMESPACE),false);
+  assert.equal(mark().guided_branch,`worker/helper/${id}`,'the guidance and the outside-effects mark are written together');
+  // A reserved branch is never accepted, whoever supplies it.
+  assert.equal(pushes(implementationGuidance('x',{execution_scope:'implementation'},{workerPush:{branch:'dalan/v1/anything'}})),false);
+});
+
+test('A12-2 every job that is not eligible is told to return the sealed patch and not push, and is not marked',t=>{
+  const denied={
+    'setting off':{setting:false},
+    'setting absent':{setting:null},
+    'setting on but the job did not ask':{ask:null},
+    'repository not on the worker allowlist':{allow:['owner/other']},
+    'requester ask with no owner grant':{grant:null},
+    'requester ask with a grant for another repository':{grant:['repo:owner/other']},
+  };
+  for(const [name,options] of Object.entries(denied)) {
+    const {guidance,mark}=pushFixture(t,options);
+    const text=guidance();
+    assert.equal(pushes(text),false,name);
+    assert.ok(text.endsWith(IMPLEMENTATION_NO_PUSH_GUIDANCE),`${name}: sealed patch, no push`);
+    assert.equal(mark()?.guided_at??null,null,`${name}: no outside-effects mark`);
+  }
+  const eligible=pushFixture(t,{});
+  assert.equal(pushes(eligible.guidance()),true,'a requester ask with the owner grant is given the guidance');
+  // The withdrawn grant is read at each claim, so it stops guidance for the next claim.
+  eligible.store.setPublishGrant('rel_a12',null);
+  assert.equal(pushes(eligible.guidance()),false);
+  const restricted=pushFixture(t,{ask:'owner',grant:null});
+  restricted.store.publicationAuthority=()=>({publish_restriction:'attachment_lineage_unverified'});
+  assert.equal(pushes(restricted.guidance()),false,'a restricted job is patch only whoever asked');
+  const readonly=implementationGuidance('Observe.',{execution_scope:'read-only',inputs:[]},{workerPush:{branch:'worker/helper/x'}});
+  assert.equal(pushes(readonly),false);
 });
 
 function reportFinishFixture(t,id) {
