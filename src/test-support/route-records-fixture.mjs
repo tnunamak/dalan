@@ -4,16 +4,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {loadRouteRecords, PACKET, SCENARIO_T_IDS} from '../../qualification/route-records.mjs';
 
+const RELEASE = 'a'.repeat(64);
+
 const qualify = (record, callers) => {
   const route = record.route, partners = route.role === 'worker' ? callers : [];
   const receipts = [];
   for (const paired_route of partners) for (const scenario of PACKET)
-    receipts.push({receipt_id: `fx-${paired_route}-${scenario}`, scenario, scenario_id: SCENARIO_T_IDS[scenario],
+    receipts.push({receipt_id: `fx-${paired_route}-${scenario}`, wave_id: 'fx-wave', serving_release_id: RELEASE, scenario, scenario_id: SCENARIO_T_IDS[scenario],
       evidence_ref: `fixture-pass#${route.route_id}/${paired_route}/${scenario}`,
       red_mutation: {scenario_id: SCENARIO_T_IDS[scenario], description: 'fixture: the broken case', evidence_ref: `fixture-red#${route.route_id}/${paired_route}/${scenario}`}, paired_route, work_id: `fx_${route.route_id}_${paired_route}_${scenario}`.replaceAll('-', '_'),
       attempt_id: scenario === 'submit' ? null : `fx_attempt_${route.route_id}_${paired_route}_${scenario}`.replaceAll('-', '_'),
       store_binding: {method: 'bridge_db_readonly'}, outcome_kind: 'live', outcome: 'passed', issuer: 'wave-operator'});
-  return {...record, qualification: {...record.qualification, state: 'passed_for_declared_scope'}, route: {...route, serving_release_id: 'a'.repeat(64)}, receipts};
+  // A worker route that claims activation also needs the activated run of each listed caller: the submitted work, woken again.
+  if (route.activation_claimed) for (const paired_route of partners) {
+    const [submit] = receipts.filter(r => r.paired_route === paired_route && r.scenario === 'submit');
+    receipts.push({...submit, receipt_id: `fx-${paired_route}-activation`, scenario: 'activation', scenario_id: SCENARIO_T_IDS.activation,
+      evidence_ref: `fixture-pass#${route.route_id}/${paired_route}/activation`,
+      red_mutation: {scenario_id: SCENARIO_T_IDS.activation, description: 'fixture: the broken case', evidence_ref: `fixture-red#${route.route_id}/${paired_route}/activation`},
+      attempt_id: `fx_attempt_${route.route_id}_${paired_route}_activation`.replaceAll('-', '_'), wake_enabled: true,
+      activated_run: {work_id: submit.work_id, attempt_id: `fx_attempt_${route.route_id}_${paired_route}_activation`.replaceAll('-', '_'), target: route.activation_target}});
+  }
+  return {...record, qualification: {...record.qualification, state: 'passed_for_declared_scope'}, route: {...route, serving_release_id: RELEASE}, receipts};
 };
 
 /** Writes one record per route into dir. Each worker route carries live receipts for the listed callers only. */

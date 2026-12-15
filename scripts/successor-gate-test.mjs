@@ -43,6 +43,14 @@ const dirUrl = dir => new URL(`file://${dir}/`);
   assert.equal(pairingQualified({ ...failing, receipts: failing.receipts.map(r => ({ ...r, paired_route: TERMINAL })) }, TERMINAL).qualified, false, 'a failing live receipt for this caller disqualifies it');
   const fixtureIssued = { ...dots, receipts: dots.receipts.map(r => ({ ...r, issuer: 'fixture-writer' })) };
   assert.equal(pairingQualified(fixtureIssued, TERMINAL).qualified, false, 'fixture evidence earns nothing');
+  // Dots claims activation: packet receipts alone do not qualify its pairing,; a poll-only worker needs none.
+  const packetOnly = { ...dots, receipts: dots.receipts.filter(r => r.scenario !== 'activation') };
+  assert.equal(dots.route.activation_claimed, true);
+  assert.equal(pairingQualified(packetOnly, TERMINAL).qualified, false, 'packet receipts alone do not qualify a worker that claims activation');
+  assert.match(pairingQualified(packetOnly, TERMINAL).reasons.join(), /activation/);
+  const muse = loadRouteRecords(dirUrl(recordsDir('terminal-only', { callers: [TERMINAL] }))).find(r => r.route.route_id === 'muse-hosted');
+  assert.equal(muse.route.activation_claimed, false);
+  assert.equal(pairingQualified({ ...muse, receipts: muse.receipts.filter(r => r.scenario !== 'activation') }, TERMINAL).qualified, true, 'a poll-only worker needs no activation receipt');
   const reused = { ...dots, receipts: dots.receipts.map(r => ({ ...r, work_id: 'one_job' })) };
   assert.equal(pairingQualified(reused, TERMINAL).qualified, false, 'one job cannot stand in for several scenarios');
   pass('pairing qualification: per caller, live receipts for every packet scenario, other callers neither add nor subtract');
