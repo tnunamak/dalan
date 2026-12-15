@@ -8,6 +8,21 @@ export function isBridgeVerified(hasDelegatedResult, verificationState, legacyPa
 }
 const id = value => typeof value === 'string' && value.trim() === value && value.length > 0;
 
+// v3 W5.3: what a host check row proves. Only a completed, unstopped run in the check phase is a test result ('ran').
+// A stop by a budget, a start that never happened, a setup phase, a cancel, or a stop the host did not verify says
+// nothing about the tests: not_run (no result produced), timed_out (wall budget), or indeterminate (cancelled, or the
+// stop is not proven). Exit 125 on such a row is the bridge's stop code, not the command's. The phase stays on the row.
+export function checkRunOutcome(check) {
+  const status=check?.status;
+  if(!['completed','skipped','failed','interrupted','busy'].includes(status)) return null;
+  const evidence=typeof check.evidence==='string'?(()=>{try{return JSON.parse(check.evidence);}catch{return null;}})():check.evidence;
+  const blocker=String(check.blocker??check.error??evidence?.blocker??'');
+  if(check.timed_out===true||check.timed_out===1||blocker==='budget exceeded: wall') return 'timed_out';
+  if(status==='interrupted'||check.cancelled===true||blocker==='host budget stop unverified'||check.stop_verified===false) return 'indeterminate';
+  if(status==='busy'||blocker||status==='failed'||check.phase!=='check') return 'not_run';
+  return 'ran';
+}
+export const withCheckOutcome=check=>{const outcome=checkRunOutcome(check);return outcome?{...check,outcome}:check;};
 export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
 
 // v3 W5: what a check result proves. An attested exit is a host-observed exit code from the owner's command; a program can
@@ -38,9 +53,11 @@ export function withCheckEvidence(verification) {
 // Legacy results keep their historical prose. Typed reports keep the raw
 // bridge observation, but only delegated_result.verification can say the
 // candidate passed or failed.
-export function describeHostCheckObservations(checks,delegated) {
+export function describeHostCheckObservations(rows,delegated) {
+  const checks=rows.map(c=>{const outcome=checkRunOutcome(c);return outcome&&outcome!=='ran'?{...c,outcome}:c;});
   const observedOnly=delegated!=null;
-  const word=c=>c.status!=='completed'?c.status:c.timed_out?'timed out':
+  const stopped={not_run:'not run',timed_out:'timed out',indeterminate:'outcome indeterminate'};
+  const word=c=>c.status!=='completed'&&stopped[c.outcome]?`${stopped[c.outcome]}${c.blocker?` (${c.blocker})`:''}${c.phase?`, phase ${c.phase.replace('_',' ')}`:''}`:c.status!=='completed'?c.status:c.timed_out?'timed out':
     c.exit_code===null?'outcome unavailable':observedOnly?`observed exit ${c.exit_code}`:
       c.exit_code===0?(c.phase==='check'?'passed':'completed'):`failed (exit ${c.exit_code})`;
   const labels={delivered:observedOnly?'matching recorded diff digest':'delivered diff',

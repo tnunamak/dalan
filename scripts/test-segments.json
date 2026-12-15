@@ -104,6 +104,7 @@
   "node scripts/owner-report-artifact-e2e.mjs",
   "node --test scripts/auth-repository-security-test.mjs",
   "node --test scripts/check-skip-reporting-test.mjs",
+  "node --test scripts/w5-budget-stop-typed-test.mjs",
   "node --test scripts/armor-boundaries-test.mjs",
   "node scripts/check-skip-e2e.mjs",
   "node --test integrations/t3/acp-kit/test/*.test.mjs",
