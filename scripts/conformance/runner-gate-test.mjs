@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluateGate, REQUIRED_VARIANTS } from './runner.mjs';
+import { evaluateGate, REQUIRED_VARIANTS, KNOWN_V3_DIVERGENCES } from './runner.mjs';
 
 const ids = Array.from({ length: 42 }, (_, i) => `T${String(i + 1).padStart(2, '0')}`);
 const good = { manifestTraceCount: 42, manifestIds: ids, loadedIds: ids, selectedIds: ids, results: ids.map(id => ({ id, status: 'PASS', invariantViolations: 0 })), variants: REQUIRED_VARIANTS.map(id => ({ id, status: 'PASS' })) };
@@ -14,6 +14,15 @@ function fails(input, message) {
   assert.ok(result.errors.includes(message), `expected ${JSON.stringify(result.errors)} to include ${message}`);
   assert.equal(result.exitStatus, 1);
 }
+// A known v3 divergence passes only at its own expire step, only by the extra stop observation, and only for listed traces.
+const diverged = (id, step, types = ['stop_observed', 'expired'], extra = []) => ({ id, status: 'FAIL', invariantViolations: 0, semanticDivergences: [step, ...extra], steps: [{ index: step, input: { command: { op: 'expire' } }, actual: { reply: { ok: true }, events: types.map(type => ({ type })) } }] });
+const withResult = r => ({ ...good, results: good.results.map(x => x.id === r.id ? r : x) });
+for (const [id, { step }] of Object.entries(KNOWN_V3_DIVERGENCES)) assert.deepEqual(evaluateGate(withResult(diverged(id, step))), { exitStatus: 0, errors: [] }, id);
+fails(withResult(diverged('T08', 3, ['expired'])), 'trace or storage invariant failure');
+fails(withResult(diverged('T08', 3, undefined, [4])), 'trace or storage invariant failure');
+fails(withResult(diverged('T08', 4)), 'trace or storage invariant failure');
+fails(withResult(diverged('T01', 3)), 'trace or storage invariant failure');
+fails(withResult({ ...diverged('T08', 3), invariantViolations: 1 }), 'trace or storage invariant failure');
 fails({ ...good, selectedIds: ids.slice(0, 1), results: good.results.slice(0, 1) }, 'incomplete trace selection: expected all 42 manifest traces');
 fails({ ...good, results: [] }, 'incomplete trace results: expected one result for each of 42 manifest traces');
 const wrongCorpusIds = ids.map((id, index) => index === 41 ? 'T99' : id);
