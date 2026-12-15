@@ -11,11 +11,11 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync, StatementSync } from 'node:sqlite';
+import { StatementSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { buildStatusCostFixture, LIVE_SHAPE } from './lib/status-cost-fixture.mjs';
 import { dataDir, diskHome, prepareHome, startStatusBridge, timedGet } from './lib/status-server.mjs';
-import { executedOf, historyReads, judgeReads } from './lib/status-plan.mjs';
+import { executedOf, judgeReads, pathReads } from './lib/status-plan.mjs';
 
 const home = diskHome('dalan-status-plan-');
 prepareHome(home);
@@ -32,11 +32,12 @@ try {
     assert.equal(reply.status, 200, reply.body.slice(0, 500));
   }
 } finally { log = await bridge.stop(); }
-const executed = executedOf(log, '/status', dbFile);
-assert.ok(executed.size > 0, `the spy saw no /status statement on ${dbFile}; files seen: ${[...new Set(log.map(l => l.db))]}`);
+assert.ok(executedOf(log, '/status', dbFile).size > 0, `the spy saw no /status statement on ${dbFile}; files seen: ${[...new Set(log.map(l => l.db))]}`);
 
 // The lane counts named in the 0.9.81 incident (chargesWithoutStopProof), run directly: they sit on the claim path too.
 const s = new Store(dbFile);
+// Statements this test runs itself, planned with the request's.
+const executed = new Map();
 const record = (sql, key) => { if (!executed.has(sql)) executed.set(sql, new Set()); executed.get(sql).add(key); };
 const wrapped = ['all', 'get', 'run', 'iterate'].map(name => {
   const original = StatementSync.prototype[name];
@@ -47,10 +48,7 @@ try { s.freeLanes('owner', 'dot'); s.chargesWithoutStopProof('dot'); }
 finally { for (const [name, original] of wrapped) StatementSync.prototype[name] = original; }
 s.db.close();
 
-const db = new DatabaseSync(dbFile, { readOnly: true });
-assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='sqlite_stat1'").get().n, 0, 'plans assume no sqlite_stat1');
-const { explained, reads } = historyReads(db, executed);
-db.close();
+const { explained, reads, unattributed, sideFiles } = pathReads(log, '/status', dbFile, { extra: executed });
 assert.ok(explained >= 60, `the /status request ran ${explained} SELECT statements; expected the full route`);
 const { unexpected, uncached, stale } = judgeReads(reads);
 
@@ -96,10 +94,11 @@ for (const call of unlisted) console.log(`UNLISTED CALLER ${call.file}:${call.at
 for (const entry of CALLERS.filter(c => !listed.has(c))) console.log(`STALE CALLER ${entry.file} ${entry.line}`);
 
 // Both checks print everything they found before either one fails.
+assert.equal(unattributed.length, 0, `${unattributed.length} /status statements ran on no recorded database file (listed above)`);
 assert.equal(unexpected.length, 0, `${unexpected.length} /status statements read a history table (listed above)`);
 assert.equal(uncached.length, 0, `${uncached.length} allowed history reads ran outside the cache key their entry names (listed above)`);
 assert.equal(stale.length, 0, `${stale.length} ALLOWED entries match no /status statement; remove them`);
-console.log(`PASS /status: ${explained} SELECT statements of a real request planned; ${reads.length} intended history reads, each listed with a reason and cache key`);
+console.log(`PASS /status: ${explained} SELECT statements of a real request planned (side files: ${sideFiles.map(f => f.split('/').pop()).join(', ') || 'none'}); ${reads.length} intended history reads, each listed with a reason and cache key`);
 assert.equal(unlisted.length, 0, `${unlisted.length} calls of an uncached whole-history reader are not listed (above)`);
 assert.equal(listed.size, CALLERS.length, 'every listed caller still exists (stale entries above)');
 console.log(`PASS readers: ${calls.length} calls of the whole-history readers across ${shipped.length} shipped files, each listed with a reason`);

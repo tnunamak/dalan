@@ -592,5 +592,6 @@
   "node scripts/status-query-plan-test.mjs": 6,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 src/w1-legacy-closed-status.test.mjs": 2.0,
   "timeout --kill-after=5s 120s node scripts/patch-join-test.mjs": 3,
-  "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs": 4
+  "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs": 4,
+  "node scripts/status-guard-test.mjs": 3
 }

@@ -782,6 +782,7 @@
   "node --test src/w1-tenants.test.mjs",
   "node scripts/status-read-cache-test.mjs",
   "node scripts/status-query-plan-test.mjs",
+  "node scripts/status-guard-test.mjs",
   "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs",
   "node --test scripts/w2-resume-permissions-test.mjs",
   "node --test scripts/w2-resume-fetch-http-test.mjs",

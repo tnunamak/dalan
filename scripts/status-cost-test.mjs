@@ -10,10 +10,9 @@
 // are bounded by the 60 s window, not by the request rate.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { buildStatusCostFixture } from './lib/status-cost-fixture.mjs';
 import { dataDir, diskHome, prepareHome, startStatusBridge, timedGet } from './lib/status-server.mjs';
-import { executedOf, historyReads, judgeReads } from './lib/status-plan.mjs';
+import { judgeReads, pathReads } from './lib/status-plan.mjs';
 
 // On this fixture a cached /status took about 715 ms with 0.9.83's first candidate (ff1227fd, unseen counts uncached and
 // computed twice) and about 45 ms with its fix (0a79fc0a).
@@ -44,13 +43,12 @@ console.log(`cached /status: ${ms(warm)} ms; median ${median(warm).toFixed(0)} m
 const last = Math.max(...log.filter(l => l.path === '/status').map(l => l.request));
 for (const l of log.filter(l => l.request === last).sort((a, b) => b.ms - a.ms).slice(0, 5))
   console.log(`  ${l.ms.toFixed(1)} ms ${l.cache ?? 'no cache'}: ${l.sql.replace(/\s+/g, ' ').slice(0, 160)}`);
-const db = new DatabaseSync(dbFile, { readOnly: true });
-const { explained, reads } = historyReads(db, executedOf(log, '/status', dbFile));
-db.close();
+const { explained, reads, unattributed } = pathReads(log, '/status', dbFile);
 assert.ok(explained >= 60, `the /status requests ran ${explained} SELECT statements; expected the full route`);
 const { unexpected, uncached } = judgeReads(reads);
 
 // Both checks print everything they found before either one fails.
+assert.equal(unattributed.length, 0, `${unattributed.length} /status statements ran on no recorded database file (listed above)`);
 assert.equal(unexpected.length, 0, `${unexpected.length} /status statements read a history table (listed above)`);
 assert.equal(uncached.length, 0, `${uncached.length} allowed history reads ran outside the cache key their entry names (listed above)`);
 assert.ok(median(warm) <= STATUS_BUDGET_MS, `a cached /status takes ${median(warm).toFixed(0)} ms on a store of live size; the budget is ${STATUS_BUDGET_MS} ms`);
