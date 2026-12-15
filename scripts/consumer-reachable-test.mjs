@@ -219,8 +219,9 @@ test('the CLI in a Claude session: --wait is admitted, --deliver none without wa
 });
 
 test('dalan_work_offer with return_to none in an agent session names the subagent as consumer; with a bound route the session stays', async () => {
-  const saved = process.env.CLAUDE_CODE_SESSION_ID;
+  const saved = process.env.CLAUDE_CODE_SESSION_ID, savedConsumer = process.env.DALAN_CONSUMER;
   process.env.CLAUDE_CODE_SESSION_ID = CLAUDE_ID;
+  delete process.env.DALAN_CONSUMER; // a consumer named in the environment comes before the session, so the runner's must not leak in
   try {
     const sent = [];
     const run = createRequesterWorkRoute({
@@ -242,5 +243,8 @@ test('dalan_work_offer with return_to none in an agent session names the subagen
     assert.equal(sent[1].consumer, `session:claude:${CLAUDE_ID}`);
     await run('dalan_work_offer', { assignment: assignment('reach_offer_named_1215'), return_to: 'none', consumer: 'owner-digest', action: 'read it' });
     assert.equal(sent[2].consumer, 'owner-digest', 'an explicit consumer wins');
-  } finally { if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = saved; }
+  } finally {
+    if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = saved;
+    if (savedConsumer !== undefined) process.env.DALAN_CONSUMER = savedConsumer;
+  }
 });
