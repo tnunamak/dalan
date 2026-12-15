@@ -157,6 +157,41 @@ test('an idle claim is offered as resume only when the chooser would grant it no
   assert.equal(end.generation, mid.generation + 1, 'the takeover advanced the pointer');
 });
 
+// Audit ruling (W1-08, held-work control, v3 line 195): the held run's own claim under its live or held epoch is not a
+// fresh grant. It bypasses the chooser even while older work waits, keeps its epoch and service sequence and leaves the
+// pointer as it was. The listing offers no new-epoch resume for it: that route needs stop proof first, so the claim
+// refuses it the same way.
+test('the holder continues its own live or held epoch without the chooser, and no new epoch is offered for it', t => {
+  const f = fixture(t, {}, { resumeIdleMs: 1 });
+  // A workspace-capable run: its lease expiry opens a stop-unproved hold instead of releasing the job.
+  f.store.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
+    .run('fixture_publish', 'fixture', '{}', JSON.stringify({ kind: 'command' }), '0'.repeat(64), f.store.stamp());
+  f.store.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run('fixture_publish', worker, f.store.stamp(), null, null);
+  const resumes = () => f.store.listPending(worker, { generation: pollGeneration({ subject }) }).filter(x => x.resume).map(x => x.request_id);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error ?? error.message; } catch { return error.message; } } };
+  const state = () => ({ seq: f.store.db.prepare("SELECT service_sequence s FROM assignments WHERE request_id='job-1'").get().s,
+    counter: f.store.db.prepare('SELECT last FROM w1_service_counter').get()?.last ?? null,
+    pointer: f.store.db.prepare('SELECT max(generation) g FROM w1_domain_pointer').get().g ?? 0 });
+  // Jobs 2..8 stay queued: every one of them is served before any new epoch of job-1.
+  const first = f.store.claim('job-1', 'held-run', subject, 8, null, worker, 'acq-held', 60000);
+  const before = state();
+  // Live epoch: the exact retry is granted as the same claim while jobs 2..8 are queued.
+  const live = f.store.claim('job-1', 'held-run', subject, 8, null, worker, 'acq-held', 60000);
+  assert.deepEqual([live.claim_id, live.epoch, live.duplicate], [first.claim_id, first.epoch, true]);
+  assert.deepEqual(state(), before);
+  // Held epoch: the lease expires with no stop proof, so the job is held for its run.
+  f.tick(60000 + 1000);
+  f.store.sweepStaleLeases();
+  assert.ok(f.store.stopUnprovedHold('job-1', first.claim_id), 'the expired run is held, not released');
+  assert.deepEqual(resumes(), [], 'no new epoch is offered while the old run may still be working');
+  assert.equal(code(() => f.store.claim('job-1', 'held-run', subject, 8, null, worker, 'acq-new', 60000)), 'stop_unproved', 'a new epoch is refused the same way');
+  const held = f.store.claim('job-1', 'held-run', subject, 8, null, worker, 'acq-held', 60000);
+  assert.deepEqual([held.claim_id, held.epoch, held.duplicate], [first.claim_id, first.epoch, true], 'the held run continues its own epoch');
+  assert.equal(f.store.stopUnprovedHold('job-1', first.claim_id), null, 'the hold resolved as holder_returned');
+  assert.deepEqual(state(), before, 'held-work control takes no service sequence and leaves the pointer');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n, 7, 'the older work still waits');
+});
+
 // Audit ruling on the chooser routes (v3 line 191; line 67): a native protocol job passes the chooser in its own profile.
 test('an ordinary profile key is unchanged by the protocol profile mark', () => {
   const row = { target_worker: 'pool-a', execution: 'host', required_capabilities: '["identified_questions"]' };
