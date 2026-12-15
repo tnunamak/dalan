@@ -1,22 +1,27 @@
+import {redactSecrets} from './redaction.mjs';
 const PILE_REVIEW_FOOTER='Only supplied pinned evidence reviewed; no commands, tests, edits, or releases.';
 const FIX='send concrete result text or an appropriate blocked report, then call finish again with the same claim_id';
 const BLOCKED_CODES=new Set(['pin_unavailable','patch_does_not_apply','scope_denied','brief_unclear','tests_not_runnable','needs_decision','other']);
 const BLOCKED_FIX=`Start summary with reason: patch_does_not_apply, hunks rejected at the pin (replace the example with your reason and non-empty detail). Codes: ${[...BLOCKED_CODES].join(', ')}. Then call finish again with the same claim_id.`;
 class FinishResultInputError extends Error {
-  constructor(code,action=FIX) {
+  // callError: the call itself was malformed (a field finish does not take), so the reply is an MCP error result.
+  // A client that reads only isError must never take it for an accepted finish. The retry fields stay in structuredContent.
+  constructor(code,action=FIX,{callError=false}={}) {
     super(JSON.stringify({error:code,message:action}));
     this.code=code;
     this.action=action;
+    this.callError=callError;
   }
 }
-// The field name comes from the worker: echo it only when it looks like a field name.
-export const echoedFieldName=field=>/^[A-Za-z0-9_.-]{1,64}$/.test(field)?field:'that field';
+// The field name comes from the worker, and this structured reply does not pass the server's error redaction:
+// echo it only when it looks like a field name and redaction leaves it unchanged.
+const echoedFieldName=field=>/^[A-Za-z0-9_.-]{1,64}$/.test(field)&&redactSecrets(field).redacted===0?field:'that field';
 export function finishUnknownFieldError(field) {
   const name=echoedFieldName(field);
   const action=field==='epoch'
     ?'finish takes no epoch; your claim_id already names the epoch. Call finish again with the same claim_id and without epoch. No result was stored, and your claim is still open.'
     :`finish takes no ${name}. Call finish again with the same claim_id and without ${name}. No result was stored, and your claim is still open.`;
-  return new FinishResultInputError('finish_unknown_field',action);
+  return new FinishResultInputError('finish_unknown_field',action,{callError:true});
 }
 export function blockedReportReason(summary) {
   if(typeof summary!=='string')return null;
@@ -30,7 +35,7 @@ export function checkBlockedReportReason(outcome,summary) {
 export function finishResultWorkerReply(error) {
   if(!(error instanceof FinishResultInputError)) return null;
   const refused={ok:false,status:'refused',terminal:false,error_code:error.code,action:error.action,retry_same_claim:true};
-  return {content:[{type:'text',text:JSON.stringify(refused)}],structuredContent:refused,isError:false};
+  return {content:[{type:'text',text:JSON.stringify(refused)}],structuredContent:refused,isError:error.callError};
 }
 export function checkFinishResult(result,summary,{allowExplicitEmpty=false,allowLegacyReplay=false}={}) {
   const problem=code=>new FinishResultInputError(code);

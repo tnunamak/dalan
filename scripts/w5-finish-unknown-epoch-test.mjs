@@ -28,11 +28,18 @@ function rows(sql,id) {
   const db=new DatabaseSync(adapter.dbFile,{readOnly:true});
   try { return db.prepare(sql).all(id); } finally { db.close(); }
 }
+// The refusal is an MCP error result (isError), so a client reading only isError never takes it for an accepted finish.
+// Its text is the structured refusal, with the retry fields.
+const refusedCall=reply=>{
+  assert.equal(reply.value,undefined,`finish with an unknown field must be an error result: ${JSON.stringify(reply)}`);
+  assert.equal(typeof reply.error,'string',JSON.stringify(reply));
+  return JSON.parse(reply.error);
+};
 const finishArgs=(id,claim)=>({request_id:id,claim_id:claim.claim_id,outcome:'completed',result:'fixture result',summary:'fixture'});
 
 test('finish with epoch is refused retryably, records nothing, and keeps the same claim open',async()=>{
   const {id,claim}=await claimedJob('finish-epoch-refused');
-  const refused=ok(await adapter.mcp('W1','finish',{...finishArgs(id,claim),epoch:claim.epoch}));
+  const refused=refusedCall(await adapter.mcp('W1','finish',{...finishArgs(id,claim),epoch:claim.epoch}));
   assert.equal(refused.status,'refused',JSON.stringify(refused));
   assert.equal(refused.error_code,'finish_unknown_field',JSON.stringify(refused));
   assert.equal(refused.retry_same_claim,true,JSON.stringify(refused));
@@ -43,7 +50,7 @@ test('finish with epoch is refused retryably, records nothing, and keeps the sam
 
 test('finish retried without epoch on the same claim is accepted and records exactly one report',async()=>{
   const {id,claim}=await claimedJob('finish-epoch-retry');
-  const refused=ok(await adapter.mcp('W1','finish',{...finishArgs(id,claim),epoch:claim.epoch}));
+  const refused=refusedCall(await adapter.mcp('W1','finish',{...finishArgs(id,claim),epoch:claim.epoch}));
   assert.equal(refused.status,'refused',JSON.stringify(refused));
   assert.equal(refused.retry_same_claim,true,JSON.stringify(refused));
   const accepted=ok(await adapter.mcp('W1','finish',finishArgs(id,claim)));
@@ -58,10 +65,17 @@ test('progress with an extra epoch is refused with the fix and the claim_id expl
   assert.ok(reply.error.startsWith('unknown field epoch'),reply.error);
   assert.match(reply.error,/call progress again without it/);
   assert.match(reply.error,/claim_id already names the epoch/);
-  const long='x'.repeat(100);
-  const odd=await adapter.mcp('W1','progress',{request_id:id,claim_id:claim.claim_id,[long]:1,note:'fixture note'});
-  assert.ok(odd.error?.startsWith('unknown field that field'),odd.error);
-  assert.ok(!odd.error.includes(long),'an overlong field name is not echoed');
+});
+
+test('finish echoes an odd or secret-looking field name as "that field"',async()=>{
+  const {id,claim}=await claimedJob('finish-odd-field');
+  for(const field of ['x'.repeat(100),'ghp_'+'a'.repeat(36)]) {
+    const refused=refusedCall(await adapter.mcp('W1','finish',{...finishArgs(id,claim),[field]:1}));
+    assert.equal(refused.error_code,'finish_unknown_field');
+    assert.match(refused.action,/finish takes no that field/);
+    assert.ok(!JSON.stringify(refused).includes(field),'the field name is not echoed');
+  }
+  assert.deepEqual(rows('SELECT request_id FROM reports WHERE request_id=?',id),[]);
 });
 
 test('release with claim_id and epoch still works unchanged',async()=>{
