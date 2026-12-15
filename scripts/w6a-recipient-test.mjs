@@ -61,3 +61,80 @@ test('W6a-32 only a registered recipient gets job content; a wake subscription n
     assert.equal(recv.hits.length, 1);
   } finally { await bridge.stop(); await recv.close(); }
 });
+
+test('W6a-34 the subscription is read again when sending, not only when queued', { timeout: 60000 }, async () => {
+  const recv = await receiver();
+  const bridge = await startBridge();
+  try {
+    submit(bridge, 'req_w6a34_a');
+    subscribe(bridge, 'sub_w6a34', `http://127.0.0.1:${recv.port}/hook`);
+    await bridge.tick(); await done(bridge, 'sub_w6a34', 1);
+    assert.equal(recv.hits.length, 1, 'the registered recipient is sent to');
+
+    // Queued while registered, then revoked by a path that leaves the queued row alone: nothing is sent.
+    submit(bridge, 'req_w6a34_b');
+    const queuedB = bridge.states('sub_w6a34').find(s => s.state === 'pending');
+    assert.ok(queuedB, 'a wake for the second job is queued');
+    bridge.side.db.prepare("UPDATE subscriptions SET state='revoked' WHERE id='sub_w6a34'").run();
+    await bridge.tick(); await done(bridge, 'sub_w6a34', 2);
+    const revoked = bridge.states('sub_w6a34').find(s => s.id === queuedB.id);
+    assert.equal(revoked.state, 'suppressed');
+    assert.equal(revoked.last_error, 'worker cannot see event');
+    assert.equal(recv.hits.length, 1, 'no bytes after the revoke');
+
+  } finally { await bridge.stop(); await recv.close(); }
+});
+
+test('W6a-34 an unknown outcome is retried to the same receiver under the same action key, never to another', { timeout: 60000 }, async () => {
+  // The first receiver takes the bytes and drops the connection before answering: the outcome is unknown.
+  const flaky = await receiver({ reply: (req, body, n) => n === 1 ? { destroy: true } : { status: 200, body: '{}' } });
+  const other = await receiver();
+  const bridge = await startBridge();
+  try {
+    submit(bridge, 'req_w6a34_unknown');
+    subscribe(bridge, 'sub_w6a34_flaky', `http://127.0.0.1:${flaky.port}/hook`);
+    await bridge.tick(); await done(bridge, 'sub_w6a34_flaky', 1);
+    assert.equal(flaky.hits.length, 1, 'the receiver took the bytes');
+    const first = bridge.states('sub_w6a34_flaky')[0];
+    assert.notEqual(first.state, 'delivered');
+    subscribe(bridge, 'sub_w6a34_other', `http://127.0.0.1:${other.port}/hook`);
+    await bridge.tick(); await done(bridge, 'sub_w6a34_other', 1);
+    // Past the retry backoff the same event is sent again, to the same URL.
+    await bridge.advance(10 * 60 * 1000);
+    await bridge.tick(); await done(bridge, 'sub_w6a34_flaky', 1);
+    assert.equal(flaky.hits.length, 2, JSON.stringify(bridge.states('sub_w6a34_flaky')));
+    assert.equal(flaky.hits[1].headers['webhook-id'], first.id, 'retry reuses the original event id');
+    assert.equal(flaky.hits[1].headers['idempotency-key'], first.id);
+    assert.equal(flaky.hits[1].body, flaky.hits[0].body);
+    assert.ok(other.hits.every(h => h.headers['webhook-id'] !== first.id), 'the other receiver never got the unknown action');
+    assert.equal(bridge.states('sub_w6a34_flaky')[0].state, 'delivered');
+  } finally { await bridge.stop(); await flaky.close(); await other.close(); }
+});
+
+test('W6a-34 a result destination is read again when sending: one no longer registered is quarantined and nothing is sent', { timeout: 60000 }, async () => {
+  const bridge = await startBridge({ limits: { worker_lane_capacity: 4, max_claimed_outer_assignments: 4 } });
+  try {
+    const rows = id => bridge.side.db.prepare("SELECT kind,state,last_error,attempts FROM notifications WHERE request_id=? AND kind<>'event'").all(id).map(r => ({ ...r }));
+    const claims = {};
+    for (const id of ['req_w6a34_t3_ok', 'req_w6a34_t3_gone']) {
+      bridge.side.submit(payload(id), { mode: 't3', threadId: 'fixture-thread-0001' }, null, 'owner');
+      claims[id] = await bridge.tool('claim', { request_id: id, claimant: 'dot' });
+    }
+    // Hold the drain while the results are queued, so the destination changes between queueing and sending.
+    bridge.side.db.prepare("UPDATE operator_state SET paused_at=?,reason='w6a test' WHERE id=1").run(bridge.side.stamp());
+    for (const id of Object.keys(claims)) {
+      await bridge.tool('finish', { request_id: id, claim_id: claims[id].claim_id, outcome: 'completed', summary: 'done', result: 'RESULT-TEXT' });
+      assert.deepEqual(rows(id).map(r => [r.kind, r.state, r.attempts]), [['t3', 'pending', 0]], 'the result is queued, not yet sent');
+    }
+    // The owner's registered kind for the second job is withdrawn after queueing.
+    bridge.side.db.prepare("UPDATE assignments SET delivery='smtp:other' WHERE request_id='req_w6a34_t3_gone'").run();
+    bridge.side.db.prepare("UPDATE operator_state SET paused_at=NULL,reason=NULL WHERE id=1").run();
+    await bridge.tick();
+    await waitFor(() => rows('req_w6a34_t3_ok')[0].state !== 'pending' && rows('req_w6a34_t3_gone')[0].state !== 'pending', 'both results dispatched or refused');
+    assert.equal(rows('req_w6a34_t3_ok')[0].state, 'delivered', 'a registered destination is still sent to');
+    const gone = rows('req_w6a34_t3_gone')[0];
+    assert.equal(gone.state, 'suppressed');
+    assert.match(gone.last_error, /^destination unavailable: /);
+    assert.equal(gone.attempts, 0, 'no attempt was started');
+  } finally { await bridge.stop(); }
+});
