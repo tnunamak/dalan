@@ -39,6 +39,7 @@ try {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    if(args.includes('merge-base')&&fs.existsSync(${JSON.stringify(path.join(root, 'compare-fails'))})) process.exit(128);
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
@@ -114,6 +115,12 @@ try {
   assert.doesNotMatch(git(bare, 'show', clash.branch + ':a.txt'), /upstream/);
   assert.equal(clash.base_moved.observed_tip, tip2); assert.equal(clash.base_moved.commits_behind, 2);
   assert.equal(git(work, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1, 'the private worktree is gone');
+
+  // 3b. Continuity that cannot be established is not continuity (v3:479 "unverified continuity always refuses"): when git cannot say
+  //     whether the job's base is part of the moved branch, nothing is pushed under any base_advance that allows a push.
+  fs.writeFileSync(path.join(root, 'compare-fails'), '');
+  await nothingPushed(assert.rejects(publish(makeRow('moved_unverified_1'), qualified), /could not compare the job's base commit/), 'continuity not verifiable');
+  fs.unlinkSync(path.join(root, 'compare-fails'));
 
   // 4. archive_only: the branch only, never a draft, recorded stale; a request that needs a draft is refused before any write.
   const archive = qualified;

@@ -25,7 +25,7 @@ const GRANT = { mode: 'standing', draft: true, grant: ['org:example-owner'], pol
 function fixture(root) {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME, { recursive: true });
   const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
-  const targetFile = path.join(root, 'target.json'), prsFile = path.join(root, 'prs.json'), createFile = path.join(root, 'create-mode');
+  const targetFile = path.join(root, 'target.json'), prsFile = path.join(root, 'prs.json'), createFile = path.join(root, 'create-mode'), defaultFile = path.join(root, 'default-branch');
   process.env.DALAN_FIXTURE_TARGET = targetFile;
   gitIn(root, 'init', '--bare', '-b', 'main', bare); gitIn(root, 'init', '-b', 'main', work);
   gitIn(work, 'config', 'user.name', 'Fixture'); gitIn(work, 'config', 'user.email', 'fixture@example.invalid');
@@ -47,10 +47,10 @@ function fixture(root) {
     if(a[0]==='api'&&m){ const p=prs().find(x=>String(x.n)===m[1]); if(!p) process.exit(1);
       if(jq==='.user.login'){console.log(p.author);process.exit(0);}
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+p.head],{encoding:'utf8'}).stdout.trim();
-      console.log(['${REPO}',sha,p.head,'${REPO}','main',p.state,'true'].join(' ')); process.exit(0); }
+      console.log(['${REPO}',sha,p.head,'${REPO}',p.base??'main',p.state,'true'].join(' ')); process.exit(0); }
     ${ghTargetStub()}
     if(a[0]==='auth') process.exit(0);
-    if(a[0]==='repo') { console.log('main'); process.exit(0); }
+    if(a[0]==='repo') { console.log(fs.existsSync(${JSON.stringify(defaultFile)})?fs.readFileSync(${JSON.stringify(defaultFile)},'utf8').trim():'main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const head=a[a.indexOf('--head')+1];
       for(const p of prs()) if(p.head===head) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='create'){ const mode=fs.existsSync(${JSON.stringify(createFile)})?fs.readFileSync(${JSON.stringify(createFile)},'utf8'):'ok';
@@ -80,7 +80,7 @@ function fixture(root) {
     assert.equal(pushes(), pushed, label + ': no push'); assert.equal(creates(), made, label + ': no pull request'); assert.equal(remoteBranches(), branches, label + ': no new branch');
     return error;
   };
-  return { root, bare, work, base, makeRow, calls, pushes, creates, publish, writes, grantFile, setTarget, remoteBranches, prsFile, createFile, trace };
+  return { root, bare, work, base, defaultFile, makeRow, calls, pushes, creates, publish, writes, grantFile, setTarget, remoteBranches, prsFile, createFile, trace };
 }
 // The bridge's own Store, reached as the owner routes reach it: one JSON round trip per call.
 const ledgerOver = store => { const call = fn => async payload => JSON.parse(JSON.stringify(fn(payload)));
@@ -218,4 +218,26 @@ withFixture('W3-38 the publisher principal is stored in the intent, and only tha
   const made = f.creates();
   const adopted = await f.publish(row, { ledger: f.ledger });
   assert.equal(adopted.pr_url, 'https://github.com/' + REPO + '/pull/7'); assert.equal(f.creates(), made);
+});
+
+withFixture('W3-11 a base the requester named stays the publication base when the repository default branch changes before a rerun', async f => {
+  gitIn(f.bare, 'update-ref', 'refs/heads/release', f.base);
+  const row = f.makeRow('binding_base_1', { pr_base: 'release' });
+  // The first run pushes the branch; the reply to its pull request create is lost, so the draft stays unconfirmed.
+  fs.writeFileSync(f.createFile, 'fail');
+  await f.publish(row, { ledger: f.ledger }).then(() => assert.fail('the lost create is unconfirmed'), () => {});
+  const [first] = f.store.publication.forRequest('binding_base_1');
+  assert.equal(first.binding.base.ref, 'refs/heads/release'); assert.equal(first.intent_fields[6], 'refs/heads/release');
+  const pushed = f.pushes();
+  // `old` did open the pull request into the named base (the create landed, only its reply was lost); then the default branch is flipped.
+  fs.writeFileSync(f.prsFile, JSON.stringify([{ n: 7, head: first.branch_ref.slice('refs/heads/'.length), author: 'fixture', base: 'release', state: 'open' }]));
+  fs.writeFileSync(f.defaultFile, 'trunk'); fs.rmSync(f.createFile);
+  const made = f.creates();
+  const again = await f.publish(row, { ledger: f.ledger });
+  assert.equal(again.pr_url, 'https://github.com/' + REPO + '/pull/7'); assert.equal(again.target_base, 'release');
+  assert.equal(f.store.publication.forRequest('binding_base_1').length, 1, 'one publication, not a second one for the new default');
+  const [second] = f.store.publication.forRequest('binding_base_1');
+  assert.equal(second.branch_ref, first.branch_ref); assert.deepEqual(second.binding.base, first.binding.base);
+  assert.equal(f.pushes(), pushed, 'no second push'); assert.equal(f.creates(), made, 'no second pull request');
+  assert.equal(f.remoteBranches(), first.branch_ref);
 });

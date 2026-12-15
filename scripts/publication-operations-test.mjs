@@ -728,3 +728,61 @@ test('W3-48 a process killed between the push and the settle can never lead to a
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('W3-35 the ref encoding is pinned: the same fields give the same name, and any changed field, split or invalid value does not', () => {
+  const o = 'a'.repeat(40), c = 'b'.repeat(40);
+  const fields = ['o', 'github.com', 'head-ns', 'head', 'base-ns', 'base', 'refs/heads/main', o, 'work', 1, c];
+  assert.deepEqual(encodePublicationRef(fields), {
+    sha256: '94e408b4315f39b1f1982ff1494daae31454d93a5a5c573b62430e5f4982a130',
+    ref: 'refs/heads/dalan/v1/94e408b4315f39b1f1982ff1494daae31454d93a',
+  });
+  const variant = (namespace, repo) => fields.with(2, namespace).with(3, repo);
+  assert.notEqual(encodePublicationRef(variant('x', 'yz')).sha256, encodePublicationRef(variant('xy', 'z')).sha256, 'field boundaries are part of the hash');
+  assert.notEqual(encodePublicationRef(variant('café', 'x')).sha256, encodePublicationRef(variant('CAfé', 'x')).sha256, 'case is kept');
+  assert.notEqual(encodePublicationRef(fields.with(4, 'other-ns')).ref, encodePublicationRef(fields).ref);
+  assert.throws(() => encodePublicationRef(fields.with(9, '01')), /generation/);
+  assert.throws(() => encodePublicationRef(fields.with(7, 'A'.repeat(40))), /OID/);
+  assert.throws(() => encodePublicationRef(fields.with(2, '\uD800')), /UTF-8/);
+});
+
+test('W3-31 a reserve whose transaction fails before commit leaves no row and no claim, and evidence for one operation never moves another', async () => {
+  const root = tmp('w3-31r-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    assert.throws(() => store.inTransaction(() => { assert.equal(reserveBranch(store, 'ledger_roll_1').ok, true); throw new Error('commit failed'); }), /commit failed/);
+    assert.equal(store.publication.forRequest('ledger_roll_1').length, 0, 'the rolled-back reserve left no row');
+    const again = reserveBranch(store, 'ledger_roll_1');
+    assert.equal(again.ok, true, 'the intent can still be reserved once, and the claim is the new one');
+    assert.equal(reserveBranch(store, 'ledger_roll_1').code, 'claim_active');
+    // Evidence names its operation: an exact head for another job's intent, an unknown operation and a bare event change nothing here.
+    const other = reserveBranch(store, 'ledger_roll_2', { head: sha(3) }), before = JSON.stringify(store.publication.show(again.op.op_id));
+    assert.equal(store.publication.observe({ op_id: 'missing~1', kind: 'branch_head', head: again.op.commit_oid }).recorded, false);
+    assert.equal(store.publication.observe({ op_id: other.op.op_id, kind: 'bare_event' }).code, 'observation_invalid');
+    assert.equal(store.publication.observe({ op_id: other.op.op_id, kind: 'branch_head', head: 'A'.repeat(40) }).code, 'observation_invalid');
+    assert.equal(JSON.stringify(store.publication.show(again.op.op_id)), before, 'the other operation is untouched');
+    assert.equal(store.publication.show(other.op.op_id).terminal, null);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-21 the shape of the checkout grants nothing: a linked worktree publishes the same tree and identity, a bare repository publishes nothing', async () => {
+  const root = tmp('w3-21k-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const linked = path.join(root, 'linked'), bareCopy = path.join(root, 'bare-copy.git');
+    gitIn(f.work, 'worktree', 'add', '--detach', linked);
+    const normal = await f.publish(f.makeRow('ledger_shape_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    const viaLinked = await f.publish(f.makeRow('ledger_shape_2'), { ledger: ledgerOver(store, { trace: f.trace }), dir: linked });
+    assert.equal(normal.published, true); assert.equal(viaLinked.published, true);
+    const show = name => gitIn(f.bare, 'show', '-s', '--format=%T %an <%ae> %cn <%ce> %aI', 'refs/heads/' + name);
+    assert.equal(show(viaLinked.branch), show(normal.branch), 'the same tree, author, committer and sealed time from either checkout');
+    // A bare repository is not a checkout: refused before any write.
+    gitIn(root, 'clone', '--bare', f.bare, bareCopy);
+    const pushes = f.pushes(), creates = f.creates();
+    const bareError = await refused(f.publish(f.makeRow('ledger_shape_3'), { ledger: ledgerOver(store, { trace: f.trace }), dir: bareCopy }));
+    assert.match(bareError.message, /verify checkout failed/);
+    assert.equal(f.pushes(), pushes); assert.equal(f.creates(), creates);
+    assert.equal(store.publication.forRequest('ledger_shape_3').length, 0, 'no operation was reserved for the refused run');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -892,6 +892,7 @@ test('materialize rejects a prepared commit that changed selected authorship, me
     text => text.replace('author fixture', 'author Alternate fixture'),
     text => text.replace('Fixture patch', 'Alternate fixture title'),
     text => text.replace('\n\nFixture patch', '\nencoding ISO-8859-1\n\nFixture patch'),
+    text => text.replace('\n\nFixture patch', '\ngpgsig -----BEGIN PGP SIGNATURE-----\n fixture\n -----END PGP SIGNATURE-----\n\nFixture patch'),
   ]) {
     const f = preparedCommitProbe({ alterCommit });
     await assert.rejects(f.run(), { publicationCode: 'selection' });
