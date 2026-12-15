@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { completeRequest } from './requester-defaults.mjs';
+import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute } from './mcp-stdio.mjs';
 
@@ -215,4 +215,29 @@ test('only the plain read-only shape loses scope_paths; other read-only jobs and
   assert.deepEqual((await fill({ execution_scope: 'read-only', protocol: 'x' })).scope_paths, ['.']);
   assert.deepEqual((await fill({})).scope_paths, ['.']);
   assert.equal((await fill({ execution_scope: 'read-only', scope_paths: 'src' })).scope_paths, 'src');
+});
+
+test('a repository named by a branch is pinned to its commit before it is sent', async () => {
+  const seen = [];
+  const pin = async (repo, ref) => { seen.push([repo, ref]); if (ref === 'gone') throw Object.assign(new Error('nope'), { code: 'base_unresolved' }); return SHA; };
+  const { inputs, filled } = await pinRepositoryInputs([
+    { kind: 'repo', repo: 'https://github.com/o/r.git', ref: 'main' },
+    { repo: 'o/r', ref: 'C'.repeat(40) },
+    { github_repo: 'o/r', base_sha: 'main', head_sha: 'feature' },
+    { github_repo: 'o/r', base_sha: SHA },
+    { revision: 'abc' },
+    { kind: 'repo', repo: 'o/r', ref: 'main', note: 'x' },
+  ], { resolve: pin });
+  assert.deepEqual(inputs, [
+    { github_repo: 'o/r', base_sha: SHA },
+    { github_repo: 'o/r', base_sha: 'c'.repeat(40) },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA },
+    // Not a repository entry this tool can read: passed on for the bridge to refuse with its fix.
+    { revision: 'abc' },
+    { kind: 'repo', repo: 'o/r', ref: 'main', note: 'x' },
+  ]);
+  assert.deepEqual(seen, [['o/r', 'main'], ['o/r', 'main'], ['o/r', 'feature']]);
+  assert.equal(filled.length, 3);
+  await assert.rejects(pinRepositoryInputs([{ kind: 'repo', repo: 'o/r', ref: 'gone' }], { resolve: pin }), { code: 'base_unresolved' });
 });

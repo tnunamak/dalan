@@ -67,6 +67,7 @@ import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mj
 import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
+import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -894,6 +895,16 @@ async function main() {
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // A repository named by a branch, tag or short name is pinned here, before anything is sent: the bridge takes only a
+      // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
+      if(Array.isArray(body.inputs)) {
+        let pinned;
+        try { pinned=await pinRepositoryInputs(body.inputs); }
+        catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
+          throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
+        body.inputs=pinned.inputs;
+        for(const line of pinned.filled) process.stderr.write(`dalan: pinned ${line}\n`);
+      }
       const id=body.request_id, review=args.includes('--review'), background=args.includes('--background'), worker=option('--worker');
       if(args.includes('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
       if(args.includes('--eligible')&&args.includes('--policy'))throw new Error('use either --eligible or --policy');
