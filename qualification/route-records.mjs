@@ -87,9 +87,18 @@ export function storeFacts(db, workId) {
 
 const workerNameFor = routeId => WORKER_NAMES[routeId] ?? null;
 
+// The fields a receipt may carry (contracts/adapter-qualification.schema.json, receipts.items). There is no field that
+// replaces or supersedes another receipt: a wave is judged on its own receipts (see liveWaves).
+export const RECEIPT_FIELDS = ['receipt_id', 'wave_id', 'serving_release_id', 'scenario', 'outcome_kind', 'outcome', 'issuer', 'issued_on', 'evidence_ref',
+  'work_id', 'attempt_id', 'paired_route', 'wake_enabled', 'activated_run', 'store_binding', 'scenario_id', 'red_mutation', 'adapter_case'];
+
 /** Problems that make one receipt unusable as evidence. Store checks run only when a store is supplied. */
 export function receiptProblems(record, receipt, {db = null, records = []} = {}) {
   const out = [], tag = `${record.route.route_id}/${receipt.receipt_id}`;
+  for (const key of Object.keys(receipt)) if (!RECEIPT_FIELDS.includes(key)) out.push(`${tag}: unknown field ${key}`);
+  if (typeof receipt.wave_id !== 'string' || !receipt.wave_id.trim()) out.push(`${tag}: needs a wave id`);
+  if (receipt.outcome_kind === 'live' ? !DIGEST.test(receipt.serving_release_id ?? '') : !(receipt.serving_release_id === null || DIGEST.test(receipt.serving_release_id ?? '')))
+    out.push(`${tag}: ${receipt.outcome_kind} receipt needs ${receipt.outcome_kind === 'live' ? 'the exact serving release id' : 'a serving release id that is a digest or null'}`);
   if (!SCENARIOS.includes(receipt.scenario)) out.push(`${tag}: unknown scenario ${receipt.scenario}`);
   const tId = SCENARIO_T_IDS[receipt.scenario];
   if (!T_ID.test(receipt.scenario_id ?? '') || (tId && receipt.scenario_id !== tId))
@@ -128,19 +137,96 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
   return out;
 }
 
+const isLive = r => r.outcome_kind === 'live';
+// Passing live evidence: a fixture issuer never counts, whatever the receipt says.
+const passedLive = r => isLive(r) && r.outcome === 'passed' && !/^fixture/i.test(r.issuer);
+const byKey = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
- * Decide whether a route may be called qualified. Returns {qualified, reasons}. Every reason is a missing or
- * mismatched piece of evidence; a route with any reason stays unqualified.
+ * The live receipts grouped by wave, oldest first. A wave is the receipts that share a wave_id (one run of the packet);
+ * its date is the latest issued_on among them. Waves order by date, then wave id. There is no field that replaces a
+ * receipt: every receipt stays in its wave, and each wave is judged on its own.
+ */
+export function liveWaves(receipts) {
+  const groups = new Map();
+  for (const r of receipts ?? []) if (isLive(r)) {
+    const id = String(r.wave_id ?? '');
+    (groups.get(id) ?? groups.set(id, []).get(id)).push(r);
+  }
+  return [...groups].map(([id, list]) => ({id, date: list.map(r => String(r.issued_on)).sort().at(-1), receipts: list}))
+    .sort((a, b) => byKey(a.date, b.date) || byKey(a.id, b.id));
+}
+
+/** The live receipts of the latest wave: what the route's `live` outcome reports when no wave qualifies. */
+export const latestWaveReceipts = receipts => liveWaves(receipts).at(-1)?.receipts ?? [];
+
+/**
+ * What one wave lacks, as reasons; an empty list means the wave qualifies on its own. A failed, blocked or inconclusive
+ * receipt in the wave blocks that wave. `partners` are the opposite-role routes the packet must cover; `required` the
+ * scenarios; `cases` the adapter cases (none for a pairing check, which also skips the declared-case check).
+ */
+function waveReasons(record, wave, {partners, required, cases, checkCases, activationClaimed, opts}) {
+  const route = record.route, out = [];
+  for (const r of wave) out.push(...receiptProblems(record, r, opts));
+  for (const r of wave) if (r.outcome !== 'passed') out.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
+  for (const r of wave) if (r.adapter_case != null && !cases.some(c => c.capability === r.adapter_case) && checkCases)
+    out.push(`${route.route_id}/${r.receipt_id}: adapter case ${r.adapter_case} is not declared by the ${record.adapter_id} adapter`);
+  const releases = new Set(wave.map(r => r.serving_release_id));
+  if (releases.size > 1) out.push(`receipts of one wave name more than one serving release: ${[...releases].join(', ')}`);
+  const live = wave.filter(passedLive);
+  // A receipt for an adapter case is its own evidence: it never stands in for a packet scenario.
+  const packetLive = live.filter(r => r.adapter_case == null);
+  for (const c of cases) if (!live.some(r => r.adapter_case === c.capability)) out.push(`no live receipt for adapter ${c.kind} case ${c.capability}`);
+  // The packet runs for every pairing: each scenario needs a live receipt with each opposite-role route.
+  for (const partner of partners) for (const scenario of required)
+    if (scenario !== 'activation' && !packetLive.some(r => r.scenario === scenario && r.paired_route === partner)) out.push(`no live receipt for ${scenario} paired with ${partner}`);
+  // One job cannot stand in for several scenarios: each scenario needs its own run of work. The activation run is the
+  // submitted work woken again, so it shares the submit job.
+  const scenariosByWork = new Map();
+  for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
+  for (const [work, set] of scenariosByWork) if (set.size > 1) out.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
+  if (activationClaimed) {
+    const submits = new Set(packetLive.filter(r => r.scenario === 'submit').map(r => r.work_id));
+    const activated = packetLive.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
+    if (!activated.length) out.push('activation is claimed with no live activated-run receipt (polling or fixture evidence gives no activation credit)');
+    for (const r of activated) {
+      const a = r.activated_run;
+      if (a.work_id !== r.work_id || !submits.has(a.work_id)) out.push(`${route.route_id}/${r.receipt_id}: activated run is not bound to the original submitted work`);
+      if (a.target !== route.activation_target) out.push(`${route.route_id}/${r.receipt_id}: activated target "${a.target}" differs from "${route.activation_target}"`);
+      if (a.attempt_id !== r.attempt_id) out.push(`${route.route_id}/${r.receipt_id}: activated run attempt differs from the receipt attempt`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Judge the live waves of one receipt list. A route qualifies if at least one wave qualifies on its own; when waves
+ * differ, the LATEST qualifying wave decides (by date, then wave id), and the route's serving release must equal that
+ * wave's. Every other wave that does not qualify is listed as `history:` and never blocks. With no qualifying wave the
+ * latest wave's gaps are the blocking reasons. Returns {blocking, history}.
+ */
+function judgeWaves(route, receipts, judge) {
+  const waves = liveWaves(receipts);
+  const judged = (waves.length ? waves : [{id: '', receipts: []}]).map(w => ({...w, reasons: judge(w.receipts)}));
+  const qualifying = judged.filter(w => !w.reasons.length);
+  const chosen = qualifying.at(-1) ?? judged.at(-1);
+  const blocking = [...chosen.reasons];
+  if (qualifying.length && route.serving_release_id !== chosen.receipts[0].serving_release_id)
+    blocking.push(`route ${route.route_id} serving release ${route.serving_release_id} differs from the serving release ${chosen.receipts[0].serving_release_id} of its latest qualifying wave ${chosen.id}`);
+  const history = judged.filter(w => w !== chosen).flatMap(w => w.reasons.map(x => `history: wave ${w.id}: ${x}`));
+  return {blocking, history};
+}
+
+/**
+ * Decide whether a route may be called qualified, per wave. Returns {qualified, reasons}. Every blocking reason is a
+ * missing or mismatched piece of evidence in the deciding wave; reasons that start with `history:` come from other waves,
+ * stay on record and do not block.
  */
 export function qualificationDecision(record, opts = {}) {
   const route = record.route, reasons = [];
   const receipts = record.receipts ?? [];
-  for (const r of receipts) reasons.push(...receiptProblems(record, r, opts));
-  const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
-  // A receipt for an adapter case is its own evidence: it never stands in for a packet scenario.
-  const packetLive = live.filter(r => r.adapter_case == null);
-  // A failed, blocked or inconclusive live receipt is not outweighed by a passing one for another pairing.
-  for (const r of receipts) if (r.outcome_kind === 'live' && r.outcome !== 'passed') reasons.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
+  // Receipts that are not live (source, fixture) carry no wave: a bad one is a problem of the record.
+  for (const r of receipts) if (!isLive(r)) reasons.push(...receiptProblems(record, r, opts));
   // The scope is pinned here, not read from the record: a record cannot shrink its own packet or pairing.
   if (!Array.isArray(route.required_scenarios) || !Array.isArray(route.pairing)) return {qualified: false, reasons: [...reasons, 'record lacks required_scenarios or pairing']};
   const required = [...PACKET, ...(route.activation_claimed ? ['activation'] : [])];
@@ -155,9 +241,7 @@ export function qualificationDecision(record, opts = {}) {
   else if (!Array.isArray(listed)) reasons.push('record lacks adapter_cases');
   else if (JSON.stringify([...listed].sort((a, b) => String(a?.capability).localeCompare(String(b?.capability)))) !== JSON.stringify(cases))
     reasons.push(`adapter_cases must be exactly the cases the ${record.adapter_id} adapter declares: ${show(cases)}`);
-  for (const c of cases)
-    if (!live.some(r => r.adapter_case === c.capability)) reasons.push(`no live receipt for adapter ${c.kind} case ${c.capability}`);
-  for (const r of receipts) if (r.adapter_case != null && !cases.some(c => c.capability === r.adapter_case))
+  for (const r of receipts) if (!isLive(r) && r.adapter_case != null && !cases.some(c => c.capability === r.adapter_case))
     reasons.push(`${route.route_id}/${r.receipt_id}: adapter case ${r.adapter_case} is not declared by the ${record.adapter_id} adapter`);
   const partners = partnersOf(route.route_id, route.role);
   if (RESERVED_ROUTES[route.route_id]) reasons.push(`reserved: ${RESERVED_ROUTES[route.route_id]}`);
@@ -167,31 +251,14 @@ export function qualificationDecision(record, opts = {}) {
     reasons.push(route.role === 'worker' ? `pairing must be every unreserved requester route that names this worker: ${partners.join(', ')}`
       : `pairing must be exactly the pinned worker routes: ${partners.join(', ')}`);
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
-  // The packet runs for every pairing: each scenario needs a live receipt with each opposite-role route.
-  for (const partner of partners)
-    for (const scenario of required) {
-      if (scenario === 'activation') continue;
-      if (!packetLive.some(r => r.scenario === scenario && r.paired_route === partner)) reasons.push(`no live receipt for ${scenario} paired with ${partner}`);
-    }
-  // One job cannot stand in for several scenarios: each scenario needs its own run of work.
-  const scenariosByWork = new Map();
-  for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
-  for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
   if (route.activation_claimed) {
     if (record.activation === 'poll') reasons.push('a poll-only route cannot claim activation');
-    const submits = new Set(packetLive.filter(r => r.scenario === 'submit').map(r => r.work_id));
-    const activated = packetLive.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
-    if (!activated.length) reasons.push('activation is claimed with no live activated-run receipt (polling or fixture evidence gives no activation credit)');
-    for (const r of activated) {
-      const a = r.activated_run;
-      if (a.work_id !== r.work_id || !submits.has(a.work_id)) reasons.push(`${route.route_id}/${r.receipt_id}: activated run is not bound to the original submitted work`);
-      if (a.target !== route.activation_target) reasons.push(`${route.route_id}/${r.receipt_id}: activated target "${a.target}" differs from "${route.activation_target}"`);
-      if (a.attempt_id !== r.attempt_id) reasons.push(`${route.route_id}/${r.receipt_id}: activated run attempt differs from the receipt attempt`);
-    }
   } else if (!['unknown', 'manual', 'poll'].includes(record.activation)) {
     reasons.push('record names an activation mechanism but does not claim activation');
   }
-  return {qualified: reasons.length === 0, reasons};
+  const {blocking, history} = judgeWaves(route, receipts, wave => waveReasons(record, wave, {partners, required, cases, checkCases: true, activationClaimed: route.activation_claimed, opts}));
+  const blockers = [...reasons, ...blocking];
+  return {qualified: blockers.length === 0, reasons: [...blockers, ...history]};
 }
 
 /**
@@ -236,9 +303,11 @@ export function capabilityProblems(record, {root = repoRoot} = {}) {
 }
 
 /**
- * Whether one worker route is qualified for one caller route: every packet scenario has a live, passing, non-fixture
- * receipt paired with that caller, no live receipt for that caller failed, and each receipt passes the same receipt
- * checks as the whole-route decision. Other callers' evidence neither adds to nor subtracts from this pairing.
+ * Whether one worker route is qualified for one caller route, per wave: some wave has, for that caller, a live, passing,
+ * non-fixture receipt for every packet scenario (and the activated-run receipt when the route claims activation) with no
+ * failed, blocked or inconclusive live receipt for that caller in the wave, and every receipt passes the same receipt
+ * checks as the whole-route decision. The latest qualifying wave decides and its serving release must equal the route's.
+ * Other callers' evidence neither adds to nor subtracts from this pairing; other waves are `history:` and never block.
  * Returns {qualified, reasons}.
  */
 export function pairingQualified(record, partnerRoute, opts = {}) {
@@ -247,16 +316,13 @@ export function pairingQualified(record, partnerRoute, opts = {}) {
   if (!REQUESTER_ROUTES.includes(partnerRoute)) return {qualified: false, reasons: [`${partnerRoute} is not a selected requester route`]};
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
   if (route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
+  if (route.activation_claimed && record.activation === 'poll') reasons.push('a poll-only route cannot claim activation');
   const receipts = (record.receipts ?? []).filter(r => r.paired_route === partnerRoute);
-  for (const r of receipts) reasons.push(...receiptProblems(record, r, opts));
-  for (const r of receipts) if (r.outcome_kind === 'live' && r.outcome !== 'passed') reasons.push(`${route.route_id}/${r.receipt_id}: live outcome ${r.outcome}`);
-  const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
-  for (const scenario of PACKET) if (!live.some(r => r.scenario === scenario)) reasons.push(`no live receipt for ${scenario} paired with ${partnerRoute}`);
-  const scenariosByWork = new Map();
-  // The activation run is the submitted work woken again, so it shares the submit job (as in qualificationDecision).
-  for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
-  for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
-  return {qualified: reasons.length === 0, reasons};
+  for (const r of receipts) if (!isLive(r)) reasons.push(...receiptProblems(record, r, opts));
+  const {blocking, history} = judgeWaves(route, receipts, wave => waveReasons(record, wave,
+    {partners: [partnerRoute], required: PACKET, cases: [], checkCases: false, activationClaimed: route.activation_claimed === true, opts}));
+  const blockers = [...reasons, ...blocking];
+  return {qualified: blockers.length === 0, reasons: [...blockers, ...history]};
 }
 
 /** The stored state must equal the decision: no record may claim more (or less) than its receipts earn. */

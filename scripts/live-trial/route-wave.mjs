@@ -21,7 +21,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {
-  PACKET, SCENARIO_T_IDS, LIVE_STORE_METHOD, RESERVED_ROUTES, DIGEST, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
+  PACKET, SCENARIO_T_IDS, LIVE_STORE_METHOD, RESERVED_ROUTES, DIGEST, loadRouteRecords, receiptProblems, qualificationDecision, latestWaveReceipts, repoRoot,
 } from '../../qualification/route-records.mjs';
 
 const FIXTURES = ['scripts/t3-wake-fence-e2e.mjs', 'scripts/durability-e2e.mjs'];
@@ -77,8 +77,11 @@ function kindOutcome(receipts, kind) {
 /** Recompute the derived fields of a record from its receipts. A record never claims more than its receipts earn. */
 export function settle(record, opts = {}) {
   const next = structuredClone(record), receipts = next.receipts;
-  next.route.outcomes = {source: kindOutcome(receipts, 'source'), fixture: kindOutcome(receipts, 'fixture'), live: kindOutcome(receipts, 'live')};
+  // Qualification is decided per wave: an earlier wave's failure stays in the receipts but does not stand for the route.
+  // The live outcome is `passed` when a wave qualifies; otherwise it is the outcome of the latest live wave.
   const {qualified} = qualificationDecision(next, opts);
+  next.route.outcomes = {source: kindOutcome(receipts, 'source'), fixture: kindOutcome(receipts, 'fixture'),
+    live: qualified ? 'passed' : kindOutcome(latestWaveReceipts(receipts), 'live')};
   const live = next.route.outcomes.live;
   next.qualification.state = qualified ? 'passed_for_declared_scope' : live === 'failed' ? 'failed'
     : live === 'blocked' ? 'blocked' : live === 'inconclusive' ? 'inconclusive' : live === 'passed' ? 'partial' : 'not_run';
@@ -105,7 +108,7 @@ export function fixtureReceipts(records, evidences, date = today()) {
       for (const [self, partner] of [[requester, worker], [worker, requester]]) {
         const record = records.find(r => r.route.route_id === self);
         const receipt = {
-          receipt_id: `${requester}+${worker}/${scenario}/fixture`, scenario, outcome_kind: 'fixture', outcome: 'passed',
+          receipt_id: `${requester}+${worker}/${scenario}/fixture`, wave_id: 'fixture-dry-run', serving_release_id: null, scenario, outcome_kind: 'fixture', outcome: 'passed',
           issuer: `fixture:${e.fixture}`, issued_on: date, evidence_ref: `${e.fixture}#${scenario}`, work_id, attempt_id,
           paired_route: partner, wake_enabled: false, activated_run: null,
           // A fixture names its scenario but no red run: it never qualifies, so it owes no red mutation.
@@ -168,7 +171,8 @@ export function liveReceipts(records, observation, db) {
     const redMutation = red == null ? null : {...red, scenario_id: red.scenario_id ?? SCENARIO_T_IDS[run.scenario]};
     for (const {self, partner, record} of takers) {
       const receipt = {
-        receipt_id: `${observation.wave_id}/${run.requester}+${run.worker}/${run.scenario}${run.adapter_case == null ? '' : `/${run.adapter_case}`}`, scenario: run.scenario,
+        receipt_id: `${observation.wave_id}/${run.requester}+${run.worker}/${run.scenario}${run.adapter_case == null ? '' : `/${run.adapter_case}`}`,
+        wave_id: observation.wave_id, serving_release_id: observation.serving_release_ids?.[self] ?? observation.serving_release_id, scenario: run.scenario,
         outcome_kind: 'live', outcome: run.outcome, issuer: observation.issuer, issued_on: observation.observed_on,
         evidence_ref: run.evidence_ref, work_id: run.work_id, attempt_id: run.attempt_id ?? null, paired_route: partner,
         wake_enabled: run.wake_enabled === true, activated_run: run.activated_run ?? null,

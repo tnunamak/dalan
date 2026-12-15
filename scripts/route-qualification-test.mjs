@@ -709,3 +709,191 @@ test('ingest refuses a run whose requester and worker are not one of the planned
   refuses({...base, requester: 'cli', worker: 'mcp-stdio'}, /not a planned pairing: cli \+ mcp-stdio/);
   for (const {requester, worker} of pairings(records)) assert(runs.some(r => r.requester === requester && r.worker === worker));
 });
+
+// ---- qualification is decided per wave (no supersede field) ------------------------------------------------------------
+// Wave 1 fails its first job (a harness flake); wave 2 re-runs everything under a new wave id and passes.
+const WAVE2 = 'wave-fixture-2';
+const failFirst = list => list.map((r, i) => i === 0 ? {...r, outcome: 'failed'} : r);
+const wave1Failed = () => ingest({observation: observation({runs: failFirst(runs)}), dbFile}).records;
+const secondWave = (first, over = {}) => ingest({records: first, observation: observation({wave_id: WAVE2, observed_on: '2026-12-15', ...over}), dbFile});
+const failedPair = {requester: runs[0].requester, worker: runs[0].worker};
+const reasonsOf = (rec, partner) => (partner ? pairingQualified(rec, partner) : qualificationDecision(rec)).reasons.join('\n');
+
+test('receipts carry their wave id and the serving release of their route', () => {
+  const out = ingest({observation: observation({serving_release_ids: {'muse-hosted': 'b'.repeat(64)}}), dbFile}).records;
+  for (const r of out) for (const x of r.receipts) {
+    assert.equal(x.wave_id, 'wave-fixture');
+    assert.equal(x.serving_release_id, r.route.serving_release_id, `${r.route.route_id}/${x.receipt_id}`);
+    assert(x.receipt_id.startsWith('wave-fixture/'));
+  }
+  assert.equal(byId(out, 'muse-hosted').receipts[0].serving_release_id, 'b'.repeat(64));
+  assert.equal(byId(out, 'claude-code-terminal').receipts[0].serving_release_id, RELEASE);
+  for (const r of out) assert(validate(r), JSON.stringify(validate.errors));
+  const bare = structuredClone(byId(out, 'muse-hosted')); delete bare.receipts[0].wave_id;
+  assert.equal(validate(bare), false, 'the schema requires a wave id');
+  const noRelease = structuredClone(byId(out, 'muse-hosted')); delete noRelease.receipts[0].serving_release_id;
+  assert.equal(validate(noRelease), false, 'the schema requires a serving release field');
+  assert.match(qualificationDecision(bare).reasons.join(), /needs a wave id/);
+});
+
+test('(a) a later wave that passes everything qualifies the route, and the earlier failure stays on record as history', () => {
+  const first = wave1Failed();
+  assert.equal(byId(first, failedPair.requester).qualification.state, 'failed');
+  const out = secondWave(first);
+  for (const id of ROUTE_IDS.filter(id => id !== 'codex-lane')) {
+    const r = byId(out.records, id), d = out.decisions.find(d => d.route === id);
+    assert.equal(d.qualified, true, `${id}: ${d.reasons}`);
+    assert.equal(r.qualification.state, 'passed_for_declared_scope');
+    assert.equal(r.route.outcomes.live, 'passed');
+    assert(validate(r), JSON.stringify(validate.errors));
+    open(db => assert.deepEqual(stateProblems(r, {db, records: out.records}), []));
+  }
+  for (const id of [failedPair.requester, failedPair.worker]) {
+    const r = byId(out.records, id);
+    assert(r.receipts.some(x => x.wave_id === 'wave-fixture' && x.outcome === 'failed'), 'the failed receipt stays on record');
+    assert.match(reasonsOf(r), /history: wave wave-fixture: .*live outcome failed/);
+    assert.equal(out.decisions.find(d => d.route === id).qualified, true, 'history does not block');
+  }
+  assert.doesNotMatch(reasonsOf(byId(out.records, 'cli')), /history/, 'a route whose first wave passed has no history to cite');
+});
+
+test('(b) a failing wave alone does not qualify the route', () => {
+  const only = wave1Failed();
+  const r = byId(only, failedPair.requester);
+  assert.equal(qualificationDecision(r).qualified, false);
+  assert.match(reasonsOf(r), /live outcome failed/);
+  assert.doesNotMatch(reasonsOf(r), /history/);
+  assert.equal(r.qualification.state, 'failed');
+});
+
+test('(c) a failed receipt inside the otherwise complete wave blocks that wave', () => {
+  const good = byId(qualifiedRecords(), 'claude-code-terminal');
+  assert.equal(qualificationDecision(good).qualified, true);
+  for (const outcome of ['failed', 'blocked', 'inconclusive']) {
+    const extra = {...good.receipts[0], receipt_id: `wave-fixture/extra/${outcome}`, outcome, red_mutation: null};
+    const verdict = qualificationDecision({...good, receipts: [...good.receipts, extra]});
+    assert.equal(verdict.qualified, false, outcome);
+    assert.match(verdict.reasons.join(), new RegExp(`extra/${outcome}: live outcome ${outcome}`));
+    assert.doesNotMatch(verdict.reasons.join(), /history/);
+  }
+  // The same extra failure in an EARLIER wave leaves the route qualified.
+  const earlier = {...good.receipts[0], receipt_id: 'wave-old/extra', wave_id: 'wave-old', issued_on: '2026-12-01', outcome: 'failed', red_mutation: null};
+  const verdict = qualificationDecision({...good, receipts: [earlier, ...good.receipts]});
+  assert.equal(verdict.qualified, true);
+  assert.match(verdict.reasons.join('\n'), /^history: wave wave-old: .*extra: live outcome failed$/m);
+});
+
+test('(d) a wave that passes under a different serving release than the record names does not qualify, and the reason names both', () => {
+  const out = secondWave(wave1Failed(), {serving_release_id: 'b'.repeat(64)}).records;
+  const r = structuredClone(byId(out, failedPair.requester));
+  assert.equal(qualificationDecision(r).qualified, true, 'the record follows the wave it was built from');
+  r.route.serving_release_id = RELEASE;
+  const verdict = qualificationDecision(r);
+  assert.equal(verdict.qualified, false);
+  assert.match(verdict.reasons.join(), new RegExp(`${RELEASE}.*${'b'.repeat(64)}|${'b'.repeat(64)}.*${RELEASE}`));
+  assert.match(verdict.reasons.join(), new RegExp(WAVE2));
+  const worker = structuredClone(byId(out, failedPair.worker)); worker.route.serving_release_id = RELEASE;
+  assert.equal(pairingQualified(worker, failedPair.requester).qualified, false);
+  assert.match(reasonsOf(worker, failedPair.requester), new RegExp('b'.repeat(64)));
+});
+
+test('(e) pairingQualified judges each caller on its own waves', () => {
+  const first = wave1Failed();
+  const worker = byId(first, failedPair.worker), other = 'cli';
+  assert.equal(pairingQualified(worker, failedPair.requester).qualified, false);
+  assert.equal(pairingQualified(worker, other).qualified, true, 'another caller\'s failed wave does not block this pairing');
+  // The failed caller re-runs in wave 2: it qualifies, citing wave 1 as history; the other caller is untouched.
+  const rerun = secondWave(first, {runs: runs.filter(r => r.requester === failedPair.requester && r.worker === failedPair.worker)}).records;
+  const w2 = byId(rerun, failedPair.worker);
+  const fixed = pairingQualified(w2, failedPair.requester);
+  assert.equal(fixed.qualified, true, fixed.reasons.join());
+  assert.match(fixed.reasons.join(), /history: wave wave-fixture: .*live outcome failed/);
+  assert.equal(pairingQualified(w2, other).qualified, true);
+  assert.doesNotMatch(reasonsOf(w2, other), /history/);
+  // Another caller's later passing wave does not help the caller that still fails.
+  const helped = secondWave(first, {runs: runs.filter(r => r.requester === other && r.worker === failedPair.worker)}).records;
+  const w3 = byId(helped, failedPair.worker);
+  assert.equal(pairingQualified(w3, failedPair.requester).qualified, false);
+  assert.equal(pairingQualified(w3, other).qualified, true);
+  // A failed receipt inside this caller's own qualifying wave blocks it.
+  const good = byId(qualifiedRecords(), failedPair.worker);
+  const spoiled = {...good, receipts: [...good.receipts, {...good.receipts.find(x => x.paired_route === other), receipt_id: 'wave-fixture/extra', outcome: 'failed', red_mutation: null}]};
+  assert.equal(pairingQualified(spoiled, other).qualified, false);
+  assert.equal(pairingQualified(spoiled, failedPair.requester).qualified, true);
+});
+
+test('(f) a product failure is not specially treated: there is no supersede field', () => {
+  const receiptSchema = JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json', root), 'utf8')).properties.receipts.items;
+  assert.equal(receiptSchema.additionalProperties, false);
+  assert.equal(Object.keys(receiptSchema.properties).some(k => /supersed/i.test(k)), false);
+  const r = structuredClone(byId(wave1Failed(), failedPair.requester));
+  assert(validate(r), JSON.stringify(validate.errors));
+  r.receipts[0].supersedes = 'wave-fixture/some-receipt';
+  assert.equal(validate(r), false, 'the schema refuses a receipt that names another receipt it replaces');
+  assert.match(qualificationDecision(r).reasons.join(), /unknown field supersedes/);
+  // A passing wave 2 qualifies by its own receipts, never by marking wave 1 replaced.
+  const out = secondWave(wave1Failed());
+  for (const rec of out.records) for (const x of rec.receipts) assert.equal('supersedes' in x, false);
+});
+
+test('(g) mergeReceipts is append-only: the first receipt, an idempotent repeat, and refusals on a changed id', () => {
+  const base = structuredClone(records.find(r => r.route.route_id === 'claude-code-terminal'));
+  const receipt = byId(qualifiedRecords(), 'claude-code-terminal').receipts[0];
+  const snapshot = JSON.stringify(base);
+  const one = mergeReceipts(base, [receipt]);
+  assert.equal(JSON.stringify(base), snapshot, 'the input record is not mutated');
+  assert.deepEqual(one.receipts, [receipt]);
+  assert.deepEqual({...one, receipts: []}, base, 'every other field is unchanged');
+  const again = mergeReceipts(one, [structuredClone(receipt)]);
+  assert.deepEqual(again, one, 'the identical receipt is idempotent');
+  const failed = {...receipt, outcome: 'failed', red_mutation: null};
+  const stored = mergeReceipts(base, [failed]);
+  const storedJson = JSON.stringify(stored);
+  assert.throws(() => mergeReceipts(stored, [{...failed, outcome: 'passed', red_mutation: receipt.red_mutation}]), /already exists with different content/);
+  assert.equal(JSON.stringify(stored), storedJson, 'the stored failure is kept');
+  assert.equal(stored.receipts[0].outcome, 'failed');
+  assert.throws(() => mergeReceipts(one, [{...receipt, evidence_ref: 'wave-log#other'}]), /already exists with different content/);
+  assert.equal(one.receipts[0].evidence_ref, receipt.evidence_ref);
+  assert.equal(JSON.stringify(one.receipts), JSON.stringify([receipt]));
+  // A new id from a later wave is appended and the old receipts stay as they were.
+  const later = {...failed, receipt_id: 'wave-2/x', wave_id: 'wave-2'};
+  const both = mergeReceipts(stored, [later]);
+  assert.deepEqual(both.receipts.map(x => x.receipt_id), [failed.receipt_id, 'wave-2/x']);
+  assert.deepEqual(both.receipts[0], failed);
+});
+
+// ---- pairingQualified requires the activation receipt a worker route claims ---------------------------------------------
+const committedWave = (extra = []) => ingestObserved({observation: observation({runs: [...runs, ...extra]}), dbFile});
+const dotActivation = (pair = {}) => activationRuns().filter(r => r.worker === 'chatgpt-dots' && (!pair.requester || r.requester === pair.requester))
+  .map(r => ({...r, activated_run: {...r.activated_run, target: 'dot'}}));
+test('pairingQualified needs a live activated-run receipt for this caller when the worker route claims activation', () => {
+  const bare = committedWave();
+  const dots = byId(bare.records, 'chatgpt-dots'), muse = byId(bare.records, 'muse-hosted');
+  assert.equal(dots.route.activation_claimed, true);
+  for (const caller of dots.route.pairing) {
+    const v = pairingQualified(dots, caller);
+    assert.equal(v.qualified, false, caller);
+    assert.match(v.reasons.join(), /activation/, caller);
+  }
+  // Muse is poll-only and claims none: the packet alone qualifies each pairing.
+  for (const caller of muse.route.pairing) assert.equal(pairingQualified(muse, caller).qualified, true, `${caller}: ${pairingQualified(muse, caller).reasons}`);
+  // With the activation receipts the Dots pairings qualify, and the whole-route decision agrees.
+  const woken = committedWave(dotActivation());
+  const dotsOk = byId(woken.records, 'chatgpt-dots');
+  for (const caller of dotsOk.route.pairing) assert.deepEqual(pairingQualified(dotsOk, caller), {qualified: true, reasons: []}, caller);
+  assert.equal(qualificationDecision(dotsOk).qualified, true, qualificationDecision(dotsOk).reasons.join());
+  // Another caller's activation receipt neither adds to nor subtracts from this pairing.
+  const onlyCli = byId(committedWave(dotActivation({requester: 'cli'})).records, 'chatgpt-dots');
+  assert.equal(pairingQualified(onlyCli, 'cli').qualified, true);
+  assert.equal(pairingQualified(onlyCli, 'claude-code-terminal').qualified, false);
+  assert.match(reasonsOf(onlyCli, 'claude-code-terminal'), /activation/);
+  // The receipt must be a live, passed, wake-enabled run on this pairing's submitted work, at the claimed target and attempt.
+  const edit = fn => { const r = structuredClone(dotsOk); fn(r.receipts.find(x => x.scenario === 'activation' && x.paired_route === 'claude-code-terminal')); return reasonsOf(r, 'claude-code-terminal'); };
+  assert.match(edit(x => { x.wake_enabled = false; }), /no live activated-run receipt/);
+  assert.match(edit(x => { x.outcome = 'failed'; x.red_mutation = null; }), /live outcome failed/);
+  assert.match(edit(x => { x.activated_run.target = 'muse'; }), /activated target "muse" differs from "dot"/);
+  assert.match(edit(x => { x.activated_run.attempt_id = 'other'; }), /activated run attempt differs/);
+  const otherWork = runs.find(r => r.scenario === 'submit' && r.requester === 'cli' && r.worker === 'chatgpt-dots').work_id;
+  assert.match(edit(x => { x.activated_run.work_id = otherWork; x.work_id = otherWork; }), /not bound to the original submitted work/);
+  assert.equal(reasonsOf(structuredClone(dotsOk), 'claude-code-terminal'), '');
+});
