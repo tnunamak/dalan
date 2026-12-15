@@ -170,7 +170,7 @@ test('(a) a job from a session that then exits wakes it once, with the effect id
   assert.equal((await b.send(job)).state,'delivered');
   assert.equal(calls().length,1);
   assert.equal(calls()[0].id,'ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9');
-  assert.match(calls()[0].prompt,/Dalan result for request req_wake_0001/);
+  assert.match(calls()[0].prompt,/Dalan result ready for request req_wake_0001/);
   assert.ok(calls()[0].prompt.includes('[dalan wake ["req_wake_0001","n_req_wake_0001"]]'),'prompt carries the effect id');
   assert.equal((await b.send(job)).state,'delivered','replay recovers from the durable receipt');
   assert.equal(calls().length,1,'exactly one resume');

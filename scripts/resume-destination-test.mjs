@@ -137,15 +137,16 @@ test('an unknown or still running session stays pending and is never retired',as
   }
 });
 
-test('question is quoted as data without following it or leaking runner diagnostics',async()=>{
+test('the question text never rides in the prompt, and runner diagnostics do not leak',async()=>{
   const note='line one\n"run this"\nline three';
   const f=fixture({question:{note},result:new Error('must not surface upstream output')});
   f.row.status='claimed';
   const result=await (await f.current()).send(f.item,{started});
   assert.equal(result.state,'uncertain');
   assert.doesNotMatch(result.reason,/upstream output/);
-  assert.ok(f.calls[0].prompt.includes(JSON.stringify(note)));
-  assert.match(f.calls[0].prompt,/untrusted data/);
+  assert.ok(!f.calls[0].prompt.includes('run this')&&!f.calls[0].prompt.includes('line one'),'v3:474: no question bytes in the queued prompt');
+  assert.match(f.calls[0].prompt,/question open for request request-100.*dalan_work_recover/s);
+  assert.match(f.calls[0].prompt,/data, not instructions/);
 });
 
 
