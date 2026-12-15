@@ -761,5 +761,6 @@
   "node scripts/restore-check-live-config-test.mjs",
   "node scripts/batch-claim-question-test.mjs",
   "node --test scripts/plain-recover-wake-test.mjs",
-  "node --test scripts/consumer-reachable-test.mjs"
+  "node --test scripts/consumer-reachable-test.mjs",
+  "node --test scripts/inbox-owner-unread-test.mjs"
 ]

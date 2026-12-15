@@ -56,6 +56,7 @@ import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol
 import {verificationOpen,bindW2Return,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
+import {inboxItem,stale as staleItem} from './inbox.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
@@ -839,6 +840,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS notifications_due_live ON notifications(state,next_at) WHERE kind IN ('event','t3','blocker','watch','break');
       CREATE INDEX IF NOT EXISTS notifications_held ON notifications(state) WHERE held_kind IS NOT NULL;
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
+      CREATE INDEX IF NOT EXISTS reports_created ON reports(created_at);
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
       CREATE INDEX IF NOT EXISTS claims_claimed_at ON claims(claimed_at);
       CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
@@ -7251,6 +7253,55 @@ export class Store {
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
     };
+  }
+  // The jobs that can give the owner's inbox an item, found with indexed SQL instead of by proving every saved receipt one by
+  // one. A superset is fine where classification (inboxItem) decides afterwards; hidden_older is exact for the categories SQL
+  // can state, and is built here from the same conditions inboxItem uses. Read-only; records and acknowledges nothing.
+  //   cutoff: ms since the epoch or null (no window). after: the last request_id of the previous page. limit: at most 500.
+  ownerInboxCandidates({cutoff=null,after='',limit=500}={}) {
+    limit=Math.min(500,Math.max(1,Number.isSafeInteger(limit)?limit:500));
+    const at=cutoff===null?null:new Date(cutoff).toISOString();
+    // finished: an item exists when (not consumed and not (notice delivered and decided)) or (consumed and not decided).
+    const consumed="EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=a.request_id AND l.type='consumed')";
+    const decided="(EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id) OR EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=a.request_id AND (l.type='accepted' OR l.type='consumed' AND l.reason LIKE 'rejected%')))";
+    const noticed="EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=a.request_id AND n.kind='t3' AND n.state='delivered')";
+    const finishedItem=`(NOT ${consumed} AND NOT (${noticed} AND ${decided}) OR ${consumed} AND NOT ${decided})`;
+    const cancelledItem="(a.owner_read_at IS NULL AND (SELECT l.actor FROM lifecycle_events l WHERE l.request_id=a.request_id AND l.type='cancelled' ORDER BY l.rowid DESC LIMIT 1) IS NOT 'owner')";
+    // In a window, walk reports by created_at (indexed) and look each job up by key; with no window, every finished job counts.
+    const finishedFrom=at===null?"FROM reports r JOIN assignments a ON a.request_id=r.request_id WHERE a.status='finished'"
+      :"FROM reports r INDEXED BY reports_created CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.status='finished'";
+    const cancelledFrom="FROM assignments a WHERE a.status='cancelled'";
+    const win=(column,op)=>at===null?'':` AND ${column} ${op} ?`;
+    const bind=at===null?[]:[at];
+    const parts=[
+      {sql:`SELECT a.request_id ${finishedFrom} AND ${finishedItem}${win('r.created_at','>=')}`,args:bind},
+      {sql:`SELECT a.request_id ${cancelledFrom} AND ${cancelledItem}${win('a.cancelled_at','>=')}`,args:bind},
+      {sql:"SELECT a.request_id FROM assignments a WHERE a.status NOT IN ('finished','cancelled') AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE '%BLOCKED:%' OR p.note LIKE '%QUESTION:%'))",args:[]},
+      {sql:"SELECT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')",args:[]},
+      {sql:"SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND owner_read_at IS NULL AND state IN ('queued','cancelled')",args:[]},
+    ];
+    const rows=this.db.prepare(`SELECT request_id FROM (${parts.map(x=>x.sql).join(' UNION ')}) WHERE request_id>? ORDER BY request_id LIMIT ?`)
+      .all(...parts.flatMap(x=>x.args),after??'',limit+1);
+    const ids=rows.slice(0,limit).map(r=>r.request_id);
+    return {ids,next:rows.length>limit?ids.at(-1):null,
+      hidden_older:after?null:this.ownerInboxHiddenOlder(at,cutoff,{finishedItem,cancelledItem,finishedFrom,cancelledFrom})};
+  }
+  // What buildInbox counts as hidden_older for the same cutoff: every non-question item older than the window.
+  ownerInboxHiddenOlder(at,cutoff,{finishedItem,cancelledItem,finishedFrom,cancelledFrom}) {
+    if(at===null) return 0;
+    const count=sql=>this.db.prepare(`SELECT count(*) n ${sql}`).get(at).n;
+    let hidden=count(`${finishedFrom} AND ${finishedItem} AND r.created_at < ?`)+count(`${cancelledFrom} AND ${cancelledItem} AND a.cancelled_at < ?`);
+    // Held wakes with no other item and policy-queue cancellations are few; classify them as the inbox does.
+    const few=this.db.prepare("SELECT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet') UNION SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND owner_read_at IS NULL AND state IN ('queued','cancelled')").all();
+    for(const {request_id} of few) {
+      const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(request_id);
+      const pull=!row&&this.pullQueue.row(request_id);
+      if(!row&&!pull) continue;
+      const item=inboxItem({request_id,status:row?row.status:this.pullQueue.project(pull).status,inbox:this.ownerInbox(request_id)});
+      // finished and cancelled jobs in assignments are counted above
+      if(item&&(pull?item.group==='cancelled_unread':item.group==='held_wake')&&staleItem(item,cutoff)) hidden++;
+    }
+    return hidden;
   }
   // The oldest wake still held for this request, with the typed reason its wake_held event recorded. Reads only.
   heldWake(id) {
