@@ -4,12 +4,13 @@
 // Anything that is not proven live leaves the result in the inbox.
 import {createHash} from 'node:crypto';
 import {W2_OWNER,w2EffectFence} from './w2-effects.mjs';
-import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed}
+import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed,W2_HOST_RECEIPT_PROTOCOL_VERSION}
   from './w2-host-receipt.mjs';
 import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,pairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
+import {describeRouteQualification,migrateW2RouteQualification,routeQualification} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -25,9 +26,23 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
 // `resumeConfigs()` lists the Claude Code configs the session records name; `checkResumeTools` reads their settings files.
 export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,resumeCli,stateDir,talk=talkToRunner,
   bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED,
-  resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings}) {
+  resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings,
+  observeRouteFingerprint=()=>({release:'unknown',protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`,permission:'unknown'})}) {
   const switchOn=autoContinuationEnabled===true;
   const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
+  migrateW2RouteQualification(db);
+  const qualification=(route,inst,describe=false)=>{
+    // The current runner attests its pairing and turn, not its harness version or permission mode.
+    // Do not manufacture a fingerprint or substitute wall time for the Store's one authority clock.
+    let now, fingerprint;
+    try { now=store.settlement?.readClock?.(); fingerprint=inst?observeRouteFingerprint(inst,route):null; }
+    catch { now=null; fingerprint=null; }
+    const result=(describe?describeRouteQualification:routeQualification)(db,{route,installation:inst,fingerprint,now});
+    return describe?{...result,
+      current_time_source:now?.status==='verified'?'settlement.clock':'wall_clock_unverified',
+      clock_state:now?.status??'unavailable',
+      ...(now?.reason?{clock_reason:now.reason}:{})}:result;
+  };
   const binding=route=>db.prepare("SELECT * FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,route);
   const enabled=route=>binding(route)?.enabled===1;
   const installation=()=>{
@@ -40,13 +55,17 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   const command=isolation=>runnerCommand({isolation,runnerFile,stateDir,resumeCli});
 
   /** Every part this needs, read without writing. `ok` is the single answer to "is automatic continuation live here". */
-  function live() {
+  function live({qualificationRequired=true}={}) {
     if(!switchOn) return {ok:false,reason:AUTO_CONTINUATION_REFUSAL};
     const policy=currentOwnerPolicy(db,W2_OWNER);
     if(!policy||!canonicalTimeZone(policy.timeZone)) return {ok:false,reason:'policy_missing'};
     const inst=installation();
     if(!inst) return {ok:false,reason:'installation_missing'};
     if(!enabled(MASTER_ROUTE)) return {ok:false,reason:'wake_off'};
+    if(qualificationRequired) {
+      const qualified=qualification(MASTER_ROUTE,inst);
+      if(!qualified.ok) return qualified;
+    }
     return {ok:true,installation:inst,policy};
   }
 
@@ -93,18 +112,24 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       fix:'This release does not start a session by itself. Results and questions wait in the inbox: run dalan inbox.'};
     const p=currentOwnerPolicy(db,W2_OWNER);
     if(!p||!canonicalTimeZone(p.timeZone)) return {ok:false,reason:'policy_missing',fix:'dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
-    if(!installation()) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
+    const inst=installation();
+    if(!inst) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
     // A woken turn has no terminal, so its settings must already allow the read the wake prompt names. Each recorded Claude
     // config is checked on its own (user and managed scope); one that passes is enough here, and deliver checks each session.
     const resumeTools=resumeConfigs().map(c=>({config_dir:c.configDir,...checkResumeTools({...c,cwd:null})}));
     if(!resumeTools.some(r=>r.ok)) return {ok:false,reason:resumeTools[0]?.reason??SERVER_UNKNOWN,
       fix:resumeTools[0]?.fix??'Start a Claude Code session with Dalan once, then run dalan wake on again.',resume_tools:resumeTools};
-    tx(()=>{
+    const result=tx(()=>{
+      for(const route of clarify?[MASTER_ROUTE,CLARIFY_ROUTE]:[MASTER_ROUTE]) {
+        const checked=qualification(route,inst);
+        if(!checked.ok) return {...checked,fix:'This exact route is not qualified. Results and questions wait in the inbox: run dalan inbox.'};
+      }
       effects.bind({owner:W2_OWNER,kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
       effects.bind({owner:W2_OWNER,kind:'continue',route:CLARIFY_ROUTE,enabled:clarify===true,maxUnitCost:1});
-      clearInstallationHold(db,{installationId:installation().installationId});
+      clearInstallationHold(db,{installationId:inst.installationId});
+      return {ok:true};
     });
-    return {ok:true,...status(),resume_tools:resumeTools};
+    return result.ok?{ok:true,...status(),resume_tools:resumeTools}:{...result,resume_tools:resumeTools};
   }
 
   /** `dalan wake off`: every binding off in one transaction. Each bump fences starts that are reserved but not yet accepted. */
@@ -119,7 +144,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   function status() {
     const inst=describeInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS});
     const p=currentOwnerPolicy(db,W2_OWNER), l=live();
-    return {live:l.ok,...(l.ok?{}:{reason:l.reason}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
+    return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
+      ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
       policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired}:null,
       ledger:effects.status(W2_OWNER,clock())};
   }
@@ -128,7 +154,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
    *  `claim(ctx)` is its reserve + `sending` + attempt marker for this exact session route. Returns {state:'delivered'} only
    *  when the Store holds a verified turn_started receipt. */
   async function deliver({harness,sessionId,prompt,effectId,kind='resume',route,revision=0,claim}) {
-    const l=live();
+    const l=live({qualificationRequired:false});
     if(!l.ok||harness!==WAKE_HARNESS) return {state:'held',reason:`inbox_only:${l.reason??'harness'}`};
     // The single interim refusal (W2b): lifted only by the release switch, never by the live W2 parts. live() above
     // already refuses while the switch is off; this call keeps the start path on the one shared refusal.
@@ -149,6 +175,12 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(typeof rec.cwd!=='string') return {state:'held',reason:'inbox_only:resume_tool_server_unknown'};
     const tools=checkResumeTools({configDir:rec.config_dir,home:rec.home,configExplicit:rec.config_explicit!==false,cwd:rec.cwd});
     if(!tools.ok) return {state:'held',reason:`inbox_only:${tools.reason}`};
+    const qualificationRoute=kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE;
+    const requiredRoutes=new Set([MASTER_ROUTE,qualificationRoute]);
+    for(const checked of requiredRoutes) {
+      const qualified=qualification(checked,l.installation);
+      if(!qualified.ok) return {state:'held',reason:'inbox_only:route_unqualified',detail:qualified.detail};
+    }
     // The claim binds the route enabled at unit cost 1; the key names the generation that bind leaves.
     const b=binding(route);
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;
@@ -161,6 +193,13 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};
         if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
         if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
+        const fresh=installation();
+        if(!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation)
+          return {state:'refused',reason:'inbox_only:route_unqualified',detail:'other_pairing'};
+        for(const checked of requiredRoutes) {
+          const current=qualification(checked,fresh);
+          if(!current.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
+        }
         return claim(ctx);
       }});
   }

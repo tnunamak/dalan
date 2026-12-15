@@ -16,13 +16,14 @@ export function wakeStatus({configDir},bridge=null) {
   return {enabled:live&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
     ...(bridge&&!live?{reason:bridge.reason??'unknown'}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
     installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:config.harnesses,
+    ...(bridge?.qualification?{qualification:bridge.qualification}:{}),
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
 // The release switch is off (v3 Amendment 5 item 2): its own code, not "not set up here", since no setup lifts it.
 const unavailable=(reason,fix)=>Object.assign(new Error(reason===AUTO_CONTINUATION_REFUSAL
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason})`),
-  {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:CONTINUATION_UNAVAILABLE,
+  {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
