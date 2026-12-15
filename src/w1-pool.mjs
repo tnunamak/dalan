@@ -65,6 +65,10 @@ export function migrateW1Pools(db,witness) {
 function poolCharges(store,pool) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
+  // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
+  // 'unknown'. It is still a held seat, so it counts against the pool its job targets, with the same lease rule as a live claim.
+  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND a.target_worker=?").all(pool))
+    if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of store.chargesWithoutStopProof(pool))
     if(!charged.has(request_id)) charged.set(request_id,subjectOf.get(request_id)?.subject??null);
