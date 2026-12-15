@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
+import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
@@ -1242,6 +1243,11 @@ export async function main({ input = process.stdin, output = process.stdout, max
     }
     const work=handleFrame(message,{requesterWork,signal:controller?.signal,clientProfile}).then(frame=>frame&&!controller?.signal.aborted?send(frame):undefined,error=>{
       process.stderr.write(`dalan mcp: ${safeDiagnostic(error.stack??error,4000)}\n`);
+      if(message?.method==='tools/call'&&message.params?.name==='claim'){
+        const trace_id=recordClaimInternalError({log:row=>process.stderr.write(`dalan mcp: ${JSON.stringify(row)}\n`),
+          args:message.params.arguments??{},error,transport:'stdio'});
+        return send(rpcError(message?.id??null,-32603,`internal error (trace_id ${trace_id})`,{trace_id}));
+      }
       return send(rpcError(message?.id??null,-32603,'internal error'));
     }).finally(()=>{inflight.delete(work);if(controller)ownerWaits.delete(message.id);});
     inflight.add(work);

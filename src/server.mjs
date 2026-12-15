@@ -126,6 +126,7 @@ const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsume
 import { WORKER_QUESTION_GUIDANCE, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue } from './claim-internal-error.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
@@ -2706,8 +2707,13 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     let terminal;
     const tracksClaim=rpc.method==='tools/call'&&rpc.params?.name==='claim';
     if(tracksClaim)outcome.state.claim_boundary='sdk_before_dispatch';
+    const claimArgs=rpc.params?.arguments??{};
+    // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
+    const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
+    const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
     const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
+      internalErrorFrame:tracksClaim?claimTraceFrame:undefined,
       recoverDispatch:tracksClaim?message=>{
         const args=message.params?.arguments??{};
         const e=observeClaimFailure('sdk_dispatch',()=>sealing()?null:claimObservation(args,principal));
@@ -2722,7 +2728,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;
-        } catch(error) { const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+        } catch(error) { if(tracksClaim&&error.code===-32603)return claimTraceFrame(message,error); const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
       if(!terminal&&sdkErrorCode!==undefined) {
