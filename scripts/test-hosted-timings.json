@@ -107,8 +107,6 @@
   "node --test scripts/prepared-node-modules-timeout.test.mjs": 0.3,
   "node --test scripts/provider-neutral-test.mjs": 0.3,
   "node --test scripts/public-scan-test.mjs": 0.2,
-  "node --test scripts/publication-binding-offline.test.mjs": 0.1,
-  "node --test scripts/publication-branch-draft-offline.test.mjs": 0.1,
   "node --test scripts/publication-epoch-ledger-offline.test.mjs": 0.1,
   "node --test scripts/publication-prepared-commit-offline.test.mjs": 0.1,
   "node --test scripts/publication-route-gate.test.mjs": 0.1,
