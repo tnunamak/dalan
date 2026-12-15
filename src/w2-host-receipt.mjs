@@ -267,7 +267,9 @@ export async function deliverContinuation({store,effects,command,installation,ex
     if(!row) {
       // The runner never got as far as a reservation (not paired, sudo refused, died). Nothing was accepted; try again.
       if(final?.stage==='not_observed'||final===null) continue;
-      return {state:'held',reason:`inbox_only:host_${final?.reason??final?.error??'refused'}`};
+      // A ledger refusal from the claim already carries its typed reason; only a runner-side failure is a host_ reason.
+      const why=String(final?.reason??final?.error??'refused');
+      return {state:'held',reason:/^(inbox_only|suppressed):/.test(why)?why:`inbox_only:host_${why}`};
     }
     if(row.state==='sending') {
       // The runner left without an accept. The Store is the only place acceptance happens, so this is a pre-accept negative.

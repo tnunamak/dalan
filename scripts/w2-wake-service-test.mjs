@@ -165,3 +165,45 @@ test('through the real resume destination the installation claims the start once
   assert.equal(held.state,'suppressed'); assert.equal(held.reason,'inbox_only:wake_off'); assert.equal(runner.calls.ownerTurns,1);
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get('req_b').n,0,'nothing reserved');
 });
+
+// v3:434: a continuation only through an explicitly enabled binding. `wake off` disables this session's binding; `wake on` later
+// enables the owner's switch. A job the session submitted before that `wake on` stays in the inbox and does not re-enable the
+// binding; only a job submitted after it derives the binding again.
+test('after wake off then on, an older job of a session bound before off is not woken; a job submitted after on is', async t => {
+  const {wake,runner,db,store,dir,w,finished}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const {createDestinations,parseDelivery}=await import('../src/destinations/index.mjs');
+  const rows=new Map(), acks=new Set();
+  const dest=createDestinations({store:{...store,get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,
+    transaction:fn=>store.inTransaction(fn),holdDelivery(){},quietDelivery(){},heldDeliveries:()=>[],retireHeld(){}},
+    ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
+    wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
+    resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+  const route=`resume:claude:${SESSION}`;
+  const job=async(requestId,createdAt=w.clock.now)=>{
+    const d=await dest.for(parseDelivery(route));
+    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(createdAt).toISOString(),
+      environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
+    finished(requestId,`n_${requestId}`);
+    return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
+  };
+  const a=await job('req_a');
+  assert.equal((await a.d.send(a.item,{started:{attempt_id:'x'}})).state,'delivered');
+  wake.off(); const submittedBeforeOn=w.clock.now; w.clock.now+=1000; wake.on();
+  const sessionBinding=()=>db.prepare("SELECT enabled,generation FROM w2_bindings WHERE kind='continue' AND route=?").get(route);
+  const before=sessionBinding(); assert.equal(before.enabled,0);
+  const c=await job('req_c',submittedBeforeOn);
+  const out=await c.d.send(c.item,{started:{attempt_id:'x'}});
+  assert.notEqual(out.state,'delivered'); assert.equal(out.reason,'inbox_only:binding_disabled');
+  assert.equal(runner.calls.ownerTurns,1,'no second turn');
+  assert.deepEqual(sessionBinding(),before,'the claim did not re-enable the binding');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get('req_c').n,0,'nothing reserved');
+  const e=await job('req_e'); const {created_at:_,...noSubmitTime}=rows.get('req_e'); rows.set('req_e',noSubmitTime);
+  assert.equal((await e.d.send(e.item,{started:{attempt_id:'x'}})).reason,'inbox_only:binding_disabled','no submit time counts as older');
+  w.clock.now+=1000;
+  const d=await job('req_d');
+  assert.equal((await d.d.send(d.item,{started:{attempt_id:'x'}})).state,'delivered','a job submitted after wake on is woken');
+  assert.equal(runner.calls.ownerTurns,2);
+  assert.equal(sessionBinding().enabled,1,'derived again by the new job');
+});
