@@ -76,7 +76,12 @@ export const READER_REACHABILITY = Object.freeze({
   [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
 });
 export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
-const WAIT_FIX = 'wait for the result yourself: pass --wait (or dalan_wait) so this caller takes it in';
+// The one switch for the whole refusal (every consumer kind). It stays false until a T3 route is qualified on a live bridge,
+// because the T3 rule would otherwise refuse every t3 consumer. It turns on in the release whose route records carry a
+// qualified T3 route (v3 Amendment 5, W2a-11). While false, admission behaves as before: nothing new is refused. Tests turn it
+// on through the `enforced` option (the bridge reads DALAN_TEST_REACHABILITY_ENFORCED outside production only).
+export const REACHABILITY_ENFORCED = false;
+const WAIT_FIX = 'wait for the result yourself: submit with --wait so this caller takes it in (a later dalan wait does not make an unreturned job reachable)';
 const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
 export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
   new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}`),
@@ -93,8 +98,8 @@ const recordedDelivery = delivery => typeof delivery === 'string' ? delivery
 // knows: the recorded delivery, whether the caller waits, the continuing-subagent id on the offer, whether the
 // steward schedule is on for this bridge, and whether the T3 route is qualified on this bridge. A null consumer
 // (a retry that omits it and keeps the admitted one) is not re-checked.
-export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false } = {}) {
-  if (consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
+export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
+  if (!enforced || consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
   if (consumer === 'steward') {
     if (READER_REACHABILITY.steward === 'steward-schedule-on' && !stewardEnabled)
       throw consumerUnreachableError(consumer, 'the steward schedule is off for this bridge, so no steward pass will read it',

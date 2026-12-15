@@ -11,6 +11,8 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY } from '../src/consumer.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
+import { createRequesterWorkRoute } from '../src/mcp-stdio.mjs';
 import { routeQualifications } from '../src/destinations/index.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -28,10 +30,11 @@ const OTHER_CLAUDE_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const HANDLE = 'sg_' + 'a'.repeat(22);
 const OTHER_HANDLE = 'sg_' + 'b'.repeat(22);
 
-async function bridgeUp(name) {
+async function bridgeUp(name, { enforced = true } = {}) {
   const home = fresh(name);
-  const env = { ...scrub(home), DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
-  const socket = path.join(home, '.local/share/dalan/admin.sock');
+  const routes = path.join(home, 'route-records');
+  const env = { ...scrub(home), ...(enforced ? { DALAN_TEST_REACHABILITY_ENFORCED: '1' } : {}), DALAN_TEST_ROUTE_RECORDS_DIR: routes, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
+  const socket = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '';
   await new Promise((resolve, reject) => {
@@ -46,13 +49,20 @@ async function bridgeUp(name) {
     req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(payload));
   });
   const stop = () => new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });
-  const count = () => { const s = new Store(path.join(home, '.local/share/dalan/bridge.db')); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
+  const count = () => { const s = new Store(path.join(path.dirname(defaultPath(home, '.local/share/dot-bridge', 'x')), 'bridge.db')); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
   const setSteward = enabled => {
     const file = defaultPath(home, '.config/dot-bridge', 'service-install.json');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ home, unit: 'dalan-test', steward: enabled }), { mode: 0o600 });
   };
-  return { home, call, stop, count, setSteward };
+  // The live T3 route state is the route records the bridge reads at each check; a test records a qualified T3 route here.
+  const setT3Qualified = qualified => {
+    fs.mkdirSync(routes, { recursive: true });
+    const file = path.join(routes, 't3-child-worker-a.json');
+    if (!qualified) return fs.rmSync(file, { force: true });
+    fs.writeFileSync(file, JSON.stringify({ schema_version: 1, route: { route_id: 't3-child-worker-a', product_surface: 'T3 fixture' }, qualification: { state: 'passed_for_declared_scope' } }));
+  };
+  return { home, env, call, stop, count, setSteward, setT3Qualified };
 }
 const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', action: 'read the result', ...extra });
 
@@ -60,8 +70,8 @@ test('the reachability table names one rule per consumer kind', () => {
   assert.deepEqual(Object.keys(READER_REACHABILITY).sort(), ['owner-digest', 'session', 'steward', 'subagent', 't3', 'unnamed-legacy']);
   assert.equal(CONSUMER_UNREACHABLE, 'consumer_unreachable');
   // The T3 route's qualification is the value /status shows; the admitted case is the qualified one.
-  assert.equal(assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: true }), 't3:thread-1234567890');
-  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: false }),
+  assert.equal(assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: true }), 't3:thread-1234567890');
+  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: false }),
     e => e.code === 'consumer_unreachable' && /--wait/.test(e.fix.join(' ')) && /owner-digest/.test(e.fix.join(' ')) && /qualified T3 route/.test(e.fix.join(' ')));
   assert.equal(assertConsumerReachable('unnamed-legacy', {}), 'unnamed-legacy', 'legacy admission is unchanged');
   assert.equal(assertConsumerReachable(null, {}), null, 'a retry that omits the consumer is not re-checked');
@@ -107,13 +117,18 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
     assert.equal(retryOmitted.status, 200, JSON.stringify(retryOmitted.body));
     assert.equal(retryOmitted.body.duplicate, true);
 
-    // T3: admitted only while the route is qualified; this bridge's route qualification is what /status shows.
-    const t3Qualified = routeQualifications().some(r => r.name === 't3' && r.qualification === 'qualified');
-    if (t3Qualified) await admitted('t3 route qualified', { consumer: 't3:thread-1234567890', delivery: 't3:thread-1234567890' });
-    else {
-      const t3 = await refused('t3 route not qualified', { consumer: 't3:thread-1234567890', delivery: 't3:thread-1234567890' });
-      assert.match(t3.body.fix.join(' '), /qualified T3 route/);
-    }
+    // T3: admitted only while the live route records show a qualified T3 route; the static registry label does not count.
+    // The consumer is the T3 thread; delivery stays none so the test needs no live T3 host (the check reads the consumer).
+    const t3Job = { consumer: 't3:thread-1234567890' };
+    assert.equal(routeQualifications().find(r => r.name === 't3').qualification, 'compatibility', 'the registry label stays compatibility');
+    const t3 = await refused('no T3 route record', t3Job);
+    assert.match(t3.body.fix.join(' '), /qualified T3 route/);
+    bridge.setT3Qualified(false);
+    await refused('no T3 record file', t3Job);
+    bridge.setT3Qualified(true);
+    await admitted('t3 route qualified in the live records', t3Job);
+    bridge.setT3Qualified(false);
+    await refused('t3 route no longer qualified', t3Job);
 
     // Session: the resume route to that same session, or a waiting caller.
     await admitted('session with resume route', { consumer: `session:claude:${CLAUDE_ID}`, delivery: `resume:claude:${CLAUDE_ID}` });
@@ -127,4 +142,105 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
     await refused('subagent with no offer id', { consumer: `subagent:${OTHER_HANDLE}` });
     await refused('subagent with another offer id', { consumer: `subagent:${OTHER_HANDLE}`, subagent_id: HANDLE, overlap: true });
   } finally { await bridge.stop(); }
+});
+
+test('with the switch off the bridge refuses nothing new (admission is as before the check)', async () => {
+  const bridge = await bridgeUp('http-switch-off', { enforced: false });
+  try {
+    for (const extra of [{ consumer: 'steward' }, { consumer: 't3:thread-1234567890' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }]) {
+      const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
+      assert.equal(out.status, 200, `${extra.consumer}: ${JSON.stringify(out.body)}`);
+    }
+    assert.equal(bridge.count(), 4);
+  } finally { await bridge.stop(); }
+});
+
+test('a held --after job checked when held is not checked again when it is released', async () => {
+  const bridge = await bridgeUp('http-held');
+  try {
+    bridge.setSteward(true);
+    const first = job();
+    assert.equal((await bridge.call('/submit', 'POST', submitBody(first, { consumer: 'owner-digest' }))).status, 200);
+    const held = job();
+    const heldOut = await bridge.call('/submit', 'POST', submitBody(held, { consumer: 'steward', after: { prior_id: first.request_id, prior_token: 'owner-x' } }));
+    assert.equal(heldOut.status, 200, JSON.stringify(heldOut.body));
+    assert.equal(heldOut.body.status, 'held');
+    bridge.setSteward(false);
+    // A new held job is refused now (steward off), proving the check is live for new admissions.
+    const refusedHeld = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'steward', after: { prior_id: first.request_id, prior_token: 'owner-x' } }));
+    assert.equal(refusedHeld.body.code, 'consumer_unreachable');
+    // The release replay carries follows for the held ID: it is not checked again.
+    const replay = await bridge.call('/submit', 'POST', submitBody(held, { consumer: 'steward', follows: { prior_id: first.request_id, prior_token: 'owner-x' } }));
+    assert.notEqual(replay.body?.code, 'consumer_unreachable', JSON.stringify(replay.body));
+    // The same replay for an ID that was never held is checked.
+    const stranger = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'steward', follows: { prior_id: first.request_id, prior_token: 'owner-x' } }));
+    assert.equal(stranger.body.code, 'consumer_unreachable', JSON.stringify(stranger.body));
+  } finally { await bridge.stop(); }
+});
+
+// The real CLI against a real bridge, inside a Claude session.
+function cli(bridge, args, extra = {}) {
+  return new Promise(resolve => {
+    const env = { ...bridge.env, CLAUDE_CODE_SESSION_ID: CLAUDE_ID, ...extra };
+    const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
+    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); }); child.stdin.end('');
+  });
+}
+const cliSubmit = (...more) => ['submit', '--json', '--brief', 'Say hi.', '--execution', 'none', '--consumer-ignored-placeholder', ...more].filter(a => a !== '--consumer-ignored-placeholder');
+
+test('the CLI in a Claude session: --wait is admitted, --deliver none without waiting is refused, a T3 thread follows the live record', async () => {
+  const bridge = await bridgeUp('cli-reachable');
+  try {
+    // --wait: admitted (the wait then times out on the unclaimed job; what matters is the submit was accepted and stored).
+    const before = bridge.count();
+    const waited = await cli(bridge, [...cliSubmit('--wait', '--timeout', '2')]);
+    assert.doesNotMatch(waited.stderr + waited.stdout, /consumer_unreachable/, waited.stderr + waited.stdout);
+    assert.equal(bridge.count(), before + 1, 'the waiting submit was stored');
+
+    const none = await cli(bridge, [...cliSubmit('--deliver', 'none')]);
+    assert.notEqual(none.code, 0);
+    assert.match(none.stderr + none.stdout, /consumer_unreachable/);
+    assert.equal(JSON.parse(none.stdout || none.stderr.slice(none.stderr.indexOf('{'))).code, 'consumer_unreachable', 'the JSON error carries the code at top level');
+    assert.match(JSON.parse(none.stderr).fix.join(' '), /--consumer owner-digest/, 'the refusal names owner-digest (what dalan_submit return_to none sends)');
+    assert.equal(bridge.count(), before + 1, 'the refusal stored nothing');
+
+    const t3 = ['--consumer', 't3:thread-1234567890'];
+    const t3Refused = await cli(bridge, cliSubmit(...t3));
+    assert.match(t3Refused.stderr + t3Refused.stdout, /consumer_unreachable/);
+    assert.equal(bridge.count(), before + 1);
+    bridge.setT3Qualified(true);
+    const t3Admitted = await cli(bridge, cliSubmit(...t3));
+    assert.doesNotMatch(t3Admitted.stderr + t3Admitted.stdout, /consumer_unreachable/, t3Admitted.stderr + t3Admitted.stdout);
+    assert.equal(bridge.count(), before + 2);
+  } finally { await bridge.stop(); }
+});
+
+test('dalan_work_offer with return_to none in an agent session names the subagent as consumer; with a bound route the session stays', async () => {
+  const saved = process.env.CLAUDE_CODE_SESSION_ID;
+  process.env.CLAUDE_CODE_SESSION_ID = CLAUDE_ID;
+  try {
+    const sent = [];
+    const run = createRequesterWorkRoute({
+      credential: () => 'fixture owner',
+      returnRoute: value => value ?? 'none',
+      capture: () => { throw new Error('no capture expected'); },
+      call: async (route, { payload } = {}) => {
+        if (route !== '/submit') return { subagent_id: new URL(route, 'http://fixture.invalid').searchParams.get('id'), work: [] };
+        sent.push(payload);
+        return { request_id: payload.assignment.request_id, subagent_id: payload.subagent_id, status: 'queued' };
+      },
+    });
+    const assignment = id => ({ request_id: id, schema_version: 2, brief: 'Review fixture.', inputs: [], execution_scope: 'read-only', expected_output: 'report' });
+    const first = await run('dalan_work_offer', { assignment: assignment('reach_offer_none_1215'), return_to: 'none', action: 'read it' });
+    assert.equal(sent.length, 1, JSON.stringify(first.structuredContent ?? first).slice(0, 600));
+    assert.equal(sent[0].delivery, 'none');
+    assert.equal(sent[0].consumer, `subagent:${sent[0].subagent_id}`);
+    await run('dalan_work_offer', { assignment: assignment('reach_offer_bound_1215'), return_to: `resume:claude:${CLAUDE_ID}`, action: 'read it' });
+    assert.equal(sent[1].consumer, `session:claude:${CLAUDE_ID}`);
+    await run('dalan_work_offer', { assignment: assignment('reach_offer_named_1215'), return_to: 'none', consumer: 'owner-digest', action: 'read it' });
+    assert.equal(sent[2].consumer, 'owner-digest', 'an explicit consumer wins');
+  } finally { if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = saved; }
 });
