@@ -136,6 +136,8 @@ function scopePathsOrNull(paths) {
 
 export const SUPPORTED_SCHEMA_VERSION = 88;
 const ADMISSION_RESERVATION_MS = 15_000;
+// W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
+const HELD_NOTICE_RETRY_MS = 600_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
   if(process.platform!=='linux') return null;
@@ -1616,6 +1618,9 @@ export class Store {
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='residual'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN residual TEXT');
       // alerted_at: when the owner notice for this hold episode was delivered (src/alerts.mjs held_stop_unproved). Cleared on reopen.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='alerted_at'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN alerted_at TEXT');
+      // alert_retry_after: a notice the owner channel did not take is retried after this time, so undeliverable rows never
+      // hold the per-pass limit against later holds.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='alert_retry_after'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN alert_retry_after TEXT');
       // W1-20 (v3 W1.2): the disclosure mark, written in the claim transaction before any reply carries the grant.
       // exposed_at: every grant is exposed_unproven from its grant transaction (Amendment 1 item 3). effect_exposed_at/basis: the
       // refinement that holds a lapsed epoch: effect-capable authority (a write or command tool) was disclosed at that edge.
@@ -4069,7 +4074,14 @@ export class Store {
   unalertedStopUnprovedHolds(limit=20) {
     return this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.reason,h.fence_refused,h.held_at,
         (SELECT r.review_id FROM w1_debt_reviews r WHERE r.request_id=h.request_id AND r.claim_id=h.claim_id AND r.state='open') review_id
-      FROM stop_unproved_holds h WHERE h.resolved_at IS NULL AND h.alerted_at IS NULL ORDER BY h.held_at,h.request_id LIMIT ?`).all(limit);
+      FROM stop_unproved_holds h WHERE h.resolved_at IS NULL AND h.alerted_at IS NULL AND h.reason<>?
+        AND (h.alert_retry_after IS NULL OR h.alert_retry_after<=?) ORDER BY h.held_at,h.request_id LIMIT ?`)
+      // A parked question is the worker waiting for an answer, not a run whose stop is unproved: it has its own question path.
+      .all(PARK_HOLD_REASON,this.stamp(),limit);
+  }
+  deferStopUnprovedHoldAlert(h) {
+    this.db.prepare('UPDATE stop_unproved_holds SET alert_retry_after=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL AND alerted_at IS NULL')
+      .run(new Date(this.nowMs()+HELD_NOTICE_RETRY_MS).toISOString(),h.request_id,h.claim_id);
   }
   // Marks the notified holds, only while still open and not yet marked (a reopened row clears the mark and is notified again).
   markStopUnprovedHoldsAlerted(holds) {
@@ -4081,7 +4093,7 @@ export class Store {
     // A run that came back (holder_returned) keeps its claim, so its next expiry reopens the same row.
     this.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,fence_refused,held_at) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=excluded.fence_refused,held_at=excluded.held_at,
-      resolved_at=NULL,resolution=NULL,resolved_by=NULL,alerted_at=NULL WHERE stop_unproved_holds.resolution='holder_returned'`)
+      resolved_at=NULL,resolution=NULL,resolved_by=NULL,alerted_at=NULL,alert_retry_after=NULL WHERE stop_unproved_holds.resolution='holder_returned'`)
       .run(old.request_id,old.claim_id,old.epoch,old.worker,old.subject,reason,this.fenceRefusal(old),this.stamp());
     this.lifecycle(old.request_id,'revoke_grant','system',`stop_unproved: ${reason}`,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     // The held charge gets its debt review (v3 W1.2): the only non-proof way the owner can free this lane.
@@ -4105,7 +4117,7 @@ export class Store {
   recordFencedRecovery(old,reason,by) {
     const residual=this.workerUnmediatedEffects(old.worker)===true?'worker_unmediated_effects_possible':null;
     this.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at,residual) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=NULL,held_at=excluded.held_at,resolved_at=NULL,resolution=NULL,resolved_by=NULL,residual=excluded.residual,alerted_at=NULL
+      ON CONFLICT(request_id,claim_id) DO UPDATE SET reason=excluded.reason,fence_refused=NULL,held_at=excluded.held_at,resolved_at=NULL,resolution=NULL,resolved_by=NULL,residual=excluded.residual,alerted_at=NULL,alert_retry_after=NULL
       WHERE stop_unproved_holds.resolution IS NULL OR stop_unproved_holds.resolution='holder_returned'`)
       .run(old.request_id,old.claim_id,old.epoch,old.worker,old.subject,reason,this.stamp(),residual);
     this.resolveStopUnprovedInTransaction(old.request_id,old.claim_id,'epoch_fenced_no_outside_effect',by);

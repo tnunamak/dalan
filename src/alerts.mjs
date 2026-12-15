@@ -246,10 +246,14 @@ async function checkAlertsNow(store,log,ownerAttention) {
   }
   // W1-20 (v3 W1.2): a job held because its stop is unproved keeps a lane charged; tell the owner once per hold episode.
   // Ids and reasons only (no job content). The mark is set only when the notice was delivered.
+  // The key names the episode (held_at is reset on every reopen), so an owner channel that replays a delivered key never
+  // swallows the notice of a later episode of the same claim. The hold reason is shown as its code only: a cancel reason can
+  // carry the requester's own words.
   for(const h of store.unalertedStopUnprovedHolds()) {
-    const why=[h.reason,h.fence_refused].filter(Boolean).join(': ');
+    const why=[String(h.reason??'').split(':')[0].trim(),h.fence_refused].filter(Boolean).join(': ');
     const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
-    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}`)) store.markStopUnprovedHoldsAlerted([h]);
+    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
+    else store.deferStopUnprovedHoldAlert(h);
   }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
