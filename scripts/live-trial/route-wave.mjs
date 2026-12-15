@@ -70,8 +70,8 @@ function kindOutcome(receipts, kind) {
   if (!of.length) return emptyOutcome;
   if (of.some(r => r.outcome === 'failed')) return 'failed';
   if (of.some(r => r.outcome === 'blocked')) return 'blocked';
-  if (of.some(r => r.outcome === 'inconclusive')) return 'inconclusive';
-  return 'passed';
+  if (of.every(r => r.outcome === 'passed')) return 'passed';
+  return 'inconclusive'; // an inconclusive or unknown outcome never reads as passed
 }
 
 /** Recompute the derived fields of a record from its receipts. A record never claims more than its receipts earn. */
@@ -121,6 +121,7 @@ export function fixtureReceipts(records, evidences, date = today()) {
   return out;
 }
 
+const OUTCOMES = ['passed', 'failed', 'blocked', 'inconclusive'];
 const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref'];
 /** Live receipts from the observations of the sanctioned wave, each re-read from the bridge database. */
 export function liveReceipts(records, observation, db) {
@@ -129,6 +130,7 @@ export function liveReceipts(records, observation, db) {
   if (/^fixture/i.test(observation.issuer)) throw new Error('a fixture issuer cannot issue live receipts');
   const out = new Map(records.map(r => [r.route.route_id, []]));
   for (const [i, run] of observation.runs.entries()) {
+    if (!OUTCOMES.includes(run.outcome)) throw new Error(`run ${i}: outcome must be one of ${OUTCOMES.join(', ')}, not ${run.outcome}`);
     for (const key of run.outcome === 'passed' ? [...REQUIRED_RUN, 'red_mutation'] : REQUIRED_RUN) if (run[key] == null) throw new Error(`run ${i} lacks ${key}`);
     if (!PACKET.includes(run.scenario) && run.scenario !== 'activation') throw new Error(`run ${i}: unknown scenario ${run.scenario}`);
     const sides = [[run.requester, run.worker], [run.worker, run.requester]].map(([self, partner]) => {

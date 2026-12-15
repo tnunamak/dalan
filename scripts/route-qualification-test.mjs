@@ -176,6 +176,9 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   const gap = ingest({observation: observation({runs: blocked}), dbFile});
   assert.equal(gap.records.find(r => r.route.route_id === 'muse-hosted').route.outcomes.live, 'blocked');
   assert(!gap.decisions.find(d => d.route === 'muse-hosted').qualified);
+  for (const r of gap.records) { assert(validate(r), JSON.stringify(validate.errors)); assert.deepEqual(stateProblems(r), []); }
+  // An unknown or oddly cased outcome is refused at ingest, and never reads as passed.
+  assert.throws(() => ingest({observation: observation({runs: [{...runs[0], outcome: 'Passed'}]}), dbFile}), /outcome must be one of/);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: {description: 'x', evidence_ref: runs[0].evidence_ref}}]}), dbFile}), /red run must be recorded apart/);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], scenario_id: 'T5'}]}), dbFile}), /scenario_id must be T1 for submit/);
   assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, runs[0].red_mutation);
