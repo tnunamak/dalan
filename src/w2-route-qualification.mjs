@@ -1,5 +1,4 @@
-import {fileURLToPath} from 'node:url';
-import fs from 'node:fs';
+import {routeDecision} from '../qualification/route-decision.mjs';
 // W2.6 records evidence about a route, not authority to start a requester.
 // The caller must still apply the release, policy and effect fences.
 import {createHash,randomUUID} from 'node:crypto';
@@ -62,12 +61,9 @@ export const ROUTE_CERT_MEANING='this T3 child route is proven for this worker o
 export const SESSION_CERT_MEANING='this session binding is certified by its paired installation\'s host receipt at the recorded host version; no route record is involved';
 export const SESSION_PAIRED_ROUTE='host-receipt';
 
-// The route-record decision is built by the route records owner (qualification/route-decision.mjs). Loaded once; a missing or
-// broken module reads as unavailable and can only make a route unqualified.
-let loadedDecision=null;
-// The module may not be installed yet, so it is looked up by URL and imported only when the file is present.
-const ROUTE_DECISION_URL=new URL('../qualification/route-decision.mjs',import.meta.url);
-try { loadedDecision=fs.existsSync(fileURLToPath(ROUTE_DECISION_URL))?(await import(ROUTE_DECISION_URL.href)).routeDecision??null:null; } catch { loadedDecision=null; }
+// The route-record decision belongs to the route records owner (qualification/route-decision.mjs). It never throws; with no
+// receipts for the exact route and release it answers unqualified, so a route can only become qualified by its records.
+const loadedDecision=routeDecision;
 export const DECISION_UNAVAILABLE=Object.freeze({qualified:false,reasons:['route_decision_unavailable'],receipt_refs:[]});
 /** The decision for one route and pairing on one serving release. Never throws. */
 export function decideRoute(input,decide=loadedDecision) {

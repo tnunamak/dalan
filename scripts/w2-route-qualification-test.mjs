@@ -38,7 +38,7 @@ test('no certificate without a passing decision: failing, empty refs, unavailabl
   assert.equal(certify({decision:undefined}).ok,false);
   assert.equal(qualify({decide:()=>{throw new Error('boom');}}).ok,false);
   assert.equal(qualify({decide:undefined}).ok,false,'no route-decision module reads unqualified');
-  assert.deepEqual(decideRoute({route_id:route},undefined).reasons,['route_decision_unavailable']);
+  assert.deepEqual(decideRoute({route_id:route},null).reasons,['route_decision_unavailable']);
   // a turn_started host receipt alone (the old evidence path) no longer certifies
   assert.equal(certifyRoute(db,{route,installation,paired_route:paired,serving_release_id:SERVING,fingerprint,evidenceReceiptId:'any',now:nowAt(),timeSource}).ok,false);
   assert.equal(read().detail,'no_certificate');
