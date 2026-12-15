@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
@@ -19,6 +20,7 @@ import {
 } from '../qualification/route-records.mjs';
 import {ingest as ingestObserved, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
+import {citationHash, checkCitations, rewriteCitations} from '../qualification/citations.mjs';
 import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
 import {canonicalDigest} from './comparison-freeze.mjs';
 
@@ -902,4 +904,97 @@ test('pairingQualified needs a live activated-run receipt for this caller when t
   const otherWork = runs.find(r => r.scenario === 'submit' && r.requester === 'cli' && r.worker === 'chatgpt-dots').work_id;
   assert.match(edit(x => { x.activated_run.work_id = otherWork; x.work_id = otherWork; }), /not bound to the original submitted work/);
   assert.equal(reasonsOf(structuredClone(dotsOk), 'claude-code-terminal'), '');
+});
+
+// A route record's note that points at a line of source carries that line's text hash, so an edit above the line
+// cannot leave the note pointing at the wrong line without the check naming it.
+function citationRoot(files) {
+  const dir = fs.mkdtempSync(path.join(scratch, 'cite-'));
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), {recursive: true});
+    fs.writeFileSync(path.join(dir, name), typeof text === 'string' ? text : JSON.stringify(text, null, 2) + '\n');
+  }
+  return dir;
+}
+const CITED_SOURCE = ['// header', 'export const a = 1;', 'export const b = 2;', 'export const c = 3;', '', 'export const d = 4;', ''].join('\n');
+const citedRecord = () => ({
+  capabilities: [{name: 'submit_work', evidence_refs: ['src/a.mjs:2', 'scripts/wait-e2e.mjs']}],
+  limits: ['Held until the answer arrives (src/a.mjs:3-4) and not before.'],
+});
+const citationFixture = () => {
+  const dir = citationRoot({'src/a.mjs': CITED_SOURCE, 'qualification/routes/x.json': citedRecord(), 'qualification/routes/none.json': {limits: ['no line cited, see src/a.mjs']}});
+  assert.equal(rewriteCitations({root: dir}).problems.length, 0);
+  assert.deepEqual(checkCitations({root: dir}), []);
+  return dir;
+};
+const readRecord = dir => fs.readFileSync(path.join(dir, 'qualification/routes/x.json'), 'utf8');
+
+test('a line citation without a hash fails and the rewrite command fills it in', () => {
+  const dir = citationRoot({'src/a.mjs': CITED_SOURCE, 'qualification/routes/x.json': citedRecord(), 'qualification/routes/none.json': {limits: ['no line cited, see src/a.mjs']}});
+  const untouched = fs.readFileSync(path.join(dir, 'qualification/routes/none.json'), 'utf8');
+  const before = checkCitations({root: dir}).join('\n');
+  assert.match(before, /qualification\/routes\/x\.json/);
+  assert.match(before, /src\/a\.mjs:2 has no hash/);
+  assert.match(before, /src\/a\.mjs:3-4 has no hash/);
+  const {files, problems} = rewriteCitations({root: dir});
+  assert.deepEqual(problems, []);
+  assert.deepEqual(files, ['qualification/routes/x.json']);
+  const hash = citationHash(['export const a = 1;']);
+  assert.match(hash, /^[0-9a-f]{12}$/);
+  assert(readRecord(dir).includes(`"src/a.mjs:2#${hash}"`), 'the evidence ref keeps its path:line and gains #hash');
+  assert(readRecord(dir).includes(`(src/a.mjs:3-4#${citationHash(['export const b = 2;', 'export const c = 3;'])})`), 'a prose range gains #hash inline');
+  assert(readRecord(dir).includes('"scripts/wait-e2e.mjs"'), 'a whole-file reference is left alone');
+  assert.deepEqual(checkCitations({root: dir}), []);
+  assert.equal(fs.readFileSync(path.join(dir, 'qualification/routes/none.json'), 'utf8'), untouched, 'a record with no line citation is not rewritten');
+  const again = readRecord(dir);
+  assert.deepEqual(rewriteCitations({root: dir}).files, []);
+  assert.equal(readRecord(dir), again, 'rewrite twice changes nothing');
+});
+
+test('editing the cited line fails and names the record, the citation, the stored hash and the new text', () => {
+  const dir = citationFixture();
+  const stored = citationHash(['export const a = 1;']);
+  fs.writeFileSync(path.join(dir, 'src/a.mjs'), CITED_SOURCE.replace('export const a = 1;', 'export const a = 99;'));
+  const [problem, ...rest] = checkCitations({root: dir});
+  assert.equal(rest.length, 0, 'only the edited citation fails');
+  assert.match(problem, /qualification\/routes\/x\.json/);
+  assert.match(problem, /src\/a\.mjs:2/);
+  assert(problem.includes(stored), 'names the stored hash');
+  assert(problem.includes('export const a = 99;'), 'shows what the line says now');
+  assert.match(problem, /--rewrite/);
+  assert.deepEqual(rewriteCitations({root: dir}).problems, []);
+  assert.deepEqual(checkCitations({root: dir}), [], 'the rewrite command refreshes the hash');
+});
+
+test('a line inserted above a citation fails every citation it moves', () => {
+  const dir = citationFixture();
+  fs.writeFileSync(path.join(dir, 'src/a.mjs'), '// new line\n' + CITED_SOURCE);
+  const text = checkCitations({root: dir}).join('\n');
+  assert.match(text, /src\/a\.mjs:2/);
+  assert.match(text, /src\/a\.mjs:3-4/);
+});
+
+test('a citation to a missing file or a line past the end of the file fails', () => {
+  const dir = citationFixture();
+  fs.writeFileSync(path.join(dir, 'qualification/routes/y.json'), JSON.stringify({evidence_refs: ['src/gone.mjs:3#aaaaaaaaaaaa', 'src/a.mjs:40#aaaaaaaaaaaa', 'src/a.mjs:4-9#aaaaaaaaaaaa', 'src/a.mjs:0#aaaaaaaaaaaa']}));
+  const text = checkCitations({root: dir}).join('\n');
+  assert.match(text, /qualification\/routes\/y\.json.*src\/gone\.mjs:3.*does not exist/);
+  assert.match(text, /src\/a\.mjs:40.*past the end/);
+  assert.match(text, /src\/a\.mjs:4-9.*past the end/);
+  assert.match(text, /src\/a\.mjs:0.*line numbers start at 1/);
+  const {problems} = rewriteCitations({root: dir});
+  assert.equal(problems.length, 4, 'the rewrite command refuses to hash what it cannot read');
+  assert(fs.readFileSync(path.join(dir, 'qualification/routes/y.json'), 'utf8').includes('src/gone.mjs:3#aaaaaaaaaaaa'), 'and leaves the citation as it was');
+});
+
+test('a citation to a blank line fails, and text that is not a repository path is not a citation', () => {
+  const dir = citationFixture();
+  fs.writeFileSync(path.join(dir, 'qualification/routes/z.json'), JSON.stringify({limits: ['blank src/a.mjs:5', 'served on localhost:8080 and example.com:443 at 12:30']}));
+  const problems = checkCitations({root: dir});
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /src\/a\.mjs:5.*blank line/);
+});
+
+test('every committed route record cites source lines that still say what they said', () => {
+  assert.deepEqual(checkCitations({root: fileURLToPath(root)}), []);
 });

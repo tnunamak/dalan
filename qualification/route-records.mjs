@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {attemptRef} from '../src/continuing-events.mjs';
+import {parseLineRef} from './citations.mjs';
 
 // The host caller packages under integrations/harnesses (claude and codex map to claude-code-terminal and codex-lane).
 // Each has a record that shows it unqualified and why (v3:337, v3:430). Like a reserved route, none is required of its
@@ -300,14 +301,15 @@ export function capabilityProblems(record, {root = repoRoot} = {}) {
     if (c.declared !== 'yes') out.push(`${tag}: list only delivered capabilities (declared must be yes)`);
     if (!['not_tested', 'passed'].includes(c.observed)) out.push(`${tag}: observed must be not_tested or passed, not ${c.observed}`);
     const refs = c.evidence_refs ?? [];
-    const lines = refs.filter(r => /:\d+$/.test(r)), probes = refs.filter(r => /^scripts\/[\w.-]+\.mjs$/.test(r));
+    const lines = refs.filter(r => parseLineRef(r)), probes = refs.filter(r => /^scripts\/[\w.-]+\.mjs$/.test(r));
     if (!lines.length) out.push(`${tag}: cites no source line (path:line)`);
     if (!probes.length) out.push(`${tag}: cites no probe script`);
     for (const ref of lines) {
-      const [file, n] = [ref.slice(0, ref.lastIndexOf(':')), Number(ref.slice(ref.lastIndexOf(':') + 1))];
+      const {file, from, to} = parseLineRef(ref);
       let text = null;
       try { text = fs.readFileSync(path.join(root, file), 'utf8').split('\n'); } catch { /* reported below */ }
-      if (!text || !(n >= 1 && n <= text.length) || !text[n - 1].trim()) out.push(`${tag}: ${ref} does not point at a line of source`);
+      // The hash and the exact text are checked by citations.mjs; this only asks for a real line of source.
+      if (!text || !(from >= 1 && to >= from && to <= text.length) || !text[from - 1].trim()) out.push(`${tag}: ${ref} does not point at a line of source`);
     }
     for (const probe of probes) if (!fs.existsSync(path.join(root, probe))) out.push(`${tag}: probe ${probe} does not exist`);
     if (c.observed === 'passed') {
