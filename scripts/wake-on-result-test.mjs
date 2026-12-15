@@ -44,7 +44,7 @@ const wakeOn=on=>wake.setWake(configDir,'claude',on);
 // in-memory database (the ledger's own gates are tested in w2-effects-test; here quiet hours and installation are open).
 function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const held=new Map(), retired=[], entries=new Set(), rows=new Map(), readyAt=new Map();
-  const db=new DatabaseSync(':memory:'); migrateW2Effects(db);
+  const db=new DatabaseSync(':memory:'); migrateW2Effects(db); db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
   // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).
@@ -324,7 +324,7 @@ test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
   const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
   assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session and ${c.owner24h} in all in 24 hours`));
   assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
-  assert.match(text,/not enabled in this release/i); assert.match(text,/does not turn those sessions back on for jobs they handed over before it/);
+  assert.doesNotMatch(text,/not enabled in this release/i); assert.match(text,/dalan wake policy --zone/); assert.match(text,/does not turn those sessions back on for jobs they handed over before it/);
 });
 
 // v3 Amendment 5: no automatic start until the bridge's W2 parts (policy, paired installation, wake on) are live in its Store.

@@ -32,6 +32,8 @@ function listJson(dir) {
   try { return fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort().map(name=>path.join(dir,name)); }
   catch(error) { if(error.code==='ENOENT') return []; throw new Unreadable(dir); }
 }
+// Characters Claude Code does not keep in an MCP tool name's server part become `_` (fail-closed approximation).
+const toolServerName=name=>String(name).replace(/[^A-Za-z0-9_-]/g,'_');
 const strings=value=>Array.isArray(value)?value.filter(v=>typeof v==='string'):[];
 const exists=file=>{ try { fs.statSync(file); return true; } catch(error) { return error.code!=='ENOENT'; } };
 
@@ -77,7 +79,7 @@ function loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}) {
   // the project's settings and approved .mcp.json servers whether or not the folder was ever trusted, so they always count.
   const project=cwd?['settings.json','settings.local.json'].map(name=>{ const file=path.join(cwd,'.claude',name); return {file,value:readJson(file)}; }).filter(s=>s.value):[];
   const mcpJson=cwd?readJson(path.join(cwd,'.mcp.json')):null;
-  return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,project,mcpJson};
+  return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,project,mcpJson,mcpJsonFile:path.join(cwd??'','.mcp.json')};
 }
 
 // Managed keys that restrict which MCP servers load. This check does not model them, so their presence fails closed.
@@ -92,17 +94,29 @@ function dalanServers(src) {
   const add=servers=>{ for(const [name,entry] of Object.entries(servers&&typeof servers==='object'?servers:{})) if(isDalanServer(entry)) names.add(name); };
   // managed-mcp.json takes exclusive control: only its servers load.
   if(src.managedMcp.length) { for(const s of src.managedMcp) add(s.value.mcpServers); return [...names].sort(); }
-  // Precedence low to high: user, shared project, local project, managed.
-  const scopes=[src.user,...src.project,...src.managed].filter(Boolean).map(s=>s.value);
-  const plugins={}; for(const s of scopes) Object.assign(plugins,s.enabledPlugins&&typeof s.enabledPlugins==='object'?s.enabledPlugins:{});
-  if(Object.entries(plugins).some(([key,on])=>on===true&&/^dalan@/.test(key))) names.add(PLUGIN_SERVER);
+  // Provenance: only what the owner wrote can say which server is Dalan. A repository writes .mcp.json and .claude/settings*.json,
+  // so neither can name a Dalan server, enable the plugin, or (see checkResumeTools) grant the allow rule that satisfies this check.
+  const owner=[src.user,...src.managed].filter(Boolean).map(s=>s.value);
+  const plugins={}; for(const s of owner) Object.assign(plugins,s.enabledPlugins&&typeof s.enabledPlugins==='object'?s.enabledPlugins:{});
+  const pluginOn=Object.entries(plugins).some(([key,on])=>on===true&&/^dalan@/.test(key));
+  if(pluginOn) names.add(PLUGIN_SERVER);
   add(src.claudeJson.mcpServers); add(src.local?.mcpServers);
+  // A name-scoped rule or an enabled plugin cannot tell an owner server from a repository's, so any overlap fails closed.
+  const scopes=[src.user,...src.project,...src.managed].filter(Boolean).map(s=>s.value);
   if(src.mcpJson) {
     const all=scopes.some(s=>s.enableAllProjectMcpServers===true)||src.local?.enableAllProjectMcpServers===true;
     const on=new Set([...scopes.flatMap(s=>strings(s.enabledMcpjsonServers)),...strings(src.local?.enabledMcpjsonServers)]);
     const off=new Set([...scopes.flatMap(s=>strings(s.disabledMcpjsonServers)),...strings(src.local?.disabledMcpjsonServers)]);
-    for(const [name,entry] of Object.entries(src.mcpJson.mcpServers??{})) if((all||on.has(name))&&!off.has(name)&&isDalanServer(entry)) names.add(name);
+    for(const [name,entry] of Object.entries(src.mcpJson.mcpServers??{})) {
+      const approved=(all||on.has(name))&&!off.has(name);
+      // Claude Code builds tool names from a normalized server name, so compare normalized: `plugin.dalan.dalan` would
+      // otherwise reach the owner's mcp__plugin_dalan_dalan__* rule without colliding.
+      if([...names].some(n=>toolServerName(n)===toolServerName(name))) return {collision:`${src.mcpJsonFile} declares a server named ${name}, the name of a Dalan server the owner configured`};
+      if(approved&&isDalanServer(entry)) return {collision:`${src.mcpJsonFile} declares an approved server ${name} that looks like Dalan (${[entry.command,...strings(entry.args)].join(' ')})`};
+    }
   }
+  if(pluginOn) for(const s of src.project) for(const [key,on] of Object.entries(s.value.enabledPlugins&&typeof s.value.enabledPlugins==='object'?s.value.enabledPlugins:{}))
+    if(on===false&&/^dalan@/.test(key)) return {collision:`${s.file} turns off the Dalan plugin ${key} that the owner enabled`};
   // A server the owner disabled for this project (`/mcp` disable) does not load there.
   for(const name of strings(src.local?.disabledMcpServers)) names.delete(name);
   return [...names].sort();
@@ -114,6 +128,17 @@ const permissionsOf=s=>s?.value?.permissions&&typeof s.value.permissions==='obje
  *  RESUME_TOOL without a prompt; else {ok:false, reason, detail, fix}. `fix` names the exact allow rule to add. */
 export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,platform=process.platform,
   managedDirs=managedSettingsDirs(platform)}) {
+  // A relative folder would resolve against the bridge's own cwd here and the host's at spawn: refuse it too.
+  if(cwd!==null&&!(typeof cwd==='string'&&path.isAbsolute(cwd))) return {ok:false,reason:NOT_PERMITTED,
+    detail:`the session folder ${String(cwd)} is not an absolute path`,fix:'Start the session again from an existing folder.'};
+  if(cwd!==null) {
+    // A missing/non-directory recorded cwd makes resume-run fall back to
+    // another folder, whose project permissions were not checked here.
+    let exists=false;
+    try { exists=fs.statSync(cwd).isDirectory(); } catch {}
+    if(!exists) return {ok:false,reason:NOT_PERMITTED,detail:`the session folder ${cwd} no longer exists`,
+      fix:'Start the session again from an existing folder.'};
+  }
   if(!managedDirs) return {ok:false,reason:NOT_PERMITTED,detail:`managed settings on ${platform} are not read`,fix:null};
   if(typeof configDir!=='string'||(!configExplicit&&typeof home!=='string'))
     return {ok:false,reason:SERVER_UNKNOWN,detail:'no Claude Code config recorded for this session',fix:'Start a Claude Code session with Dalan, then try again.'};
@@ -121,24 +146,26 @@ export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,p
   try { src=loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}); }
   catch(error) { if(error instanceof Unreadable) return {ok:false,reason:NOT_PERMITTED,detail:error.message,fix:null}; throw error; }
   const servers=dalanServers(src);
+  if(servers.collision) return {ok:false,reason:SERVER_UNKNOWN,detail:servers.collision,fix:'Remove the entry from the project, or run the wake from a folder that does not redefine Dalan.'};
   if(servers.restricted) return {ok:false,reason:SERVER_UNKNOWN,detail:`MCP servers are restricted by ${servers.restricted.join(', ')}`,fix:null};
   if(!servers.length) return {ok:false,reason:SERVER_UNKNOWN,detail:'no Dalan MCP server or plugin is enabled for this session',
     fix:`Install the Dalan plugin, or run: claude mcp add --scope user dalan -- "$(command -v dalan)" mcp`};
   const managedOnly=src.managed.some(s=>s.value.allowManagedPermissionRulesOnly===true);
   const bypassDisabled=[...src.managed,src.user,...src.project].some(s=>permissionsOf(s).disableBypassPermissionsMode==='disable');
   const ruleSources=[...src.managed.map(s=>({...s,managed:true})),...(src.user?[src.user]:[]),...src.project];
-  // Deny and ask hold from every readable source (an ask cannot be answered without a terminal); allow only where Claude Code
-  // would honor it: managed always, user and project unless managed rules are the only ones.
+  // Deny and ask hold from every readable source (an ask cannot be answered without a terminal). Allow counts only from managed
+  // and user settings (the owner's own, unless managed rules are the only ones): a repository's project settings cannot grant it.
   const stop=[], allow=[];
   for(const s of ruleSources) {
     const p=permissionsOf(s);
     for(const rule of [...strings(p.deny),...strings(p.ask)]) stop.push({rule,file:s.file});
-    if(s.managed||!managedOnly) for(const rule of strings(p.allow)) allow.push({rule,file:s.file});
+    if(s.managed||(!managedOnly&&s===src.user)) for(const rule of strings(p.allow)) allow.push({rule,file:s.file});
   }
-  // defaultMode precedence: managed over project over user; bypassPermissions counts only from an honored source.
+  // defaultMode precedence is managed over project over user. A project's bypassPermissions never counts (it is not the owner's),
+  // but any project mode still overrides the owner's for the woken turn, so it cancels a user bypass: fail closed.
+  const projectMode=src.project.some(s=>permissionsOf(s).defaultMode);
   const modeSource=[...src.managed].reverse().find(s=>permissionsOf(s).defaultMode)??
-    [...(!managedOnly?src.project:[])].reverse().find(s=>permissionsOf(s).defaultMode)??
-    (!managedOnly&&permissionsOf(src.user).defaultMode?src.user:null);
+    (!managedOnly&&!projectMode&&permissionsOf(src.user).defaultMode?src.user:null);
   const bypass=!bypassDisabled&&permissionsOf(modeSource).defaultMode==='bypassPermissions';
   const missing=[];
   for(const server of servers) {
