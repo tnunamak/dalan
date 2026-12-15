@@ -163,10 +163,13 @@ export function takeDeliveryAttempt(db,{effectKey,now}) {
 
 /** Where and how the runner runs. Isolated: the root-owned copy under the `dalan-wake` account, which starts the owner turn
  *  through the root-owned sudo helper. Same-UID: this bridge's own copy, visibly unqualified (v3:374). */
-export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath}) {
+export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath,home=process.env.DALAN_HOME}) {
   if(isolation==='isolated-account') return {argv:['sudo','-n','-u','dalan-wake','/opt/dalan-wake/bin/node','/opt/dalan-wake/w2-wake-runner.mjs'],
     tail:['--state-dir','/var/lib/dalan-wake'],ownerExec:'sudo',env:{}};
-  return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',env:{DALAN_RESUME_RUN_CLI:resumeCli}};
+  // The runner gets no other environment, so name this bridge's home: without it the woken turn reads the recorded default
+  // home, which is a different bridge whenever this one runs from another home, and finds no such session.
+  return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',
+    env:{DALAN_RESUME_RUN_CLI:resumeCli,...(home?{DALAN_HOME:home}:{})}};
 }
 
 function lines(stream,onLine) {

@@ -10,7 +10,7 @@ import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,mi
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
 import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,readBack,readStopGeneration,
-  reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
+  reconcileAfterRestart,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
 
 const sha=v=>createHash('sha256').update(v).digest('hex');
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -184,3 +184,18 @@ function credentialFor(w) {
   const signature=sign(null,authMessage({nonce,installationId,incarnation,kid}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url');
   return authenticateInstallation(w.db,{installationId,incarnation,kid,nonce,signature,now:w.clock.now}).credential;
 }
+
+// The runner starts with only PATH and the command's own env, so the woken turn must be told which bridge home holds the
+// session record. Without it, `dalan resume-run` falls back to the recorded default home and finds no such session.
+test('a same-UID runner passes the bridge home on to the turn it starts',async()=>{
+  const command=runnerCommand({isolation:'same-uid',runnerFile:'/b/src/w2-wake-runner.mjs',stateDir:'/b/state',
+    resumeCli:'/b/bin/dalan.mjs',home:'/home/owner/.tmp/second-bridge'});
+  assert.deepEqual(command.env,{DALAN_RESUME_RUN_CLI:'/b/bin/dalan.mjs',DALAN_HOME:'/home/owner/.tmp/second-bridge'});
+  let spawnedEnv=null;
+  const spawnImpl=(_cmd,_args,options)=>{ spawnedEnv=options.env; throw new Error('not started'); };
+  await talkToRunner(command,['start'],()=>null,{spawnImpl});
+  assert.equal(spawnedEnv.DALAN_HOME,'/home/owner/.tmp/second-bridge');
+  assert.equal(spawnedEnv.DALAN_RESUME_RUN_CLI,'/b/bin/dalan.mjs');
+  // The isolated runner's root-owned helper sets its own home; nothing from this bridge reaches it.
+  assert.deepEqual(runnerCommand({isolation:'isolated-account',home:'/anything'}).env,{});
+});
