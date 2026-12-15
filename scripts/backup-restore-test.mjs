@@ -185,7 +185,7 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   // A checkpoint that is changed, or has no key, is not trusted.
   const dir = path.join(witnessDir(home), fs.readdirSync(witnessDir(home))[0]);
   const newest = path.join(dir, 'checkpoint-0000000002.json'), text = fs.readFileSync(newest, 'utf8');
-  fs.writeFileSync(newest, text.replace(/"history_digest":"[0-9a-f]/, '"history_digest":"0'));
+  fs.writeFileSync(newest, text.replace(/"history_digest":"([0-9a-f])/, (_m, c) => `"history_digest":"${c === '0' ? '1' : '0'}`)); // always a changed digest (a digest that starts with 0 was left unchanged before)
   await restoreFail(home, second, 'restore_witness_invalid');
   fs.writeFileSync(newest, text);
   const key = fs.readFileSync(path.join(dir, 'witness.key'));
@@ -495,4 +495,43 @@ test('pruning at 201 checkpoints never leaves the head pointing at a pruned file
   const names = fs.readdirSync(path.join(root, 'home1')).filter(n => n.startsWith('checkpoint-'));
   assert.equal(names.length, 200);
   assert.equal(latestWitness(root, 'home1').witness_generation, 201);
+});
+
+test('the signed head: an old head put back is refused, a one-generation crash gap is accepted, and a backup after tail deletion never reuses a generation', () => {
+  const root = fs.mkdtempSync(path.join(scratch, 'witness-head-'));
+  const state = { schema: 1, high_water: { assignments: 0 }, history_digest: 'b'.repeat(64) };
+  const write = () => writeWitness(root, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  const dir = path.join(root, 'home1'), headFile = path.join(dir, 'head.json');
+  const reason = code => error => error.code === 'restore_unverified' && error.reason === code;
+  write(); write();
+  const headAfter2 = fs.readFileSync(headFile, 'utf8');
+  write(); write();
+  assert.equal(latestWitness(root, 'home1').witness_generation, 4);
+  // An older signed head put back while the newer checkpoints stay: more than a crash explains.
+  fs.writeFileSync(headFile, headAfter2, { mode: 0o600 });
+  assert.throws(() => latestWitness(root, 'home1'), reason('restore_witness_invalid'));
+  // A head exactly one generation behind that the newest checkpoint chains from is the crash between the two writes: accepted.
+  const crashDir = fs.mkdtempSync(path.join(scratch, 'witness-crash-'));
+  const crashWrite = () => writeWitness(crashDir, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  crashWrite(); crashWrite();
+  const crashHead = fs.readFileSync(path.join(crashDir, 'home1/head.json'), 'utf8');
+  crashWrite();
+  fs.writeFileSync(path.join(crashDir, 'home1/head.json'), crashHead, { mode: 0o600 });
+  assert.equal(latestWitness(crashDir, 'home1').witness_generation, 3, 'head one behind, chained: a crash gap');
+  // Tail deleted, then an ordinary backup: the new checkpoint skips the lost generation, the gap is recorded, and the chain still verifies.
+  const tailDir = fs.mkdtempSync(path.join(scratch, 'witness-tail-'));
+  const tailWrite = () => writeWitness(tailDir, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  tailWrite(); tailWrite(); tailWrite();
+  fs.rmSync(path.join(tailDir, 'home1/checkpoint-0000000003.json'));
+  assert.throws(() => latestWitness(tailDir, 'home1'), reason('restore_witness_tail_missing'));
+  const repaired = tailWrite();
+  assert.equal(repaired.witness_generation, 4, 'generation 3 is never reused');
+  assert.equal(repaired.lost_through, 3);
+  assert.equal(latestWitness(tailDir, 'home1').witness_generation, 4);
+  assert.ok(!fs.existsSync(path.join(tailDir, 'home1/checkpoint-0000000003.json')));
+  // Deleting the repaired checkpoint is refused again, and so is deleting every checkpoint but keeping the head.
+  fs.rmSync(path.join(tailDir, 'home1/checkpoint-0000000004.json'));
+  assert.throws(() => latestWitness(tailDir, 'home1'), reason('restore_witness_tail_missing'));
+  assert.deepEqual(fs.readdirSync(tailDir).sort(), ['home1']);
+  assert.equal(fs.readdirSync(path.join(tailDir, 'home1')).filter(n => n.includes('.tmp-')).length, 0, 'no temp files left behind');
 });

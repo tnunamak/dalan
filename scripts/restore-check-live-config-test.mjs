@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const check = fileURLToPath(new URL('../src/restore-check.mjs', import.meta.url));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'restore-check-live-'));
 const run = args => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', check, ...args], { encoding: 'utf8' });
+const runIn = (tmp, args) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', check, ...args], { encoding: 'utf8', env: { ...process.env, TMPDIR: tmp } });
 const hash = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 let n = 0;
 function fixture() {
@@ -66,6 +67,56 @@ try {
     const r = run(['--live-config', data, config]);
     assert.notEqual(r.status, 0, 'stale foreign wal must be refused');
     assert.match(r.stderr, /as\.sqlite-wal/);
+  }
+  // A legitimate WAL whose transaction writes page 1 (the database grows) in a frame that is NOT the commit frame still restores.
+  {
+    const { dir, data, config } = fixture();
+    const src = new DatabaseSync(path.join(dir, 'src.sqlite'));
+    src.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); PRAGMA wal_checkpoint(TRUNCATE)');
+    src.exec("BEGIN; WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<300) INSERT INTO t(v) SELECT hex(randomblob(900)) FROM c; COMMIT");
+    for (const suffix of ['', '-wal']) fs.copyFileSync(path.join(dir, `src.sqlite${suffix}`), path.join(config, `as.sqlite${suffix}`));
+    src.close();
+    assert.ok(fs.statSync(path.join(config, 'as.sqlite-wal')).size > 100000, 'a multi-page WAL');
+    const r = run(['--live-config', data, config]);
+    assert.equal(r.status, 0, `legit multi-frame wal: ${r.stderr}`);
+  }
+  // A same-schema WAL from another store, whose page 1 sits in a non-commit frame, is refused by the page-1 identity check (not only by the schema check).
+  {
+    const { dir, data, config } = fixture();
+    const a = walStore(path.join(config, 'as.sqlite'), 't'); a.close();
+    const b = new DatabaseSync(path.join(dir, 'other.sqlite'));
+    b.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); PRAGMA wal_checkpoint(TRUNCATE)');
+    b.exec("BEGIN; PRAGMA application_id=1234; WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<300) INSERT INTO t(v) SELECT hex(randomblob(900)) FROM c; COMMIT");
+    fs.copyFileSync(path.join(dir, 'other.sqlite-wal'), path.join(config, 'as.sqlite-wal'));
+    b.close();
+    const r = run(['--live-config', data, config]);
+    assert.notEqual(r.status, 0, 'same-schema foreign wal with page 1 in a non-commit frame must be refused');
+    assert.match(r.stderr, /identity/);
+  }
+  // A WAL with a valid header and no committed frame (a service stopped inside its first write) holds nothing: the store restores.
+  {
+    const { dir, data, config } = fixture();
+    const src = walStore(path.join(dir, 'src.sqlite'), 't');
+    fs.copyFileSync(path.join(dir, 'src.sqlite'), path.join(config, 'as.sqlite'));
+    fs.writeFileSync(path.join(config, 'as.sqlite-wal'), fs.readFileSync(path.join(dir, 'src.sqlite-wal')).subarray(0, 32));
+    src.close();
+    const r = run(['--live-config', data, config]);
+    assert.equal(r.status, 0, `header-only wal: ${r.stderr}`);
+  }
+  // A refusal leaves no copy of the owner's store in the temp folder; a -wal that is a directory is a clean refusal.
+  {
+    const { dir, data, config } = fixture();
+    const a = walStore(path.join(config, 'as.sqlite'), 't'); a.close();
+    const b = new DatabaseSync(path.join(dir, 'other.sqlite'));
+    b.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE other_table(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO other_table(v) VALUES('x')");
+    fs.copyFileSync(path.join(dir, 'other.sqlite-wal'), path.join(config, 'as.sqlite-wal'));
+    b.close();
+    const tmp = path.join(dir, 'tmp'); fs.mkdirSync(tmp);
+    assert.notEqual(runIn(tmp, ['--live-config', data, config]).status, 0);
+    assert.deepEqual(fs.readdirSync(tmp), [], 'no scratch copy left behind after a refusal');
+    fs.rmSync(path.join(config, 'as.sqlite-wal')); fs.mkdirSync(path.join(config, 'as.sqlite-wal'));
+    const r = runIn(tmp, ['--live-config', data, config]);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /not a regular file/);
   }
   // Orphan -wal and orphan -shm with no main store are refused.
   for (const suffix of ['-wal', '-shm']) {

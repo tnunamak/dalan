@@ -11,7 +11,10 @@ import { openAsValue } from './as-store.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
 
-const fail = message => { process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
+// Scratch folders hold a copy of an owner store; every exit path removes them (process.exit skips `finally`).
+const scratchDirs = new Set();
+const removeScratch = () => { for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true }); scratchDirs.clear(); };
+const fail = message => { removeScratch(); process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
 // `--live-config` says CONFIG_ROOT is the owner's own config folder of a service that has been stopped, not a detached copy. A service stopped with a
 // signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so they are validated against the store and checked from a private copy, never opened in place. A `-journal`
 // is an unfinished write and still is.
@@ -83,27 +86,35 @@ function validateWal(main, wal, name) {
   let [s0, s1] = walChecksum(wal.subarray(0, 24), 0, 0, bigEndian);
   if (s0 !== wal.readUInt32BE(24) || s1 !== wal.readUInt32BE(28)) bad('WAL header checksum mismatch');
   const salt1 = wal.readUInt32BE(16), salt2 = wal.readUInt32BE(20);
-  let commits = 0, page1 = null;
+  // A transaction may write page 1 in any frame and commit in another, so page 1 is remembered per transaction and counts once its commit frame validates.
+  let commits = 0, page1 = null, pending = null;
   for (let off = 32; off + 24 + pageSize <= wal.length; off += 24 + pageSize) {
     const frame = wal.subarray(off, off + 24 + pageSize);
     if (frame.readUInt32BE(8) !== salt1 || frame.readUInt32BE(12) !== salt2) break;
     [s0, s1] = walChecksum(frame.subarray(0, 8), s0, s1, bigEndian);
     [s0, s1] = walChecksum(frame.subarray(24), s0, s1, bigEndian);
     if (s0 !== frame.readUInt32BE(16) || s1 !== frame.readUInt32BE(20)) break;
-    if (frame.readUInt32BE(4) !== 0) { commits++; if (frame.readUInt32BE(0) === 1) page1 = frame.subarray(24); }
+    if (frame.readUInt32BE(0) === 1) pending = frame.subarray(24);
+    if (frame.readUInt32BE(4) !== 0) { commits++; if (pending) page1 = pending; pending = null; }
   }
-  if (commits === 0) bad('no valid committed WAL frame');
+  // A WAL with a valid header and no committed frame holds nothing SQLite would use (a service stopped inside its first write): the main file is the state.
+  if (commits === 0) return false;
   if (page1 && main.length >= 100) {
-    // Identity fields of page 1 must agree; an older change counter with a different header is a stale WAL.
+    // Identity fields of page 1 must agree, and a committed page 1 must not be older than the store's (change counter or schema cookie).
     for (const [a, b] of [[16, 18], [18, 20], [20, 21], [21, 24], [56, 60], [68, 72]])
       if (!page1.subarray(a, b).equals(main.subarray(a, b))) bad('WAL page 1 identity does not match the store header');
-    if (page1.readUInt32BE(24) < main.readUInt32BE(24) && !page1.subarray(0, 100).equals(main.subarray(0, 100))) bad('stale WAL: older than the store');
+    const walCounter = page1.readUInt32BE(24), mainCounter = main.readUInt32BE(24);
+    // In WAL mode a commit leaves the change counter alone while it can still change page 1 (database size), so equal counters with a different header are legitimate.
+    if (walCounter < mainCounter && !page1.subarray(0, 100).equals(main.subarray(0, 100))) bad('stale WAL: older than the store');
+    if (page1.readUInt32BE(40) < main.readUInt32BE(40)) bad('stale WAL: older schema cookie than the store');
   }
+  return true;
 }
 function openConfigStore(file, basename) {
   const walFile = `${file}-wal`, shmFile = `${file}-shm`;
   const walStat = fs.lstatSync(walFile, { throwIfNoEntry: false });
   const shmStat = fs.lstatSync(shmFile, { throwIfNoEntry: false });
+  for (const [stat, name] of [[walStat, `${basename}-wal`], [shmStat, `${basename}-shm`]]) if (stat && !stat.isFile()) fail(`archive-sqlite-sidecar: ${name} is not a regular file; refusing`);
   if (!fs.existsSync(file)) {
     if (walStat || shmStat) fail(`archive-sqlite-sidecar: orphan ${basename}${walStat ? '-wal' : '-shm'} with no ${basename} store; refusing`);
     return null;
@@ -111,11 +122,12 @@ function openConfigStore(file, basename) {
   const walSize = walStat?.size ?? 0;
   // A -shm beside an empty or missing -wal is what a cleanly closed WAL store leaves behind (the index is rebuilt on open and holds no committed data), so it is accepted; only a non-empty -wal carries data to validate.
   const main = fs.readFileSync(file);
-  const wal = walSize > 0 ? fs.readFileSync(walFile) : null;
-  if (wal) validateWal(main, wal, `${basename}-wal`);
+  let wal = walSize > 0 ? fs.readFileSync(walFile) : null;
+  if (wal && !validateWal(main, wal, `${basename}-wal`)) wal = null;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-restore-check-'));
   fs.chmodSync(scratch, 0o700);
-  const cleanup = () => fs.rmSync(scratch, { recursive: true, force: true });
+  scratchDirs.add(scratch);
+  const cleanup = () => { fs.rmSync(scratch, { recursive: true, force: true }); scratchDirs.delete(scratch); };
   try {
     const copy = path.join(scratch, basename);
     fs.writeFileSync(copy, main, { mode: 0o600 });
