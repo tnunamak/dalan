@@ -16,6 +16,8 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { writeRouteRecords } from '../src/test-support/route-records-fixture.mjs';
 import { loadRouteRecords, pairingQualified } from '../qualification/route-records.mjs';
 import { createSuccessorGate } from '../src/successor-gate.mjs';
+import { entryRouteHeader } from '../src/requester-route.mjs';
+import { readOrCreateSecret } from '../src/owner-capability.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -174,6 +176,37 @@ for (const [label, callers, caller, offered] of cases) {
     } finally { await b.stop(); }
   }
   pass(`bridge, ${label}: ${offered ? 'successor offered on finish and on poll' : 'no successor on finish or poll; the ordinary claim serves the worker'}`);
+}
+
+// ---- the server path: the route the bridge recorded at admission decides, with no test variable --------------------------
+// A job admitted through a real entry route (a signed entry header, as `dalan submit` sends) is stored with requester_route, and the
+// gate reads that stored value on the server path. A body that merely claims a route, another entry route, or no entry proof gets
+// no successor. Records qualify Dots for the cli caller only.
+{
+  const secretFile = path.join(scratch, 'entry-secret');
+  const entrySecret = readOrCreateSecret(secretFile);
+  const entryCases = [
+    // [label, header route (null = none), body fields, gets a successor]
+    ['signed-cli-entry', 'cli', {}, true],
+    ['signed-mcp-entry', 'mcp_stdio', {}, false],
+    ['claim-in-body-only', null, { requester_route: 'cli', route: 'cli' }, false],
+    ['no-entry-proof', null, {}, false],
+  ];
+  for (const [label, route, body, offered] of entryCases) {
+    const env = { DALAN_ROUTE_RECORDS_DIR: recordsDir(`bridge-entry-${label}`, { callers: ['cli'] }), DALAN_TEST_REQUESTER_ROUTE: '', DOT_ACP_SECRET_FILE: secretFile,
+      DALAN_CATALOG_PROFILE: 'batch-claim-v1' };
+    const b = await startBridge(`entry-${label}`, POLL, BATCH, env);
+    try {
+      const id = `req_entry_${label.replaceAll('-', '_')}`;
+      const headers = route ? entryRouteHeader(entrySecret, route, id) : {};
+      const admitted = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', assignment: assignment(id), ...body }, headers);
+      assert.equal(admitted.status, 200, JSON.stringify(admitted));
+      const listed = await b.ok('list_pending', { free_slots: 1 });
+      if (offered) assert.equal(listed.handoff_claims?.[0]?.request_id, id, 'the stored cli entry route earns the successor on the server path');
+      else assert.equal(listed.handoff_claims, undefined, `${label}: no successor`);
+    } finally { await b.stop(); }
+    pass(`server path, ${label}: ${offered ? 'successor offered from the stored entry route' : 'no successor'}`);
+  }
 }
 fs.rmSync(scratch, { recursive: true, force: true });
 console.log('PASS successor-gate');
