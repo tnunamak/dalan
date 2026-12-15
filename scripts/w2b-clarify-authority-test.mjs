@@ -117,3 +117,18 @@ test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal 
   store.finish('req_c_e4',n4,'completed','Done','Result 4');
   assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='req_c_e4'").get().status,'finished');
 });
+
+test('V2-85: the advertised limit is the refusal count, shared across a rooted chain',t=>{
+  const store=fresh(t);
+  const c1=asked(store,'req_c_f1','q1');
+  assert.deepEqual(store.questionLimit('req_c_f1'),{limit:2,used:1,remaining:1});
+  store.answerQuestion('req_c_f1','q1','a',{key:undefined},null,'owner');
+  const c2=chainTo(store,'req_c_f2','req_c_f1',c1,'q1');
+  assert.deepEqual(store.questionLimit('req_c_f2'),{limit:2,used:1,remaining:1},'a follow-up shares the root count');
+  store.askQuestion('req_c_f2',c2,'q2','Second?');
+  assert.deepEqual(store.questionLimit('req_c_f1'),{limit:2,used:2,remaining:0});
+  store.answerQuestion('req_c_f2','q2','b',{key:undefined},null,'owner');
+  const c3=chainTo(store,'req_c_f3','req_c_f2',c2,'q2');
+  assert.throws(()=>store.askQuestion('req_c_f3',c3,'q3','Third?'),e=>e.code==='question_limit_reached'&&e.question_limit.remaining===0&&e.question_limit.limit===2&&e.question_limit.used===2);
+  assert.equal(store.advertisedQuestionLimit('req_c_f3').remaining,0);
+});

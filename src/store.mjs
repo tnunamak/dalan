@@ -4797,8 +4797,11 @@ export class Store {
   assertOrdinaryQuestionBudget(id,questionId) {
     const {ids}=this.clarificationChain(id);
     if(!ids.includes(questionId)&&ids.length>=CLARIFICATION_LIMIT)
-      throw questionError('question_limit_reached','this job chain has already used its two clarifications');
+      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its two clarifications (limit ${CLARIFICATION_LIMIT}, used ${ids.length}, remaining 0)`),
+        {question_limit:{limit:CLARIFICATION_LIMIT,used:ids.length,remaining:0}});
   }
+  /** The advertised figure for an ordinary job; a protocol job has no clarification cap. */
+  advertisedQuestionLimit(id) { return this.isProtocolJob(id)?null:this.questionLimit(id); }
   questionWakeCurrent(row) {
     if(row.kind!=='event'||row.wake_kind!=='owner_note') return true;
     const wake=this.db.prepare('SELECT * FROM question_answer_wakes WHERE notification_id=?').get(row.id);
