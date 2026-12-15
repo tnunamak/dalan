@@ -80,7 +80,7 @@ const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/inputs','/retire
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/approved','/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
   '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/inbox','/continuing/inbox/ack','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
-  '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
+  '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs','/owner-recent-ids',
   '/owner-states','/pause','/pool','/publication/complete','/publication/observe','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
   '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',

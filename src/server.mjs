@@ -114,7 +114,7 @@ import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
-import { recentOwnedJobs } from './recent-requester-jobs.mjs';
+import { recentOwnedJobs, ownerRecentIds } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
@@ -3384,6 +3384,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-recent-jobs'&&req.method==='POST') {
       res.setHeader('Cache-Control','no-store');
       return json(res,200,recentOwnedJobs(store,body));
+    }
+    // `dalan inbox --notice` and `--since`: which jobs changed since a time, by the bridge's own clock, so the CLI reads
+    // only those receipts. Operator key, read-only; it returns request IDs and no capability.
+    if(url.pathname==='/owner-recent-ids'&&req.method==='GET') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      return json(res,200,ownerRecentIds(store,url.searchParams.get('since')));
     }
     // Batch owner read for `dalan wait --drained`: status and blocker notes for each owned request plus whether a refill
     // would be held. Unlike /get it records no 'consumed' event, so a polling waiter does not fake owner reads.

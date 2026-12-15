@@ -505,6 +505,21 @@ function producerReceipts(producer,cache) {
   }
   return [...cache.values()].filter(Boolean);
 }
+// The receipts of jobs the bridge says changed since the cutoff, read by file name; null when it cannot say (an older
+// bridge, no operator key, too many) so the caller falls back to reading every receipt. The age is the bridge's, never a file time.
+async function boundedReceipts(producer,cutoff) {
+  if(cutoff===null) return null;
+  try {
+    const got=await request('/owner-recent-ids?since='+encodeURIComponent(new Date(cutoff).toISOString()),'GET',null,{'x-operator-key':operator()});
+    if(!Array.isArray(got?.request_ids)||got.truncated) return null;
+    const out=[];
+    for(const id of got.request_ids) {
+      let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
+      if(r&&typeof r==='object'&&r.request_id===id&&(producer===null||r.producer===producer||r.thread===producer)) out.push({id:r.request_id,token:r.token});
+    }
+    return out;
+  } catch { return null; }
+}
 // Native sessions are a local discovery index, never proof of owner authority.
 function nativeInboxReceipts(producer) {
   const dir=process.env.DOT_ACP_STATE_DIR||defaultPath(home,'.local/state/dot-bridge/acp');
@@ -619,7 +634,7 @@ async function inbox() {
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
-  const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
+  const legacy={on:false}, receiptsInScope=(!markRead&&scopeAll&&args.includes('--since')?await boundedReceipts(producer,cutoff):null)??producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
@@ -655,7 +670,7 @@ async function inbox() {
 async function inboxNotice() {
   try {
     const owned=new Map(nativeInboxReceipts(null).map(r=>[r.id,r]));
-    for(const receipt of producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    for(const receipt of (await boundedReceipts(null,Date.now()-noticeWindowMs))??producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     if(!owned.size) return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};

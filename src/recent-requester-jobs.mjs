@@ -179,3 +179,19 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
 
 // The steward reads every receipt header itself (it cannot rely on the newest-80 window above).
 export { readReceiptHeader };
+
+// Request IDs whose inbox item could be newer than `since`, from the bridge's own times (never receipt file times).
+// A superset: the client still applies the same window to what it reads. Jobs that need an answer or hold a wake are
+// listed whatever their age, because the inbox shows those regardless of the window.
+export const ownerRecentIdCap = 5000;
+export function ownerRecentIds(store,since) {
+  if(typeof since!=='string'||!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(since)||Number.isNaN(Date.parse(since))) throw new Error('since must be an RFC3339 UTC time');
+  const ids=new Set(), take=(sql,...p)=>{ for(const row of store.db.prepare(sql).all(...p)) ids.add(row.request_id); };
+  take('SELECT request_id FROM reports WHERE created_at>=?',since);
+  take('SELECT request_id FROM assignments WHERE cancelled_at>=?',since);
+  take("SELECT DISTINCT p.request_id FROM progress p JOIN assignments a USING(request_id) LEFT JOIN reports r USING(request_id) WHERE r.request_id IS NULL AND a.cancelled_at IS NULL AND (p.note LIKE '%BLOCKED:%' OR p.note LIKE '%QUESTION:%')");
+  take("SELECT DISTINCT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')");
+  take("SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND (cancelled_at>=? OR (cancelled_at IS NULL AND state='queued'))",since);
+  const all=[...ids];
+  return {since,request_ids:all.slice(0,ownerRecentIdCap),truncated:all.length>ownerRecentIdCap};
+}
