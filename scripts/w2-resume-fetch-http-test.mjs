@@ -29,8 +29,8 @@ async function bridgeUp(prepare) {
     service.on('exit',()=>reject(new Error(`server exited early: ${errors}`)));
   });
   const socket=path.join(home,'.local/share/dalan/admin.sock');
-  const call=route=>new Promise((resolve,reject)=>{
-    const req=http.request({socketPath:socket,path:route,method:'GET',headers:{'x-owner-capability':'owner-x'}},res=>{
+  const call=(route,capability='owner-x')=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:socket,path:route,method:'GET',headers:{'x-owner-capability':capability}},res=>{
       let text=''; res.on('data',b=>{ text+=b; }); res.on('end',()=>resolve({status:res.statusCode,body:text}));
     });
     req.on('error',reject); req.end();
@@ -40,7 +40,7 @@ async function bridgeUp(prepare) {
   return {call,stop,watches};
 }
 
-test('the recover read of a request ends its fetch watch; a read of another request does not', async () => {
+test('the recover read of a request ends its fetch watch; a refused read or a read of another request does not', async () => {
   const ids={woken:'req_w2fetch_woken_01',other:'req_w2fetch_other_01'};
   const bridge=await bridgeUp(store=>{
     const t=new Date().toISOString(), now=Date.now();
@@ -54,6 +54,9 @@ test('the recover read of a request ends its fetch watch; a read of another requ
   });
   try {
     const reader=encodeURIComponent('session:claude:s1');
+    const refused=await bridge.call(`/get?id=${ids.woken}&peek=1&receive=recover&reader=${reader}`,'owner-wrong');
+    assert.ok(refused.status>=400,`a caller without the owner capability is refused (${refused.status})`);
+    assert.equal(bridge.watches()[ids.woken],null,'a refused read does not end the watch');
     assert.equal((await bridge.call(`/get?id=${ids.woken}&peek=1&receive=recover&reader=${reader}`)).status,200);
     const after=bridge.watches();
     assert.equal(typeof after[ids.woken],'number','the recover read counts');

@@ -47,6 +47,8 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const db=new DatabaseSync(':memory:'); migrateW2Effects(db);
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
+  // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).
+  const onAt=now(); effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,
     transaction:fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(error) { db.exec('ROLLBACK'); throw error; } },
     holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'t3',held_kind:'t3',created_at:'1',reason}),
@@ -61,7 +63,8 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
     async submit(requestId,route,extra={}) {
       const d=await dest.for(parseDelivery(route));
       const row={request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,environment_id:null,
-        target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),...extra};
+        target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),
+        created_at:new Date(Math.max(now(),onAt+1)).toISOString(),...extra};
       rows.set(requestId,row); readyAt.set(`n_${requestId}`,extra.readyMs??now());
       return {d,row,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
     },

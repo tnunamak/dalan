@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {checkResumeTools,isDalanServer,NOT_PERMITTED,PLUGIN_SERVER,RESUME_TOOL,SERVER_UNKNOWN} from '../src/w2-resume-permissions.mjs';
+import {checkResumeTools,isDalanServer,NOT_PERMITTED,PLUGIN_SERVER,recordedClaudeConfigs,RESUME_TOOL,SERVER_UNKNOWN} from '../src/w2-resume-permissions.mjs';
 
 const RULE=`mcp__${PLUGIN_SERVER}__${RESUME_TOOL}`;
 // A fresh owner: a Claude home, a project folder and an empty managed-settings folder, all under one temporary root.
@@ -132,4 +132,47 @@ test('isDalanServer: the dalan command or a dalan node script with mcp as its su
   assert.equal(isDalanServer({command:'node',args:['/opt/dalan/bin/dalan.mjs','mcp']}),true);
   assert.equal(isDalanServer({command:'dalan',args:['serve']}),false);
   assert.equal(isDalanServer({url:'https://x/mcp'}),false);
+});
+
+test('an allow rule with a parenthesised argument does not count for an MCP tool', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[`${RULE}(anything)`,`mcp__${PLUGIN_SERVER}(x)`]}});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED);
+});
+
+test('managed-mcp.json takes exclusive control: user and plugin servers do not load, only its own', t => {
+  const entry={command:'dalan',args:['mcp']};
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE,'mcp__corp-dalan']}}); o.claudeJson({mcpServers:{dalan:entry}});
+  fs.writeFileSync(path.join(o.managed,'managed-mcp.json'),JSON.stringify({mcpServers:{'corp-dalan':entry}}));
+  const out=o.check(); assert.equal(out.ok,true); assert.deepEqual(out.servers,['corp-dalan']);
+  fs.writeFileSync(path.join(o.managed,'managed-mcp.json'),JSON.stringify({mcpServers:{other:{command:'node',args:['x.mjs']}}}));
+  assert.equal(o.check().reason,SERVER_UNKNOWN,'managed-mcp.json without a Dalan server leaves no Dalan server');
+});
+
+test('an MCP server allow or deny list in any settings source is not modelled: server unknown, named', t => {
+  for(const key of ['allowManagedMcpServersOnly','allowedMcpServers','deniedMcpServers']) {
+    for(const where of ['managed','user']) {
+      const o=owner(t); const value=key==='allowManagedMcpServersOnly'?true:[{serverName:'dalan'}];
+      if(where==='managed') { o.user({...plugin,permissions:{allow:[RULE]}}); o.managedSettings({[key]:value}); }
+      else o.user({...plugin,permissions:{allow:[RULE]},[key]:value});
+      const out=o.check(); assert.equal(out.ok,false,`${where} ${key}`); assert.equal(out.reason,SERVER_UNKNOWN);
+      assert.match(out.detail,new RegExp(key));
+    }
+  }
+});
+
+test('a server the owner disabled for this project does not count', t => {
+  const entry={command:'dalan',args:['mcp']};
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  o.claudeJson({mcpServers:{dalan:entry},projects:{[o.cwd]:{disabledMcpServers:['dalan']}}});
+  const out=o.check(); assert.equal(out.ok,true,'the disabled server needs no rule'); assert.deepEqual(out.servers,[PLUGIN_SERVER]);
+});
+
+test('disableBypassPermissionsMode in user settings also turns off bypassPermissions', t => {
+  const o=owner(t); o.user({...plugin,permissions:{defaultMode:'bypassPermissions',disableBypassPermissionsMode:'disable'}});
+  assert.equal(o.check().ok,false);
+});
+
+test('recordedClaudeConfigs: a record that does not say config_explicit false named its config dir (same rule as resume-run)', () => {
+  const out=recordedClaudeConfigs([{config_dir:'/c1',home:'/h'},{config_dir:'/c2',home:'/h',config_explicit:false},{config_dir:'/c1',home:'/h',config_explicit:true}]);
+  assert.deepEqual(out,[{configDir:'/c1',home:'/h',configExplicit:true},{configDir:'/c2',home:'/h',configExplicit:false}]);
 });

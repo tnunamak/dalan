@@ -9,7 +9,7 @@ import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
-import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,readBack,readStopGeneration,
+import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
   reconcileAfterRestart,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
 
 const sha=v=>createHash('sha256').update(v).digest('hex');
@@ -204,4 +204,17 @@ test('a same-UID runner passes the bridge home on to the turn it starts',async()
   } finally { for(const [k,v] of Object.entries(saved)) { if(v===undefined) delete process.env[k]; else process.env[k]=v; } }
   // The isolated runner's root-owned helper sets its own home; nothing from this bridge reaches it.
   assert.deepEqual(runnerCommand({isolation:'isolated-account',home:'/anything'}).env,{});
+});
+
+// The fetch watch opens when the signed turn_started receipt arrives. A fast turn can read its request before that.
+test('a read after the reservation but before the receipt closes the fetch watch as it opens; an older read does not', async t => {
+  const watch=w=>w.db.prepare('SELECT fetched_ms FROM w2_resume_fetch_watch WHERE request_id=?').get('req1');
+  let w=world(t);
+  const fast=fakeRunner(w,{before:{receipt:()=>noteResumeFetch(w.db,{requestId:'req1',now:w.clock.now})}});
+  assert.equal((await deliver(w,fast)).state,'delivered');
+  assert.equal(watch(w).fetched_ms,T0,'the read before the watch opened counts');
+  w=world(t);
+  w.db.prepare('INSERT INTO w2_resume_reads VALUES(?,?)').run('req1',T0-1);
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  assert.equal(watch(w).fetched_ms,null,'a read from before this wake was reserved does not count');
 });

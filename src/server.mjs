@@ -3217,10 +3217,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
-      // Any read of this request, peek and recover reads included, ends a woken turn's fetch watch (src/w2-host-receipt.mjs).
-      try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); }
+      // An authorized owner read of this request, peek and recover reads included, ends a woken turn's fetch watch
+      // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
+      const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
       const heldRead=heldView(store.db,requestId);
-      if(heldRead) { adminOwner(req,requestId); return json(res,200,heldRead); }
+      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -3241,7 +3242,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
       if(operatorPeek) adminOperator(req);
-      else adminOwner(req,requestId);
+      else { adminOwner(req,requestId); noteFetch(); }
       store.assertProtocolAvailable(requestId);
       // W4 lazy settle: this authorized read closes the exact due original through the normal or fault transition, granting nothing.
       const lazySettle=store.settlement.settleDueOriginal(requestId);

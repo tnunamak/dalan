@@ -244,7 +244,9 @@ async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: 
   const configDir = fresh(`gate-config-${Math.random()}`);
   wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
-  const row = { request_id: 'request-bind', status: 'finished', ...stored, environment_id: null, target_worker: 'w',
+  // Wake on binds the master route; the job below is submitted after it (v3:434).
+  if (wakeOn) effects.w2Effects.bind({ owner: 'owner', kind: 'continue', route: 'harness:claude', enabled: true, maxUnitCost: 1 });
+  const row = { request_id: 'request-bind', status: 'finished', created_at: new Date(1001).toISOString(), ...stored, environment_id: null, target_worker: 'w',
     parent_generation: JSON.stringify({ harness: 'claude', session_id: claudeId, bridge_home: home, offered_at: 1000 }), report: { outcome: 'completed', summary: 'done' } };
   const store = { get: () => row, paused: () => false, deliveryAttemptIsCurrent: () => true, db: effects.db, w2Effects: effects.w2Effects, transaction: effects.transaction,
     holdDelivery: (id, reason) => held.set(id, reason), quietDelivery: () => {}, heldDeliveries: () => [], retireHeld: () => {}, releaseHeld: () => false };

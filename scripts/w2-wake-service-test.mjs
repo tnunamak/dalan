@@ -14,6 +14,7 @@ import {fakeRunner} from './w2-fake-runner.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0);
 const SESSION='11111111-2222-4333-8444-555555555555';
+const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 
 // Tests that drive the start path pass the release switch on in their scratch store; production passes nothing (off).
 // The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
@@ -32,7 +33,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
-    inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
+    inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
   const finished=(requestId,eventId)=>db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
@@ -151,7 +152,7 @@ test('through the real resume destination the installation claims the start once
   const route=`resume:claude:${SESSION}`;
   const job=async requestId=>{
     const d=await dest.for(parseDelivery(route));
-    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,
+    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(w.clock.now+1).toISOString(),
       environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
     finished(requestId,`n_${requestId}`);
     return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
@@ -184,7 +185,7 @@ test('after wake off then on, an older job of a session bound before off is not 
     resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
     inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
   const route=`resume:claude:${SESSION}`;
-  const job=async(requestId,createdAt=w.clock.now)=>{
+  const job=async(requestId,createdAt=w.clock.now+1)=>{
     const d=await dest.for(parseDelivery(route));
     rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(createdAt).toISOString(),
       environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
@@ -202,6 +203,13 @@ test('after wake off then on, an older job of a session bound before off is not 
   assert.equal(runner.calls.ownerTurns,1,'no second turn');
   assert.deepEqual(sessionBinding(),before,'the claim did not re-enable the binding');
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get('req_c').n,0,'nothing reserved');
+  // A session with no binding row yet (its first job came before off/on) is not bound by that older job either.
+  const fresh=`resume:claude:${OTHER_SESSION}`, freshRoute=parseDelivery(fresh), fd=await dest.for(freshRoute);
+  rows.set('req_f',{request_id:'req_f',status:'finished',delivery_mode:fresh,thread_id:null,created_at:new Date(submittedBeforeOn).toISOString(),
+    environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await fd.capture(freshRoute)});
+  finished('req_f','n_req_f');
+  assert.equal((await fd.send({id:'n_req_f',request_id:'req_f',kind:'t3'},{started:{attempt_id:'x'}})).reason,'inbox_only:binding_disabled');
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE route=?").get(fresh).n,0,'no binding created');
   const e=await job('req_e'); const {created_at:_,...noSubmitTime}=rows.get('req_e'); rows.set('req_e',noSubmitTime);
   assert.equal((await e.d.send(e.item,{started:{attempt_id:'x'}})).reason,'inbox_only:binding_disabled','no submit time counts as older');
   w.clock.now+=1000;
@@ -268,4 +276,54 @@ test('a woken turn that never reads its request leaves resume_no_fetch on the ef
   wake.on();
   assert.equal(wake.status().installation.qualified,true,'wake on clears the hold');
   assert.equal((await deliver('req4','n4')).state,'delivered');
+});
+
+// v3:434: a continuation only for an explicitly enabled exact requester binding. A job submitted before the first `wake on`
+// was never enabled, so it stays in the inbox and creates no binding; the session's next job, after on, is woken.
+test('a job submitted before the first wake on stays in the inbox; one submitted after it wakes the session', async t => {
+  const {wake,runner,db,store,dir,w,finished}=bridge(t);
+  const {createDestinations,parseDelivery}=await import('../src/destinations/index.mjs');
+  const rows=new Map(), acks=new Set();
+  const dest=createDestinations({store:{...store,get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,
+    transaction:fn=>store.inTransaction(fn),holdDelivery(){},quietDelivery(){},heldDeliveries:()=>[],retireHeld(){}},
+    ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
+    wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
+    resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+  const route=`resume:claude:${SESSION}`;
+  const job=async(requestId,createdAt)=>{
+    const d=await dest.for(parseDelivery(route));
+    rows.set(requestId,{request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(createdAt).toISOString(),
+      environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
+    finished(requestId,`n_${requestId}`);
+    return {d,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
+  };
+  const early=await job('req_early',w.clock.now);
+  w.clock.now+=1000;
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const out=await early.d.send(early.item,{started:{attempt_id:'x'}});
+  assert.equal(out.reason,'inbox_only:binding_disabled'); assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_bindings WHERE route=?').get(route).n,0,'no binding created');
+  w.clock.now+=1000;
+  const later=await job('req_later',w.clock.now);
+  assert.equal((await later.d.send(later.item,{started:{attempt_id:'x'}})).state,'delivered');
+  assert.equal(runner.calls.ownerTurns,1);
+});
+
+test('the fetch watch reads the same switch that wake on writes (OWNER_SWITCH_ROUTE is MASTER_ROUTE)', async () => {
+  const {OWNER_SWITCH_ROUTE}=await import('../src/w2-host-receipt.mjs');
+  const {MASTER_ROUTE}=await import('../src/w2-wake-service.mjs');
+  assert.equal(OWNER_SWITCH_ROUTE,MASTER_ROUTE);
+});
+
+test('a missed fetch from a turn started before wake off then on records its reason but does not hold again', async t => {
+  const {wake,deliver,db,store,w}=bridge(t);
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  assert.equal((await deliver('req1','n1')).state,'delivered');
+  w.clock.now+=1000; wake.off(); w.clock.now+=1000; wake.on();
+  w.clock.now+=RESUME_FETCH_WINDOW_MS;
+  assert.equal(store.inTransaction(()=>sweepResumeFetch(db,{now:w.clock.now})),1);
+  assert.equal(db.prepare('SELECT reason FROM w2_effects WHERE request_id=?').get('req1').reason,'resume_no_fetch');
+  assert.equal(wake.status().installation.qualified,true,'the owner switched wake on after that turn started');
 });

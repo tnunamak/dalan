@@ -147,7 +147,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(hold) return {state:'held',reason:`inbox_only:${hold.reason}`};
     const rec=target.record;
     if(typeof rec.cwd!=='string') return {state:'held',reason:'inbox_only:resume_tool_server_unknown'};
-    const tools=checkResumeTools({configDir:rec.config_dir,home:rec.home,configExplicit:rec.config_explicit===true,cwd:rec.cwd});
+    const tools=checkResumeTools({configDir:rec.config_dir,home:rec.home,configExplicit:rec.config_explicit!==false,cwd:rec.cwd});
     if(!tools.ok) return {state:'held',reason:`inbox_only:${tools.reason}`};
     // The claim binds the route enabled at unit cost 1; the key names the generation that bind leaves.
     const b=binding(route);

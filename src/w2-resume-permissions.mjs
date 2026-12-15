@@ -47,8 +47,10 @@ export function isDalanServer(entry) {
 // in an allow rule only after a literal `mcp__s__` prefix. Deny and ask rules are matched as plain globs, so a broad one counts.
 const glob=pattern=>new RegExp('^'+pattern.split('*').map(p=>p.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$');
 const ruleName=rule=>rule.replace(/\(.*\)$/,'');
+// An allow rule with a (specifier) is not a plain MCP tool rule, so it is not counted (fail closed).
 function allows(rule,server,tool) {
-  const r=ruleName(rule);
+  if(/\(.*\)$/.test(rule)) return false;
+  const r=rule;
   if(r===`mcp__${server}`) return true;
   const prefix=`mcp__${server}__`;
   return r.startsWith(prefix)&&glob(r.slice(prefix.length)).test(tool);
@@ -77,15 +79,22 @@ function loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}) {
   return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,trusted,project,mcpJson};
 }
 
-/** The MCP server names under which the session can reach Dalan. */
+// Managed keys that restrict which MCP servers load. This check does not model them, so their presence fails closed.
+const SERVER_RESTRICTIONS=['allowManagedMcpServersOnly','allowedMcpServers','deniedMcpServers'];
+
+/** The MCP server names under which the session can reach Dalan, or {restricted} when a source this check does not model
+ *  decides which servers load. */
 function dalanServers(src) {
+  const restricted=[...src.managed,...(src.user?[src.user]:[]),...src.project].flatMap(s=>SERVER_RESTRICTIONS.filter(k=>Object.hasOwn(s.value,k)).map(k=>`${k} in ${s.file}`));
+  if(restricted.length) return {restricted};
+  const names=new Set();
+  const add=servers=>{ for(const [name,entry] of Object.entries(servers&&typeof servers==='object'?servers:{})) if(isDalanServer(entry)) names.add(name); };
+  // managed-mcp.json takes exclusive control: only its servers load.
+  if(src.managedMcp.length) { for(const s of src.managedMcp) add(s.value.mcpServers); return [...names].sort(); }
   // Precedence low to high: user, shared project, local project, managed. Project settings count only in a trusted folder.
   const scopes=[src.user,...(src.trusted?src.project:[]),...src.managed].filter(Boolean).map(s=>s.value);
   const plugins={}; for(const s of scopes) Object.assign(plugins,s.enabledPlugins&&typeof s.enabledPlugins==='object'?s.enabledPlugins:{});
-  const names=new Set();
   if(Object.entries(plugins).some(([key,on])=>on===true&&/^dalan@/.test(key))) names.add(PLUGIN_SERVER);
-  const add=servers=>{ for(const [name,entry] of Object.entries(servers&&typeof servers==='object'?servers:{})) if(isDalanServer(entry)) names.add(name); };
-  for(const s of src.managedMcp) add(s.value.mcpServers);
   add(src.claudeJson.mcpServers); add(src.local?.mcpServers);
   if(src.mcpJson) {
     const all=scopes.some(s=>s.enableAllProjectMcpServers===true)||src.local?.enableAllProjectMcpServers===true;
@@ -93,6 +102,8 @@ function dalanServers(src) {
     const off=new Set([...scopes.flatMap(s=>strings(s.disabledMcpjsonServers)),...strings(src.local?.disabledMcpjsonServers)]);
     for(const [name,entry] of Object.entries(src.mcpJson.mcpServers??{})) if((all||on.has(name))&&!off.has(name)&&isDalanServer(entry)) names.add(name);
   }
+  // A server the owner disabled for this project (`/mcp` disable) does not load there.
+  for(const name of strings(src.local?.disabledMcpServers)) names.delete(name);
   return [...names].sort();
 }
 
@@ -109,10 +120,11 @@ export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,p
   try { src=loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}); }
   catch(error) { if(error instanceof Unreadable) return {ok:false,reason:NOT_PERMITTED,detail:error.message,fix:null}; throw error; }
   const servers=dalanServers(src);
+  if(servers.restricted) return {ok:false,reason:SERVER_UNKNOWN,detail:`MCP servers are restricted by ${servers.restricted.join(', ')}`,fix:null};
   if(!servers.length) return {ok:false,reason:SERVER_UNKNOWN,detail:'no Dalan MCP server or plugin is enabled for this session',
     fix:`Install the Dalan plugin, or run: claude mcp add --scope user dalan -- "$(command -v dalan)" mcp`};
   const managedOnly=src.managed.some(s=>s.value.allowManagedPermissionRulesOnly===true);
-  const bypassDisabled=src.managed.some(s=>permissionsOf(s).disableBypassPermissionsMode==='disable');
+  const bypassDisabled=[...src.managed,src.user,...src.project].some(s=>permissionsOf(s).disableBypassPermissionsMode==='disable');
   const projects=src.project.map(s=>({...s,trusted:src.trusted}));
   const ruleSources=[...src.managed.map(s=>({...s,managed:true,trusted:true})),...(src.user?[{...src.user,trusted:true}]:[]),...projects];
   // Deny and ask hold from every readable source (an ask cannot be answered without a terminal); allow only where Claude Code
@@ -149,7 +161,8 @@ export function recordedClaudeConfigs(records) {
   const seen=new Map();
   for(const r of records??[]) {
     if(typeof r?.config_dir!=='string') continue;
-    const c={configDir:r.config_dir,home:typeof r.home==='string'?r.home:null,configExplicit:r.config_explicit===true};
+    // Same rule as resume-run (src/wake-cli.mjs): a record that does not say false named its config dir.
+    const c={configDir:r.config_dir,home:typeof r.home==='string'?r.home:null,configExplicit:r.config_explicit!==false};
     seen.set(JSON.stringify([c.configDir,c.configExplicit,c.configExplicit?null:c.home]),c);
   }
   return [...seen.values()];

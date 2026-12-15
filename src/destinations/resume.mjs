@@ -164,13 +164,14 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
     const route=`resume:${resumeRouteOf(row)}`, revision=Number(row.revision);
     const run=()=>{
-      // v3:434: only an explicitly enabled binding continues. A job submitted while wake is on derives its session's binding.
-      // A binding the owner turned off (`dalan wake off`) is never re-enabled by an older job: only a job submitted after the
-      // latest `dalan wake on` derives it again; every other result stays in the inbox.
+      // v3:434: a continuation only for an explicitly enabled exact requester binding. A session's binding is derived only by a
+      // job submitted after the latest `dalan wake on`: a disabled one is never re-enabled, and a missing one is never created,
+      // by an older job (or one with no submit time). Every other result stays in the inbox.
       const bindingOf=r=>store.db?.prepare("SELECT enabled,updated_ms FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,r);
       const prior=bindingOf(route);
-      if(prior&&prior.enabled!==1) {
-        const master=bindingOf(MASTER_ROUTE), submitted=Date.parse(row.created_at??'');
+      if(prior?.enabled!==1) {
+        const master=bindingOf(MASTER_ROUTE);
+        const submitted=Date.parse(row.created_at??'');
         if(!(master?.enabled===1&&Number.isFinite(submitted)&&submitted>master.updated_ms)) return {state:'refused',reason:'binding_disabled'};
       }
       if(prior?.enabled!==1) effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});

@@ -36,6 +36,7 @@ export function migrateW2HostReceipt(db) {
       effect_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, installation_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
       deadline_ms INTEGER NOT NULL, fetched_ms INTEGER, missed_ms INTEGER);
     CREATE INDEX IF NOT EXISTS w2_resume_fetch_watch_open ON w2_resume_fetch_watch(request_id) WHERE fetched_ms IS NULL AND missed_ms IS NULL;
+    CREATE TABLE IF NOT EXISTS w2_resume_reads(request_id TEXT PRIMARY KEY, read_ms INTEGER NOT NULL);
   `);
 }
 
@@ -43,28 +44,39 @@ export function migrateW2HostReceipt(db) {
 export const RESUME_FETCH_WINDOW_MS=10*60*1000;
 export const RESUME_NO_FETCH='resume_no_fetch';
 
-/** A verified turn_started starts a watch: the woken turn must read that request within RESUME_FETCH_WINDOW_MS. */
+/** A verified turn_started starts a watch: the woken turn must read that request within RESUME_FETCH_WINDOW_MS. A fast turn,
+ *  or a receipt read back after a restart, may have read it already: a read since the reservation closes the watch at once. */
 function watchResumeFetch(db,row,now) {
-  db.prepare('INSERT OR IGNORE INTO w2_resume_fetch_watch VALUES(?,?,?,?,?,NULL,NULL)')
-    .run(row.effect_key,row.request_id,row.installation_id,now,now+RESUME_FETCH_WINDOW_MS);
+  const read=db.prepare('SELECT read_ms FROM w2_resume_reads WHERE request_id=?').get(row.request_id)?.read_ms;
+  db.prepare('INSERT OR IGNORE INTO w2_resume_fetch_watch VALUES(?,?,?,?,?,?,NULL)')
+    .run(row.effect_key,row.request_id,row.installation_id,now,now+RESUME_FETCH_WINDOW_MS,read>=row.reserved_ms?read:null);
 }
 
-/** An owner read of a request (`/get`, including the recover read). Any reader of the id ends the watch: this proves that a
- *  fetch was absent, not which turn fetched. Keeps no transcript text. */
+/** An authorized owner read of a request (`/get`, including the recover read). Any reader of the id ends the watch: this proves
+ *  that a fetch was absent, not which turn fetched. The last read of a request that has a wake is kept for a watch not yet
+ *  open. Keeps no transcript text. */
 export function noteResumeFetch(db,{requestId,now}) {
+  db.prepare(`INSERT INTO w2_resume_reads SELECT ?,? WHERE EXISTS(SELECT 1 FROM w2_effects WHERE request_id=? AND action_kind='continue')
+    ON CONFLICT(request_id) DO UPDATE SET read_ms=excluded.read_ms`).run(requestId,now,requestId);
   return db.prepare('UPDATE w2_resume_fetch_watch SET fetched_ms=? WHERE request_id=? AND fetched_ms IS NULL AND missed_ms IS NULL')
     .run(now,requestId).changes;
 }
+// Equals MASTER_ROUTE of src/w2-wake-service.mjs (which imports this module; a test pins the two together).
+export const OWNER_SWITCH_ROUTE='harness:claude';
 
 /** Close every watch past its deadline with no fetch: the effect records the typed reason (its state stays turn_started) and
- *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. */
+ *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. A watch that started before
+ *  the latest off-to-on switch still records its reason but does not hold again: the owner already decided after it. `wake on`
+ *  while wake is already on does not move that time, so a second turn that also read nothing holds again: new evidence,
+ *  and holding fails closed. */
 export function sweepResumeFetch(db,{now}) {
   requireTransaction(db);
   const missed=db.prepare('SELECT * FROM w2_resume_fetch_watch WHERE fetched_ms IS NULL AND missed_ms IS NULL AND deadline_ms<=?').all(now);
+  const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
   for(const w of missed) {
     db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
-    db.prepare("UPDATE w2_effects SET reason=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,w.effect_key);
-    holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+    db.prepare("UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,now,w.effect_key);
+    if(w.started_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
   }
   return missed.length;
 }

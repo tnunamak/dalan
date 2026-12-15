@@ -39,6 +39,7 @@ export function fakeRunner(w,{owner='delivered',before={},dieAt=null,receiptKeys
       session_id:a.session,stop_generation:a['stop-generation']});
     if(dieAt==='after-accept') return {final:null,code:null};
     const receipt=stage=>{
+      before.receipt?.();
       const r=handle({op:'receipt',...signed(receiptKeys??keys,inst.kid,{v:1,installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
         effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage,session_id:a.session,observed_at_ms:w.clock.now,
         receipt_id:randomBytes(16).toString('base64url')})});
