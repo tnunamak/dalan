@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { materialize, materializeDecision, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
@@ -71,7 +72,7 @@ try {
   const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
-  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got }); };
+  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };
 
   // gh is not installed, then not signed in.
   const realGh = process.env.DALAN_GH;
