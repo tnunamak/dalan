@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {Store,loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {beginMcpOutcome,recordMcpResponse} from '../src/mcp-outcome.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const dir=mkdtempSync(join(tmpdir(),'dalan-smooth-at-cap-'));
 const MIN=60000, START=Date.parse('2026-12-11T00:00:00.000Z');

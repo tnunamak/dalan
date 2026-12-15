@@ -47,7 +47,7 @@ import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {DALAN_VERSION} from './contract-versions.mjs';
-import {migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
+import {w1Live,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
@@ -5258,7 +5258,7 @@ export class Store {
   pendingBlocked(a,blocked) { return !!a.attachment_unqualified||!!a.stale_pr||blocked(a.request_id,a)||this.inputAuthority.isBlocked(a.request_id); }
   // W1 v3-silent: the chooser orders ordinary queued assignments. Protocol jobs and pull-queue
   // orders are claimed through their own routes and are not yet in its domains.
-  w1Chooses(a) { return !this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
+  w1Chooses(a) { return w1Live()&&!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id); }
   w1Pointer(domainKey) { return this.db.prepare('SELECT next_index FROM w1_domain_pointer WHERE domain=?').get(domainKey)?.next_index??0; }
   // Reorder the selectable rows of each domain into the chooser's service order. Each domain keeps
   // the list positions it already had, so only the order inside a domain changes.
@@ -6101,13 +6101,14 @@ export class Store {
   // W1-03 (Amendment 6): fresh seats one poll may reserve for this worker's route.
   // A fixture's qualified width wins; otherwise the owner's route-width record, otherwise width 1.
   reservationWidth(worker) {
+    if(!w1Live())return Infinity;
     return this.w1QualifiedReservationWidth!==null?w1ReservationWidth(worker,this.w1QualifiedReservationWidth):routeWidth(this,worker).width;
   }
   routeWidths() { return routeWidthsView(this); }
   setRouteWidth(worker,width,options) { return setRouteWidth(this,worker,width,options); }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
-  assertPoolCapacity(id,worker,subject,capacity) { assertPoolCapacity(this,id,worker,subject,capacity); }
+  assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live())return; assertPoolCapacity(this,id,worker,subject,capacity); }
   withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
   pools() { return poolsView(this); }
   setPoolCap(pool,capK,expectedGeneration,actor) { return setPoolCap(this,pool,capK,expectedGeneration,actor); }
@@ -6171,7 +6172,7 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
     // Advice never invites a claim the pool cap K would refuse.
-    return Math.max(0,Math.min(poolRoom(this,worker),(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
+    return Math.max(0,Math.min(w1Live()?poolRoom(this,worker):Infinity,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

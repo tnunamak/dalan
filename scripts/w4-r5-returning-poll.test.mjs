@@ -12,6 +12,7 @@ import { AsStore } from '../src/as-store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { pollGeneration, hintGeneration } from '../src/w4-returning-poll.mjs';
 import { approve } from './claim-statechart-fixture.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN = 60_000, LEASE = 10, SUBJECT = 'account';
 const scratch = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-w4-poll-'));

@@ -12,6 +12,7 @@ import { Store } from '../src/store.mjs';
 import * as workerConfig from '../src/workers.mjs';
 import {fullSnapshot,changedColumns} from '../src/test-support/full-snapshot.mjs';
 import {finishProtocol} from '../src/protocol-finish.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const declaration=(provider='Provider A')=>({operator:'Fixture operator',provider,
   data_categories:['assignment','results'],retention:'30 days',training:'not used',terms:'Terms v1'});

@@ -5,6 +5,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 // Scheduling cases: idle own claims would add resume entries to list_pending (covered by resume-wake-test).
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';

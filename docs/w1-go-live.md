@@ -23,11 +23,11 @@ Precondition: check the live `limits.json` (under `/home/tnunamak/.local/share/d
 `max_claimed_outer_assignments` 8, so every worker gets K = 8. Set `worker_max_claims` (1 to 10) for any worker that
 must hold more or fewer live jobs before turning W1 on.
 
-The release branches (rc/0.9.81-e and later) gate W1 behind `DALAN_W1_LIVE` (`w1Live()` in src/store.mjs): with it off,
-the chooser, the pool cap K and the pool advice are off. Turn it on and write the route widths in the same step, so no
-poll runs with W1 on and the widths unset. The route-width cap itself (`Store.reservationWidth` in claimBatch and the
-list_pending advice) is not behind `w1Live()` on v3-all: if the release carries it ungated, every worker runs at width 1
-from the moment the new build starts until step 2, so do steps 0 to 3 right after the restart into the new build. Run the dalan commands from `/home/tnunamak/.local/share/dalan-one` (a script
+The release branches (rc/0.9.81-e and later) and v3-all gate W1 behind `DALAN_W1_LIVE` (`w1Live()` in src/w1-chooser.mjs):
+with it off, the chooser, the pool cap K, the pool advice and the route-width cap (`Store.reservationWidth` in claimBatch
+and the list_pending advice) are off. Turn it on and write the route widths in the same step, so no poll runs with W1 on
+and the widths unset: with W1 on, a worker with no route-width record runs at width 1, so do steps 0 to 3 right after the
+restart into the new build. Run the dalan commands from `/home/tnunamak/.local/share/dalan-one` (a script
 file under ~/.tmp sets HOME there).
 
 0. Add `Environment=DALAN_W1_LIVE=1` to the bridge service's drop-in (the `dalan-<id>.service` unit, today `dalan-8c1e92d4d7.service`; for example

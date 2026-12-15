@@ -14,6 +14,7 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 // The admin socket is below this home; keep the prefix short even when CI's user home is long.
 const home=await mkdtemp('/tmp/d2-');
@@ -161,7 +162,7 @@ function verifyReservationContention() {
 const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'builtin',DALAN_TEST_OAUTH:'1',DALAN_LEGACY_PROFILE:'1',DALAN_ENABLE_WORKSPACE:'0',DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
   DOT_ACP_WORKER:'dot',DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
-const serverEnv={...env,PATH:process.env.PATH};
+const serverEnv={...env,PATH:process.env.PATH,DALAN_W1_LIVE:'1'};
 let server,serverExited,adapter;
 try {
   verifyReservationContention();

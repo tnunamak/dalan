@@ -8,6 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { w1Domain } from './w1-chooser.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 const subject = 'local-principal';

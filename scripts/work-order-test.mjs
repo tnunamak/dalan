@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict,reasonsFromError}=await import('../src/work-order.mjs');

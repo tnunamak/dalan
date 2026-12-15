@@ -5,6 +5,10 @@ import { createHash } from 'node:crypto';
 import { DALAN_VERSION } from './contract-versions.mjs';
 import { UNNAMED_LEGACY } from './consumer.mjs';
 
+// W1 go-live switch (docs/w1-go-live.md). Off unless DALAN_W1_LIVE=1: claims keep the previous order and the existing
+// worker limits apply. On: the W1 chooser, the pool cap and the route-width cap all apply.
+export const w1Live = () => process.env.DALAN_W1_LIVE === '1';
+
 // Amendment 6 W1-10: H is ordinary work (priority 'normal'), L is 'background'.
 export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });
 // v3 W1.1: "One persisted H,H,H,L pointer per D".

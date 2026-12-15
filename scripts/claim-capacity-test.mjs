@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN=60000, LEASE=60*MIN, CAP=2, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-capacity-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');

@@ -10,6 +10,7 @@ import { homedir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { W1_DEFAULT_POOL_CAP_K } from '../src/w1-pool.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN=60000, LEASE=60*MIN, CAP=10;
 const root=join(homedir(),'.tmp'), dir=mkdtempSync(join(root,'dalan-w1-pool-'));

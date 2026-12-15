@@ -13,6 +13,7 @@ import { workerProbePlan } from './worker-probe-canary.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 function test_H0338() {
   const opts={id:'fixture',cli:'dalan',decideWords:'accepted|not_useful'};
@@ -127,7 +128,7 @@ const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mk
 const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));
 const batchFixture=process.env.DALAN_BATCH_CLAIM_FIXTURE==='1';
 const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
-const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+const env={...fixtureEnv(home),DALAN_W1_LIVE:'1',HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
 else if(!plainFixture) env.DALAN_ENABLE_T3_TOOLS='1';
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});

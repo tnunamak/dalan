@@ -9,6 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { W1_UNQUALIFIED_RESERVATION_WIDTH } from './w1-chooser.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const subject = 'local-principal', worker = 'dot';
 const start = Date.parse('2026-12-14T00:00:00Z');
