@@ -1,6 +1,8 @@
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
+import { checkRunOutcome, withCheckOutcome } from './delegated-result-fields.mjs';
+export { checkRunOutcome, withCheckOutcome };
 import {routeShareReport} from './requester-route.mjs';
 import {workerStarvationReport} from './worker-starvation.mjs';
 import { localAttachmentCounters } from './local-attachment-result-route.mjs';
@@ -88,6 +90,12 @@ export function controlScopeText(type,{ref,claimed=false}={}) {
 }
 
 export const withCheckBusy=check=>check.status==='busy'?{...check,reason:'check_busy',retryable:true}:check;
+
+// Whether a check_failed event is a failed test: one that did not run in the check phase to a nonzero exit is not.
+export const isTestFailureReason=reason=>reason==null||(!/;(?:blocker=|error|interrupted|timed_out|cancelled)/.test(reason)&&(!/;phase=/.test(reason)||/;phase=check;/.test(reason)));
+export const testFailureEventSql=(e='e')=>`(${e}.reason IS NULL OR (${e}.reason NOT LIKE '%;blocker=%' AND ${e}.reason NOT LIKE '%;error%'
+  AND ${e}.reason NOT LIKE '%;interrupted%' AND ${e}.reason NOT LIKE '%;timed_out%'
+  AND ${e}.reason NOT LIKE '%;cancelled%' AND (${e}.reason NOT LIKE '%;phase=%' OR ${e}.reason LIKE '%;phase=check;%')))`;
 
 export const checkOutcome=(job,run)=>{
   const base=`check_id=${job.check_id};check_run_id=${job.id}`;
@@ -333,7 +341,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     if(e.type==='completed') {
       const row=track(e.kind), outcome=/^outcome=(completed|blocked|failed)(?:;|$)/.exec(e.reason??'')?.[1];
       if(outcome) row.outcomes[outcome]++;
-    } else if(e.type==='check_passed'||e.type==='check_failed'||e.type==='check_skipped') {
+    } else if(e.type==='check_passed'||(e.type==='check_failed'&&isTestFailureReason(e.reason))||e.type==='check_skipped') {
       track(e.kind).checks[e.type.slice('check_'.length)]++;
     }
   }
@@ -373,7 +381,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     if(label!=='consumed_only') row.acceptance[label]++;
   }
   const finished=Object.values(verdicts).reduce((a,b)=>a+b,0);
-  const passed=count('check_passed'), failed=count('check_failed'), skipped=count('check_skipped');
+  const passed=count('check_passed'), failed=windowed.filter(e=>e.type==='check_failed'&&isTestFailureReason(e.reason)).length, skipped=count('check_skipped');
   const notes=[`lane_utilization = working lane time / (worker_lane_capacity x covered wall time) over fixed windows ending now (not --since); idle_while_queued is the share of covered time with work queued and fewer active claims than lanes, split into idle_while_fresh_queued (every queued item has waited at most pickup_budget_ms) and idle_while_waiting_queued (some queued item has waited longer, which indicates a wake-up or claiming gap, not a supply gap); idle_while_waiting_by_cause splits idle_while_waiting_queued into owner_break (an owner-confirmed usage break was active), worker_inactive (no claim event by the worker, such as a claim, progress or finish, in the last ${activeGapMs/60000} min: the worker is silent or away) and worker_active (the worker was working claims but left a free lane unused); queue_empty + all_lanes_busy + idle_while_queued = 1; time before the first lifecycle event is unknown and excluded`,`working time = sum of gaps of at most ${activeGapMs/60000} min between consecutive claim activity events, plus running checks; longer gaps are idle; gaps after blocked/waiting count as blocked/waiting`];
   if(backfilled) notes.push('window includes backfilled history: claims show the current epoch only; consumed, accepted, integrated, abandoned and check_skipped before lifecycle events are unknown');
   if(rolledUp) notes.push(`events before ${rolledUpBefore} are rolled up to daily counts: durations are unknown`);

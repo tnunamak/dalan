@@ -99,7 +99,7 @@ import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { retainLifecycle, controlScopeText, withCheckBusy } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
@@ -690,7 +690,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
+  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
     ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
@@ -1164,13 +1164,14 @@ function hostCheckSummary(requestId,report) {
   const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
     ? snapshot.diff_sha256 : null;
   const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
   const checks=rows.map(c=>({check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
-    timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null,
+    timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
   return describeHostCheckObservations(checks,report?.delegated_result);

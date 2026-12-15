@@ -9,7 +9,7 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkOutcome, withCheckBusy } from './lifecycle.mjs';
+import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
@@ -1960,7 +1960,7 @@ export class Workspace {
         this.store.lifecycle(requestId,'check_failed','system',checkOutcome({id:checkRunId,check_id:checkId,status:'failed'})[1],{claim_id:claimId});
       });
       this.reconcileHostStops(requestId);
-      return {check_run_id:checkRunId,status:'failed',error:error.message};
+      return {check_run_id:checkRunId,status:'failed',error:error.message,outcome:hostInvoked?'indeterminate':'not_run'};
     } finally {try{if(scratch) fs.rmSync(scratch,{recursive:true,force:true});}finally{this.activeChecks.delete(requestId);this.checkEffects.delete(requestId);this.activeCheckSelections.delete(requestId);}} })();
     this.checkEffects.set(requestId,work);
     const responseOptions=responseMs===undefined?this.checkResponseOptions:{
@@ -2148,7 +2148,7 @@ export class Workspace {
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
-    const saved=redactOutput(withCheckCoverage(result,output.toString('utf8')));
+    const saved=redactOutput(withCheckCoverage({...result,outcome:checkRunOutcome(result)},output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2298,7 +2298,7 @@ export class Workspace {
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
-    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(check=>{
+    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
       const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });

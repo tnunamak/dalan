@@ -21,7 +21,7 @@ import { redactOutput } from './redaction.mjs';
 import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight } from './pr-preflight.mjs';
-import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes } from './lifecycle.mjs';
+import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
@@ -2088,7 +2088,7 @@ export class Store {
       (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id ORDER BY d.id DESC LIMIT 1) latest_actor_kind,
       (SELECT d.actor_kind FROM decisions d WHERE d.request_id=a.request_id AND d.decision='accepted' AND d.actor='owner' AND COALESCE(d.actor_kind,'')<>'policy' ORDER BY d.id DESC LIMIT 1) accepted_actor_kind,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_passed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_passed,
-      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND ${testFailureEventSql('e')} AND (e.claim_id IS NULL OR e.claim_id=c.claim_id)) check_failed,
       dr.report_id IS NOT NULL has_delegated_result,json_extract(dr.fields,'$.verification.state') verification_state
       FROM assignments a LEFT JOIN reports r USING(request_id) LEFT JOIN claims c USING(request_id)
       LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
@@ -2148,10 +2148,7 @@ export class Store {
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
         AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_passed') bridge_pass,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
-        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_failed'
-        AND (e.reason IS NULL OR (e.reason NOT LIKE '%;blocker=%' AND e.reason NOT LIKE '%;error%'
-          AND e.reason NOT LIKE '%;interrupted%' AND e.reason NOT LIKE '%;timed_out%'
-          AND e.reason NOT LIKE '%;cancelled%' AND (e.reason NOT LIKE '%;phase=%' OR e.reason LIKE '%;phase=check;%')))) bridge_fail,
+        AND (e.claim_id=r.claim_id OR e.claim_id IS NULL) AND e.type='check_failed' AND ${testFailureEventSql('e')}) bridge_fail,
       EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id
         AND (e.claim_id=r.claim_id OR e.claim_id IS NULL)
         AND ((e.type='check_failed' AND (e.reason LIKE '%;blocker=%' OR e.reason LIKE '%;error%'
@@ -3654,7 +3651,7 @@ export class Store {
   }
   failureFields(id) {
     const a=this.db.prepare(`SELECT a.status,a.cancelled_reason,r.outcome,r.summary,r.result,
-      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed') check_failed,
+      EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='check_failed' AND ${testFailureEventSql('e')}) check_failed,
       CASE WHEN a.status='cancelled' THEN (SELECT e.actor FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='cancelled' ORDER BY e.id DESC LIMIT 1) END cancel_actor,
       (a.status='cancelled' AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired%' OR e.reason LIKE 'silent:%' OR e.reason='handoff_start_expired'))) lease_expired,
       (a.status='finished' AND r.outcome='failed' AND (r.summary LIKE 'lease_expired_repeatedly:%' OR r.summary LIKE 'worker_session_lost:%') AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='abandoned' AND e.actor='system' AND (e.reason LIKE 'lease_expired:%' OR e.reason LIKE 'silent:%'))) lease_expired_repeatedly
