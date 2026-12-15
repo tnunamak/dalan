@@ -318,10 +318,17 @@ export const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 // ---- release notes -------------------------------------------------------------------------------------------
 export const ROUTE_NAMES = {
-  'chatgpt-dots': /\bChat[\s-]?GPT\b|\bDots\b|\bDot\b|\bdots\b/i,
+  'chatgpt-dots': /\bChat[\s-]?GPT\b|\bDots\b|\bDot\b(?!-)|\bdots\b/i,
   'muse-hosted': /\bMuse\b/i,
   'claude-code-terminal': /\bClaude[\s-]*Code\b|\bClaude\b(?![\s-]*(?:Desktop|Opus|Sonnet|Haiku|Fable|\d))/i,
   'codex-lane': /\bCodex\b/i,
+  // T3 Code runs a child task through the ACP facade bound to one hosted worker (route records t3-child-worker-a/-b).
+  // A note that says T3 without naming the worker applies to both records; one that names Dots or Muse, to that one.
+  't3-child-worker-a': /^(?=[\s\S]*(?:\bT3\b|\bACP\s+facade\b|\bdot-acp-agent\b))(?:(?=[\s\S]*\b(?:Chat[\s-]?GPT|Dots?)\b)|(?![\s\S]*\bMuse\b))/i,
+  't3-child-worker-b': /^(?=[\s\S]*(?:\bT3\b|\bACP\s+facade\b|\bdot-acp-agent\b))(?:(?=[\s\S]*\bMuse\b)|(?![\s\S]*\b(?:Chat[\s-]?GPT|Dots?)\b))/i,
+  // The command line requester and the MCP stdio server. "Gemini CLI" and the like stay with their own surface.
+  'cli': /\b(?:the|our|Dalan(?:'s)?)\s+(?:Dalan\s+)?(?:CLI|command[\s-]line)\b|\bdot-worker\b/i,
+  'mcp-stdio': /\bMCP[\s-]+stdio\b|\bdalan\s+mcp\b/i,
 };
 // v3:284: other surfaces (Cursor, Devin, other Claude and Codex modes, ChatGPT surfaces, the Muse gadget) stay unqualified
 // for this release unless a named route gets its own record. A host caller record shows it unqualified, so any present
@@ -334,10 +341,14 @@ export const UNRECORDED_SURFACES = {
   'devin': /\bDevin\b/i, 'muse-gadget': /\bMuse[\s-]+gadget\b/i, 'goose': /\bGoose\b/, 'kiro': /\bKiro\b/i, 'factory': /\bFactory\b/,
   'amp': /\bAmp\b/, 'pi': /\bPi\b/,
 };
-const CLAIM = /\b(support(?:s|ed|ing)?|qualif(?:ied|ies|y))\b/gi;
+// "Works with", "is ready for", "is available on" and "runs on" say the same thing without the word "supported".
+const CLAIM = /\b(support(?:s|ed|ing)?|qualif(?:ied|ies|y)|works?\s+(?:well\s+)?(?:with|on)|(?:is|are)\s+(?:now\s+)?(?:ready\s+for|available\s+(?:on|for))|(?:now\s+)?runs?\s+(?:on|with))\b/gi;
+// A modal right before the claim word ("may be supported") hedges it; "is supported" and "are now supported" do not.
+const HEDGED = /\b(?:(?:may|might|could)(?:\s+(?:also|well))?(?:\s+be)?|can\s+be)\s+(?:\w+ly\s+)?$/i;
 const NEGATION = /\b(?:not|never|no|none|cannot|can't|isn't|aren't|wasn't|without|nor)\b|n't\b/i;
 // Not a present claim: future, conditional or a question.
 const NOT_PRESENT = /^(?:when|once|if|until|after)\b|\b(?:will|would|planned|plans? to|soon|upcoming)\b|\?/i;
+export const NO_DB_HINT = "the release check has no bridge database; a qualified claim can only be released after the route's receipts are re-read from the bridge: set DALAN_BRIDGE_DB";
 const CONTINUES = /^(?:and|as well|so|also|too|plus)\b/i;
 
 // Markdown and line wrapping must not hide a claim: drop emphasis marks, join wrapped lines, split into clauses at
@@ -370,14 +381,15 @@ function clauses(markdown) {
 export function routeClaimViolations(markdown, records, opts = {}) {
   const earned = new Set(!opts.db ? [] : records.filter(r => r.qualification.state === 'passed_for_declared_scope' &&
     stateProblems(r, {...opts, records}).length === 0).map(r => r.route.route_id));
+  const qualifiedIds = new Set(records.filter(r => r.qualification.state === 'passed_for_declared_scope').map(r => r.route.route_id));
   const out = [];
   for (const {line, text} of clauses(markdown)) {
     if (NOT_PRESENT.test(text)) continue;
     for (const m of text.matchAll(CLAIM)) {
       const before = text.slice(Math.max(0, m.index - 40), m.index).replace(/not only/gi, ''), after = text.slice(m.index + m[0].length, m.index + m[0].length + 14);
-      if (NEGATION.test(before) || /^\W*(?:is|are)?\s*(?:not|never)\b/i.test(after)) continue;
+      if (HEDGED.test(text.slice(0, m.index)) || NEGATION.test(before) || /^\W*(?:is|are)?\s*(?:not|never)\b/i.test(after)) continue;
       for (const [id, name] of Object.entries(ROUTE_NAMES))
-        if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160)});
+        if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160), ...(!opts.db && qualifiedIds.has(id) ? {hint: NO_DB_HINT} : {})});
       for (const [id, name] of Object.entries(UNRECORDED_SURFACES))
         if (name.test(text)) out.push({line, route: `unrecorded:${id}`, text: text.slice(0, 160),
           message: `calls ${id} supported or qualified, but it has no qualified route record (v3:284: other surfaces stay unqualified)`});

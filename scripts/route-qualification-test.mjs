@@ -20,6 +20,7 @@ import {
 import {ingest as ingestObserved, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
 import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
+import {canonicalDigest} from './comparison-freeze.mjs';
 
 const root = new URL('..', import.meta.url);
 const ajv = new Ajv({allErrors: true}); addFormats(ajv);
@@ -542,6 +543,73 @@ test('release notes cannot call a route supported or qualified without receipts'
   open(db => assert.deepEqual(say('Muse is supported.', [fabricated], db), ['muse-hosted']));
   assert.match(changelogSection('# C\n\n## 1.0\nA\n\n## 0.9\nB\n', '1.0'), /^## 1\.0\nA/);
   assert.equal(changelogSection('# C\n## 0.9\nB', '1.0'), null);
+});
+
+test('release notes about the T3, command line and MCP routes need receipts too (C1)', () => {
+  const say = text => routeClaimViolations(text, records).map(v => v.route).sort();
+  const both = ['t3-child-worker-a', 't3-child-worker-b'];
+  for (const text of ['T3 is qualified.', 'T3 Code child tasks are now supported.', 'The ACP facade is supported.', 'We support the T3 child worker.'])
+    assert.deepEqual(say(text), both, text);
+  // A note that names the worker applies to that route only.
+  assert.deepEqual(say('The T3 child with Muse is supported.'), ['muse-hosted', 't3-child-worker-b']);
+  assert.deepEqual(say('T3 Code child tasks to the Dots worker are supported.'), ['chatgpt-dots', 't3-child-worker-a']);
+  for (const text of ['The CLI is supported.', 'The Dalan CLI is now qualified.', 'dot-worker is supported.', 'We support the command line.'])
+    assert.deepEqual(say(text), ['cli'], text);
+  for (const text of ['MCP stdio is supported.', 'We now support dalan mcp.'])
+    assert.deepEqual(say(text), ['mcp-stdio'], text);
+  // Other products' CLIs, MCP Tasks and denials stay quiet or keep their own route.
+  assert.deepEqual(say('Gemini CLI is supported.'), ['unrecorded:gemini-cli']);
+  assert.deepEqual(say('Claude Code is supported through MCP Tasks.'), ['claude-code-terminal']);
+  for (const text of ['The CLI is not supported yet.', 'T3 stays unqualified.', 'MCP stdio is not qualified.', 'The CLI prints a clearer error.'])
+    assert.deepEqual(say(text), [], text);
+});
+
+test('implicit support wording is a claim when it names a route or surface (C2)', () => {
+  const say = text => routeClaimViolations(text, records).map(v => v.route).sort();
+  assert.deepEqual(say('Muse works with the CLI.'), ['cli', 'muse-hosted']);
+  for (const [text, route] of [['Muse now works with Claude Code.', ['claude-code-terminal', 'muse-hosted']], ['Dalan now works on Cursor.', ['unrecorded:cursor']],
+    ['Codex is ready for Dalan.', ['codex-lane']], ['Dalan is available on Cursor.', ['unrecorded:cursor']], ['Dalan is now available for Muse.', ['muse-hosted']],
+    ['Dalan now runs on Devin.', ['unrecorded:devin']], ['Dalan now runs with Codex.', ['codex-lane']]])
+    assert.deepEqual(say(text), route, text);
+  for (const text of ['Dalan now works with larger briefs.', 'The release is available on npm.', 'The page is ready for review.',
+    'Muse will work with the CLI soon.', 'When Muse works with Cursor, we will say so.', 'Muse does not work with the CLI.', 'Is Cursor ready for Dalan?'])
+    assert.deepEqual(say(text), [], text);
+});
+
+test('hedged wording is not a present claim but a plain claim still is (C3)', () => {
+  const say = text => routeClaimViolations(text, records).map(v => v.route);
+  for (const text of ['Muse may be supported.', 'Muse might be supported later.', 'Muse could be supported.', 'Muse can be supported through MCP.', 'Cursor may be qualified.'])
+    assert.deepEqual(say(text), [], text);
+  assert.deepEqual(say('Muse is supported.'), ['muse-hosted']);
+  assert.deepEqual(say('Muse and Codex are now supported.').sort(), ['codex-lane', 'muse-hosted']);
+  assert.deepEqual(say('Codex lanes are now supported and may be slow.'), ['codex-lane']);
+});
+
+test('without a bridge database the failure says what to do (C4)', () => {
+  const live = qualifiedRecords();
+  const noDb = routeClaimViolations('Claude Code is supported.', live);
+  assert.match(noDb[0].hint, /the release check has no bridge database; a qualified claim can only be released after the route's receipts are re-read from the bridge: set DALAN_BRIDGE_DB/);
+  assert.equal(routeClaimViolations('Muse is supported.', records)[0].hint, undefined, 'a route that is not marked qualified needs no database hint');
+  const note = path.join(scratch, 'qualified.md');
+  fs.writeFileSync(note, 'Claude Code is supported.\n');
+  const cli = spawnSync(process.execPath, ['scripts/check-release-route-claims.mjs', note], {cwd: root, encoding: 'utf8'});
+  assert.equal(cli.status, 1);
+  assert.doesNotMatch(cli.stderr, /DALAN_BRIDGE_DB/, 'the repository records are not marked qualified, so no hint');
+  assert.match(fs.readFileSync(new URL('qualification/README.md', root), 'utf8'), /no bridge database/);
+});
+
+test('a note that claims better capacity needs a passed comparison (C5)', () => {
+  const dir = fs.mkdtempSync(path.join(scratch, 'cmp-'));
+  fs.mkdirSync(path.join(dir, 'qualification/comparison'), {recursive: true});
+  const manifest = {sample_size: 6};
+  fs.writeFileSync(path.join(dir, 'qualification/comparison/manifest.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, 'qualification/comparison/result.json'), JSON.stringify({verdict: 'progress_supported', manifest_digest: canonicalDigest(manifest)}));
+  const check = text => { const f = path.join(dir, 'notes.md'); fs.writeFileSync(f, text); return checkRelease({files: [f], root: dir}); };
+  assert.ok(check('- Dalan finishes more jobs.\n').some(v => /capacity or usefulness claim needs a passed comparison/.test(v.message)));
+  assert.ok(check('- Results come back faster.\n').length > 0);
+  assert.deepEqual(check('- Dalan finishes more jobs (qualification/comparison/result.json).\n'), []);
+  assert.ok(check('- Dalan finishes more jobs (qualification/comparison/missing.json).\n').length > 0);
+  assert.deepEqual(check('- Fixes a typo in the status message.\n'), []);
 });
 
 test('the release gate fails when the version has no changelog section or the database cannot be opened', () => {
