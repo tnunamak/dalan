@@ -2,7 +2,7 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
-## Unreleased
+## 0.9.81
 
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
 
@@ -16,16 +16,26 @@ Going back to an earlier version is now guarded. The copy Dalan saves before an 
 - Limits: the witness folder is on the same disk and account unless you point `DALAN_WITNESS_DIR` elsewhere; the digest covers jobs, claims and result receipts, not grants, owner receipts or artifacts; `dalan backup` copies are not encrypted. The automatic rollback in `dalan service update` still does not check for newer rows.
 - A job that ended with no patch can have one corrected replacement (a `revises` link to it). A second replacement is refused as `replacement_already_linked`, and a replacement of an ended job that carries a patch is refused as `replacement_prior_has_patch`; nothing is queued. A correction of a job that is still queued or running is not limited: the target design allows the one linked replacement only "for an actual terminal no-patch outcome", and correcting a job before it ends is its separate changed-intent case (T6).
 - `adaptive_lanes` in `limits.json` is retired: a bridge whose settings set it to `true` for any worker refuses to start and says to remove it or use `worker_max_claims`. A worker's job limit is now only the limit you set, never one Dalan learned from stalled jobs. `effective_lanes`, `ceiling` and `last_adjustment` leave `dalan status --json`, and the `lane_adjust` log line is gone.
-- A worker's claim now records the MCP session it was granted on. The bridge issues an `Mcp-Session-Id` at `initialize` but never requires it; a request without it, or with an id this bridge did not issue, records the session as unknown. `dalan get --json` shows `claim.transport_session_id`, and `transport_session_ended_at` after the worker ends the session with `DELETE`. Requests on an ended session get 404, as MCP 2025-11-25 requires. Claims are never linked by timestamps. The claim refusal `worker_session_lost` is renamed `lease_expired_repeatedly`, and its report prefix changes the same way; readers accept both. The bridge database moves to schema 85.
+- A worker's claim now records the MCP session it was granted on. The bridge issues an `Mcp-Session-Id` at `initialize` but never requires it; a request without it, or with an id this bridge did not issue, records the session as unknown. `dalan get --json` shows `claim.transport_session_id`, and `transport_session_ended_at` after the worker ends the session with `DELETE`. Requests on an ended session get 404, as MCP 2025-11-25 requires. Claims are never linked by timestamps. The claim refusal `worker_session_lost` is renamed `lease_expired_repeatedly`, and its report prefix changes the same way; readers accept both. The bridge database moves to schema 86.
 
-## 0.9.80
 
 Agents that hand work to Dalan through its MCP tools get a fair-use allowance, results show what kind of evidence their checks produced, and finished results are kept for at least 30 days.
 
 - Requester allowance: an agent requester that submits through the MCP tools without the owner key may have 1 live text job and start 3 per 10 minutes. Past that, it gets a typed refusal that says when to retry. Owners set `requester_allowance` in limits.json to `{"max_live": N, "max_per_window": N, "window_minutes": N}`, or to `"off"` (#984).
 - `dalan get` shows the evidence class for each check: `attested_exit` (the check's exit code), `observed_cases` (test cases seen), or `none` (#984).
 - A finished result records a 30-day retention floor, and `dalan get` shows the date it is kept until (#984).
-- The bridge database stays at schema 83.
+- 0.9.80 was never published; this release carries its changes. npm went from 0.9.78 to this release.
+- The bridge database moves to schema 86 on first start. In rehearsal on a copy of a 1.6 GB database this took 57 seconds, and the bridge does not answer meanwhile. Earlier versions cannot open the upgraded database: to go back, restore the pre-upgrade copy with `dalan restore`.
+- Run `dalan backup` once after upgrading. Restore checkpoints written by earlier versions no longer match this release's history digest, so a restore from them is refused until a new checkpoint exists.
+- The safer rollback in `dalan service update` protects updates started from this release on. The update that installs this release still runs the previous release's rollback.
+- Worker clients see `lease_expired_repeatedly` where they used to see `worker_session_lost`.
+- A job submitted through native MCP Tasks no longer wakes the caller when its result is ready; follow it with the task instead.
+- Webhooks no longer follow redirects or use a proxy. A certificate name mismatch stops delivery to that address for good, and a subscription to an https address written as an IP is retired with one owner alert.
+- Until 0.9.82, a job that names no consumer is still accepted, with a warning; from 0.9.82 it is refused. Name one with --consumer, DALAN_CONSUMER or --thread.
+- Approving a worker pairing or a held job now needs a person at a terminal. `dalan connect approve CODE --worker NAME`, `dalan connect complete URL --worker NAME` and `dalan approve ID --revision D` show the plan and ask you to type the first 6 characters of its digest. A wrong answer approves nothing. If an approve's reply was lost, run the same command again: it returns the original connection and creates nothing new.
+- `dalan connect start` now opens at most one window at a time: it refuses with `pairing_window_open` while one is open (run `dalan connect stop` first). A window lasts at most 10 minutes (`pairing_window_too_long`) and cannot be extended. Pairing codes are now 26 characters long.
+- Scripts that re-pair workers through a pipe can still run `connect stop` and `connect start` and print the code; a person then runs `dalan connect approve` in a terminal and types the digest characters. Pass `--plan-digest` with the digest the person checked so the approval is refused if the plan changed in between.
+- The W1 fair claim order and the per-worker pool cap ship switched off in this release; claims keep the previous order and the existing worker limits apply.
 
 ## 0.9.79
 

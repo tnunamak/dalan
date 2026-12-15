@@ -79,12 +79,24 @@ for (const [name, mutate, message] of fails) {
 test('the seeded file for the current package version fails until the release owner fills it in', () => {
   const version = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
   const seeded = JSON.parse(fs.readFileSync(path.join(repo, `qualification/crosswalk/${version}.json`), 'utf8'));
-  assert(seeded.items.every(i => i.status === 'not_observed' && i.evidence === '' && i.issuer === null));
-  const r = spawnSync(process.execPath, [script], { encoding: 'utf8', cwd: repo });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /reviewer/);
-  assert.match(r.stderr, /rollback_proof/);
-  assert.match(r.stderr, /serving_identity/);
+  assert(seeded.items.every(i => ['not_observed', 'blocked', 'fixture', 'observed'].includes(i.status)));
+  // Check the rule on an unfilled copy, so the test still holds after the release owner fills the real file in.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crosswalk-seed-'));
+  try {
+    fs.mkdirSync(path.join(root, 'qualification/crosswalk'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version }));
+    const unfilled = { ...seeded,
+      items: seeded.items.map(i => ({ ...i, status: 'not_observed', evidence: '', issuer: null })),
+      reviewer_verdict: { reviewer: 'unknown', head_sha: 'unknown', p1_count: null },
+      serving_identity: { version: 'unknown', release_id: 'unknown', commit: 'unknown' },
+      rollback_proof: { status: 'unknown', evidence: '', issuer: null } };
+    fs.writeFileSync(path.join(root, `qualification/crosswalk/${version}.json`), JSON.stringify(unfilled));
+    const r = spawnSync(process.execPath, [script, '--root', root], { encoding: 'utf8', cwd: repo });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /reviewer/);
+    assert.match(r.stderr, /rollback_proof/);
+    assert.match(r.stderr, /serving_identity/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('publish-dalan.sh runs the crosswalk check before packing', () => {
