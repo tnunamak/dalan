@@ -974,6 +974,8 @@ if(catalogProfile!=='legacy-v46') for(const item of tools) {
 }
 // Hidden tools also stay out of validation, so knowing a name cannot bypass the profile.
 const toolNames=new Set(tools.map(item=>item.name));
+// Every reply that hands a worker an ordinary job tells it to checkpoint, where the tool is offered.
+const checkpointHint=protocol=>!protocol&&toolNames.has('checkpoint')?' '+CHECKPOINT_GUIDANCE:'';
 const disabled=new Set(['list_files','read_file','apply_patch','run_check','workspace_result','artifact_chunk']);
 const readTools=new Set(['list_pending','get','list_files','read_file','workspace_result','list_tools','call_tool_read']);
 const t3ReadTools=new Set(['t3_thread_list','t3_thread_read','t3_thread_wait']);
@@ -1731,7 +1733,7 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     const recovered=replays?.length?{handoff_replays:replays}:{};
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
-      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
+      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.${checkpointHint(jobs.every(j=>store.isProtocolJob(j.request_id)))}`;
       if(setting.maxJobs>1) {
         const handoff_claims=jobs.map(job=>({request_id:job.request_id,claim_id:job.claim_id,lease_expires_at:job.lease_expires_at,...runCapFields(job)}));
         const grants=workingBatch?jobs.map(grant=>({...compactClaimGrant(grant),already_claimed:true})):jobs;
@@ -2093,7 +2095,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     const claimed=store.pullQueue.acquire(a.request_id,{worker,subject:principal.subject,connectionId:principal.builtin?(principal.connection_id??''):null,
       claimant:str(a.claimant,'claimant',128),acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,capacity:claimCapacity,preflight,admit:admitPolicyWorker});
     const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
+    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
   }
   if(a&&typeof a==='object') {
     if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
@@ -2221,7 +2223,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
-        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${!strictJob&&toolNames.has('checkpoint')?' '+CHECKPOINT_GUIDANCE:''}`},true,worker,subject,workspaceAllowed);
+        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed);
       },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
     }
     case 'renew_claim': {
@@ -2246,7 +2248,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+(pendingCheck?
           ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}

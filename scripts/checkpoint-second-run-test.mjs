@@ -7,12 +7,36 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { installedWorkerInstructions } from '../src/worker-release-instructions.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store.mjs';
+import { LEGACY_PROFILE } from '../src/workers.mjs';
 
 // Both served instruction texts must name the tool a worker calls.
 assert.match(installedWorkerInstructions,/\bcheckpoint\b/);
 assert.match(installedWorkerInstructions,/recovery\.checkpoint/);
 assert.match(WORKER_INSTRUCTIONS,/`checkpoint`/);
 assert.match(WORKER_INSTRUCTIONS,/recovery\.checkpoint/);
+
+// Wrong connection. The direct checkpoint tool makes exactly this Store call (server.mjs case 'checkpoint'). The
+// bridge-process adapter below has no built-in connection, so the call is made here on a claim granted to one connection.
+{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-connection-'));
+  const granted='fixture granting connection',other='fixture other connection',subject='fixture subject';
+  const store=new Store(path.join(dir,'bridge.db'),{connectionIsLive:id=>id===granted||id===other,destinationProfile:()=>LEGACY_PROFILE});
+  try {
+    const work='fixture_checkpoint_connection';
+    store.submit({schema_version:1,request_id:work,brief:'Fixture work',inputs:[],expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,'fixture owner');
+    const grant=store.claim(work,'fixture run',subject,8,null,'dot',null,store.limits.leaseMs,null,granted);
+    const note='CHECKPOINT v1: '+JSON.stringify({key:'part-1',summary:'Part one is done.',artifact_ids:[]});
+    const direct=connection=>store.progress(work,grant.claim_id,note,subject,false,'dot',null,undefined,connection);
+    assert.throws(()=>direct(other),/connection_not_live/,'a checkpoint from another connection is refused');
+    assert.throws(()=>direct(null),/connection_not_live/,'a checkpoint with no connection is refused');
+    assert.equal(store.db.prepare('SELECT count(*) n FROM work_checkpoints').get().n,0);
+    assert.equal(direct(granted).recorded,true,'the granting connection may checkpoint');
+  } finally { store.db.close();fs.rmSync(dir,{recursive:true,force:true}); }
+}
 
 const adapter=new DotBridgeAdapter();
 try {
@@ -100,5 +124,42 @@ try {
   assert.ok((await adapter.mcp('W1','finish',{request_id:releasedId,claim_id:runA.claim_id,outcome:'completed',summary:'late',result:'late'})).error);
   assert.equal(adapter.q1('SELECT count(*) n FROM work_checkpoints WHERE request_id=?',releasedId).n,1);
   assert.ok((await adapter.mcp('W1','finish',{request_id:releasedId,claim_id:runB.claim_id,outcome:'completed',summary:'done',result:'done'})).value);
+
+  // Direct-path refusals: the direct tool reaches the same checks as the registry route, and a refused call saves nothing.
+  const refusedId=adapter.requestId('checkpoint_direct_refusals');
+  assert.ok((await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:refusedId,brief:'Refusal cases',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:adapter.ownerToken('checkpoint_direct_refusals')})).value);
+  const runN=(await adapter.mcp('W1','claim',{request_id:refusedId,claimant:'run-n'})).value;
+  assert.ok(runN?.claim_id,JSON.stringify(runN));
+  const refused=async(subject,args,pattern,why)=>{
+    const reply=await adapter.mcp(subject,'checkpoint',{request_id:refusedId,claim_id:runN.claim_id,key:'refused',summary:'Part one is done.',...args});
+    assert.match(reply.error??'',pattern,`${why}: ${JSON.stringify(reply)}`);
+  };
+  await refused('W1',{summary:'Signed in with password=Tr0ub4dor-fixture-77'},/work_checkpoint_withheld/,'a summary with a credential');
+  await refused('W1',{summary:'x'.repeat(2049)},/invalid_work_checkpoint|summary/,'a summary over 2048 bytes');
+  await refused('W1',{artifact_ids:['art_fixture_not_this_claims']},/artifact_not_bound/,'an artifact this claim did not seal');
+  await refused('W2',{},/claim|assignment not found/,'another worker using this claim');
+  assert.equal(adapter.q1('SELECT count(*) n FROM work_checkpoints WHERE request_id=?',refusedId).n,0);
+  // The holder's get repeats the advice, since a worker may read only get before its run ends.
+  const holderGet=await adapter.mcp('W1','get',{request_id:refusedId});
+  assert.match(holderGet.value?.guidance??'',/Save a checkpoint after each substantive step/,JSON.stringify(holderGet).slice(0,3000));
+  assert.ok((await adapter.mcp('W1','finish',{request_id:refusedId,claim_id:runN.claim_id,outcome:'completed',summary:'done',result:'done'})).value);
+
+  // Profiles without release offer no direct checkpoint and give no advice to call one.
+  for(const profile of ['legacy-v46','protocol-v0']) {
+    await adapter.killServer();await adapter.startServer({DOT_BRIDGE_CATALOG_PROFILE:profile});
+    const listed=await fetch(`http://127.0.0.1:${adapter.port}/${adapter.secret}/mcp`,{method:'POST',
+      headers:{'content-type':'application/json',authorization:`Bearer ${adapter.token('W1')}`},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}}),signal:AbortSignal.timeout(5000)});
+    const names=(await listed.json()).result.tools.map(item=>item.name);
+    assert.ok(!names.includes('checkpoint')&&!names.includes('release'),`${profile}: ${names}`);
+    const jobId=adapter.requestId(`checkpoint_${profile}`);
+    assert.ok((await adapter.admin('POST','/submit',{assignment:{schema_version:1,request_id:jobId,brief:'No direct checkpoint',inputs:[],expected_output:'one answer',execution_scope:'read-only'},delivery:'none',owner_token:adapter.ownerToken(`checkpoint_${profile}`)})).value);
+    const grant=(await adapter.mcp('W1','claim',{request_id:jobId,claimant:'run-p'})).value;
+    assert.ok(grant?.claim_id,`${profile}: ${JSON.stringify(grant)}`);
+    assert.doesNotMatch(grant.guidance??'',/Save a checkpoint/,`${profile} claim guidance`);
+    const call=await adapter.mcp('W1','checkpoint',{request_id:jobId,claim_id:grant.claim_id,key:'direct',summary:'Part one is done.'});
+    assert.ok(call.error,`${profile}: a direct checkpoint call is refused`);
+    assert.equal(adapter.q1('SELECT count(*) n FROM work_checkpoints WHERE request_id=?',jobId).n,0);
+  }
   console.log('checkpoint-second-run-test passed');
 } finally { await adapter.close(); }
