@@ -775,5 +775,6 @@
   "node --test scripts/w5-worker-check-not-verification-test.mjs",
   "node scripts/w2-route-qualification-test.mjs",
   "node --test scripts/w2-cost-window-test.mjs",
-  "node --test scripts/w2-start-read-test.mjs"
+  "node --test scripts/w2-start-read-test.mjs",
+  "node --test scripts/w2-native-exclusive-test.mjs"
 ]

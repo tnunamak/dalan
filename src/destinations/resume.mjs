@@ -8,6 +8,10 @@ import { isConsumerName, UNNAMED_LEGACY } from '../consumer.mjs';
 
 /** v3-silent default (named): one model turn is one unit of continuation cost. The binding's ceiling is the same unit. */
 export const WAKE_UNIT_COST=1;
+const FENCE_REFUSALS=['fence_required','fence_mismatch','epoch_fenced'];
+/** Typed inbox-only reasons of the exclusive native mode (v3:395, 404). */
+export const NATIVE_FOLLOWER_EXCLUSIVE='inbox_only:native_follower_exclusive';
+export const NO_GUARANTEED_RESUME='inbox_only:no_guaranteed_resume';
 const SETTLED_STATES=['sending','host_accepted','turn_started','used','uncertain'];
 const typedReason=reason=>/^(inbox_only|suppressed):/.test(reason??'')?reason:`inbox_only:${reason??'refused'}`;
 
@@ -144,6 +148,10 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       return held('resume binding changed');
     // Only a session positively known to be deleted ends the wake. Unknown or still running stays pending.
     if(target.state==='deleted') return {...held('resume session deleted'),retire:true};
+    // v3:395/404: a session a host-native child (Tasks or another opaque follower) follows is that follower's alone. While the
+    // follower runs the wake never dispatches; when its process has exited nothing guarantees a resume, so the result stays in the inbox.
+    if(target.nativeFollower===true&&['running','active'].includes(target.state))
+      return target.state==='running'?held(NATIVE_FOLLOWER_EXCLUSIVE):{...held(NO_GUARANTEED_RESUME),retire:true};
     if(target.state!=='active') return held(target.state==='unknown'?'resume session unknown':'resume session not ready');
     if(!time(target.createdAt)) return held('resume generation unavailable');
     return target.createdAt>saved.offered_at?held('resume binding changed'):{...bound,createdAt:target.createdAt};
@@ -199,12 +207,12 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       if(prior?.enabled!==1) effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
       return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
         eventId:item.id,kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update(prompt).digest('hex'),
-        cost:WAKE_UNIT_COST,...(ctx??{})});
+        cost:WAKE_UNIT_COST,fenced:true,...(ctx??{})});
     };
     // A runner with host receipts reserves inside its own Store transaction, the one that verified its key proof, so the
     // ledger's gates see that installation's fresh credential.
     const out=ctx&&store.db?.isTransaction?run():store.transaction(run);
-    if(out.state==='reserved') return {ok:true,effectKey:out.effectKey};
+    if(out.state==='reserved') return {ok:true,effectKey:out.effectKey,fence:out.fence};
     // A replay of an effect already past `reserved` may have started: never start it again.
     if(out.replayed&&SETTLED_STATES.includes(out.state)) return {ok:false,uncertain:true};
     return {ok:false,reason:typedReason(out.reason)};
@@ -271,7 +279,12 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
             return {state:'refused',reason:why};
           }
           startBytes=read.bytes.toString('utf8');
-          if(!store.w2Effects.markSending(claimed.effectKey)) return {state:'refused',reason:'inbox_only:window_expired'};
+          // v3:404: only the claimant that reserved the occurrence holds its fence. One that merely replays it, or whose binding
+          // changed, is refused with a typed reason; the effect and the inbox result are left as they were.
+          if(!store.w2Effects.markSending(claimed.effectKey,{fence:claimed.fence})) {
+            const why=store.w2Effects.sendRefusal(claimed.effectKey,undefined,{fence:claimed.fence});
+            return {state:'refused',reason:FENCE_REFUSALS.includes(why)?`inbox_only:${why}`:'inbox_only:window_expired'};
+          }
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
           ledger.record(attempt);
