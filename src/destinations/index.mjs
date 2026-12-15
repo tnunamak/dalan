@@ -38,14 +38,14 @@ const routeSummary={none:'inbox only: the result waits in your inbox, nothing is
   transport:'notification only: shows the message was sent, never that a turn started',
   turn:'turn readback: shows the receiving turn started'};
 // A destination that is a set of caller pairings lists them through `adapter.pairings` and reads qualified only when every pairing is
-// proven on the serving release the caller names in `evidence` ({serving_release_id, db, records}); otherwise it stays the visible
+// proven on the serving release the caller names in `evidence` ({serving_release_id, db, records, workers}), listing only the owner's configured workers; otherwise it stays the visible
 // compatibility route, with each pairing's state listed.
 const qualificationRecord=(name,adapter,evidence)=>{
   const result={name,form:adapter.form??`${name}:<address>`,qualification:adapter.qualification,
     readback:adapter.readback,notification_only:adapter.readback!=='turn',summary:routeSummary[adapter.readback]};
   if(!adapter.pairings) return result;
   const pairings=adapter.pairings(evidence);
-  return {...result,qualification:pairings.every(pair=>pair.decision==='qualified')?'qualified':'compatibility',pairings};
+  return {...result,qualification:pairings.length>0&&pairings.every(pair=>pair.decision==='qualified')?'qualified':'compatibility',pairings};
 };
 export const routeQualification=(name,evidence)=>destinations.has(name)?qualificationRecord(name,destinations.get(name),evidence):null;
 export const routeQualifications=evidence=>[...destinations].map(([name,adapter])=>qualificationRecord(name,adapter,evidence));

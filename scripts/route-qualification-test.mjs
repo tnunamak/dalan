@@ -570,7 +570,7 @@ test('release notes about the T3, command line and MCP routes need receipts too 
   for (const text of ['The CLI is not supported yet.', 'T3 stays unqualified.', 'MCP stdio is not qualified.', 'The CLI prints a clearer error.'])
     assert.deepEqual(say(text), [], text);
   // A feature line that only names a surface is not a route claim (0.9.86 notes: every release mentions the CLI).
-  for (const text of ['The CLI now supports --json output.', 'Added support for the command line flag --quiet.', 'Dalan supports the Dot-worker protocol.',
+  for (const text of ['The CLI now supports --json output.', 'Added support for the command line flag --quiet.', 'Dalan supports the dot-worker protocol.',
     'New `dalan inbox --notice` shows finished jobs.', 'The CLI now supports `--wait` for long jobs.'])
     assert.deepEqual(say(text), [], text);
   // The same surface as the thing that is supported or works is still a claim.
