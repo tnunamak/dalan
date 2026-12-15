@@ -114,7 +114,10 @@ try {
   {
     const db = new DatabaseSync(':memory:');
     db.exec(`PRAGMA foreign_keys=ON;
-      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT,cancelled_at TEXT);
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'queued',owner_hash TEXT,cancelled_at TEXT,consumer TEXT);
+      CREATE TABLE consumption_receipts(request_id TEXT,consumer TEXT,at TEXT,result_digest TEXT,path TEXT);
+      CREATE TABLE continuing_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT NOT NULL,claim_id TEXT,epoch INTEGER,kind TEXT NOT NULL,at TEXT NOT NULL,source TEXT NOT NULL,reason TEXT,lifecycle_id INTEGER UNIQUE);
+      CREATE UNIQUE INDEX continuing_events_expiry_once ON continuing_events(request_id,reason) WHERE kind='result_expiring';
       CREATE TABLE owner_submit_commands(request_id TEXT PRIMARY KEY,key_digest TEXT,owner_hash TEXT,receipt TEXT);
       CREATE TABLE artifacts(id TEXT PRIMARY KEY,request_id TEXT,kind TEXT,path TEXT,size INTEGER,sha256 TEXT,sealed INTEGER,retention_until TEXT);
       CREATE TABLE reports(request_id TEXT PRIMARY KEY REFERENCES assignments(request_id),receipt_id TEXT NOT NULL UNIQUE,
@@ -145,6 +148,20 @@ try {
     run(false, () => body);
     assert.equal(journal.readW2Return(db, id, { at: at + 1000, reader: () => body }).artifact.state, 'ready');
     assert.equal(journal.readW2Return(db, id, { at: at + floor * 1000 + 1, reader: () => body }).artifact.state, 'expired', 'a read after the horizon is the typed expired state');
+    // W2a-60, in order: the expiry notice (issued before the bytes expire) comes first, the fetch it names still works, and a fetch
+    // after the expiry is the typed expired state, never an empty success.
+    run(false, () => body);
+    const promised = id;
+    const noticeAt = at + 23 * DAY + 1000;
+    db.exec('BEGIN IMMEDIATE'); journal.appendW2ExpiryNotices(db, noticeAt); db.exec('COMMIT');
+    const notice = db.prepare("SELECT kind,reason,at FROM continuing_events WHERE request_id=?").get(promised);
+    assert.deepEqual({ kind: notice.kind, reason: notice.reason }, { kind: 'result_expiring', reason: '7d' });
+    assert.ok(Date.parse(notice.at) < at + floor * 1000, 'the notice is issued before the bytes expire');
+    const fetched = journal.readW2Return(db, promised, { at: noticeAt + 1000, reader: () => body });
+    assert.equal(fetched.artifact.state, 'ready', 'the fetch the notice names works before the expiry');
+    const late = journal.readW2Return(db, promised, { at: at + floor * 1000 + 1, reader: () => body });
+    assert.equal(late.artifact.state, 'expired');
+    assert.notEqual(late.state, 'pending');
     db.close();
   }
 
@@ -177,6 +194,8 @@ try {
   now += 29 * DAY + 3_600_000;
   store.sweepW2ExpiryNotices();
   assert.deepEqual(expiring('req_first_seen_late'), ['24h']);
+  assert.deepEqual(events('req_unread').find(e => e.kind === 'result_expiring').fetch,
+    { cli: 'dalan get req_unread --json', mcp: 'dalan_result', artifacts: 'dalan artifact ARTIFACT_ID --output PATH' }, 'the notice names the fetch');
   // Jobs admitted before this existed are untouched: no binding, no notice, no backfill.
   assert.equal(binding('req_old_job'), undefined);
   console.log('w2 inbox default: ok');

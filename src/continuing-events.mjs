@@ -23,7 +23,9 @@ const mapped=(row,id)=>{
   const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
   if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
   // A result still unread this long before its kept-until time. reason holds the window; nothing here says it was delivered.
-  if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d'};
+  // The notice names the fetch that still works before the bytes expire: the existing result read, nothing new (v3:379).
+  if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d',
+    fetch:{cli:`dalan get ${id} --json`,mcp:'dalan_result',artifacts:'dalan artifact ARTIFACT_ID --output PATH'}};
   return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind,...(row.kind==='queued'&&row.reason===OVERLAP_REASON?{overlap:true}:{})};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
