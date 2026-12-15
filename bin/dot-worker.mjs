@@ -675,8 +675,11 @@ async function inbox() {
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
 async function inboxNotice() {
   try {
-    const owned=new Map(nativeInboxReceipts(null).map(r=>[r.id,r]));
-    for(const receipt of producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
+    // bridge without the route (null) is walked receipt by receipt.
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs);
+    const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
+    for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     if(!owned.size) return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};

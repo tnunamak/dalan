@@ -49,9 +49,18 @@ for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) de
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>r({code,stdout,stderr,ms:performance.now()-t}));});
 const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;};
 try {
+  // 0. The session-start notice (`inbox --notice`) is bounded the same way and stays under the hook's 10 s kill.
+  // It runs first: a listing by `inbox` marks a job announced, which the notice then skips.
+  reset();
+  let r=await cli('inbox','--notice','--json');
+  assert.equal(r.code,0,r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[recentId]);
+  assert.ok(recentCalls>=1,'the notice asks the bridge for the recent window');
+  assert.ok(reads<=MAX_OWNER_STATE_READS,`notice owner-state reads ${reads} must not grow with ${OLD_RECEIPTS} receipts`);
+  assert.ok(r.ms<TIME_BUDGET_MS,`notice took ${Math.round(r.ms)} ms`);
   // 1. The windowed inbox answers quickly and reads a bounded number of owner-state pages.
   reset();
-  let r=await cli('inbox','--all','--since','7d','--json');
+  r=await cli('inbox','--all','--since','7d','--json');
   assert.equal(r.code,0,r.stderr);
   assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[recentId]);
   assert.ok(reads<=MAX_OWNER_STATE_READS,`owner-state reads ${reads} must not grow with ${OLD_RECEIPTS} receipts`);
