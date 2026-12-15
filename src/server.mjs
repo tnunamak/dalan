@@ -74,6 +74,7 @@ import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRe
 import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
+import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
@@ -118,7 +119,7 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
@@ -136,12 +137,20 @@ export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
-// New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY).
-// Steward state is stewardHealth(), the same source /status and the alerts use; T3 state is the routeQualifications()
-// value /status shows, qualified only when its qualification is 'qualified'.
-const assertReachable=(consumer,body,delivery)=>consumer==null?consumer:assertConsumerReachable(consumer,{delivery,callerWaiting:body?.caller_waiting===true,
+// New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY), and only
+// while REACHABILITY_ENFORCED is on. Steward state is stewardHealth(), the same source /status and the alerts use. T3 state is
+// the live route records /status shows as caller_routes (callerRoutes), read at each check: qualified only when the records hold
+// at least one T3 route and every T3 route is qualified; an unreadable record set counts as not qualified.
+const reachabilityEnforced=()=>REACHABILITY_ENFORCED||process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_REACHABILITY_ENFORCED')==='1';
+const t3RouteQualified=()=>{
+  const routes=callerRoutes(process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_ROUTE_RECORDS_DIR')||undefined);
+  const t3=routes==='unavailable'?[]:routes.filter(route=>String(route.route_id).startsWith('t3-'));
+  return t3.length>0&&t3.every(route=>route.qualified===true);
+};
+const assertReachable=(consumer,body,delivery)=>consumer==null?consumer:assertConsumerReachable(consumer,{delivery,enforced:reachabilityEnforced(),
+  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
-  t3RouteQualified:routeQualifications().some(route=>route.name==='t3'&&route.qualification==='qualified')});
+  t3RouteQualified:reachabilityEnforced()&&consumer.startsWith('t3:')?t3RouteQualified():false});
 const configDir = defaultPath(home,'.config/dot-bridge');
 const dataDir = defaultPath(home,'.local/share/dot-bridge');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
@@ -2919,7 +2928,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
-      if(!retry)assertReachable(consumer,body,delivery);
+      // A held --after job was checked when it was held; the release replay (follows set, ID held) is not checked again.
+      if(!retry&&!(body.follows!==undefined&&hasHeldFollowup(store.db,body.assignment.request_id)))assertReachable(consumer,body,delivery);
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
@@ -3042,6 +3052,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
+      if(body.consumer_waits!==undefined&&typeof body.consumer_waits!=='boolean') throw new Error('invalid consumer_waits');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
       if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
       if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
