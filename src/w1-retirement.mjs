@@ -70,6 +70,23 @@ function coolingUntilMs(store,review,policy) {
 // The stored policy, with `enabled` taken from limits.json held_run_retirement when that names the pool (enabled_source
 // says which). W1 v3-silent: the config switch exists so the owner can turn retirement on or off without the CLI; it does
 // not change the generation, so a decision still binds the stored policy generation.
+// W1-46 (v3 Amendment 1 item 3): the hold reason prefix of an owner abandon of a live claim whose stop is unproved (Store.abandon).
+// The abandoned run cannot come back, so its lane is freed only by stop proof or by this retirement.
+export const OWNER_ABANDON_HOLD='owner_abandoned';
+const ownerAbandoned=hold=>typeof hold?.reason==='string'&&hold.reason.startsWith(`${OWNER_ABANDON_HOLD}:`);
+// The /abandon reply for such a hold names only the routes that free its lane on this bridge now, with the checks they take.
+export function ownerAbandonRoute(store,hold) {
+  const pool=poolOf(hold),policy=retirementPolicy(store,pool),review=openReviewFor(store,hold);
+  const declare=hold.fence_refused==='worker_unmediated_effects_undeclared'?` If ${pool} cannot act outside Dalan, declaring unmediated_effects: false in its worker record lets the next lease sweep free it on the fence.`:'';
+  const proof=`Its lane stays held until the host proves the run stopped or the run releases the job itself; then the job is requeued.${declare}`;
+  if(!policy.enabled) return `${proof} Retiring a held run without proof is off for ${pool} (it is off by default), so abandoning it again is refused.`;
+  if(!review) return `${proof} No retirement review could be opened for it (${pool} already has ${policy.max_pending} pending), so it cannot be retired now.`;
+  const blocker=retirementBlocker(store,review,hold,policy,{ignoreCooling:true});
+  if(blocker) return `${proof} It cannot be retired now (${blocker.reason}): ${blocker.message}`;
+  return `${proof} After its cooling floor ends at ${new Date(coolingUntilMs(store,review,policy)).toISOString()} and before its decision cutoff ${review.cutoff_at}, you may retire it without proof: `+
+    `dalan retire decide ${review.review_id} --generation ${policy.generation} (abandoning it again does the same), within ${pool}'s risk allowance of ${policy.allowance_per_24h} per 24 hours.`;
+}
+
 export function retirementPolicy(store,pool) {
   const row=store.db.prepare('SELECT * FROM w1_retirement_policy WHERE pool=?').get(pool);
   const stored=row?{...row,enabled:row.enabled===1,require_physical_headroom:row.require_physical_headroom===1}:
@@ -152,9 +169,10 @@ const usedAllowance=(store,pool)=>store.db.prepare("SELECT count(*) n FROM w1_de
   .get(pool,new Date(store.nowMs()-ALLOWANCE_WINDOW_MS).toISOString()).n;
 
 // Why this charge cannot be retired now, or null. Shared by a decision and by the cutoff (which records the reason).
-function retirementBlocker(store,review,hold,policy) {
+// ignoreCooling: the checks that do not wait on the floor, so a reply can name a blocker the floor would otherwise hide.
+function retirementBlocker(store,review,hold,policy,{ignoreCooling=false}={}) {
   const now=store.nowMs();
-  if(!policy.enabled) return {reason:'disabled',message:`Retirement is off for ${review.pool} (it is off by default). The lane stays charged until the run releases or comes back.`};
+  if(!policy.enabled) return {reason:'disabled',message:`Retirement is off for ${review.pool} (it is off by default). The lane stays charged until ${ownerAbandoned(hold)?'its stop is proved (the owner abandoned it, so the run cannot come back)':'the run releases or comes back'}.`};
   // v3 W1.3 "One clock": while the clock cannot bound the current time, no seat is released. This applies with the switch off too.
   if(!store.clockAllowsRelease()) return {reason:'clock_unverified',message:'The bridge cannot trust its clock, so no seat is released: the lane stays charged until the clock is verified again.'};
   // Audit ruling R1 (W1-27): Amendment 1 defers two-principal approval until a second tenant enrolls. With two or more enrolled
@@ -162,7 +180,7 @@ function retirementBlocker(store,review,hold,policy) {
   const tenants=w1Live()?tenantPartitionsUnbuilt(store):null;
   if(tenants) return {reason:TENANT_PARTITIONS_UNBUILT,message:`This bridge has ${tenants.length} enrolled tenants. Tenant partitions and two-principal approval are not built, so no retirement is possible.`,enrolled_tenants:tenants.length};
   const coolingUntil=coolingUntilMs(store,review,policy);
-  if(now<coolingUntil) return {reason:'cooling',message:`The cooling floor runs until ${new Date(coolingUntil).toISOString()}; the lane stays charged until then.`,cooling_until:new Date(coolingUntil).toISOString()};
+  if(!ignoreCooling&&now<coolingUntil) return {reason:'cooling',message:`The cooling floor runs until ${new Date(coolingUntil).toISOString()}; the lane stays charged until then.`,cooling_until:new Date(coolingUntil).toISOString()};
   if(usedAllowance(store,review.pool)>=policy.allowance_per_24h) return {reason:'allowance_exhausted',message:`${review.pool} has used its ${policy.allowance_per_24h} retirement(s) for the rolling 24 hours; this charge stays.`};
   if(w1Live()) {
     // Audit ruling R4: retirement needs positive proof of physical headroom: an owner-recorded provider ceiling that still has room.

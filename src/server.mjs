@@ -3812,7 +3812,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id),result=store.abandon(requestId,{actor:'operator',reason:body.reason===undefined||body.reason===null?'operator_abandon':str(body.reason,'reason',512)});
       log({kind:'claim_abandoned',request_id:requestId,epoch:result.abandoned.epoch,actor:'operator'});
       runDrain();
-      return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
+      // W1-46: a held lane is a revoked grant with the job still bound to its run, not a detach.
+      return json(res,200,{...result,scope:controlScopeText(result.lane==='held'?'revoke_grant':'detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
     }
     // v3 W1.2 explicit retirement of a held charge: owner only (operator key), one named review at a time.
     if(url.pathname==='/retire/reviews'&&req.method==='GET') { adminOperator(req); return json(res,200,store.debtReviews({state:url.searchParams.get('state')||null})); }

@@ -214,7 +214,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 }
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
-import { w1RetirementSchema, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { patchJoin } from './patch-join.mjs';
@@ -3799,6 +3799,8 @@ export class Store {
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
+    // W1-46: the owner abandoned this epoch, so its grant has ended even while its lent command still runs (the host observer proves its stop).
+    if(this.stopUnprovedHold(claim.request_id,claim.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))return false;
     try { this.assertMutationConnection(claim.request_id,claim,claim.connection_id); }
     catch { return false; }
     return true;
@@ -4033,8 +4035,9 @@ export class Store {
   //   safely_released: a recorded basis freed it (the fence, an observed stop, the owner's retirement).
   //   job_finished: the job ended normally; the seat is not charged and the claim row is not rewritten.
   //   released_by_holder: the worker returned its own seat (worker-reported, never proof).
-  //   owner_abandoned: the owner abandoned a live claim and no hold or release basis was recorded. The seat is freed with no stop
-  //     proof on record, so it is named here for the owner to see, never filed as unaccounted.
+  //   owner_abandoned: the owner abandoned a live claim and no hold or release basis was recorded. The seat was freed with no stop
+  //     proof on record, so it is named here for the owner to see, never filed as unaccounted. Since W1-46 an owner abandon records
+  //     the fence basis or holds the lane (abandonInTransaction), so only rows from before that change land here.
   //   unaccounted: none of these, which the claim says cannot occur. Read-only; it releases nothing. worker narrows it to one pool.
   chargeAccounting(worker=null) {
     const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],job_finished:[],released_by_holder:[],owner_abandoned:[],unaccounted:[]};
@@ -4083,6 +4086,12 @@ export class Store {
   endLeaseNowInTransaction(id,claimId) {
     this.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=? AND claim_id=?')
       .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId);
+  }
+  // W1-46: the reason of the owner's abandon of this epoch (open or resolved hold), or null. An epoch requeued after it is the owner's
+  // abandon, never a lease expiry: it is attributed to the owner and does not spend max_claim_expiries_per_job.
+  ownerAbandonReason(id,claimId) {
+    return this.db.prepare('SELECT reason FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND substr(reason,1,?)=?')
+      .get(id,claimId,OWNER_ABANDON_HOLD.length+1,`${OWNER_ABANDON_HOLD}:`)?.reason??null;
   }
   stopUnprovedHold(id,claimId) {
     return this.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolved_at IS NULL').get(id,claimId)??null;
@@ -4143,6 +4152,9 @@ export class Store {
   assertStopProvedForTakeover(old) {
     if(this.expiredEpochReleasable(old)) return;
     const id=old.request_id;
+    if(this.stopUnprovedHold(id,old.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`)) throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
+      message:`Request ${id}: the owner abandoned its earlier run (epoch ${old.epoch}) and the bridge has no proof that it stopped, so the job is held until that stop is proved or the owner retires the run. Pick other work. This affects only ${id}.`,
+      request_id:id,epoch:old.epoch})),{code:'stop_unproved'});
     throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
       message:`Request ${id}: its earlier run (epoch ${old.epoch}) went quiet and the bridge has no proof that it stopped, so the job stays with that run. If that run is you, continue with your own claim ID. Otherwise pick other work. This affects only ${id}.`,
       request_id:id,epoch:old.epoch})),{code:'stop_unproved'});
@@ -4170,6 +4182,7 @@ export class Store {
   reviveHeldClaim(c,{finishing=false}={}) {
     if(this.isProtocolJob(c.request_id)&&!finishing) return false;
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
+    if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`)) return false; // W1-46: the owner took the job back
     // A native run's late finish: the result keeps grant_ended_before_finish as its reason (delegated-results-store.mjs).
     // It runs only inside the finish transaction (assertClaim), which commits the report or rolls back. So an ended run cap
     // or hard deadline does not refuse it, and the lease set here never outlives that transaction.
@@ -4506,7 +4519,11 @@ export class Store {
   }); }
   stopUnprovedView(claim) {
     const hold=claim.state==='active'?this.stopUnprovedHold(claim.request_id,claim.claim_id):null;
-    return hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
+    const abandoned=hold?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`);
+    return hold&&abandoned?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
+      meaning:'The owner abandoned this run and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). Its grant has ended and it cannot take the job back. The job and its lane stay held and are not offered to another run.',
+      remedy:'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
+    :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
       remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
   }
@@ -6115,13 +6132,14 @@ export class Store {
     if(w1Choice?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Choice.w1_scan}};
     if(takeover) {
       const capped=this.workerRunCapEnded(old),unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old);
-      const why=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
+      const ownerHeld=this.ownerAbandonReason(id,old.claim_id);
+      const why=ownerHeld??(capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent));
       this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(this.stamp(),why,id);
       this.lifecycle(id,'abandoned','system',why,old);
       this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
       // The job's last allowed lease expiry was this one: end it as a failure instead of granting it again.
-      const lost=!unstarted&&!capped&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
+      const lost=!unstarted&&!capped&&!ownerHeld&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
       if(lost) {
         this.failRepeatedExpiry(id,old,lost);
         return {lease_expired_repeatedly:{request_id:id,count:lost.count}};
@@ -6225,7 +6243,7 @@ export class Store {
     // new tail sequence through the ordinary chooser, like the same case on the claim route. A live lease is held work, not a fresh grant.
     const w1Resume=expiredWithoutProof?this.w1TakeoverGateInTransaction(a,old.worker,{}):null;
     if(w1Resume?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Resume.w1_scan}};
-    if(expiredWithoutProof) this.recordFencedRecovery(old,this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
+    if(expiredWithoutProof) this.recordFencedRecovery(old,this.ownerAbandonReason(id,old.claim_id)??this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
     const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null);
     this.w1CommitInTransaction(w1Resume,id); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch:old.epoch+1});
@@ -6259,6 +6277,9 @@ export class Store {
     const unstarted=expired&&!capped&&this.handoffAwaitingStart(old);
     const silent=expired&&!capped&&!unstarted&&!this.deadlineExpired(old);
     if(reason==='lease_expired') reason=capped?'run_cap_ended':unstarted?'handoff_start_expired':this.expiryReason(old,silent);
+    // W1-46: an epoch the owner abandoned (its lease was ended then) is requeued under the owner's reason, never as a lease expiry.
+    const ownerHeld=expired?this.ownerAbandonReason(id,old.claim_id):null;
+    if(ownerHeld) reason=ownerHeld;
     if(expired&&!this.expiredEpochReleasable(old)) {
       // Expiry is not stop proof and the fence is not either: keep the claim (and its lane) for the expired run.
       if(this.stopUnprovedHold(id,old.claim_id)) return null;
@@ -6266,6 +6287,24 @@ export class Store {
         .run(at,this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,old.claim_id);
       this.holdStopUnprovedInTransaction(old,reason);
       return {request_id:id,status:'claimed',stop_unproved:{claim_id:old.claim_id,epoch:old.epoch,reason,held_at:at}};
+    }
+    // W1-46 (v3 Amendment 1 item 3): the owner abandoning a live claim is a stop request, never stop proof. With no release basis
+    // (the fence, or recorded stop proof) the grant ends now and the lane is held exactly as at a lease expiry (above): the run's
+    // calls are refused and cannot revive it, and only stop proof (the lease sweep then requeues the job) or the owner's explicit
+    // retirement (v3 line 120: abandon again, or retire) frees the lane. With a basis, the basis is recorded below and the job requeues.
+    // A native protocol job keeps its own abandon (its fixed deadline gates the successor, v3:195); it is not covered here yet.
+    const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.isProtocolJob(id)&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
+    if(ownerAbandon&&!this.expiredEpochReleasable(old)) {
+      const why=`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`;
+      this.endLeaseNowInTransaction(id,old.claim_id);
+      this.holdStopUnprovedInTransaction(old,why);
+      if(!this.leaseExpired(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id))) throw new Error(`abandon of ${id} could not end its grant`);
+      this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
+        `[bridge] the owner abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. There is no proof that its run stopped, so its lane stays held; the job is requeued when stop proof arrives or the owner retires the held run.`,at,old.worker);
+      return {request_id:id,status:'claimed',lane:'held',
+        abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor},
+        stop_unproved:{claim_id:old.claim_id,epoch:old.epoch,reason:why,held_at:this.stopUnprovedHold(id,old.claim_id)?.held_at??at},
+        note:`Abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. ${ownerAbandonRoute(this,this.stopUnprovedHold(id,old.claim_id))}`};
     }
     this.assertNoUncertainDelivery(id);
     const hold=this.stopUnprovedHold(id,old.claim_id);
@@ -6277,6 +6316,7 @@ export class Store {
       request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
     if(unproved&&!hold) this.holdStopUnprovedInTransaction(old,`${actor}: ${reason}`);
     if(expired) this.recordFencedRecovery(old,reason,actor);
+    else if(ownerAbandon) this.recordFencedRecovery(old,`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`,actor);
     else if(unproved) this.resolveStopUnprovedInTransaction(id,old.claim_id,'owner_released',`${actor}: ${reason}; ${retirement}`);
     else if(hold) this.resolveStopUnprovedInTransaction(id,old.claim_id,'worker_released',`${actor}: ${reason}`);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
@@ -6287,7 +6327,7 @@ export class Store {
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
-    if(expired&&!unstarted&&!capped) {
+    if(expired&&!unstarted&&!capped&&!ownerHeld) {
       const lost=this.hardDeadlineReached(old)?null:this.repeatedExpiry(id);
       if(lost) {
         this.failRepeatedExpiry(id,old,lost);

@@ -96,9 +96,10 @@ test('a finished job, a cancelled job, an owner abandon and a lapsed exposed job
   assert.deepEqual(a.unaccounted, [], 'unaccounted must be empty for every legitimate path');
   assert.deepEqual(a.unmarked, []);
   assert.deepEqual(a.job_finished, ['fin@1']);
-  assert.deepEqual(a.safely_released, ['cancel-free@1']);
+  // W1-46: an owner abandon of a live claim whose fence is a release basis records that basis, like a cancel.
+  assert.deepEqual(a.safely_released.sort(), ['cancel-free@1', 'owner-abandon@1']);
   assert.deepEqual(a.exposed_fenced.sort(), ['cancel-held@1', 'lapsed@1']);
-  assert.deepEqual(a.owner_abandoned, ['owner-abandon@1']);
+  assert.deepEqual(a.owner_abandoned, []);
   assert.deepEqual(a.actively_counted, []);
   // A finished job is no longer a seat, even after its (never rewritten) claim row's lease has run out.
   clock.now += 2 * HOUR;
