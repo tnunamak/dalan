@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import {readdirSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {claudeFiles} from './generate-claude.mjs';
+import {portableFiles} from './generate-portable.mjs';
+import {codexFiles} from './codex/generate.mjs';
 const root=import.meta.dirname;
 test('Claude consumes the shared type and exact generated package',()=>{
   const c=JSON.parse(readFileSync(join(root,'shared','contract.json')));
@@ -75,4 +77,41 @@ test('a tool wait does not count as a Claude model turn; an unobservable counter
     elapsed_ms:20,status:'timeout',wrapper_turns:1,wrapper_tokens:null,parent_terminal_observed:true});
   assert.equal(observeClaudeHold(rows.filter(r=>r.event!=='coverage')).wrapper_turns,null);
   assert.throws(()=>observeClaudeHold(rows.map(r=>r.event==='mcp_wait_started'?{...r,request_id:'replacement'}:r)),/original job/);
+});
+
+// ACC-04: a finished change comes back to the parent with what it needs to
+// publish, the parent opens the draft pull request itself, and nobody is
+// named as the person who merges.
+test('a finished change returns its request_id and checks, and the parent publishes it with dalan_publish',()=>{
+  const files=claudeFiles();
+  const agent=files['agents/dalan.md'];
+  const skill=files['skills/dalan/SKILL.md'];
+  const tools=agent.match(/^tools: (.*)$/m)[1].split(', ');
+  assert.ok(!tools.some(tool=>/publish/.test(tool)),'the subagent must not gain dalan_publish');
+  // Subagent: hands the parent request_id, checks_summary and the exact result; never publishes itself.
+  assert.match(agent,/return the request_id, the checks_summary[^.]*and the exact report\.result/);
+  assert.match(agent,/parent[^.]*dalan_publish/);
+  assert.match(agent,/This agent does not have dalan_publish/);
+  assert.match(agent,/Send action \(one line on what the consumer will do with the result\) at the top level, beside assignment, never inside it/);
+  assert.match(agent,/The parent opens a draft pull request with dalan_publish; it merges after review and green checks\./);
+  // Parent: preview first, then publish; read a typed refusal rather than look up the worker's policy.
+  assert.match(skill,/Call `dalan_publish` with that request_id and `dir`/);
+  assert.match(skill,/previews first[^.]*again with `dry_run` false/);
+  assert.match(skill,/draft pull request/);
+  assert.match(skill,/owner_approval_required/);
+  assert.match(skill,/not_published/);
+  assert.match(skill,/Do not look up the worker's publish setting/);
+  assert.match(skill,/merges after review and green checks/);
+  assert.match(skill,/parent handles the authorized pull request/);
+});
+
+test('no generated text names a person as the one who merges or lands the change',()=>{
+  const all={...Object.fromEntries(Object.entries(claudeFiles()).map(([k,v])=>['claude/'+k,v])),
+    ...portableFiles(),...Object.fromEntries(Object.entries(codexFiles()).map(([k,v])=>['codex/'+k,v]))};
+  for(const [file,text] of Object.entries(all)){
+    assert.doesNotMatch(text,/\bTim\b/,file);
+    assert.doesNotMatch(text,/\b(?:the owner|the user|a person|a human|someone)\b[^.\n]{0,30}\b(?:merges?|lands?|decides whether to merge)\b/i,file);
+    assert.doesNotMatch(text,/for the owner to land/,file);
+    assert.doesNotMatch(text,/returns? [^.\n]* to (?:Tim|the owner|the user)[^.\n]*(?:merge|decides)/i,file);
+  }
 });
