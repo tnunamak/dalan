@@ -3066,12 +3066,15 @@ export class Store {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
   ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
-    if(!stops.length)return active.length;
+    return stops.length?this.laneCharges(subject,worker,exceptId,active,stops).size:active.length;
+  }
+  // The jobs that charge this subject's lanes for this worker: active claims, plus held jobs whose stop is unproved.
+  laneCharges(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
     const charged=new Set(active.map(row=>row.request_id));
     // Use the recorded lane binding, just as activeClaims does. In particular,
     // reconfiguration must not turn an old subject charge into a shared worker charge.
     for(const row of stops)if(row.lane_scope==='worker'||row.lane_key===subject)charged.add(row.request_id);
-    return charged.size;
+    return charged;
   }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
@@ -3110,10 +3113,14 @@ export class Store {
     const payload=JSON.parse(this.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
     if(!this.repositoryReady(payload,sub.worker)) return null;
     // Keep an exact request ID for wake routing while giving a batch worker the action to take first.
-    const wakeTitle=this.batchWorkerWakes&&this.namedWakeSubscription(sub)
-      ? 'Call list_pending first. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.'
+    // A named route also carries the lanes the bridge counts free for this worker when the wake is queued, so a
+    // worker that keeps its own count can see the bridge's. A lane this wake reserved for the named job counts as free.
+    const named=this.namedWakeSubscription(sub), freeLanes=named?this.subscriptionFreeLanes(sub,undefined,undefined,typeof names==='string'?names:id):null;
+    const wakeTitle=this.batchWorkerWakes&&named
+      ? `Call list_pending first; you have ${freeLanes} free ${freeLanes===1?'lane':'lanes'}. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.`
       : title??payload.brief;
-    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:names,title:wakeTitle.slice(0,160)},cursor:null});
+    const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),
+      data:{request_id:names,title:wakeTitle.slice(0,160),...(named?{free_lanes:freeLanes}:{})},cursor:null});
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
     return eventId;
   }
@@ -4886,6 +4893,24 @@ export class Store {
     if(ms===null||!claim) return {};
     const activity=Date.parse(claim.last_claim_activity_at??claim.claimed_at);
     return {progress_due_at:iso(Math.min(activity+ms,Date.parse(this.leaseExpiresAt(claim))))};
+  }
+  // Whether the caller's own live claim holds this job, for a worker get. A worker that keeps its own list of
+  // running jobs otherwise counts a finished job, or one whose claim ended, as a full slot and stops claiming.
+  // Ownership is liveHeldClaim's test: this worker and subject, an active claim, an unexpired lease. Whether the job
+  // still uses a lane is laneCharges, the set free_lanes counts, so "slot free" is said only when the lane is free.
+  workerSlotFacts(row,worker,subject) {
+    const c=row.status==='claimed'?this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active' AND worker=? AND subject=?").get(row.request_id,worker,subject):null;
+    if(c&&!this.leaseExpired(c)) return {holds_your_slot:true,uses_your_lane:true};
+    const charged=this.laneCharges(subject,worker).has(row.request_id);
+    const what=row.status==='queued'?'it is queued'
+      :row.status==='claimed'?'no live claim of yours holds it'
+      :`it is ${row.status}`;
+    const note=charged
+      ? `Not yours: ${what}, so do not work on it. It still uses one of your lanes until the bridge clears it (a lapsed claim is swept; a held run needs stop proof). Do not count that lane as free yet.`
+      : row.status==='queued'
+        ? 'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'
+        : `Not yours; slot free. ${what[0].toUpperCase()+what.slice(1)} and it uses none of your lanes. Drop it from your active list and stop calling get on it.`;
+    return {holds_your_slot:false,uses_your_lane:charged,slot_note:note};
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;

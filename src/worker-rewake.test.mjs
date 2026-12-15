@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
+import {workerWakeBodyRefusal} from './webhook-events.mjs';
 import {parseWorkers} from './workers.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
@@ -274,4 +275,84 @@ test('a never-sent wake for a job that left the queue does not hold re-wakes shu
   const kept=f.list(waiting)[0];
   f.advance(100_000);f.tick();
   assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(kept.id).state,'pending');
+});
+
+// A worker that keeps its own list of running jobs must be able to tell, from get and from a wake, which jobs use its
+// slots. Otherwise it counts finished or lapsed jobs as full slots and stops claiming while work waits.
+function slotFixture(t){
+  const home=mkdtempSync(join(tmpdir(),'slot-truth-')),file=join(home,'fixture.db');
+  let now=Date.parse('2026-12-15T01:00:00.000Z');
+  const store=new Store(file,{capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>id===connection,batchWorkerWakes:true});
+  store.limits={...store.limits,laneCapacity:8};
+  t.after(()=>{store.db.close();rmSync(home,{recursive:true,force:true});});
+  store.subscribe(sub,'https://inert-slot-truth.invalid/hook','synthetic-fixture-key',
+    new Date(now+86400000).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
+  const submit=id=>{
+    const a={schema_version:1,request_id:id,expected_output:'exact fixture',brief:`synthetic work ${id}`,inputs:[],execution_scope:'read-only'};
+    store.submit(a,{mode:'none'},null,'fixture-owner',false,null,'normal',null,a,null,'dot','worker','worker',
+      null,null,null,null,null,null,null,null,null,null,true);
+  };
+  const claim=(id,leaseMs=3_600_000)=>store.claim(id,`acq-${id}`,subject,8,null,'dot',`acq-${id}`,leaseMs,null,connection);
+  const wake=id=>JSON.parse(store.db.prepare("SELECT body FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid DESC LIMIT 1").get(id).body).data;
+  return {store,submit,claim,wake,advance:ms=>{now+=ms;}};
+}
+
+test('a named wake carries the free-lane count the bridge sees for the worker',t=>{
+  const f=slotFixture(t);
+  f.submit('slot_job_a');
+  assert.equal(f.wake('slot_job_a').free_lanes,8);
+  assert.match(f.wake('slot_job_a').title,/you have 8 free lanes/);
+  assert.ok(f.claim('slot_job_a').claim_id);
+  f.submit('slot_job_b');
+  const data=f.wake('slot_job_b');
+  assert.equal(data.free_lanes,7);
+  assert.match(data.title,/you have 7 free lanes/);
+  assert.ok(data.title.length<=160);
+  assert.deepEqual(Object.keys(data).sort(),['free_lanes','request_id','title']);
+  // The delivery guard sends this body: a wake it refused would be suppressed, and the worker would never wake.
+  for(const id of ['slot_job_a','slot_job_b']){
+    const body=f.store.db.prepare("SELECT body FROM notifications WHERE kind='event' AND request_id=? ORDER BY rowid DESC LIMIT 1").get(id).body;
+    assert.equal(workerWakeBodyRefusal(body),null,body);
+  }
+});
+
+test('get says whether the caller\'s own live claim holds the job, and says slot free only when no lane is charged',t=>{
+  const f=slotFixture(t);
+  const facts=(id,worker='dot',who=subject)=>f.store.workerSlotFacts(f.store.get(id),worker,who);
+  // Every job's uses_your_lane must agree with the free-lane count the wake and list_pending report.
+  const agrees=()=>{
+    const used=['job_live','job_done','job_lapsed','job_waiting'].filter(id=>facts(id).uses_your_lane).length;
+    assert.equal(f.store.freeLanes(subject,'dot',8,8),8-used);
+  };
+  f.submit('job_live');f.submit('job_done');f.submit('job_lapsed');f.submit('job_waiting');
+  const live=f.claim('job_live'), done=f.claim('job_done');
+  f.claim('job_lapsed',60_000);
+  assert.deepEqual(facts('job_live'),{holds_your_slot:true,uses_your_lane:true});
+  // Another session of the same worker does not hold the job: it cannot progress or finish this claim.
+  assert.equal(facts('job_live','dot','other-subject').holds_your_slot,false);
+  assert.match(facts('job_live','dot','other-subject').slot_note,/^Not yours/);
+  // Another worker neither holds the job nor pays a lane for it.
+  assert.deepEqual(facts('job_live','muse'),{holds_your_slot:false,uses_your_lane:false,
+    slot_note:'Not yours; slot free. No live claim of yours holds it and it uses none of your lanes. Drop it from your active list and stop calling get on it.'});
+  agrees();
+
+  f.store.finish('job_done',done.claim_id,'completed','fixture','private report',subject,null,'dot',null,null,connection);
+  const finished=facts('job_done');
+  assert.equal(finished.holds_your_slot,false);assert.equal(finished.uses_your_lane,false);
+  assert.match(finished.slot_note,/^Not yours; slot free\. It is finished and it uses none of your lanes\..*stop calling get/);
+  agrees();
+
+  // A lapsed lease holds the job for nobody, but its lane stays charged until the bridge sweeps it: never "slot free" then.
+  f.advance(10*60_000);
+  const lapsed=facts('job_lapsed');
+  assert.equal(lapsed.holds_your_slot,false);
+  if(lapsed.uses_your_lane) assert.match(lapsed.slot_note,/^Not yours: no live claim of yours holds it, so do not work on it\. It still uses one of your lanes/);
+  else assert.match(lapsed.slot_note,/^Not yours; slot free\./);
+  assert.equal(facts('job_live').holds_your_slot,true);
+  agrees();
+
+  // A queued job never claimed: nothing here says an earlier claim existed.
+  assert.deepEqual(facts('job_waiting'),{holds_your_slot:false,uses_your_lane:false,
+    slot_note:'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'});
+  assert.ok(live.claim_id);
 });
