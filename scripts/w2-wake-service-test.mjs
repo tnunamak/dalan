@@ -15,7 +15,8 @@ import {fakeRunner} from './w2-fake-runner.mjs';
 const T0=Date.UTC(2026,11,15,3,0,0);
 const SESSION='11111111-2222-4333-8444-555555555555';
 
-function bridge(t,runnerOpts={}) {
+// Tests that drive the start path pass the release switch on in their scratch store; production passes nothing (off).
+function bridge(t,runnerOpts={},{autoContinuationEnabled=true}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
@@ -28,7 +29,7 @@ function bridge(t,runnerOpts={}) {
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
   const runner=fakeRunner(w,typeof runnerOpts==='function'?runnerOpts({transcript}):runnerOpts);
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
-    inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript}}:{state:'unknown'}});
+    ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript}}:{state:'unknown'}});
   const finished=(requestId,eventId)=>db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
@@ -45,6 +46,26 @@ function bridge(t,runnerOpts={}) {
       claim:claimFor(requestId,eventId,prompt)}); };
   return {db,wake,runner,w,deliver,transcript,store,dir,finished};
 }
+
+test('with the release switch off (the shipped default), wake on, live, deliver and the claim all refuse; nothing is bound or reserved', async t => {
+  const {wake,db,deliver,store}=bridge(t,{},{autoContinuationEnabled:null});
+  assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal((await wake.pair({isolation:'same-uid'})).ok,true,'every other part is in place');
+  const on=wake.on({clarify:true});
+  assert.equal(on.ok,false);
+  assert.equal(on.reason,'auto_continuation_not_enabled');
+  assert.match(on.fix,/inbox/);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue'").get().n,0,'wake on bound nothing');
+  assert.deepEqual(wake.live(),{ok:false,reason:'auto_continuation_not_enabled'});
+  assert.equal(wake.status().live,false);
+  assert.equal(wake.status().reason,'auto_continuation_not_enabled');
+  assert.deepEqual(await deliver('req0','n0'),{state:'held',reason:'inbox_only:auto_continuation_not_enabled'});
+  // A binding switched on by any other path still starts nothing: the claim re-checks the switch in its own transaction.
+  store.w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
+  assert.equal(wake.live().ok,false);
+  assert.deepEqual(await deliver('req0b','n0b'),{state:'held',reason:'inbox_only:auto_continuation_not_enabled'});
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
+});
 
 test('wake on is refused until a policy is sealed and an installation is paired', async t => {
   const {wake}=bridge(t);

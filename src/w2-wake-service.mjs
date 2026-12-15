@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {W2_OWNER,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed}
   from './w2-host-receipt.mjs';
-import {assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
+import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
 import {ISOLATION,depairInstallation,describeInstallation,pairInstallation} from './w2-installation.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
 
@@ -19,8 +19,11 @@ const sha=value=>createHash('sha256').update(value).digest('hex');
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
 
+// `autoContinuationEnabled` is the release switch of src/w2-auto-continuation.mjs. Production passes nothing, so every
+// start path refuses while it is false; only a test's scratch store passes true to drive the start path.
 export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,resumeCli,stateDir,talk=talkToRunner,
-  bridgeUid=typeof process.getuid==='function'?process.getuid():null}) {
+  bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED}) {
+  const switchOn=autoContinuationEnabled===true;
   const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
   const binding=route=>db.prepare("SELECT * FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,route);
   const enabled=route=>binding(route)?.enabled===1;
@@ -35,6 +38,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   /** Every part this needs, read without writing. `ok` is the single answer to "is automatic continuation live here". */
   function live() {
+    if(!switchOn) return {ok:false,reason:AUTO_CONTINUATION_REFUSAL};
     const policy=currentOwnerPolicy(db,W2_OWNER);
     if(!policy||!canonicalTimeZone(policy.timeZone)) return {ok:false,reason:'policy_missing'};
     const inst=installation();
@@ -81,6 +85,9 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   /** `dalan wake on`: refused unless the policy is sealed with a valid zone and an installation is paired (v3 Amendment 5). */
   function on({clarify=false}={}) {
+    // Amendment 5 item 2: refused while the release switch is off, whatever else is live; nothing is bound.
+    if(!switchOn) return {ok:false,reason:AUTO_CONTINUATION_REFUSAL,
+      fix:'This release does not start a session by itself. Results and questions wait in the inbox: run dalan inbox.'};
     const p=currentOwnerPolicy(db,W2_OWNER);
     if(!p||!canonicalTimeZone(p.timeZone)) return {ok:false,reason:'policy_missing',fix:'dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
     if(!installation()) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
@@ -115,7 +122,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const l=live();
     if(!l.ok||harness!==WAKE_HARNESS) return {state:'held',reason:`inbox_only:${l.reason??'harness'}`};
     // The single interim refusal (W2b): lifted here, and only here, by the live W2 parts.
-    try { assertAutoContinuationEnabled({autoContinuationLive:()=>live().ok},{kind}); }
+    try { assertAutoContinuationEnabled(null,{kind},{enabled:switchOn}); }
     catch { return {state:'held',reason:'inbox_only:auto_continuation_not_enabled'}; }
     if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'held',reason:'inbox_only:clarify_off'};
     let requestId, eventId;
@@ -134,6 +141,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
+        if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};
         if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
         if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
         return claim(ctx);

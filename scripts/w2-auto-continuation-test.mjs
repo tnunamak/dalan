@@ -13,3 +13,10 @@ test('automatic continuation is refused with a typed error until W2 continuation
   assert.equal(body.binding, 't3_thread');
   assert.doesNotMatch(error.message, /secret-thread-id/, 'the refusal names no binding identity');
 });
+
+test('W2 parts being live never lift the refusal; only the release switch does', () => {
+  const liveStore = { autoContinuationLive: () => true };
+  assert.throws(() => assertAutoContinuationEnabled(liveStore, { kind: 'resume' }), e => e.code === AUTO_CONTINUATION_REFUSAL);
+  assert.equal(assertAutoContinuationEnabled(null, { kind: 'resume' }, { enabled: true }), true);
+  assert.throws(() => assertAutoContinuationEnabled(null, null, { enabled: 'yes' }), e => e.code === AUTO_CONTINUATION_REFUSAL);
+});
