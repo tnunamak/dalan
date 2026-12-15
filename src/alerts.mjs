@@ -247,10 +247,11 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // W1-20 (v3 W1.2): a job held because its stop is unproved keeps a lane charged; tell the owner once per hold episode.
   // Ids and reasons only (no job content). The mark is set only when the notice was delivered.
   // The key names the episode (held_at is reset on every reopen), so an owner channel that replays a delivered key never
-  // swallows the notice of a later episode of the same claim. The hold reason is shown as its code only: a cancel reason can
-  // carry the requester's own words.
+  // swallows the notice of a later episode of the same claim. A cancel reason ('cancelled: <the requester's words>') is shown
+  // as 'cancelled' only; the bridge's own expiry evidence (tool counts, last error) is kept.
   for(const h of store.unalertedStopUnprovedHolds()) {
-    const why=[String(h.reason??'').split(':')[0].trim(),h.fence_refused].filter(Boolean).join(': ');
+    const reason=String(h.reason??'');
+    const why=[reason.startsWith('cancelled:')?'cancelled':reason,h.fence_refused].filter(Boolean).join(': ');
     const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
     if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
     else store.deferStopUnprovedHoldAlert(h);

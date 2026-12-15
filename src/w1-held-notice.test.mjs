@@ -126,3 +126,15 @@ test('a parked question is not paged as a held run, and a cancel reason shows on
   assert.ok(sent[0].message.includes(': cancelled'), sent[0].message);
   assert.ok(!sent[0].message.includes('private words'), 'the requester text stays out of the page');
 });
+
+test("an expiry hold's page keeps the bridge's own evidence (tool calls, last tool)", async () => {
+  const { s, clock } = fixture();
+  submit(s, 'expiry_job');
+  claim(s, 'expiry_job', 'acq-e');
+  s.transaction(() => s.holdStopUnprovedInTransaction(s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('expiry_job'), 'lease_expired: 3 calls, last fixture_tool'));
+  clock.now += 1;
+  const sent = [];
+  await checkAlerts(s, () => {}, publisher(sent));
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].message.includes('lease_expired: 3 calls, last fixture_tool'), sent[0].message);
+});
