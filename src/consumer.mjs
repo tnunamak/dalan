@@ -42,7 +42,7 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
 // A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
 // pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).
 export const INVALID_CONSUMER = 'invalid_consumer';
-const PLACEHOLDER_IDS = new Set(['current', 'id', 'self', 'this', 'me', 'session', 'sessionid', 'session_id', 'your-session', 'yours', 'none', 'null', 'undefined']);
+const PLACEHOLDER_IDS = new Set(['current', 'id', 'self', 'this', 'me', 'session', 'sessionid', 'session_id', 'your-session', 'yours', 'none', 'null', 'undefined', 'thread', 'handle', 'thread_id', 'handle_id']);
 export function consumerPlaceholder(value) {
   if (typeof value !== 'string') return false;
   const id = value.slice(value.lastIndexOf(':') + 1).trim();

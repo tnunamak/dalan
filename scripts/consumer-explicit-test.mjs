@@ -80,6 +80,11 @@ test('dalan_work_follow and dalan_work_recover resolve the consumer too',async()
     const reader=decodeURIComponent(/reader=([^&]*)/.exec(get.route)[1]);
     assert.ok(reader.split(',').every(name=>name!=='session:claude:current'),reader);
     assert.ok(reader.split(',').includes(DETECTED));
+    // Recovery keeps a real explicit reader from another session: it only picks which stored reader the read counts for.
+    const kept=recorder();
+    await invoke(kept.route,'dalan_work_recover',{request_id:'req_acc07_recover',consumer:'session:claude:the-session-that-asked'});
+    const keptGet=kept.seen.find(s=>s.route.startsWith('/get'));
+    assert.ok(decodeURIComponent(/reader=([^&]*)/.exec(keptGet.route)[1]).split(',').includes('session:claude:the-session-that-asked'));
   });
   await withEnv({},async()=>{
     const r=recorder();
@@ -90,6 +95,6 @@ test('dalan_work_follow and dalan_work_recover resolve the consumer too',async()
 });
 
 test('the placeholder test names placeholders and not real ids',()=>{
-  for(const p of ['session:claude:current','session:claude:ID','t3:<thread>','session:codex:']) assert.ok(consumerPlaceholder(p),p);
+  for(const p of ['session:claude:current','session:claude:ID','t3:<thread>','session:codex:','t3:THREAD','subagent:HANDLE']) assert.ok(consumerPlaceholder(p),p);
   for(const p of [DETECTED,'t3:thread-0a1b2c3d','owner-digest','steward','subagent:sg_abc']) assert.ok(!consumerPlaceholder(p),p);
 });
