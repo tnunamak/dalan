@@ -37,7 +37,7 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
-import { consumerCandidates } from './consumer.mjs';
+import { consumerCandidates, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -886,9 +886,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (structured&&!nonblank(a.stop_rule))&&'assignment.stop_rule (a nonblank string)',
         ].filter(Boolean);
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
-        // The bridge reads only the top-level action; one inside the assignment is dropped, and a version 2 job is then
-        // refused as action_required. Say where it belongs before anything is sent.
-        if(isRecord(args.assignment)&&args.assignment.action!==undefined)
+        // The bridge reads only the top-level action; one inside the assignment is dropped. Refuse only the call that would
+        // fail anyway (a version 2 job with no top-level action), and say where the action belongs. Version 1 jobs, and
+        // jobs that also send a top-level action, are sent as before.
+        if(isRecord(args.assignment)&&args.assignment.action!==undefined&&args.action===undefined&&
+           a.schema_version>=CONSUMER_CONTRACT_VERSION)
           throw unavailable('action_required','assignment.action is not read. Move action to the top level of the tool call, beside assignment. No request was submitted.');
       }
 

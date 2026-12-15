@@ -134,3 +134,26 @@ test('every consumer and action refusal from the bridge reaches the requester as
     assert.equal(r.structuredContent.requester_advice[0].acceptable,'yes_after_fix',code);
   }
 });
+
+test('an inner action is still sent on format 1, and beside a top-level action on format 2',async t=>{
+  // Only a format 2 call with no top-level action fails at the bridge, so only that call is refused locally.
+  const sent=[];
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(o.payload);
+    return {subagent_id:handle,request_id:o.payload.assignment.request_id,status:'queued',duplicate:false,withdraw_prior:true,require_active_prior:true,selected_worker:worker};
+  }});
+  const call=args=>handleFrame({jsonrpc:'2.0',id:13,method:'tools/call',params:{name:'dalan_work_correct',
+    arguments:{subagent_id:handle,prior_request_id:old,...args}}},{requesterWork:route});
+  const v1=(await call({assignment:{...assignment('fixture-inner-v1','Choose Birch.'),action:'Read the label.'}})).result;
+  assert.equal(v1.isError,undefined,JSON.stringify(v1));
+  const both=(await call({assignment:{...assignment('fixture-inner-v2-both','Choose Birch.'),schema_version:2,action:'Read the label.'},action:'Read the label.'})).result;
+  assert.equal(both.isError,undefined,JSON.stringify(both));
+  assert.equal(sent.at(-1).action,'Read the label.');
+  const v2only=(await call({assignment:{...assignment('fixture-inner-v2-only','Choose Birch.'),schema_version:2,action:'Read the label.'}})).result;
+  assert.equal(v2only.isError,true);
+  assert.equal(v2only.structuredContent.code,'action_required');
+  assert.equal(v2only.structuredContent.request_certainty,'not_sent');
+  assert.equal(sent.length,2);
+});
