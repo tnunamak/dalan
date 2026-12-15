@@ -210,11 +210,13 @@ test('repository migration boots the v0.3.0 release fixture and preserves its li
     fs.writeFileSync(receiptFile,JSON.stringify({request_id:runnableId,token:reportToken,body:JSON.stringify(runnable),delivery:'none'})+'\n',{mode:0o600});
     const inflightReceiptFile=path.join(receiptDir,`${(await import('node:crypto')).createHash('sha256').update(inflightId).digest('hex')}.json`);
     fs.writeFileSync(inflightReceiptFile,JSON.stringify({request_id:inflightId,token:reportToken,body:JSON.stringify({...runnable,request_id:inflightId}),delivery:'none'})+'\n',{mode:0o600});
-    // v3 Amendment 5: from the cutover release a queued job admitted without a named consumer (everything the v0.3.0 Store queued) gets no fresh
-    // claim. The migration still keeps it queued and readable. Amendment 6: a claim already held keeps its rights, which is the in-flight job the
-    // drain finished above. Before the cutover release the old queued job is still claimable and the original claim, finish and report checks run.
+    // v3 Amendment 6 W1-19: from the cutover release a queued job admitted without a named consumer (everything the v0.3.0 Store queued) gets no fresh
+    // claim, and a claim already held keeps its rights. The migration keeps the refused job queued and readable. This test seeds no claim that is held
+    // across the restart: the in-flight job is claimed and finished on the old server by the drain, so only its finished state and readable report are
+    // checked after the upgrade. Before the cutover release the old queued job is still claimable and the original claim, finish and report checks run.
     const legacyClosed=w1LegacyAdmissionClosed();
     if(legacyClosed){
+      assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE,'0.9.84','the cutover release this test pins; the gate is not read from the code under test alone');
       const refusal=await rpcRefusedAt(currentServer.port,secret,'claim',{request_id:runnableId,claimant:'upgrade-claimant'});
       assert.equal(refusal.error,'legacy_admission_closed','a queued legacy job gets no fresh claim');
       assert.equal(refusal.request_id,runnableId);assert.equal(refusal.cutover_release,W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
