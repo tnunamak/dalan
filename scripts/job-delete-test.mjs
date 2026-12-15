@@ -103,6 +103,28 @@ try {
   const shown = JSON.parse((viaCli.err.trim() || viaCli.out.trim()).split('\n').filter(l => l.startsWith('{')).at(-1));
   assert.equal(shown.code, 'deleted', JSON.stringify(shown));
   assert.equal(shown.http_status, 410);
+
+  // W2a-61 review 4: a crash between the commit and the unlinks leaves tombstoned files; the retry removes those inside the
+  // artifact directory and never touches a path outside it.
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'job-delete-root-'));
+  const inside = path.join(root, 'art_crashleftover01'), outside = path.join(dir, 'outside-file'), linked = path.join(root, 'link');
+  fs.writeFileSync(inside, 'left behind'); fs.writeFileSync(outside, 'not ours');
+  fs.symlinkSync(dir, linked);
+  const viaLink = path.join(linked, 'outside-file');
+  const crashed = h.fixture(); await h.submit(crashed);
+  h.inspect(s => {
+    s.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(crashed.id, new Date().toISOString(), 'finished');
+    for (const [id, p] of [['art_crashleftover01', inside], ['art_crashoutside001', outside], ['art_crashsymlink001', viaLink]])
+      s.db.prepare('INSERT INTO job_deleted_artifacts(artifact_id,request_id,path) VALUES(?,?,?)').run(id, crashed.id, p);
+  });
+  const retried = h.inspect(s => s.retryDeletedFileUnlinks(root));
+  assert.ok(!fs.existsSync(inside), 'the leftover file inside the root is removed');
+  assert.ok(fs.existsSync(outside), 'a tombstone path outside the root is never touched');
+  assert.equal(retried.removed, 1);
+  assert.deepEqual(retried.refused.sort(), [outside, viaLink].sort());
+  assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?', 'art_crashleftover01').path, null, 'a removed file is not retried');
+  assert.equal(h.inspect(s => s.retryDeletedFileUnlinks(root)).removed, 0, 'a second retry has nothing to do');
+  fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');
 } finally { await h.close(); }
