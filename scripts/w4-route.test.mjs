@@ -115,7 +115,7 @@ test('UntypedInputRefused: an input the bridge cannot carry is refused with its 
       ['pin_base_number', [{ github_repo: repo, base_sha: 123 }], 'input_untyped', /send base_sha as the full 40-character commit SHA in a string\./],
       ['pin_upper', [{ github_repo: repo, base_sha: sha.toUpperCase() }], 'input_untyped', new RegExp(`set base_sha to "${sha}"`)],
       // The bridge carries the commit ids the workspace checks out (40-hex SHA-1); a 64-hex id names nothing GitHub serves.
-      ['pin_sha256', [{ github_repo: repo, base_sha: 'a'.repeat(64) }], 'mutable_ref', /set base_sha to the full 40-character commit SHA/],
+      ['pin_sha256', [{ github_repo: repo, base_sha: 'a'.repeat(64) }], 'mutable_ref', /set base_sha to the full 40-character commit SHA\. dalan submit/],
     ];
     for (const [id, inputs, reason, fix] of cases) {
       let error;

@@ -79,7 +79,7 @@ export function admitInputKinds(payload) {
         `set ${field} to "${value.toLowerCase()}". dalan submit and the MCP offer tools lowercase it for you.`);
       if (!isCommitSha(value)) throw inputRefusal('mutable_ref', `inputs[${i}]`,
         `${field}${named(value) ? ` ${named(value)}` : ''} is not a full commit SHA; a branch, tag or short name can move or be ambiguous.`,
-        `send the commit SHA: set ${field} to the full 40-character commit SHA${named(value) && !/^[a-f0-9]{4,39}$/i.test(value) ? ` that ${named(value)} names now` : ''}. dalan submit and the MCP offer tools resolve a branch name to its commit SHA for you.`);
+        `send the commit SHA: set ${field} to the full 40-character commit SHA${named(value) && !/^[a-f0-9]{4,}$/i.test(value) ? ` that ${named(value)} names now` : ''}. dalan submit and the MCP offer tools resolve a branch name to its commit SHA for you.`);
     }
   });
 }
