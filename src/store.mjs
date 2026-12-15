@@ -213,6 +213,7 @@ import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups
 import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
+import { patchJoin } from './patch-join.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
@@ -7425,6 +7426,8 @@ export class Store {
     }
     return {request_id:id,decision,note,actor,actor_kind:kind,result_digest,via,at};
   }
+  // Read-only join of each job's request, sealed artifact, host selector, run, verification, push and use (src/patch-join.mjs).
+  patchJoin(opts) { return patchJoin(this.db,opts); }
   // The requester records what it did with a result. It goes through the one decision path (recordDecision), so the closed
   // decision set, the stale fence and the delegated-use receipt apply unchanged; this adds a typed receipt and a distinct
   // requester_use event. The same use and reason again returns the original receipt and records nothing.

@@ -759,5 +759,6 @@
   "node --test src/w1-pull-order.test.mjs",
   "node --test scripts/status-attention-once-test.mjs",
   "node scripts/restore-check-live-config-test.mjs",
-  "node scripts/batch-claim-question-test.mjs"
+  "node scripts/batch-claim-question-test.mjs",
+  "timeout --kill-after=5s 120s node scripts/patch-join-test.mjs"
 ]
