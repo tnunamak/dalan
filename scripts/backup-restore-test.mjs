@@ -307,6 +307,27 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   void data;
 });
 
+test('a backup that cannot be written removes only its own files: a name taken by someone else stays, and no plain copy is left', () => {
+  const { home, db } = makeHome();
+  addJobs(db, ['keep-1']);
+  const opts = { witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') };
+  const other = fs.mkdtempSync(path.join(scratch, 'taken-'));
+  const leftovers = () => fs.readdirSync(path.dirname(db)).filter(name => name.includes('sealing'));
+  // A name that appears after the check (here a dangling link, as from a second backup made at the same moment) is not removed.
+  const taken = path.join(other, 'taken.bak');
+  fs.symlinkSync(path.join(other, 'not-yet'), taken);
+  assert.throws(() => backupDatabase(db, { out: taken, ...opts }), error => error.code === 'backup_failed' && /EEXIST/.test(error.message));
+  assert.ok(fs.lstatSync(taken).isSymbolicLink(), 'the file that took the name is still there');
+  assert.deepEqual(leftovers(), []);
+  // A folder that refuses the copy leaves no plain scratch beside the database.
+  const locked = fs.mkdtempSync(path.join(scratch, 'locked-'));
+  fs.chmodSync(locked, 0o500);
+  try { assert.throws(() => backupDatabase(db, { out: path.join(locked, 'x.bak'), ...opts }), error => error.code === 'backup_failed'); }
+  finally { fs.chmodSync(locked, 0o700); }
+  assert.deepEqual(fs.readdirSync(locked), []);
+  assert.deepEqual(leftovers(), []);
+});
+
 test('restore refuses a corrupt file, a too-new file and a non-bridge file, and changes nothing', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['keep-1']);

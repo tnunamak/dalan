@@ -36,6 +36,20 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   } finally { db?.close(); }
 }
 
+// Overwrite the plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
+// (a full or copy-on-write disk), so no plain copy is left behind.
+function discardScratch(file) {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const size = fs.fstatSync(fd).size, zeros = Buffer.alloc(Math.min(size, 1 << 20));
+      for (let at = 0; at < size; at += zeros.length) fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch { /* the removal below still runs */ }
+  try { fs.unlinkSync(file); } catch { /* already gone */ }
+}
+
 // `dalan backup`: a consistent copy of the live database at `out`, mode 0600, sealed to the owner's storage key like a pre-upgrade copy
 // (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
 // never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
@@ -60,12 +74,13 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
   const scratch = path.join(dir, `.${base}.backup-sealing-${process.pid}-${now}`);
-  let info, state, issuer;
+  let info, state, issuer, scratchMade = false;
   try {
     try {
       source.exec('PRAGMA busy_timeout=30000');
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
       fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
+      scratchMade = true;
       source.prepare('VACUUM INTO ?').run(scratch);
     } catch (error) {
       throw fail('backup_failed', `could not copy the database to ${dest}: ${error.message}. Check that ${dir} has free space for one copy of the database and that the folder is writable.`);
@@ -76,11 +91,12 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     issuer = issuerGeneration(configRoot);
     try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
-      try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+      // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
+      if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
       throw fail('backup_failed', `could not write the encrypted copy to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
     }
   } finally {
-    try { const size = fs.statSync(scratch).size; fs.writeFileSync(scratch, Buffer.alloc(size)); fs.unlinkSync(scratch); } catch { /* none */ }
+    if (scratchMade) discardScratch(scratch);
   }
   // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
   let witness;
