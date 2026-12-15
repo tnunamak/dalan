@@ -30,3 +30,14 @@ test('generated Claude and Codex offer/follow examples match the real MCP schema
     assert.equal(followSchema({...follow,request_id:follow.assignment.request_id}),false);
   }
 });
+
+test('a plain first task with no IDs tells the agent to pick the work ID itself and validates',async()=>{
+  const sentence=/On a first task with no IDs, pick the work ID yourself \(8-128 letters, digits, _ or -, not starting with a dash\), reuse it on any retry of the same task, and never decline because IDs are missing\./;
+  assert.match(claudeFiles()['agents/dalan.md'],sentence);
+  assert.match(codexFiles()['.codex/agents/dalan.toml'],sentence);
+  const {result}=await handleFrame({jsonrpc:'2.0',id:2,method:'tools/list'});
+  const tools=new Map(result.tools.map(({name,inputSchema})=>[name,inputSchema]));
+  const offerSchema=new Ajv({strict:false}).compile(tools.get('dalan_work_offer'));
+  const offer={assignment:{schema_version:1,request_id:'first-task-chosen-001',brief:'Return the text sample receipt.',inputs:[],expected_output:'The exact text sample receipt.',execution_scope:'read-only'}};
+  assert.ok(offerSchema(offer),JSON.stringify(offerSchema.errors));
+});

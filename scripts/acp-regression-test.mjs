@@ -330,6 +330,20 @@ try {
     adapter.kill('SIGKILL');
   });
 
+  await step('a plain uuid dot-decision id is submitted under exactly that request id', async () => {
+    delays.holdRequest = 0; delays.holdReply = 0; submits = 0;
+    adapter = startAgent({}); await adapter.init();
+    const rid = randomUUID();
+    const s = (await adapter.newSession(work)).sessionId;
+    const p = adapter.prompt(s, `[dot-decision:${rid}]\nplain uuid decision`);
+    await finishJob(rid);
+    const r = await p;
+    assert.equal(r.result?.stopReason, 'end_turn', JSON.stringify(r));
+    assert.equal(adapter.text('agent_message_chunk'), 'RESULT ' + rid);
+    assert.equal(rows().filter(row => row.request_id === rid).length, 1, 'one row whose request_id equals the uuid');
+    adapter.kill('SIGKILL');
+  });
+
   await step('a submit that timed out after storing the job is retried by request id without a second job', async () => {
     // a submit that times out after the bridge stored the job: the retry attaches to the same row (one job, one receipt)
     delays.holdRequest = 0; delays.holdReply = 6000; submits = 0;
