@@ -28,6 +28,7 @@ function validArtifact(a) {
 const withMode=(w,fields)=>exact(w,fields)||exact(w,[...fields,'mode'])&&W2_RETURN_MODES.includes(w.mode);
 function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
+  if(w?.state==='deleted')return exact(w,['state','deleted_at'])&&iso(w.deleted_at);
   if(!validHorizon(w?.horizon))return false;
   if(w.state==='pending'||w.state==='verification_pending')return withMode(w,['state','horizon']);
   if(w.state==='gap')return withMode(w,['state','reason','horizon'])&&
