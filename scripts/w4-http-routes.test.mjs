@@ -337,13 +337,13 @@ test('Repair-held capacity refusal carries typed fields, and the operator path r
   const b = await startBridge('repair-held', { settlement_capacity: 3 });
   try {
     const held = await b.submit(), gone = await b.submit();
+    const original = b.read('SELECT payload FROM assignments WHERE request_id=?', held.id)[0].payload;
     b.write("UPDATE assignments SET payload='{' WHERE request_id=?", held.id);
     b.advance(HOUR + 10 * 60_000);
     await b.tick();
     assert.equal(envelope(b, held.id).state, 'isolated');
     assert.equal(envelope(b, gone.id).state, 'settled');
     // The operator repairs the original record; the row stays isolated and charged until reconcile.
-    const original = JSON.stringify({ schema_version: 1, request_id: held.id, brief: 'w4 http route fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only' });
     b.write('UPDATE assignments SET payload=? WHERE request_id=?', original, held.id);
     assert.equal(envelope(b, held.id).state, 'isolated');
     // Fill whatever capacity remains (a server submit may charge more than the job envelope alone).
