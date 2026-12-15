@@ -41,6 +41,7 @@ for (const workers of [[], ['assistant'], ['assistant', 'reviewer']]) {
   assert.doesNotMatch(callerRouteLines(list).join('\n'), HOSTED_NAME);
   assert(list.some(r => r.route_id === 'cli') && list.some(r => r.route_id === 'codex-lane'), 'other routes stay listed');
 }
+assert.deepEqual(callerRoutes(undefined, { workers: ['dot'] }).map(r => r.route_id).filter(id => /muse|t3-child|chatgpt/.test(id)).sort(), ['chatgpt-dots', 't3-child-worker-a']);
 const ids = workers => callerRoutes(undefined, { workers }).map(r => r.route_id);
 assert.deepEqual(ids(['muse']).filter(id => /muse|t3-child|chatgpt/.test(id)).sort(), ['muse-hosted', 't3-child-worker-b']);
 assert.deepEqual(ids(['dot', 'muse']).length, shipped.length, 'both hosted workers configured lists every shipped route');
