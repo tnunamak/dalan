@@ -62,6 +62,21 @@ const reaped=(s,id)=>{
   assert.ok(view.lifecycle_events.some(e=>e.type==='abandoned'&&e.actor==='system'&&e.reason.startsWith('lease_expired')));
   assert.deepEqual(s.sweepStaleLeases(),[],'cleanup is idempotent');
 };
+// A native protocol job is held at cleanup time (no stop proof from the fence); an owner abandon is refused and only a qualified stop proof frees it.
+const heldThenReleased=(s,id,c)=>{
+  const swept=s.sweepStaleLeases();
+  assert.deepEqual([...swept],[]);assert.deepEqual([...swept.held],[id]);
+  assert.equal(s.get(id).status,'claimed');assert.equal(s.get(id).claim.claim_id,c.claim_id);assert.equal(lane(s),0);
+  assert.equal(s.stopUnprovedHold(id,c.claim_id).fence_refused,'native_protocol_job');
+  assert.deepEqual([...s.sweepStaleLeases().held],[],'cleanup is idempotent');
+  // W1 retirement (v3 W1.2): with the policy off, the owner's abandon of a held run is refused with the typed reason, never freed.
+  assert.throws(()=>s.abandon(id,{actor:'operator',reason:'owner accepts overlap'}),e=>e.code==='disabled'&&/retirement_refused/.test(e.message)&&/lane stays charged/.test(e.message));
+  s.transaction(()=>s.resolveStopUnprovedInTransaction(id,c.claim_id,'stop_proved','test: stop proved'));
+  assert.deepEqual(s.sweepStaleLeases(),[id]);
+  const view=s.get(id);
+  assert.equal(view.status,'queued');assert.equal(view.claim.state,'abandoned');assert.equal(lane(s),1);
+  assert.equal(s.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=? ORDER BY epoch DESC LIMIT 1').get(id).resolution,'stop_proved');
+};
 const beforeDeadline=({s,id,c,D})=>{
   now=D-1;
   assert.equal(s.claims().find(x=>x.request_id===id).expired,false);
@@ -119,7 +134,7 @@ try {
   for(const clear of [false,true]) {
     const id=clear?'lark-cleared-break':'lark-break',D=START+LEASE;now=START;
     const s=new Store(join(dir,id+'.db'),{now:()=>now,capacity:1,resumeIdleMs:0,limits:{leaseMs:LEASE,laneCapacity:1},
-      workers:parseWorkers({workers:{lark:{}}},{builtin:true})});stores.add(s);
+      workers:parseWorkers({workers:{lark:{unmediated_effects:false}}},{builtin:true})});stores.add(s);
     s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,'lark');
     const c=s.claim(id,'holder','subject',1,null,'lark',null,LEASE,null);
     now=START+LEASE/2;s.setBreak('test break');
@@ -146,7 +161,7 @@ try {
       assert.deepEqual(s.sweepStaleLeases(),[],'no sweep inside the post-start grace');
       now+=LEASE;
     }
-    reaped(s,id);close(s);
+    heldThenReleased(s,id,c);close(s);
     pass('case 6 ('+mode+'): absolute protocol deadline bypasses the break; after a restart the sweep waits one lease after the restart');
   }
   {
@@ -157,7 +172,7 @@ try {
     assert.equal(Date.parse(s.get(id).claim.lease_deadline_at),D,
       'clearing a break cannot extend a protocol claim deadline');
     expired(s,id,c,D);
-    reaped(s,id);
+    heldThenReleased(s,id,c);
     close(s);
     pass('case 7: clearing a break cannot revive an expired protocol claim');
   }

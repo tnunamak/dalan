@@ -14,6 +14,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -29,7 +30,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   if (limits) { fs.mkdirSync(path.join(home, '.config/dalan'), { recursive: true }); fs.writeFileSync(path.join(home, '.config/dalan/limits.json'), JSON.stringify(limits), { mode: 0o600 }); }
   const workersFile = path.join(home, 'workers.json');
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
-    connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
+    unmediated_effects: false, connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
   const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
@@ -45,7 +46,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   const socketPath = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
   const admin = (route, body, headers = {}) => new Promise((resolve, reject) => {
     const q = http.request({ socketPath, path: route, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, r => { let b = ''; r.on('data', x => { b += x; }); r.on('end', () => resolve({ status: r.statusCode, body: b ? JSON.parse(b) : null })); });
-    q.on('error', reject); q.end(JSON.stringify(body));
+    q.on('error', reject); q.end(JSON.stringify(withConsumer(route,body)));
   });
   let call = 0;
   const rpc = async (name, args = {}, signal) => {
@@ -254,7 +255,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 // Keep first-action, duplicate and restart-boundary checks on a fake clock.
 {
   const worker='alpha',subject='local-principal';
-  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  const workers=parseWorkers({workers:{[worker]:{unmediated_effects:false,connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
   const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
   try {
@@ -297,7 +298,7 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
 // Workspace housekeeping can outlast the start window. Hold it without a timer, then move the store clock.
 {
   const worker='alpha',subject='local-principal';
-  const workers=parseWorkers({workers:{[worker]:{connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
+  const workers=parseWorkers({workers:{[worker]:{unmediated_effects:false,connections:[{issuer:'issuer',subject,client_id:'fixture'}]}}});
   let now=Date.parse('2026-11-27T00:00:00Z');
   const store=new Store(':memory:',{now:()=>now,workers,limits:{leaseMs:600000}});
   const workspace=Object.assign(Object.create(Workspace.prototype),{store,activeChecks:new Set()});
@@ -731,11 +732,13 @@ try {
     assert.equal(two.queue_empty, true);
     // Short idle lease: an untouched handoff returns to the queue; a touched one stays claimed.
     const s = await start('idle-short', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 3 });
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the
+    // second held job is claimed before the two handoff rows are queued (it used to be claimed after them).
     const f = await s.claimNew('req_short_first');
+    const f2 = await s.claimNew('req_short_second');
     for (const id of ['req_short_stranded', 'req_short_started']) await s.submit(id);
     const h1 = await s.finish(f);
     assert.equal(h1.next_job.request_id, 'req_short_stranded');
-    const f2 = await s.claimNew('req_short_second');
     const h2 = await s.finish(f2);
     assert.equal(h2.next_job.request_id, 'req_short_started');
     const idleRemaining = leaseLeft(h2.next_job);
@@ -753,14 +756,18 @@ try {
   // never started (62 of 117 handed claims were repeats). The worker still claims such a row from its own list.
   {
     const b = await start('lapsed', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 4 });
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, and the lapsed
+    // row stays queued ahead of any later job, so every held job is claimed before the lapsed row is first queued.
     const f1 = await b.claimNew('req_lapse_first');
+    const f2 = await b.claimNew('req_lapse_second');
+    const f3 = await b.claimNew('req_lapse_third');
+    const f4 = await b.claimNew('req_lapse_fourth');
     await b.submit('req_lapse_a');
     const lapsed=(await b.finish(f1)).next_job;
     assert.equal(lapsed.request_id, 'req_lapse_a');
     await b.awaitRequeue(lapsed);
     assert.equal((await b.ok('get', { request_id: 'req_lapse_a' })).status, 'queued', 'the untouched handoff lapsed');
     // Only the lapsed row is queued: nothing is handed, the finish does not wait, and the old hint lists the row.
-    const f2 = await b.claimNew('req_lapse_second');
     const started = Date.now();
     const bare = await b.finish(f2);
     assert.ok(Date.now() - started < 1000, 'no wait when only a lapsed row is queued');
@@ -768,7 +775,6 @@ try {
     assert.equal(bare.next_queued?.[0]?.request_id, 'req_lapse_a', JSON.stringify(bare));
     // A fresh row behind it is handed; the lapsed one is skipped.
     await b.submit('req_lapse_fresh');
-    const f3 = await b.claimNew('req_lapse_third');
     assert.equal((await b.finish(f3)).next_job?.request_id, 'req_lapse_fresh');
     // The worker claims the lapsed row itself, works on it, and its short lease runs out: that abandon says it was worked, so a finish may hand it again.
     const own = await b.ok('claim', { request_id: 'req_lapse_a', claimant: 'fixture-worker', lease_ms: 2000 });
@@ -776,7 +782,6 @@ try {
     await b.ok('progress', { request_id: 'req_lapse_a', claim_id: own.claim_id, note: 'started' });
     await b.awaitRequeue(own);
     assert.equal((await b.ok('get', { request_id: 'req_lapse_a' })).status, 'queued', 'the worked claim lapsed too');
-    const f4 = await b.claimNew('req_lapse_fourth');
     const r4 = await b.finish(f4);
     assert.equal(r4.next_job?.request_id, 'req_lapse_a', `only the latest abandon counts: ${JSON.stringify(r4).slice(0, 300)}`);
     pass('a handoff that lapsed untouched is not pushed again; a fresh row is handed instead; the worker can still claim it; a later abandon of a worked claim clears it');
@@ -988,6 +993,8 @@ try {
     // Once the handed job is finished, a late retry of the first finish must not take another queued job.
     const chained = await b.finish(one.next_job);
     assert.equal(chained.next_job?.request_id, 'req_live_r2', 'finishing the handed job hands out the next one');
+    assert.equal(one.finish_exchange?.disposition, 'granted', JSON.stringify(one));
+    assert.equal(one.finish_exchange?.taken_request_id, one.next_job.request_id);
     await b.submit('req_live_r3');
     const late = await b.finish(job);
     assert.equal(late.next_job, undefined, `a late retry took a second job: ${JSON.stringify(late)}`);
@@ -1004,6 +1011,13 @@ try {
     const waited = Date.now() - started;
     assert.equal(done.queue_empty, true, JSON.stringify(done));
     assert.equal(done.next_job, undefined);
+    // W1 finish exchange: the empty finish recorded one typed zero, and a replay reads it back and grants nothing.
+    assert.equal(done.finish_exchange?.disposition, 'no_matching_work', JSON.stringify(done));
+    await b.submit('req_live_e_late');
+    const replayed = await b.finish(job);
+    assert.equal(replayed.next_job, undefined, 'a replayed finish never reallocates');
+    assert.equal(replayed.finish_exchange?.disposition, 'no_matching_work');
+    assert.deepEqual(await b.queuedIds(), ['req_live_e_late']);
     assert.ok(waited < 1000, `no wait on an empty queue: ${waited} ms`);
     assert.ok(done.receipt_id, 'the report is stored whatever the wait does');
     pass('live profile, empty queue: finish answers queue_empty at once with no next_job');
@@ -1047,7 +1061,9 @@ try {
     const replay=await b.finish(first);
     assert.equal(replay.receipt_id,done.receipt_id);
     assert.deepEqual(replay.handoff_replays?.map(job=>job.claim_id),[existing.claim_id]);
-    assert.deepEqual(await b.queuedIds(),['req_replay_expired','req_replay_fresh']);
+    // Both jobs stay queued for explicit acquisition. Their order is the chooser's business: with W1 on, the expired job's
+    // requeue takes a new tail sequence (v3 W1.1, target-architecture-v3.md line 104; src/w1-chooser.test.mjs checks it).
+    assert.deepEqual((await b.queuedIds()).sort(),['req_replay_expired','req_replay_fresh']);
     pass('batch finish replay recovers only a live handoff and leaves expired and fresh work queued');
   }
 
@@ -1055,14 +1071,15 @@ try {
   // the pick must reach the fresh row behind it, not stop at a one-row window that the lapsed filter empties.
   {
     const b = await start('hint-lapsed', { finish_handoff: { wait_ms: WAIT_MS, idle_lease_ms: 2000 } }, { max_claimed_outer_assignments: 4, worker_claim_hint: { dot: 1 } });
+    // v3 W1.1 (target-architecture-v3.md line 104): the lapsed row stays queued ahead of later jobs, so the second held job is claimed first.
     const f1 = await b.claimNew('req_hl_first');
+    const f2 = await b.claimNew('req_hl_second');
     await b.submit('req_hl_a');
     const lapsed=(await b.finish(f1)).next_job;
     assert.equal(lapsed.request_id, 'req_hl_a');
     await b.awaitRequeue(lapsed);
     assert.equal((await b.ok('get', { request_id: 'req_hl_a' })).status, 'queued', 'the untouched handoff lapsed');
     await b.submit('req_hl_fresh');
-    const f2 = await b.claimNew('req_hl_second');
     assert.equal((await b.finish(f2)).next_job?.request_id, 'req_hl_fresh', 'the fresh row behind the lapsed one is handed, hint or not');
     pass('claim hint + finish handoff: the handoff pick ignores the hint and reaches the fresh row behind a lapsed one');
   }

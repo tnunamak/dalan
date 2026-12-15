@@ -26,6 +26,11 @@ globalThis.Date = class FixtureDate extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now()])); }
   static now() { return now(); }
 };
+// The bridge's elapsed clock moves with the fixture wall clock. The authority clock (src/w4-clock.mjs) treats wall time
+// that moves ahead of elapsed time as ambiguity and refuses new grants, so a fixture that skips wall time alone would
+// look like a host clock step, not like time passing.
+const realHr = process.hrtime.bigint.bind(process.hrtime), hrBase = realHr(), wallBase = now();
+process.hrtime.bigint = () => hrBase + BigInt(now() - wallBase) * 1000000n;
 `;
 async function check(name, fn) {
   try { await fn(); console.log(`PASS ${name}`); } catch (error) { failures.push(name); console.log(`FAIL ${name}: ${String(error.message).split('\n')[0]}`); }
@@ -51,7 +56,7 @@ class Bridge {
     fs.writeFileSync(this.clockFile + '.next', String(this.clockNow), { mode: 0o600 });
     fs.renameSync(this.clockFile + '.next', this.clockFile);
   }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
+  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async init() {
     this.port = await freePort(); this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });

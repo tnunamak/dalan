@@ -12,7 +12,7 @@ import { hash, failure, markUsed, readRegular, checkDirectory, checkParents, val
 // is the only way a check can get the Go toolchain a go.mod asks for (`go 1.26.0` switches to golang.org/toolchain in this cache)
 // and the modules it imports. Same trust rule as prepared node_modules: the key is the file hashes, never the worker's edits.
 const GO = '/usr/bin/go';
-const store = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-go-modules'));
+export const preparedGoStore = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-go-modules'));
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))} --go`;
 let hostGo;
 export function verifiedHostGoVersion(run) {
@@ -64,10 +64,10 @@ function lookup(input, base) {
   }
 }
 // Keep the newest N entries by last use; the rules (a day's grace, rename then delete an hour later) are those of the node_modules store.
-export const pruneGoStore = (options = {}) => pruneNodeStore({ ...options, base: store(options) });
+export const pruneGoStore = (options = {}) => pruneNodeStore({ ...options, base: preparedGoStore(options) });
 export function resolvePreparedGoModules(sourceDir, options = {}) {
   const input = inputs(sourceDir);
-  return input ? lookup(input, store(options)) : null;
+  return input ? lookup(input, preparedGoStore(options)) : null;
 }
 // For the offer filter: the reason from go.mod and the presence of go.work, null when there is no go.mod.
 export function goModulesUnsupported(goMod, goWork) { return goMod ? (goWork ? 'go.work is unsupported' : unsupportedGoModules(goMod.toString('utf8'))) : null; }
@@ -75,7 +75,7 @@ export function goModulesUnsupported(goMod, goWork) { return goMod ? (goWork ? '
 export function prepareGoModules(sourceDir, options = {}) {
   const input = inputs(sourceDir);
   if (!input) throw failure('dependencies_invalid', 'root go.mod required');
-  const base = store(options);
+  const base = preparedGoStore(options);
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   checkParents(base); checkDirectory(base, true);
   fs.mkdirSync(path.join(base, input.name), { mode: 0o700, recursive: true }); checkDirectory(path.join(base, input.name), true);
@@ -128,5 +128,5 @@ export function prepareGoModulesInChild(sourceDir, { timeoutMs = 600000, env = p
   const root = fs.realpathSync(sourceDir);
   const input = inputs(root);
   if (!input) return Promise.resolve(null);
-  return prepareInChild({ root, key: `go:${input.name}:${input.key}`, base: store({}), flags: ['--go'], timeoutMs, env });
+  return prepareInChild({ root, key: `go:${input.name}:${input.key}`, base: preparedGoStore({}), flags: ['--go'], timeoutMs, env });
 }

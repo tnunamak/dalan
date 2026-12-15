@@ -18,6 +18,7 @@
 | `dalan_untell` | Withdraw an unacknowledged message, like `dalan untell`. Pass the `message_id` from `dalan_tell`, optionally with `worker`. It does not cancel a job. | no |
 | `dalan_wait` | Waits for a finished report, question, blocker, cancellation, worker break or timeout. The MCP tool’s `timeout_seconds` defaults to 120 and is capped at 1,800. If your client stops the call earlier, use a shorter wait or `dalan_result` with the same request ID. A timeout returns `status: timeout` and does not cancel the job. | yes |
 | `dalan_result` | Returns the job state and, once finished, the report. Secrets are redacted. Output over 32 KiB is cut at 32 KiB and ends with a note on how to read the rest. | yes |
+| `dalan_artifact` | Returns the exact sealed bytes of one artifact listed in a job's result. Pass `request_id` and `artifact_id`. The bytes are checked against the listed sha256; an artifact that is not listed is refused, and one over 512 KiB is refused with the `dalan artifact` command to fetch it as a file. | yes |
 | `dalan_questions` | Lists identified questions for a job. Pass `id` (the request_id). Human-only questions require operator action. | yes |
 | `dalan_answer` | Answers a question through the answer journal. Pass `id`, `question_id` and `text`. Exact retries reuse the saved attempt; different text is refused. Cannot answer human-only questions with owner authority alone. | no |
 | `dalan_note` | Adds context to a job you submitted in this bridge home. Pass `request_id` and `text`; the bridge uses the saved owner receipt. A note does not answer a question. If a reply is uncertain, read the job’s notes before trying another write. | no |
@@ -37,13 +38,13 @@ A job keeps running after the session that submitted it ends. Its result stays i
 
 For a client that can run a command when a session starts, run `dalan inbox --notice`. It prints one line about finished jobs that no earlier notice or inbox list has shown, or nothing. Each job is named at most once, even when two sessions start together. The Dalan Claude Code plugin does this with a `SessionStart` hook and shows the line to you and to Claude.
 
-Nothing starts a session for you: Dalan does not resume an idle or closed session on its own, because that would spend your model quota without your asking. In Claude Code, `dalan_delegate` (below) lets Claude Code itself start a turn when a job finishes in an idle session. [Design note](design/result-return.md).
+Unless you turn it on, nothing starts a session for you: Dalan does not resume an idle or closed session on its own, because that would spend your model quota without your asking. In Claude Code you will be able to opt in with `dalan wake on` (not available yet: it is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built): a job you handed over from a session then resumes that session once, after it has ended, with a short message naming the job (at most 2 per chain, 6 per session and 12 in all per day; `return_to: "none"` on a job opts it out; `dalan status --json` shows the switch and the last wake). In Claude Code, `dalan_delegate` (below) lets Claude Code itself start a turn when a job finishes in an idle session. [Design note](design/result-return.md).
 ## Versions
 
-An assignment (the job you submit) carries `schema_version`. This bridge accepts the versions in `supported_assignment_versions`; today that is `[1]`. Read the list before you submit, from any of these:
+An assignment (the job you submit) carries `schema_version`. This bridge accepts the versions in `supported_assignment_versions`; today that is `[1, 2]`. Read the list before you submit, from any of these:
 
 - the `dalan_status` tool, or `dalan status --json`, or `GET /status` on the admin socket: `supported_assignment_versions` and `version` (the Dalan release);
-- `dalan --version --json`: `{"supported_assignment_versions":[1],"version":"..."}`.
+- `dalan --version --json`: `{"supported_assignment_versions":[1,2],"version":"..."}`.
 
 If you send another version, the bridge refuses the job, queues nothing and returns code `assignment_version_unsupported` with `supported_versions`, `sent_version`, `dalan_version` and a `fix`. For a version older than the bridge accepts, or a missing one, the fix is to send a supported version. For a newer version, the fix is to update the bridge with `dalan update`, or to send a supported version. The refusal is HTTP 400 on `/submit` and the policy submit route, and an error result on `dalan_work_offer`, `dalan_work_follow`, `dalan_work_correct` and `dalan_submit`. A client should branch on `code`, not on the message text.
 
@@ -51,7 +52,7 @@ This version is Dalan's job format. It is not the MCP protocol version, which th
 
 ## Continuing work
 
-Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted.
+Use `dalan_work_offer` to get durable work IDs, `dalan_work_recover` to reconnect, and `dalan_work_artifact` to read a sealed artifact. Use `dalan_work_follow` or `dalan_work_correct` for the next job on that handle, and `dalan_work_questions` and `dalan_work_answer` for clarifications. `dalan_work_withdraw` withdraws only work that has not been accepted. `dalan_work_use` records what you did with a finished result (accepted, applied, useful_no_change, useful_negative or not_useful) and returns a receipt; the same use again returns the original.
 
 To continue a finished job, use `dalan_result` to read the predecessor, then submit a new assignment with its own `request_id` and the predecessor’s ID in `follows`. The bridge records the link but does not copy the report. Include only the approved details the next worker needs in its brief. See [chaining two jobs](cookbook/05-chain-two-tasks.md).
 

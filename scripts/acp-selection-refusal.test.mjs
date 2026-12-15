@@ -14,6 +14,8 @@ const scenarios=[
   {name:'uncertain submit before decline',submitTimeout:true,verdict:true},
   {name:'uncertain submit before a conflict with no recoverable row',submitTimeout:true,conflict:true},
   {name:'read-only preview retry before decline',previewTimeout:true,verdict:true},
+  {name:'no default on a multi-worker bridge asks before PREVIEW or submit', roster:['muse','dot']},
+  {name:'one worker without a recorded default is selected', roster:['muse']},
 ];
 
 for(const scenario of scenarios) test(scenario.name,{timeout:15_000},async()=>{
@@ -21,13 +23,16 @@ for(const scenario of scenarios) test(scenario.name,{timeout:15_000},async()=>{
   const socket=join(home,'admin.sock'),state=join(home,'acp');
   let previews=0;
   const submitted=[];
+  const submittedWorkers = [];
   const respond=(res,status,body)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   const server=createServer(async(req,res)=>{
     const pathname=new URL(req.url,'http://fixture.invalid').pathname;
     const chunks=[];
     for await(const chunk of req) chunks.push(chunk);
     const input=chunks.length?JSON.parse(Buffer.concat(chunks)):null;
-    if(pathname==='/status') return respond(res,200,{default_worker:'dot'});
+    if(pathname==='/status') return respond(res,200,scenario.roster
+      ? {default_worker:null, by_worker:Object.fromEntries(scenario.roster.map(w=>[w,{}]))}
+      : {default_worker:'dot'});
     if(pathname==='/get') return respond(res,404,{error:'assignment not found'});
     if(pathname==='/submit-preview') {
       if(++previews===1&&scenario.previewTimeout) return res.destroy();
@@ -35,6 +40,7 @@ for(const scenario of scenarios) test(scenario.name,{timeout:15_000},async()=>{
     }
     if(pathname==='/submit') {
       submitted.push(input.assignment.request_id);
+      submittedWorkers.push(input.worker);
       if(submitted.length===1&&scenario.submitTimeout) return res.destroy();
       if(scenario.conflict) return respond(res,409,{error:'request_id conflict'});
       return respond(res,400,{
@@ -49,10 +55,19 @@ for(const scenario of scenarios) test(scenario.name,{timeout:15_000},async()=>{
     server.listen(socket);
     await once(server,'listening');
     app=startAdapter({HOME:home,DALAN_HOME:home,DOT_ACP_SOCKET:socket,DOT_ACP_STATE_DIR:state,
-      DOT_ACP_SECRET_FILE:join(home,'fixture-seed'),DOT_ACP_WORKER:'dot'},home);
+      DOT_ACP_SECRET_FILE:join(home,'fixture-seed'),DOT_ACP_WORKER:scenario.roster?'':'dot'},home);
     assert.ok(await app.init());
     const {sessionId}=await app.newSession(home);
     const reply=await app.prompt(sessionId,'Summarize an inert fixture about parking spaces.');
+    if(scenario.roster?.length > 1) {
+      assert.equal(reply.error?.data?.code, 'default_worker_ambiguous');
+      assert.equal(reply.error?.data?.verdict, 'clarify');
+      assert.deepEqual(reply.error?.data?.reasons?.[0]?.candidates, ['dot','muse']);
+      assert.equal(previews, 0);
+      assert.deepEqual(submitted, []);
+      return;
+    }
+    if(scenario.roster?.length === 1) assert.deepEqual(submittedWorkers, ['muse']);
     const saved=readJsonPrivate(sessionPath(state,sessionId));
     assert.equal(reply.error?.data?.action,'submit');
     assert.doesNotMatch(JSON.stringify(reply),/synthetic private detail/);

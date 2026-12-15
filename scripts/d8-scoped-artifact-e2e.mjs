@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const subject = 'worker-subject';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -76,7 +77,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
   const audience = 'https://dot-bridge.test';
   const workersFile=join(config,'workers.json');
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
-    workspaceAllowed: true, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
+    workspaceAllowed: true, unmediated_effects: false, repos: [repoName], connections: [{ issuer, subject, client_id:'fixture-client' }, { issuer, subject: 'wrong-subject', client_id:'fixture-client' }],
   } } }), { mode: 0o600 });
   fs.writeFileSync(join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=${subject},wrong-subject\n`, { mode: 0o600 });
   fs.writeFileSync(join(config, 'limits.json'),JSON.stringify({max_claimed_outer_assignments:2}),{mode:0o600});
@@ -114,7 +115,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
       });
     });
     req.on('error', reject);
-    req.end(JSON.stringify(body));
+    req.end(JSON.stringify(withConsumer(route,body)));
   });
   try {
     await launch(new URL('../src/server.mjs',import.meta.url).pathname);
@@ -287,7 +288,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(restrictedManifest.files.map(file=>file.path).sort(),[unicodeFile,'src/safe.txt'].sort());
     assert.equal(restrictedManifest.scope_complete,true);
     const installGrantFile = join(config, 'materialize.json');
-    const installGrant = JSON.stringify({mode:'standing',grant:['repo:'+repoName]});
+    const installGrant = JSON.stringify({mode:'standing',draft:true,grant:['repo:'+repoName]});
     fs.writeFileSync(installGrantFile,installGrant,{mode:0o600});
     assert.equal((await publishGrant(null)).status, 200);
     assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);

@@ -83,12 +83,19 @@ try {
   const qDelivery=a.q1('SELECT delivery_id FROM durable_waiter_deliveries WHERE job=?',qid).delivery_id;
   const qDispatch={id:qid,key:'dispatch',delivery:qDelivery};
   ok(await a.admin('POST','/protocol/service/dispatch',qDispatch,undefined,{serviceRole:'dispatcher'}));
+  // The expired native job is held (stop_unproved); enroll the old epoch so a trusted stop observation can later prove it stopped.
+  ok(await a.admin('POST','/protocol/service/enroll',{id:qid,execution:{claim:a.nativeClaim(qClaim.claim),epoch:1,invocation:qid+':1',scope:'inert-test-execution'}},undefined,{serviceRole:'observer'}));
   await a.control({op:'advance',to:1000});await a.tick();
   const revision=a.q1('SELECT revision FROM claim_command_revisions WHERE job=?',qid).revision;
   const regrant={request_id:qid,claimant:'W2',acquisition_id:'new-holder',lease_ms:1000,command_key:'regrant',expected_revision:revision};
-  refuse(await a.mcp('W2','claim',regrant),/uncertain_delivery/);
+  refuse(await a.mcp('W2','claim',regrant),/stop_unproved/);
   createInertProtocolFixtures(a.home).injectDelivery(qDelivery,'never-sent','not_sent');
   ok(await a.admin('POST','/protocol/service/delivery-result',{id:qid,key:'not-sent',delivery:qDelivery,outcome:'not_sent',receipt:'never-sent'},undefined,{serviceRole:'dispatcher'}));
+  refuse(await a.mcp('W2','claim',regrant),/stop_unproved/);
+  const qBinding=JSON.parse(a.q1('SELECT binding FROM protocol_stop_enrollments WHERE job=?',qid).binding);
+  createInertProtocolFixtures(a.home).stop(qBinding,'q-stop');
+  ok(await a.admin('POST','/protocol/service/observe-stop',{id:qid,key:'q-stop',revision:a.q1('SELECT revision FROM claim_command_revisions WHERE job=?',qid).revision,stop:'confirmed',evidence:'q-stop'},undefined,{serviceRole:'observer'}));
+  regrant.expected_revision=a.q1('SELECT revision FROM claim_command_revisions WHERE job=?',qid).revision;
   assert.equal(ok(await a.mcp('W2','claim',regrant)).epoch,2);
   assert.deepEqual(ok(await a.admin('POST','/protocol/inbox',{id:qid,waiter:'input'},qOwner)).deliveries,[]);
   await unchanged(qJob,()=>a.admin('POST','/protocol/service/dispatch',{...qDispatch,key:'stale-send'},undefined,{serviceRole:'dispatcher'}),/stale_delivery_epoch/);

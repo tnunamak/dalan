@@ -41,7 +41,7 @@ class Bridge {
     this.env = fixtureEnv(this.home, { NODE_ENV: 'test', NODE_OPTIONS: `--import=${guard}`, DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_MIN_FREE_BYTES: '0', DALAN_REFRESH_REUSE_WINDOW_MS: '3000', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_WORKSPACE_ROOT: path.join(this.home, 'work') });
     delete this.env.DALAN_LEGACY_PROFILE; // these tests exercise the missing-profile refusal; the shared fixture env opts in
     fs.mkdirSync(this.config, { recursive: true });
-    fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: { dot: {workspaceAllowed:true,repos:['test/runtime']}, lark: {workspaceAllowed:true,repos:['test/runtime']}, duet: {workspaceAllowed:true,repos:['test/runtime']} } }), { mode: 0o600 });
+    fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: { dot: {workspaceAllowed:true,unmediated_effects:false,repos:['test/runtime']}, lark: {workspaceAllowed:true,unmediated_effects:false,repos:['test/runtime']}, duet: {workspaceAllowed:true,unmediated_effects:false,repos:['test/runtime']} } }), { mode: 0o600 });
     must(this.cli(['as-init', '--public-url', this.url]).code === 0, 'as-init failed (output withheld)');
     this.secret = randomBytes(32).toString('hex');
     fs.writeFileSync(path.join(this.config, 'env'), `BRIDGE_PATH_SECRET=${this.secret}\n`, { mode: 0o600 });
@@ -179,7 +179,7 @@ try {
     // Redirects are judged by their own properties (src/redirect-policy.mjs), not by an owner callback list.
     for (const redirect of ['http://runtime-vendor.example/callback', 'https://user:pass@runtime-vendor.example/callback', `${callback}#fragment`, 'https://RUNTIME-VENDOR.example/callback']) must(await new Vendor(bridge, redirect).register() === 400, 'unsafe or non-canonical callback accepted');
     must(await new Vendor(bridge).register([callback, 'http://runtime-vendor.example/callback']) === 400, 'mixed redirect list accepted');
-    must(bridge.cli(['connect', 'start', '--worker', 'dot', '--json']).code === 0, 'window failed');
+    must(bridge.cli(['connect', 'stop', '--json']).code === 0 && bridge.cli(['connect', 'start', '--worker', 'dot', '--json']).code === 0, 'window failed');
     for (const extra of [{ code_challenge: null, code_challenge_method: null }, { code_challenge_method: 'plain' }, { redirect_uri: `${callback}/` }]) {
       const denied = await a.begin(extra); must(!denied.pairing, 'invalid PKCE or redirect reached owner pairing');
       if (denied.location && !denied.location.startsWith('/')) must(!new URL(denied.location).searchParams.has('code'), 'invalid flow issued code');
@@ -262,7 +262,9 @@ try {
     must((await bridge.rpc(B.access, 'tools/list')).status === 401, 'revoked connection retained MCP access');
   });
   await check('lease_takeover_and_epoch_fence_stale_finishes', async () => {
-    const job = bridge.submit('dot'); const first = await bridge.tool(A.access, 'claim', { request_id: job, claimant: 'holder-one' }); must(first.ok, 'initial claim failed');
+    const job = bridge.submit('dot'); // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; earlier fixture jobs stay queued, so park them in another profile (domain) and the job under test is its domain's head.
+    bridge.db("UPDATE assignments SET required_capabilities=? WHERE status='queued' AND request_id<>?", '["w1-fixture-other"]', job);
+    const first = await bridge.tool(A.access, 'claim', { request_id: job, claimant: 'holder-one' }); must(first.ok, 'initial claim failed');
     must(!(await bridge.tool(A.access, 'claim', { request_id: job, claimant: 'holder-two' })).ok, 'unexpired lease stolen');
     // Age only the isolated claim; avoids sleeping the production one-hour lease.
     bridge.db('UPDATE claims SET last_claim_activity_at=?,last_progress_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', job);
@@ -294,7 +296,9 @@ try {
     must(!started && /no worker is configured/.test(freshErr), 'a fresh home without workers.json must refuse and name the fix');
   });
   await check('check_evidence_and_receipts_cannot_be_forged_by_tool_arguments', async () => {
-    const job = bridge.submit('dot', { execution: 'worker' }); const held = await bridge.tool(A.access, 'claim', { request_id: job, claimant: 'dot' }); must(held.ok, 'evidence fixture claim failed');
+    const job = bridge.submit('dot', { execution: 'worker' }); // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; earlier fixture jobs stay queued, so park them in another profile (domain) and the job under test is its domain's head.
+    bridge.db("UPDATE assignments SET required_capabilities=? WHERE status='queued' AND request_id<>?", '["w1-fixture-other"]', job);
+    const held = await bridge.tool(A.access, 'claim', { request_id: job, claimant: 'dot' }); must(held.ok, 'evidence fixture claim failed');
     const base = { request_id: job, claim_id: held.value.claim_id };
     const finish = { ...base, outcome: 'completed', summary: 'worker report', result: 'worker says tests passed' };
     for (const field of ['evidence', 'workspace_evidence', 'checks', 'trust', 'receipt_id', 'worker', 'subject']) {
@@ -313,6 +317,8 @@ try {
     // a previously admitted host job to keep the check/receipt forgery guards covered.
     const hostJob = bridge.submit('dot', { execution: 'none', implementation: true, base: fixtureBase });
     bridge.db("UPDATE assignments SET execution='host' WHERE request_id=?", hostJob);
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; earlier fixture jobs stay queued, so park them in another profile (domain) and the job under test is its domain's head.
+    bridge.db("UPDATE assignments SET required_capabilities=? WHERE status='queued' AND request_id<>?", '["w1-fixture-other"]', hostJob);
     const hostClaim = await bridge.tool(A.access, 'claim', { request_id: hostJob, claimant: 'host-check' }); must(hostClaim.ok, 'host check claim failed');
     const hostArgs = { request_id: hostJob, claim_id: hostClaim.value.claim_id };
     for (const field of ['trust', 'exit_code', 'evidence', 'receipt_id', 'argv']) {

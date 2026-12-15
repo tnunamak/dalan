@@ -13,9 +13,11 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { startAdapter } from './acp-client.mjs';
 import { runtimeBlock, envelope } from './acp-t3-fixtures.mjs';
-import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
+import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, isBuild, adminRequest as bridgeAdminRequest, githubRepoOf, buildAssignment, parsePrompt, attemptId, ownerToken, readOrCreateSecret, unwrapUserRequest, withoutNote, sha256, NO_REPO_NOTE } from '../src/acp-bridge.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { Store } from '../src/store.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
+const adminRequest = (socket, route, options) => bridgeAdminRequest(socket, route, options?.payload ? { ...options, payload: withConsumer(route, options.payload) } : options);
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
 let port = null;
@@ -174,8 +176,8 @@ try {
   // ACP builds in this fixture return patches without host checks. The legacy
   // host default now refuses implementation jobs while the executor is disabled.
   await writeFile(join(home, '.config', 'dot-bridge', 'workers.json'), JSON.stringify({ default_execution: 'none', workers: {
-    dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
-    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], repos:['acme/packer'] },
+    dot: { connections: [{ issuer: 'https://fixture.invalid', subject: 'fixture', client_id: 'fixture' }], unmediated_effects: false, repos:['acme/widget','example-connectors/example-repo','acme/packer'] },
+    lark: { connections: [{ issuer: 'https://fixture.invalid', subject: 'other-fixture', client_id: 'other-fixture' }], unmediated_effects: false, repos:['acme/packer'] },
   } }), { mode: 0o600 });
   await writeFile(join(home, 'bin', 't3code'), `#!/usr/bin/env node
 const args=process.argv.slice(2);
@@ -350,9 +352,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
     if (unsupported) {
       await waitFor(() => hints().length === 1, 'manual-answer hint');
       assert.match(hints()[0].content.text, /this client cannot ask question/);
-      // Give the wait loop another attention event, then let two follow-up waits time out.
-      await rpc('progress', { ...grant, note: 'BLOCKED: awaiting format', blocker: true });
-      await waitFor(() => rounds() >= before + 2 || questions().length > 1, 'later waits with elicitation unavailable');
+      // The parked job takes no more progress from the asking run and leaves the claimed state, so later waits print no
+      // round; let at least two follow-up waits (1 s heartbeat) time out.
+      await sleep(2500);
       assert.equal(questions().length, 1, 'method not found permits only one attempt');
       assert.equal(hints().length, 1, 'show the manual-answer hint once');
       assert.equal((await storedQuestion()).answered_at, null);
@@ -364,16 +366,20 @@ else console.log(JSON.stringify({ok:true,data:{}}));
       assert.equal(rounds(), before, 'the first retry precedes the first later wait heartbeat');
       reject(1, -32603, 'Internal error');
       // A question the client failed to show twice is asked no more: one retry only. The hint stays shown once.
-      const afterRetry = rounds();
-      await waitFor(() => rounds() >= afterRetry + 2, 'two later waits after the failed retry');
+      // The parked job is not claimed, so later waits print no round; let at least two of them (1 s heartbeat) time out.
+      await sleep(2500);
       assert.equal(questions().length, 2, 'a second failed prompt is not retried again');
       assert.equal(hints().length, 1, 'the manual-answer hint is shown once');
       assert.equal((await storedQuestion()).answered_at, null, 'the question stays open for a manual answer');
       await adminRequest(socket, '/answer', { method: 'POST', token, payload: { id: rid, question_id, text: 'Markdown' } });
     }
     assert.equal((await storedQuestion()).answer, 'Markdown');
-    await rpc('consume_answer', { ...grant, question_id });
-    await finish(rid, grant.claim_id, 'FORMAT RESULT');
+    // The question parked the job: the asking run is over (the fence proves it stopped), and a new run reads the answer
+    // from its claim reply.
+    const resumed = await rpc('claim', { request_id: rid, claimant: 'fake-worker' });
+    assert.equal(resumed.parked_answer?.answer, 'Markdown');
+    await rpc('consume_answer', { request_id: rid, claim_id: resumed.claim_id, question_id });
+    await finish(rid, resumed.claim_id, 'FORMAT RESULT');
     assert.equal((await prompt).result?.stopReason, 'end_turn');
     console.log(unsupported
       ? 'PASS method-not-found keeps the question open and shows one manual-answer hint across later waits'
@@ -679,6 +685,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   { const d = db(); try { assert.equal(d.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='dec_build_1' AND type='accepted'").get().n, 1); } finally { d.close(); } }
   console.log('PASS [dot-build] refuses a dirty checkout, submits implementation scope with task_kind build, returns verdict commands; dalan accept works on an ACP row');
 
+  // T3 delegate_task with role "implementation" and no marker: the same repository-backed build, not a read-only job.
+  const roleBrief = 'In a.txt, change one to eins. Check: default.';
+  const rt = ig.prompt(bs, envelope(`[T3 Code: the agent in T3 thread "mcp:launch:e2e" sent this message, not the user.]\n\nAct as the implementation sub-agent for this task.\n\n[dot-decision:dec_build_role]\n${roleBrief}`));
+  await Promise.race([waitFor(() => status('dec_build_role') === 'queued', 'role build submit'), rt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
+  const roleRow = JSON.parse(rows('dec_build_role')[0].payload);
+  assert.equal(roleRow.execution_scope, 'implementation');
+  assert.ok(roleRow.brief.startsWith(`[dot-build]\n${roleBrief}`), roleRow.brief);
+  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  await finish('dec_build_role', await claim('dec_build_role'), 'ROLE BUILD RESULT');
+  assert.equal((await rt).result.stopReason, 'end_turn');
+  assert.match(ig.rawText('agent_message_chunk'), /ROLE BUILD RESULT\n\n--- worker build evidence \(request dec_build_role\) ---/);
+  console.log('PASS T3 role implementation submits a repository-backed build and returns build evidence');
+
   // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
@@ -730,6 +749,8 @@ exec "$FIXTURE_REAL_GIT" "$@"
   assert.deepEqual(exit9, { code: 0, signal: null }); assert.equal(status(root9), 'queued');
   assert.ok(adapters.every(x => x.errors.length === 0), 'every adapter kept stdout for protocol frames');
   console.log('PASS stdin EOF exits 0 and leaves the queued assignment alone');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; earlier fixtures left queued (the EOF job) would be ahead of the revise jobs, so cancel them first.
+  for (const r of rows('%').filter(r => r.status === 'queued')) { const t = ownerToken(readOrCreateSecret(secretFile), r.request_id); await adminRequest(socket, '/cancel', { method: 'POST', payload: { id: r.request_id }, token: t }); }
   for(const crashBeforeAdmission of [false,true]) {
     const id=crashBeforeAdmission?'dec_revise_before_admission':'dec_revise_held_work';
     const receivedCorrection=Promise.withResolvers();

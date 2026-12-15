@@ -14,3 +14,14 @@ export function ghEnv(env = process.env, userHome = () => os.userInfo().homedir)
   const dir = path.join(home, '.config', 'gh');
   return fs.existsSync(path.join(dir, 'hosts.yml')) ? { ...env, GH_CONFIG_DIR: dir } : env;
 }
+
+// Every directory gh may read a login from, in the order ghEnv above consults them: GH_CONFIG_DIR,
+// $XDG_CONFIG_HOME/gh, then ~/.config/gh of the bridge home and of the real user. This login is the
+// publisher credential; host-credential-isolation.mjs keeps every one of these out of a host check.
+export function ghConfigDirs(env = process.env, userHome = () => os.userInfo().homedir) {
+  let home = null;
+  try { home = userHome(); } catch {}
+  return [env.GH_CONFIG_DIR, env.XDG_CONFIG_HOME && path.join(env.XDG_CONFIG_HOME, 'gh'),
+    env.HOME && path.join(env.HOME, '.config', 'gh'), home && path.join(home, '.config', 'gh')]
+    .filter(dir => typeof dir === 'string' && path.isAbsolute(dir));
+}

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult } from '../src/delegated-result-fields.mjs';
-import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
+import { CHECK_EVIDENCE_CLASSES, checkEvidenceClass, deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult, withCheckEvidence } from '../src/delegated-result-fields.mjs';
+import { formatGetSummary } from '../src/get-summary.mjs';
+import { parseTestSummary, verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 
 const candidateDigest = 'a'.repeat(64);
 const plan = Object.freeze({ id: 'owner-plan', version: 7, checks: Object.freeze(['unit', 'integration']) });
@@ -17,8 +18,8 @@ test('the exact complete bridge plan passes and reports a receipt for each check
   assert.deepEqual(result.verification, {
     state: 'passed', reason: null, plan: { id: 'owner-plan', version: 7 },
     checks: [
-      { check_id: 'unit', state: 'passed', reason: null, check_run_id: 'run-unit', receipt_ids: ['run-unit', 'output-unit'] },
-      { check_id: 'integration', state: 'passed', reason: null, check_run_id: 'run-integration', receipt_ids: ['run-integration'] }
+      { check_id: 'unit', state: 'passed', reason: null, check_run_id: 'run-unit', receipt_ids: ['run-unit', 'output-unit'], evidence: 'attested_exit' },
+      { check_id: 'integration', state: 'passed', reason: null, check_run_id: 'run-integration', receipt_ids: ['run-integration'], evidence: 'attested_exit' }
     ],
     acceptance: []
   });
@@ -31,7 +32,7 @@ test('one green check or an unplanned green shard cannot satisfy a missing requi
   assert.equal(verification.state, 'not_run');
   assert.equal(verification.reason, 'required_checks_not_run');
   assert.deepEqual(verification.checks[1], {
-    check_id: 'integration', state: 'not_run', reason: 'bridge_check_missing', check_run_id: null, receipt_ids: []
+    check_id: 'integration', state: 'not_run', reason: 'bridge_check_missing', check_run_id: null, receipt_ids: [], evidence: 'none'
   });
 });
 
@@ -238,4 +239,100 @@ test('a damaged requirements record or missing tree identity never starts verifi
   const unmeasured = await verifyFixture({ digests: [null] });
   assert.equal(unmeasured.verification.reason, 'candidate_digest_unavailable');
   assert.deepEqual(unmeasured.started, []);
+});
+
+test('a passed or failed check is an attested exit, never observed test cases, and an unrun check has no evidence', () => {
+  assert.deepEqual([...CHECK_EVIDENCE_CLASSES], ['attested_exit', 'observed_cases', 'none']);
+  const { verification } = derive([final('unit'), final('integration', 'failed')]);
+  assert.deepEqual(verification.checks.map(check => check.evidence), ['attested_exit', 'attested_exit']);
+  const unrun = derive([final('unit')]).verification.checks[1];
+  assert.equal(unrun.evidence, 'none');
+  // Only a case record issued by the bridge itself raises the class; a runner's own claim does not.
+  assert.equal(checkEvidenceClass({ state: 'passed', case_observation: { issuer: 'bridge_finish', count: 12 } }), 'observed_cases');
+  for (const claim of [{ issuer: 'worker_attested', count: 12 }, { issuer: 'bridge_finish', count: 0 }, { count: 12 }, 'tests ran'])
+    assert.equal(checkEvidenceClass({ state: 'passed', case_observation: claim }), 'attested_exit');
+  assert.equal(checkEvidenceClass({ state: 'not_run', case_observation: { issuer: 'bridge_finish', count: 12 } }), 'none');
+});
+
+test('a stored result written before the label existed is labelled from its own state, and the whole verification takes the weakest class', () => {
+  const stored = { state: 'passed', reason: null, checks: [{ check_id: 'unit', state: 'passed' }, { check_id: 'lint', state: 'passed' }], acceptance: [{ check_id: 'unit', state: 'passed' }] };
+  const labelled = withCheckEvidence(stored);
+  assert.equal(labelled.evidence, 'attested_exit');
+  assert.deepEqual(labelled.checks.map(check => check.evidence), ['attested_exit', 'attested_exit']);
+  assert.equal(labelled.acceptance[0].evidence, 'attested_exit');
+  assert.equal(withCheckEvidence({ state: 'not_run', checks: [{ check_id: 'unit', state: 'not_run' }], acceptance: [] }).evidence, 'none');
+  assert.equal(withCheckEvidence({ state: 'passed', checks: [{ check_id: 'a', state: 'passed', case_observation: { issuer: 'bridge_finish', count: 3 } }], acceptance: [] }).evidence, 'observed_cases');
+  assert.equal(withCheckEvidence({ state: 'passed', checks: [{ check_id: 'a', state: 'passed', case_observation: { issuer: 'bridge_finish', count: 3 } }, { check_id: 'b', state: 'passed' }], acceptance: [] }).evidence, 'attested_exit');
+  assert.equal(withCheckEvidence(undefined), undefined);
+});
+
+test('the host check observation of a typed result carries the evidence class beside its exit', () => {
+  const rows = [{ check_id: 'unit', status: 'completed', phase: 'check', exit_code: 0, timed_out: false, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' },
+    { check_id: 'slow', status: 'completed', phase: 'check', exit_code: null, timed_out: true, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' }];
+  assert.deepEqual(describeHostCheckObservations(rows, { verification: { state: 'not_run' } }).checks.map(check => check.evidence), ['attested_exit', 'none']);
+});
+
+test('dalan get says an exit is an attested exit and never says tests passed', () => {
+  const verification = withCheckEvidence({ state: 'passed', reason: null, checks: [{ check_id: 'unit', state: 'passed' }, { check_id: 'lint', state: 'failed' }], acceptance: [] });
+  const text = formatGetSummary({ status: 'finished', report: { outcome: 'completed', summary: 's', result: 'r', delegated_result: { verification } } }, { id: 'req_x', cli: 'dalan' });
+  assert.match(text, /Verification: passed\. Evidence: attested exit only \(the owner host saw each check command exit; no test cases were observed\)\./);
+  assert.match(text, /unit: exited 0; evidence attested_exit/);
+  assert.match(text, /lint: exited with an error; evidence attested_exit/);
+  assert.doesNotMatch(text, /tests? (passed|ran)|passed tests/i);
+  const none = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence({ state: 'not_run', reason: 'owner_plan_not_recorded', checks: [{ check_id: 'unit', state: 'not_run', reason: 'bridge_check_missing' }], acceptance: [] }) } } }, { id: 'req_x', cli: 'dalan' });
+  assert.match(none, /Evidence: none \(no check ran\)/);
+  assert.match(none, /unit: not run \(bridge_check_missing\); evidence none/);
+  const mixed = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence({ state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }, { check_id: 'lint', state: 'not_run', reason: 'bridge_check_missing' }], acceptance: [] }) } } }, { id: 'req_x', cli: 'dalan' });
+  assert.match(mixed, /Evidence: attested exit only, for the 1 of 2 checks that ran/);
+  assert.doesNotMatch(mixed, /saw each check command exit/);
+});
+
+const NODE_SUMMARY = (tests, pass, fail, skipped = 0) =>
+  Buffer.from(`\u001b[32m✔ a (1ms)\u001b[0m\nℹ tests ${tests}\nℹ suites 0\nℹ pass ${pass}\nℹ fail ${fail}\nℹ cancelled 0\nℹ skipped ${skipped}\nℹ todo 0\n`);
+const toolchain = { node: 'v22.1.0', environment_lock_sha256: 'e'.repeat(64) };
+const exitWith = output => ({ state: 'exited', exit_code: 0, toolchain, ...(output === undefined ? {} : { output }) });
+
+test('the test summary is read from runner output and is null with a reason when absent', () => {
+  assert.deepEqual(parseTestSummary(NODE_SUMMARY(2, 2, 0)), { test_count: { tests: 2, pass: 2, fail: 0, skipped: 0 }, test_count_reason: null });
+  assert.deepEqual(parseTestSummary('# tests 4\n# pass 3\n# fail 1\n# skipped 0\n').test_count, { tests: 4, pass: 3, fail: 1, skipped: 0 });
+  for (const output of [undefined, '', 'all good\n', 'ℹ tests 2\nℹ pass 2\n'])
+    assert.deepEqual(parseTestSummary(output), { test_count: null, test_count_reason: 'no_test_summary' });
+});
+
+test('a verified check entry carries issuer, selector, test count, toolchain, candidate and times', async () => {
+  const { verification, receipts } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(2, 2, 0)), integration: exitWith('done\n') } });
+  const [unit, integration] = verification.checks;
+  assert.equal(verification.state, 'passed');
+  assert.deepEqual(unit.issuer, { kind: 'owner_host_check', plan: { id: 'frozen', version: 2 } });
+  assert.deepEqual(unit.selector, { check_id: 'unit', plan: { id: 'frozen', version: 2 } });
+  assert.deepEqual(unit.test_count, { tests: 2, pass: 2, fail: 0, skipped: 0 });
+  assert.deepEqual(unit.toolchain, toolchain);
+  assert.deepEqual(unit.candidate, { tree_digest: materialized.tree_digest, patch_sha256: materialized.patch_sha256, base_sha: materialized.base_sha });
+  assert.deepEqual(unit.result, { state: 'passed', reason: null, exit_code: 0 });
+  assert.match(unit.started_at, /^\d{4}-\d\d-\d\dT/);
+  assert.match(unit.finished_at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(unit.output_sha256, receipts[0].output_sha256);
+  assert.equal(unit.check_run_id, receipts[0].run_id);
+  assert.equal(integration.test_count, null);
+  assert.equal(integration.test_count_reason, 'no_test_summary');
+  assert.equal(integration.state, 'passed');
+});
+
+test('a required check that ran zero tests is failed with no_tests_ran, never passed', async () => {
+  const { verification, receipts } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(0, 0, 0)) } });
+  assert.equal(verification.state, 'failed');
+  assert.equal(verification.checks[0].state, 'failed');
+  assert.equal(verification.checks[0].reason, 'no_tests_ran');
+  assert.deepEqual(verification.checks[0].test_count, { tests: 0, pass: 0, fail: 0, skipped: 0 });
+  assert.equal(receipts[0].state, 'failed');
+  assert.equal(receipts[0].reason, 'no_tests_ran');
+});
+
+test('dalan get shows the test count, toolchain and candidate of each check', async () => {
+  const { verification } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(2, 2, 0)), integration: exitWith(NODE_SUMMARY(0, 0, 0)) } });
+  const text = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(verification) } } }, { id: 'req_x', cli: 'dalan' });
+  assert.match(text, /plan frozen v2; 2 tests, 2 passed, 0 failed, 0 skipped; node v22\.1\.0; environment lock e{64}; candidate c{64}/);
+  assert.match(text, /integration: exited 0 but ran no tests/);
+  const bare = await verifyFixture();
+  assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /test count unavailable \(no test summary printed\)/);
 });

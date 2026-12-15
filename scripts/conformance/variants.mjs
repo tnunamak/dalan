@@ -33,7 +33,24 @@ function postDropReply(adapter, subject, name, args) {
 }
 async function poll(fn, ms = 3000) { const end = Date.now() + ms; while (Date.now() < end) { const v = await fn(); if (v) return v; await sleep(25); } return null; }
 
-const free = (a, job) => a.admin('POST', '/cancel', cancelBody(a, job, 'kfree'), a.ownerToken(job));
+// Cancel is a stop request, not a stop (85480d6c, W1-21, Amendment 6): a cancelled native protocol job keeps its run held,
+// and its seat, until a qualified observer confirms the run stopped. Free a variant's job the way an operator would: enroll
+// the inert executor if the claim was taken by a raw call, cancel, then confirm the stop through the real observe_stop path.
+async function free(a, job) {
+  const rid = a.maps.job.get(job);
+  const c = a.q1("SELECT claim_id,epoch FROM claims WHERE request_id=? AND state='active'", rid);
+  const enrolled = c && a.q1('SELECT binding FROM protocol_stop_enrollments WHERE job=?', rid);
+  if (c && a.protocolJob(rid) && !(enrolled && JSON.parse(enrolled.binding).epoch === c.epoch)) {
+    const e = await a.admin('POST', '/protocol/service/enroll', { id: rid, execution: { claim: c.claim_id, epoch: c.epoch, invocation: `${rid}:${c.epoch}`, scope: 'inert-test-execution' } }, undefined, { serviceRole: 'observer' });
+    if (!e.error) createInertProtocolFixtures(a.home).enroll(e.value);
+  }
+  const r = await a.admin('POST', '/cancel', cancelBody(a, job, 'kfree'), a.ownerToken(job));
+  if (c && a.q1('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolved_at IS NULL', rid, c.claim_id)) {
+    const o = await a.invoke('service', { v: 0, op: 'observe_stop', job, key: 'kfree-stop', revision: a.rev(job), body: { stop: 'confirmed', evidence: 'inert executor stopped after cancel' } });
+    if (!o.reply?.ok) throw new Error(`free: stop observation failed: ${JSON.stringify(o.reply)}`);
+  }
+  return r;
+}
 const variants = [];
 const variant = (id, traces, level, fn) => variants.push({ id, traces, level, fn });
 // Sequential fixture-level command through the adapter (same translation the traces use).
@@ -226,7 +243,11 @@ variant('V08-deadline-boundaries-and-sweep-races', ['T07', 'T10', 'T11', 'T37', 
   for (const [label, at] of [['one tick before', LEASE - 1], ['exactly at', LEASE], ['one tick after', LEASE + 1]]) {
     await a.reset(); await setup(a, 'dl'); await claim(a, 'W1', 'dl'); const rid = a.maps.job.get('dl');
     await a.control({ op: 'advance', to: at }); await a.tick();
-    results[label] = { at, expired: a.q1('SELECT state FROM claims WHERE request_id=?', rid).state === 'abandoned' };
+    // The lease expired if the tick abandoned the claim or, for a native protocol job, opened its stop-unproved hold
+    // (6d4f324d, v3 W1.2: expiry holds the epoch until stop proof; it never frees the lane by itself).
+    const cl = a.q1('SELECT claim_id,state FROM claims WHERE request_id=?', rid);
+    const held = !!a.q1('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=?', rid, cl.claim_id);
+    results[label] = { at, expired: cl.state === 'abandoned' || held };
   }
   obs.leaseBoundary = Object.fromEntries(Object.entries(results).map(([k, v]) => [k, { at: v.at, expiredByTick: v.expired }]));
   // sweep vs finish vs replacement claim, many rounds

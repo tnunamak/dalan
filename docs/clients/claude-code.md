@@ -29,6 +29,21 @@ Ask Claude in plain words, for example: "Use Dalan to have assistant review src/
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
 
+## Wake on result (optional, off by default, not available yet)
+
+Not available yet: `dalan wake on` is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built (v3 W2, Amendment 5). Until then every result waits in the inbox and no session is started.
+
+
+If you close Claude Code before a job finishes, the result waits in your inbox. To have Dalan reopen that conversation once with the result instead, run:
+
+```sh
+dalan wake on
+```
+
+A job handed over from a session then resumes that session after it has ended, with a short message naming the job. It never resumes a session that is still open, and never more than 2 times per chain of jobs, 6 per session and 12 in all per 24 hours. The result stays in the inbox either way, and a wake never marks it as read or decided. Pass `return_to: "none"` on a job to opt that job out. Turn it off with `dalan wake off`; `dalan status --json` shows the switch and the last wake.
+
+The resumed turn runs without a terminal, so allow `dalan_result` and `dalan_inbox` for that project, or the turn cannot read the result. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
+
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 
 ## The rest, through the CLI

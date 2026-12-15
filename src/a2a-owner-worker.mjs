@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {bindStoreA2aWorker,createApprovedA2aClient} from './a2a-worker-adapter.mjs';
 
@@ -11,6 +13,17 @@ const taskView=payload=>JSON.stringify({
   ...(payload.read_list!==undefined?{read_list:payload.read_list}:{}),
   expected_output:payload.expected_output,
 });
+// The one parser for the outbound route file. The bridge calls it at startup and the offline check calls it before a
+// restart, so a file that passes the check is a file the bridge will accept.
+export function loadA2aOwnerConfig({file,token,workers}) {
+  if(!path.isAbsolute(file))throw Error('A2A worker needs an absolute private config path and built-in authorization');
+  const info=fs.lstatSync(file);
+  if(!info.isFile()||(info.mode&0o777)!==0o600||info.size>1048576||(process.getuid&&info.uid!==process.getuid()))
+    throw Error('A2A worker config must be a local owned mode-0600 regular file');
+  const config=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(!token||!workers.workers.has(config.worker))throw Error('A2A worker configuration or authentication is missing');
+  return config;
+}
 const stable=text=>createHash('sha256').update(text).digest('hex').slice(0,40);
 
 export function createA2aOwnerWorker({store,config,authenticatedFetch,connectionLive,now=Date.now}) {

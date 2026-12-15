@@ -377,3 +377,19 @@ test('scoped sensitive-path wording reserves the categorical restriction for the
   assert.match(soft.cause,/owner's sensitive-path rules, which refuse the job as written/);
   assert.match(hard.cause,/no worker may be sent it/);
 });
+
+test('a follow-up carries the finished predecessor report so the worker can work from it',async()=>{
+  let submitted;
+  const work=route(async(path,{payload:body}={})=>{
+    if(path.startsWith('/subagent'))return {subagent_id:handle,work:[{request_id:id}]};
+    if(path.startsWith('/get'))return {request_id:id,subagent_id:handle,status:'finished',report:{outcome:'completed',summary:'lamp summary',result:'The lamp blinks every nine seconds.'}};
+    submitted=body;return {subagent_id:handle,request_id:'fixture_follow_job',status:'queued'};
+  });
+  await work('dalan_work_follow',{subagent_id:handle,prior_request_id:id,assignment:{...assignment,request_id:'fixture_follow_job',brief:'Using the original report, how often does the lamp blink?'}});
+  assert.match(submitted.assignment.brief,/^Using the original report/);
+  assert.match(submitted.assignment.brief,/prior-result\.md: result of job fixture_original_job/);
+  assert.match(submitted.assignment.brief,/The lamp blinks every nine seconds\./);
+  // an offer, which follows nothing, is sent as written
+  await work('dalan_work_offer',{subagent_id:handle,assignment:{...assignment,request_id:'fixture_plain_offer'}});
+  assert.equal(submitted.assignment.brief,'Read a fixture.');
+});

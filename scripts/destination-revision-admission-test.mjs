@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // Test-first contract; no remote/model APIs. See the HTTP companion for transport boundaries.
+// Release cut 0.9.81 ships the W1 claim order off; this test checks the W1 requeue order, so it turns W1 on (read per call).
+process.env.DALAN_W1_LIVE = '1';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -16,7 +18,8 @@ import {finishProtocol} from '../src/protocol-finish.mjs';
 const declaration=(provider='Provider A')=>({operator:'Fixture operator',provider,
   data_categories:['assignment','results'],retention:'30 days',training:'not used',terms:'Terms v1'});
 const profile=(destination=declaration(),repos=['acme/project'],builtinConnectionIds=()=>['fixture-connection'])=>workerConfig.parseWorkers({
-  default_execution:'worker',workers:{alpha:{connections:[],repos,guidance:'resume',
+  // The owner declares that this worker acts only through Dalan, so a quiet job returns to the queue (a worker that says nothing keeps it held).
+  default_execution:'worker',workers:{alpha:{connections:[],repos,guidance:'resume',unmediated_effects:false,
     ...(destination===null?{}:{destination})}},
 },{builtin:true,builtinConnectionIds});
 const assignment=id=>({schema_version:1,request_id:id,brief:'CANARY destination fixture',
@@ -476,9 +479,11 @@ test('successful admission clears a destination block and requeued work regains 
   assert.equal(f.store.get(older).destination_changed,undefined);
   f.store.abandon(older);
   const listed=f.store.listPending('alpha');
-  assert.deepEqual(listed.map(x=>x.request_id),[older,newer]);
+  // v3 W1.1 (target-architecture-v3.md line 104): a job requeued after a grant takes a new tail sequence, so it
+  // is served after the job that stayed queued.
+  assert.deepEqual(listed.map(x=>x.request_id),[newer,older]);
   assert.ok(listed.every(x=>x.blocked!==true));
-  assert.equal(f.store.nextQueued(1,null,'alpha').next_queued[0].request_id,older);
+  assert.equal(f.store.nextQueued(1,null,'alpha').next_queued[0].request_id,newer);
   assert.equal(f.store.laneState('subject','alpha').queued,2);
 });
 
@@ -497,6 +502,9 @@ test('pass-over accounting follows the capped runnable list',t=>{
   f.set(profile());for(const id of blocked)refusal(()=>claim(f,id),'destination_approval_required');
   const jobs=['req_pass_a','req_pass_b','req_pass_c','req_pass_d'];
   for(const id of jobs){submit(f,id);f.clock(1);}
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so the job that
+  // is passed over is put in its own profile; the other three are then claimed in their own queue order.
+  f.store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',jobs[0]);
   for(const id of jobs.slice(1)){f.store.recordListed(f.store.listPending('alpha'),6,'alpha');claim(f,id);f.clock(1);}
   assert.equal(f.store.get(jobs[0]).skipped_by_worker.passed_over,3);
   const row=f.store.db.prepare('SELECT passed_over,eligible_since FROM assignments WHERE request_id=?').get(blocked[0]);
@@ -571,6 +579,11 @@ test('protocol replay keeps its native receipt; refused fresh epoch creates no r
   assert.equal(replay.claim_id,first.claim_id);assert.equal(replay.epoch,first.epoch);
   assert.equal(replay.destination_revision,A);
   f.clock(11);
+  // A native protocol job stays with a quiet run until its stop is proved (v3 W1.2). Prove it, so the fresh claim
+  // reaches the destination check this test is about instead of stopping at stop_unproved.
+  f.store.db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at,resolved_at,resolution,resolved_by)
+    VALUES(?,?,?,?,?,?,?,?,'stop_proved','fixture: qualified observer')`)
+    .run(id,first.claim_id,first.epoch,'alpha','subject','fixture stop proof',f.store.stamp(),f.store.stamp());
   const revision=f.store.protocolRevision(id),events=f.store.protocolFacts(id).length;
   refusal(()=>f.store.claim(id,'new','subject',100,null,'alpha','new',10,{key:'claim-two',revision}),'destination_changed');
   assert.equal(f.store.protocolRevision(id),revision);assert.equal(f.store.protocolFacts(id).length,events);
@@ -592,8 +605,8 @@ function builtinFixture(t,{durable=false}={}) {
     const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',
       resource:'https://fixture.invalid/mcp',scopes:'dot-bridge.work',interaction_expires_at:Date.now()+600000};
     const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-    assert.equal(auth.reserve(pairing.code),true);
-    return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+    assert.equal(auth.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}),true);
+    return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}}),grantId,client_id};
   };
   return {f,auth,approve};
 }
@@ -949,7 +962,13 @@ for(const mode of ['new','takeover','reclaim','idle-rotation','resume']) test('e
   const b=approve('record-b','alpha',true);
   if(mode==='reclaim')f.store.abandon(id);
   f.clock(11);
-  if(mode==='resume')f.store.resume(id,'subject',b.connection_id);
+  if(mode==='resume') {
+    // A resume continues the grant only under the credential that holds it (W4-35). The re-paired connection b replaced a, so b is
+    // refused and the grant keeps recording the connection that still holds it; it is never silently moved to b.
+    assert.throws(()=>f.store.resume(id,'subject',b.connection_id),/no active claim for this subject/);
+    assert.equal(recorded(),a.connection_id);
+    return;
+  }
   else if(mode==='takeover')claimWithConnection(f,id,b.connection_id,'other','rival','other');
   else if(mode==='reclaim')claimWithConnection(f,id,b.connection_id,'other','subject','other');
   else claimWithConnection(f,id,b.connection_id,'run','subject','second');
@@ -1079,12 +1098,15 @@ test('question ask and answer consumption are bound to the holding connection',t
   refusal(()=>f.store.askQuestion(id,claim.claim_id,'Q1','why','subject','alpha',null,'second-connection'),'connection_not_live');
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM job_questions WHERE request_id=?').get(id).n,0);
   f.store.askQuestion(id,claim.claim_id,'Q1','why','subject','alpha',null,'fixture-connection');
+  // The question parks the asking run: it releases, the answer arrives, and the successor claim consumes it.
+  f.store.releaseWorkerClaim(id,claim.claim_id,claim.epoch,undefined,{subject:'subject',worker:'alpha',connectionId:'fixture-connection'});
   f.store.answerQuestion(id,'Q1','because');
+  const resumed=f.store.claim(id,'same','subject',100,null,'alpha','same-resumed',10,null,'fixture-connection');
   const before=mutationRows(f,id),questions=f.store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').all(id);
-  refusal(()=>f.store.consumeAnswer(id,claim.claim_id,'Q1','subject','alpha',null,'second-connection'),'connection_not_live');
+  refusal(()=>f.store.consumeAnswer(id,resumed.claim_id,'Q1','subject','alpha',null,'second-connection'),'connection_not_live');
   assert.deepEqual(mutationRows(f,id),before);
   assert.deepEqual(f.store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').all(id),questions);
-  assert.equal(f.store.consumeAnswer(id,claim.claim_id,'Q1','subject','alpha',null,'fixture-connection').answer,'because');
+  assert.equal(f.store.consumeAnswer(id,resumed.claim_id,'Q1','subject','alpha',null,'fixture-connection').answer,'because');
 });
 
 test('NULL stored connection cannot be recovered by a built-in retry',t=>{
@@ -1118,6 +1140,15 @@ test('external OAuth mutations without a connection remain compatible',t=>{
 // ---- Complete fence, Store level: the choke point, the workspace pre-check, the note cursor, cancelled finish ------
 // Every refusal compares every table row for the assignment (fullSnapshot), not only the error code.
 const snapshotOf=(f,id)=>fullSnapshot(f.store.db,id);
+// A refused call by the claim holder whose own connection was revoked leaves exactly one observation (CS-24): a credential_revoked
+// continuing event, written after the refusal rolls back. Nothing else about the assignment may differ.
+function assertRefusalChangedNothing(after,before,{revoked=false}={}) {
+  const kept=before.continuing_events.length;
+  assert.deepEqual(after.continuing_events.slice(0,kept),before.continuing_events,'no earlier fact changed');
+  assert.deepEqual(after.continuing_events.slice(kept).map(row=>[row.kind,row.reason]),
+    revoked?[['credential_revoked','connection_not_live']]:[],'only the revoked-connection fact may be added');
+  assert.deepEqual({...after,continuing_events:before.continuing_events},before);
+}
 function heldFixture(t,{native,id,mode='live'}) {
   const f=fixture(t,{declared:false}),live=new Set(['fixture-connection','second-connection']);
   f.set(profile(null,['acme/project'],()=>[...live]));
@@ -1137,7 +1168,7 @@ for(const mode of ['second-live','null-stored','revoked','omitted']) test('proto
   const before=snapshotOf(f,id);
   refusal(()=>run(mode==='omitted'?undefined:caller),'connection_not_live');
   assert.equal(ran,0,'the mutation callback never ran');
-  assert.deepEqual(snapshotOf(f,id),before);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:mode==='revoked'});
 });
 test('protocolMutationInTransaction: the holding live connection runs the command once',t=>{
   const id='req_choke_control',{f,claim}=heldFixture(t,{native:true,id});
@@ -1160,7 +1191,7 @@ test('assertWorkerConnection (workspace tools) refuses '+mode+' and writes nothi
   const id='req_ws_pre_'+mode.replaceAll('-','_')+'_'+native,{f,claim,caller}=heldFixture(t,{native,id,mode});
   const before=snapshotOf(f,id);
   refusal(()=>f.store.assertWorkerConnection(id,claim.claim_id,'subject','alpha',caller),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:mode==='revoked'});
 });
 test('assertWorkerConnection: the live holder passes; an unknown or expired claim is left to the tool\'s own error',t=>{
   const id='req_ws_pre_control',{f,claim}=heldFixture(t,{native:true,id}),before=snapshotOf(f,id);
@@ -1229,7 +1260,7 @@ for(const native of [false,true]) test('cancelled assignment: a late finish is f
   assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
   live.delete('fixture-connection');
   refusal(()=>send('fixture-connection'),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:true});assert.equal(late(),0);
   live.add('fixture-connection');
   assert.throws(()=>send('fixture-connection'),error=>JSON.parse(error.message).error==='assignment_cancelled');
   assert.equal(late(),1,'the live holder\'s late evidence is kept');
@@ -1245,7 +1276,7 @@ test('finishProtocol called directly on a cancelled native job keeps the connect
   const before=snapshotOf(f,id);
   refusal(()=>send('second-connection'),'connection_not_live');
   live.delete('fixture-connection');refusal(()=>send('fixture-connection'),'connection_not_live');
-  assert.deepEqual(snapshotOf(f,id),before);assert.equal(late(),0);
+  assertRefusalChangedNothing(snapshotOf(f,id),before,{revoked:true});assert.equal(late(),0);
   live.add('fixture-connection');
   assert.throws(()=>send('fixture-connection'),error=>JSON.parse(error.message).error==='assignment_cancelled');
   assert.equal(late(),1);

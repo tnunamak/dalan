@@ -1,10 +1,12 @@
 import {createHash} from 'node:crypto';
 import {ROOT_CONTEXT,SpanKind,SpanStatusCode,trace} from '@opentelemetry/api';
+import {gateTracer} from './telemetry-gate.mjs';
 const id=/^[-\w:.]{1,160}$/;
 const allowedOutcomes=new Set(['completed','blocked','failed','refused','finished','delivered','uncertain','expired','late','cleaned','cleanup_failed','evicted']);
 const hash=(type,value)=>typeof value==='string'&&id.test(value)?createHash('sha256').update(type+'\0'+value).digest('hex').slice(0,32):null;
 const phaseKinds={job:SpanKind.INTERNAL,attempt:SpanKind.INTERNAL,run:SpanKind.CLIENT,delivery:SpanKind.PRODUCER,refusal:SpanKind.INTERNAL,cleanup:SpanKind.INTERNAL};
-export function createBridgeTelemetry({tracer=trace.getTracer('dalan.bridge'),spanContext=trace,now=Date.now,max=2000}={}){
+export function createBridgeTelemetry({tracer:rawTracer=trace.getTracer('dalan.bridge'),spanContext=trace,now=Date.now,max=2000}={}){
+  const tracer=gateTracer(rawTracer); // the allow-list gate: nothing reaches a tracer except through it
   const jobs=new Map(),attempts=new Map();
   const protect=fn=>{try{return fn();}catch{return undefined;}};
   function close(span,outcome,at=now()){

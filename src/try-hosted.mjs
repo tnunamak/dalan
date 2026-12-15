@@ -195,7 +195,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   let bindPort = null;
   // `abortable: false` is for cleanup: Ctrl-C must not cancel the revocation.
   const dalan = (args, { abortable = true } = {}) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-    { env: { ...baseEnv, DALAN_PORT: String(bindPort ?? 8799) }, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
+    { env: { ...baseEnv, DALAN_PORT: String(bindPort ?? 8799), ...(args[0] === 'connect' && args[1] === 'approve' ? { DALAN_HUMAN_SEAM: 'parent' } : {}) }, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
       error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic((stderr || stdout || error.message).trim(), 4000)}`)) : resolve(stdout)));
 
   const startServer = () => {
@@ -393,13 +393,14 @@ export async function runHosted({ options, env, out, input, signal, errorContext
 
     checkHandoff();
     if (routeDied) throw Object.assign(new Error('Gozar withdrew the public route during startup.'), { tryKind: 'route_lost' });
+    await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
     await dalan(['connect', 'start', '--worker', HOSTED_WORKER]);
     const requestId = `req_${randomUUID()}`;
     const phrase = `${REPORT} ${randomBytes(4).toString('hex')}`;
     const requestFile = path.join(home, `${requestId}.json`);
     fs.writeFileSync(requestFile, JSON.stringify({ schema_version: 1, request_id: requestId, brief: `Report the exact phrase: ${phrase}. Do not read files, run commands or call external services.`, inputs: [], expected_output: `Text report containing: ${phrase}.`, execution_scope: 'read-only' }), { mode: 0o600 });
-    await dalan(['submit', '--worker', HOSTED_WORKER, '--execution', 'none', '--deliver', 'none', '--file', requestFile, '--json']);
-    const job = async () => JSON.parse(await dalan(['get', requestId, '--json']));
+    await dalan(['submit', '--worker', HOSTED_WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', requestFile, '--json']);
+    const job = async () => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
     const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
 
     const trialOver = () => expired || (trialEndsAt !== null && clock.now() >= trialEndsAt);

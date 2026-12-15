@@ -92,7 +92,7 @@
       "properties":{"owner_token":{"type":"string","minLength":1,"maxLength":128,"writeOnly":true},
         "command_key":{"type":"string","minLength":1,"maxLength":128},
         "assignment":{"type":"object","required":["schema_version","request_id","brief","inputs","expected_output","execution_scope"],
-          "properties":{"schema_version":{"type":"integer","enum":[1],"description":"Accepted versions are listed in supported_assignment_versions on GET /status. Any other value is refused with code assignment_version_unsupported."},"request_id":{"$ref":"#/components/schemas/JobId"},"brief":{"type":"string"},
+          "properties":{"schema_version":{"type":"integer","enum":[1,2],"description":"Accepted versions are listed in supported_assignment_versions on GET /status. Any other value is refused with code assignment_version_unsupported."},"request_id":{"$ref":"#/components/schemas/JobId"},"brief":{"type":"string"},
             "inputs":{"type":"array","items":{"type":"object"}},"expected_output":{"type":"string"},"execution_scope":{"type":"string"}}}}}}}}},
     "responses":{
       "OwnerJson":{"description":"The corresponding existing owner result or non-mutating preview verdict.","content":{"application/json":{"schema":{"type":"object"}}}},

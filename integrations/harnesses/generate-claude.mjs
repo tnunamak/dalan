@@ -14,9 +14,11 @@ export function claudeFiles({waitSeconds=120}={}){
   return {
     '.claude-plugin/plugin.json':json({name:t,description,version:'1.0.0'}),
     '.mcp.json':json({mcpServers:{[t]:{type:'stdio',command:'dalan',args:['mcp']}}}),
-    // Session start shows unread results from earlier sessions once; session-start-inbox.mjs is quiet on any failure.
-    'hooks/hooks.json':json({description:'Show finished Dalan results from earlier sessions once, at session start.',
-      hooks:{SessionStart:[{hooks:[{type:'command',command:'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"',timeout:15}]}]}}),
+    // Session start shows unread results from earlier sessions once; session-start-inbox.mjs is quiet on any failure. Each prompt
+    // the owner types records their presence for automatic continuation; user-prompt-present.mjs prints nothing and never blocks.
+    'hooks/hooks.json':json({description:'Show finished Dalan results from earlier sessions once, at session start, and record that the owner is present when they type.',
+      hooks:{SessionStart:[{hooks:[{type:'command',command:'node "${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs"',timeout:15}]}],
+        UserPromptSubmit:[{hooks:[{type:'command',command:'node "${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs"',timeout:5}]}]}}),
     'skills/dalan/SKILL.md':read('SKILL.md'),
     'agents/dalan.md':`---
 name: ${t}

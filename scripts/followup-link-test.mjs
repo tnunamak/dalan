@@ -12,7 +12,7 @@ import { Store } from '../src/store.mjs';
 test('real CLI follows only an owned finished request and preserves the new brief',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-follows-'));
-  const env={...fixtureEnv(home),HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
+  const env={...fixtureEnv(home),DALAN_CONSUMER:'owner-digest',HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
   const server=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   const closed=new Promise(resolve=>server.once('exit',resolve));
   let output='',errors='',port,call=0;
@@ -80,7 +80,7 @@ test('a database already at schema 74 gains the follow-link table on open',async
     store.db.close();store=null;
     // Opening it again must create the follow-link table and advance the schema, then submit and read must work.
     store=new Store(file);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,86);
     assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get());
     store.submit({schema_version:1,request_id:'req_upgrade_second',brief:'second job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
     assert.equal(store.get('req_upgrade_second').request_id,'req_upgrade_second');

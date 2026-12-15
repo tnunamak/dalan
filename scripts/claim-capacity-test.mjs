@@ -59,6 +59,8 @@ try {
   {
     const s=open('subjects');
     submit(s,'a1','a2','a3','b1','b2','b3');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; b1-b3 sit in their own profile so subject_b can claim them while a3 stays queued behind its cap.
+    for(const id of ['b1','b2','b3'])s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',id);
     const a1=s.claim('a1','dot','subject_a',CAP,null,'dot','subject-a-run');s.claim('a2','dot','subject_a',CAP,null,'dot','subject-a-run');
     assert.throws(()=>s.claim('a3','dot','subject_a',CAP),/^Error: \{"error":"capacity_full"/,'same subject beyond its cap');
     s.claim('b1','other','subject_b',CAP);s.claim('b2','other','subject_b',CAP);
@@ -96,7 +98,8 @@ try {
   {
     const s=open('liveness');
     s.subscribe('sub_dot','http://127.0.0.1/hook','whsec_test',new Date(now+48*3600000).toISOString(),'subject_a');
-    submit(s,'l_a1','l_a2','l_b1','l_b2','l_q');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; submitted in claim order.
+    submit(s,'l_a1','l_b1','l_b2','l_a2','l_q');
     s.claim('l_a1','dot','subject_a',CAP);s.claim('l_b1','other','subject_b',CAP);s.claim('l_b2','other','subject_b',CAP);
     s.recordWorkerCall('subject_a','list_pending');
     now+=25*MIN;s.recordWorkerCall('subject_a','get');
@@ -377,6 +380,8 @@ try {
       assert.equal(s.activeCallerReserve(worker),0);
       assert.equal(submitWaiting(s,'requeued').duplicate,true,'retry keeps the original waiting intent');
       submit(s,'running');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the requeued job took a new tail sequence ahead of 'running', so move it to its own profile so 'running' can be claimed.
+      s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]','requeued');
       grant('running','running');
       const protocol={profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',
         retain_until_ms:now+LEASE};
@@ -394,8 +399,9 @@ try {
     const file=join(dir,'reserve-migration.db');
     let s=new Store(file);
     try {
-      submitWaiting(s,'queued');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; 'claimed' is submitted first so it is the head when claimed.
       submitWaiting(s,'claimed');
+      submitWaiting(s,'queued');
       s.claim('claimed','fixture-worker');
       submit(s,'normal');
       s.db.exec('ALTER TABLE assignments DROP COLUMN reserve_hold; PRAGMA user_version=75');

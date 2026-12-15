@@ -15,9 +15,14 @@ test('Pi registers one Dalan tool and delegates only the canonical actions, with
   const ctx = {tools:contract.tools.map(name=>({name:'mcp__dalan__'+name})),executeTool(name,input,options){
     assert.equal(name,'mcp__dalan__dalan_work_follow'); assert.equal(options.signal,signal);
     assert.deepEqual(input,{subagent_id:'first',prior_request_id:'original',assignment:{request_id:'next'}});
-    calls++; return exact;
+    calls++; return {toolCall:{id:'x/1',name},result:exact,isError:false,durationMs:1};
   }};
   assert.equal(await entry.execute('',{action:'dalan_work_follow',input:{subagent_id:'first',prior_request_id:'original',assignment:{request_id:'next'}}},signal,null,ctx),exact);
+  const result = await entry.execute('',{action:'dalan_work_recover',input:{}},signal,null,{...ctx,executeTool:async()=>({toolCall:{},result:exact,isError:false})});
+  assert.ok(result.content.length>0 && result.content[0].text.length>0,'model must not receive an empty tool result');
+  assert.equal(result.content[0].text,'  result héλ\n\n');
+  const failed = await entry.execute('',{action:'dalan_work_recover',input:{}},signal,null,{...ctx,executeTool:async()=>({toolCall:{},result:{content:[{type:'text',text:'boom'}]},isError:true})});
+  assert.equal(failed.isError,true); assert.equal(failed.content[0].text,'boom');
   assert.equal((await entry.execute('',{action:'bash',input:{}},signal,null,ctx)).isError,true);
   assert.equal((await entry.execute('',{action:'dalan_work_offer',input:{}},signal,null,{...ctx,tools:[]})).isError,true);
   assert.equal(calls,1);
@@ -25,10 +30,11 @@ test('Pi registers one Dalan tool and delegates only the canonical actions, with
 });
 test('OpenCode profile fits the documented native local MCP and default-deny child configuration',()=>{
   const config = JSON.parse(get('../opencode/mcp.example.json'));
-  assert.deepEqual(Object.keys(config.mcp),[contract.type]);
-  assert.equal(config.mcp.dalan.type,'local');
-  assert.deepEqual(config.mcp.dalan.command,['dalan','mcp']);
-  assert.equal(config.mcp.dalan.codemode,false);
+  assert.deepEqual(Object.keys(config.mcp),['servers']);
+  assert.deepEqual(Object.keys(config.mcp.servers),[contract.type]);
+  assert.equal(config.mcp.servers.dalan.type,'local');
+  assert.deepEqual(config.mcp.servers.dalan.command,['dalan','mcp']);
+  assert.equal(config.mcp.servers.dalan.codemode,false);
   const profile=get('../opencode/dalan.md').split('---')[1];
   assert.match(profile,/^mode: subagent$/m);
   assert.match(profile,/^  "\*": deny$/m);

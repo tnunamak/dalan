@@ -36,6 +36,13 @@ export function isolationProperties(isolation, runDir, readOnly = []) {
   if (network === 'off') properties.push('PrivateNetwork=yes');
   return properties;
 }
+// Credentials only the owner's publisher holds (v3:467: workers never get them). The user service manager passes its own environment
+// to every unit, and that environment can carry an ssh agent socket or a GitHub token, so a lent run unsets these whatever its
+// isolation. An owner who names one in the environment's own variables or env files chose to lend it, and keeps it.
+export const PUBLISHER_CREDENTIAL_ENV = Object.freeze(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR',
+  'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GIT_ASKPASS']);
+export const maskedCredentials = (env = {}) => PUBLISHER_CREDENTIAL_ENV.filter(key => !Object.hasOwn(env ?? {}, key));
+export const credentialMaskProperties = (env = {}) => { const keys = maskedCredentials(env); return keys.length ? [`UnsetEnvironment=${keys.join(' ')}`] : []; };
 // The directories a hidden-home run must still read: the node install (bin's parent), Dalan's package root and each PATH entry.
 export function programDirs(nodePath, wrapper, pathValue = '') {
   const real = file => { try { return fs.realpathSync(file); } catch { return file; } };
@@ -210,8 +217,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
     // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
     const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
-    const expect = isolation.home === 'hidden' || isolation.network === 'off'
-      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : undefined;
+    const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
+      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env) };
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
     fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
     const unit = systemd.unitName(id);
@@ -221,7 +228,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
-      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH))];
+      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env)];
     try {
       await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
     } catch (error) {

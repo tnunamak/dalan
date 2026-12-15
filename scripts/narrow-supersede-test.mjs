@@ -88,6 +88,8 @@ async function group2() {for(const key of [null,'replacement-command'])await fix
   assert.throws(()=>s.claim(T,'supersede-worker'),/assignment cancelled/);
   assert.ok(!s.get(T).claim);
   assert.ok(!s.listPending().some(row=>row.request_id===T));
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; U is older than R in the same domain, so cancel it before claiming R.
+  s.cancel(U);
   assert.ok(s.claim(R,'supersede-worker').claim_id);
 });}
 
@@ -111,11 +113,13 @@ async function group3() {for(const key of [null,'rollback-command'])await fixtur
 async function group4() {
   for(const state of ['queued','claimed','progress','finished','cancelled','missing','native-target','native-source','abandoned'])
     await fixture(async c=>{
-      const s=c.s;submit(s,U,ownerU);let claim;
+      const s=c.s;let claim;
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; U is submitted after T so claiming T takes the head.
       if(state!=='missing') {
         const p=state==='native-target'?{...payload(T),protocol:c.native()}:payload(T);
         s.submit(...args(T,ownerT,null,null,p));
       }
+      submit(s,U,ownerU);
       if(['claimed','progress','finished','abandoned'].includes(state)){
         claim=s.claim(T,'supersede-worker');assert.equal(s.get(T).status,'claimed');
         assert.equal(s.get(T).claim.state,'active');assert.equal(s.get(T).compute_stopped,false);
@@ -178,7 +182,9 @@ const queued=s=>s.listPending().filter(row=>row.kind==='assignment').map(row=>ro
 // At each exact cap a replacement keeps the counted population unchanged; a new submit cannot.
 async function group6() {for(const cap of ['queued','background'])for(const claimControl of cap==='background'?[false,true]:[false])
   await fixture(async c=>{
-    const s=c.s,options=capOptions(cap);submit(s,T,ownerT,options);submit(s,U,ownerU,options);
+    const s=c.s,options=capOptions(cap);
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; U is submitted first so claiming it as the control takes the head.
+    submit(s,U,ownerU,options);submit(s,T,ownerT,options);
     if(claimControl){s.claim(U,'supersede-worker');submit(s,'req_sup_extra_queued','extra-owner',options);}
     const counts=s.status().priority_counts,control=snapshot(s,U),before=queued(s);
     assert.deepEqual(counts[options.priority],{queued:2,claimed:claimControl?1:0});

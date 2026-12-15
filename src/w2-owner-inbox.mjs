@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
+import {W2_RETURN_MODES,ARTIFACT_BROKEN_RECOVERY} from './w2-return-journal.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -19,17 +20,19 @@ function validHorizon(h) {
     positive(h.seconds)&&positive(h.minimum_seconds)&&h.minimum_seconds>=h.seconds;
 }
 function validArtifact(a) {
-  if(a?.state!=='ready')return exact(a,['state'])&&['unavailable','expired','not_applicable'].includes(a.state);
+  if(a?.state!=='ready')return exact(a,['state'])&&[ARTIFACT_BROKEN_RECOVERY,'unavailable','expired','not_applicable'].includes(a.state);
   return exact(a,['state','kind','artifact_id','size','sha256','expires_at'])&&a.kind==='owner-report'&&
     shortId(a.artifact_id)&&positive(a.size)&&typeof a.sha256==='string'&&/^[a-f0-9]{64}$/.test(a.sha256)&&iso(a.expires_at);
 }
+// The Store adds the sealed return mode to a projection; the journal's own shapes stay as they were.
+const withMode=(w,fields)=>exact(w,fields)||exact(w,[...fields,'mode'])&&W2_RETURN_MODES.includes(w.mode);
 function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
   if(!validHorizon(w?.horizon))return false;
-  if(w.state==='pending')return exact(w,['state','horizon']);
-  if(w.state==='gap')return exact(w,['state','reason','horizon'])&&
+  if(w.state==='pending'||w.state==='verification_pending')return withMode(w,['state','horizon']);
+  if(w.state==='gap')return withMode(w,['state','reason','horizon'])&&
     ['terminal_journal_missing','terminal_journal_conflict'].includes(w.reason);
-  return w.state==='terminal'&&exact(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
+  return w.state==='terminal'&&withMode(w,['state','horizon','event_sequence','outcome','receipt_id','occurred_at','artifact'])&&
     w.event_sequence===1&&shortId(w.outcome)&&(w.receipt_id===null||shortId(w.receipt_id))&&
     iso(w.occurred_at)&&validArtifact(w.artifact);
 }
@@ -114,6 +117,7 @@ export function formatW2Admission({w2_admission:row}) {
 export function formatW2Inbox({w2_return:row}) {
   if(row.state==='not_requested')return 'W2 inbox: this request has no durable return promise.';
   if(row.state==='pending')return 'W2 inbox: no terminal result has been recorded yet.';
+  if(row.state==='verification_pending')return 'W2 inbox: the job finished and its owner check is still running; the result appears when the check settles.';
   if(row.state==='gap')return row.reason==='terminal_journal_conflict'
     ?'W2 inbox: the original request status and its durable return receipt disagree. No report was fetched.'
     :'W2 inbox: the original request ended, but its durable return receipt is missing.';
@@ -121,14 +125,17 @@ export function formatW2Inbox({w2_return:row}) {
   const details={
     ready:()=>`verified report bytes available until ${a.expires_at}`,
     expired:()=>'the promised report lifetime ended',
+    [ARTIFACT_BROKEN_RECOVERY]:()=>'the promised report bytes are missing or could not be verified inside their lifetime (broken recovery contract)',
     unavailable:()=>'the report bytes could not be verified',
     not_applicable:()=>'no report artifact was promised for this outcome',
   };
   return `W2 inbox: ${row.outcome}; ${details[a.state]()}.`;
 }
 
-const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256'];
+const reportKeys=['id','w2_job','w2_receipt','w2_size','w2_sha256','w2_offset'];
 const maxReportBytes=8*1024*1024;
+/** v3:375: artifact bytes move in chunks of at most 256 KiB; each chunk rechecks the exact receipt and digest. */
+export const W2_REPORT_CHUNK_BYTES=256*1024;
 const digestPattern=/^[0-9a-f]{64}$/u;
 const jobIdPattern=/^[-\w]{8,128}$/u;
 
@@ -139,17 +146,20 @@ export function serveW2ReportProjection({store,method,parameters,owner,res}) {
     reportKeys.some(key=>parameters.getAll(key).length!==1))throw new Error('invalid W2 report projection');
   const artifactId=parameters.get('id'), requestId=parameters.get('w2_job'), receiptId=parameters.get('w2_receipt');
   const sizeText=parameters.get('w2_size'), size=Number(sizeText), sha256=parameters.get('w2_sha256');
+  const offsetText=parameters.get('w2_offset'), offset=Number(offsetText);
   if(!jobIdPattern.test(artifactId)||!jobIdPattern.test(requestId)||!shortId(receiptId)||
-    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256))
+    !positive(size)||size>maxReportBytes||String(size)!==sizeText||!digestPattern.test(sha256)||
+    !Number.isSafeInteger(offset)||offset<0||offset>=size||offset%W2_REPORT_CHUNK_BYTES!==0||String(offset)!==offsetText)
     throw new Error('invalid W2 report projection');
   let bytes;
   try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
   catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
   if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
+  const chunk=bytes.subarray(offset,offset+W2_REPORT_CHUNK_BYTES);
   res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',
-    'content-length':bytes.length,'x-artifact-sha256':sha256,
+    'content-length':chunk.length,'x-artifact-sha256':sha256,'x-dalan-w2-offset':String(offset),
     'x-dalan-w2-request':requestId,'x-dalan-w2-receipt':receiptId});
-  res.end(bytes);
+  res.end(chunk);
   return true;
 }
 
@@ -160,10 +170,16 @@ export async function readW2ReportViaOwner(request,requestArchive,requestId,owne
     throw new Error('No verified W2 report is available for this request; use --w2-inbox for status.');
   const {artifact_id:artifactId,size,sha256}=row.artifact, receiptId=row.receipt_id;
   if(size>maxReportBytes)throw new Error('W2 report exceeds the archive limit.');
-  const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256});
-  const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:maxReportBytes});
-  if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||
-    !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==size||createHash('sha256').update(reply.bytes).digest('hex')!==sha256)
-    throw new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
-  return reply.bytes;
+  const refused=()=>new Error('The bridge did not return the verified W2 report; no legacy artifact was fetched instead.');
+  const parts=[];
+  for(let offset=0;offset<size;offset+=W2_REPORT_CHUNK_BYTES) {
+    const query=new URLSearchParams({id:artifactId,w2_job:requestId,w2_receipt:receiptId,w2_size:String(size),w2_sha256:sha256,w2_offset:String(offset)});
+    const reply=await requestArchive('/artifact?'+query,{token:owner,responseType:'w2-report',maxResponseBytes:W2_REPORT_CHUNK_BYTES});
+    if(!reply||reply.requestId!==requestId||reply.receiptId!==receiptId||reply.sha256!==sha256||reply.offset!==String(offset)||
+      !Buffer.isBuffer(reply.bytes)||reply.bytes.length!==Math.min(W2_REPORT_CHUNK_BYTES,size-offset))throw refused();
+    parts.push(reply.bytes);
+  }
+  const bytes=Buffer.concat(parts);
+  if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256)throw refused();
+  return bytes;
 }

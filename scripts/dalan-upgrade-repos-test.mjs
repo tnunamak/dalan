@@ -28,11 +28,16 @@ function history(store,worker,sha) {
 }
 
 // The seed counts only jobs a worker claimed, so the upgrade fixtures also hold claimed jobs that later finished.
-const known=(dbFile,...workers)=>new Store(dbFile,{workers:parseWorkers({workers:Object.fromEntries(workers.map(worker=>[worker,{}]))},{builtin:true})});
+// v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; a job claimed ahead of older queued jobs is put in its own profile (domain), which the repository seed does not read.
+const ownDomain=(store,id)=>store.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=?").run('["w1-fixture-other"]',id);
+// Fixture workers hold no credentials of their own, so they declare no unmediated effects; a cancel of their no-effect
+// jobs then frees the lane on the fenced epoch (v3 Amendment 6), the way finished history should.
+const known=(dbFile,...workers)=>new Store(dbFile,{workers:parseWorkers({workers:Object.fromEntries(workers.map(worker=>[worker,{unmediated_effects:false}]))},{builtin:true})});
 function worked(store,worker,sha) {
  for(const [n,repo] of ['acme/one','acme/two'].entries()) {
   const id=`req_worked_${worker}_${n}`;
   store.submit(assignment(id,repo,sha),{mode:'none'},null,'fixture-owner',false,null,'normal',null,undefined,null,worker,'none');
+  ownDomain(store,id);
   store.claim(id,`${worker}-claimant`,'local-principal',4,null,worker);store.cancel(id,'fixture');
  }
 }
@@ -68,10 +73,13 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
    assert.deepEqual(view.repository_access.workers[0].repos,['acme/one','acme/two']);assert.equal(view.repository_access.changes.length,1);
    assert.match(view.t3.warnings.join(' '),/DALAN_ENABLE_T3_TOOLS=1/);
    for(const enabled of [{DALAN_ENABLE_T3_TOOLS:'1'},{DOT_BRIDGE_ENABLE_T3_TOOLS:'1'}]) {const ready=cli(['doctor','--json'],enabled);assert.equal(ready.status,0,ready.stderr);assert.deepEqual(JSON.parse(ready.stdout).t3.warnings,[]);}
-   const submit=job=>new Promise((resolve,reject)=>{const request=http.request({socketPath:path.join(data,'admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});request.on('error',reject);request.end(JSON.stringify({assignment:job,owner_token:'fixture-owner',delivery:'none',execution:'none',worker}));});
+   const submit=job=>new Promise((resolve,reject)=>{const request=http.request({socketPath:path.join(data,'admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});request.on('error',reject);request.end(JSON.stringify({assignment:job,owner_token:'fixture-owner',delivery:'none',execution:'none',worker,consumer:'owner-digest'}));});
    for(const [n,name] of ['acme/one','acme/two','acme/third'].entries()) {
-    const response=await submit(assignment(`req_after_${worker}_${n}`,name,sha));assert.equal(response.status,n===2?400:200,JSON.stringify(response));
-    if(n===2) {assert.match(response.body.error,/not allowed/);assert.match(response.body.error,/dalan worker allow/);if(worker==='dot')assert.match(response.body.error,/operations.md#legacy-repository-policy-migration/);}
+    // Outside the seeded repositories: the legacy worker refuses; a configured worker holds the job for the owner's
+    // confirmation instead (d1a56742), so nothing is admitted either way.
+    const response=await submit(assignment(`req_after_${worker}_${n}`,name,sha));assert.equal(response.status,n<2?200:worker==='dot'?400:409,JSON.stringify(response));
+    if(n===2&&worker==='dot') {assert.match(response.body.error,/not allowed/);assert.match(response.body.error,/dalan worker allow/);assert.match(response.body.error,/operations.md#legacy-repository-policy-migration/);}
+    if(n===2&&worker!=='dot') assert.match(response.body.detail,/^confirmation_required: .*standing scope \(repo\)/);
    }
    const header=Buffer.from(JSON.stringify({alg:'RS256',kid:'fixture'})).toString('base64url'),body=Buffer.from(JSON.stringify({iss:issuer,aud:audience,sub:'fixture',azp:'fixture-client',exp:Math.floor(Date.now()/1000)+600,scope:'dot-bridge.read dot-bridge.work'})).toString('base64url');
    const token=header+'.'+body+'.'+sign('RSA-SHA256',Buffer.from(header+'.'+body),privateKey).toString('base64url');
@@ -113,6 +121,7 @@ test('the seed includes live queued jobs, including destination-blocked work, an
   store.db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()+60000).toISOString(),'req_seed_queued');
   store.db.prepare('INSERT INTO destination_blocks(request_id,body) VALUES(?,?)').run('req_seed_queued',JSON.stringify({error:'destination_changed'}));
   store.db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?').run(new Date(Date.now()-60000).toISOString(),'req_seed_expired');
+  ownDomain(store,'req_seed_claimed');ownDomain(store,'req_seed_claimed_cancelled');
   store.claim('req_seed_claimed','worker-a-claimant','local-principal',4,null,'worker-a');
   store.claim('req_seed_claimed_cancelled','worker-a-claimant','local-principal',4,null,'worker-a');store.cancel('req_seed_claimed_cancelled','fixture');
   store.cancel('req_seed_cancelled','fixture');
@@ -148,6 +157,7 @@ test('repository migration evaluates every worker against one injected instant a
    ['req_equal',fixed,'owner'],['req_past','2024-05-06T07:08:08.999Z','owner'],
    ['req_future','2024-05-06T07:08:09.001Z','owner'],['req_second_worker','2024-05-06T07:08:09.001Z','owner']
   ])store.db.prepare('UPDATE assignments SET valid_until=?,valid_until_source=? WHERE request_id=?').run(time,source,id);
+  ownDomain(store,'req_expired_claimed');
   store.claim('req_expired_claimed','old-claimant','local-principal',4,null,'worker-a');
   store.db.prepare("UPDATE assignments SET status='queued',valid_until=?,valid_until_source='queue_p90' WHERE request_id=?")
    .run('2024-05-06T07:08:08.999Z','req_expired_claimed');
@@ -168,6 +178,7 @@ test('one shared worker profile seeds disjoint histories and one audit for each 
   const store=known(path.join(root,'bridge.db'),'worker-b','worker-c');
   history(store,'worker-b','a'.repeat(40));worked(store,'worker-b','a'.repeat(40));
   store.submit(assignment('req_history_worker_c','acme/third','a'.repeat(40)),{mode:'none'},null,'owner',false,null,'normal',null,undefined,null,'worker-c','none');
+  ownDomain(store,'req_history_worker_c');
   store.claim('req_history_worker_c','worker-c-claimant','local-principal',4,null,'worker-c');store.cancel('req_history_worker_c','fixture');
   seedWorkerRepos(file,store.db);store.db.close();
   const profile=loadOwnerWorkers(file);

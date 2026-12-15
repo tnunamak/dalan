@@ -8,13 +8,20 @@ import { DatabaseSync } from 'node:sqlite';
 import { SubscriptionCodec } from './subscription-storage.mjs';
 import { openAsValue } from './as-store.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
+import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
 
 const fail = message => { process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
 const [dataRoot, configRoot, requestId, extra] = process.argv.slice(2);
 if (!dataRoot || !configRoot || extra !== undefined || requestId?.startsWith('-')) fail('usage: restore-check.mjs DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
 
+// Lost keys cannot be repaired by the operator: say what that means, and give scripts a field to branch on.
+const failLostKeys = detail => {
+  process.stdout.write(`${JSON.stringify({ error: detail, recovery: RECOVERY_NEW_HOME })}\n`);
+  fail(`${detail}. ${LOST_KEYS_SENTENCE}`);
+};
+
 function readKey(file, what) {
-  if (!fs.existsSync(file)) fail(`${what} is missing: ${file}`);
+  if (!fs.existsSync(file)) failLostKeys(`${what} is missing: ${file}`);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) fail(`${what} must be a regular file with mode 0600: ${file}`);
   const key = fs.readFileSync(file);
@@ -72,7 +79,7 @@ try {
         if (sub.connection !== null) codec.open(sub.connection, `subscriptions:${sub.id}:connection`);
       }
       report.subscription_secrets_decrypted = subscriptions.length;
-    } catch { fail('subscription storage cannot be decrypted with the restored key'); }
+    } catch { failLostKeys('subscription storage cannot be decrypted with the restored key'); }
   } else {
     report.subscription_encryption = 'none (database from before the key existed; no key needed)';
   }
@@ -100,7 +107,7 @@ try {
           for (const [table, column] of [['connections', 'connection_id'], ['pairings', 'code']]) {
             for (const row of auth.prepare(`SELECT ${column} AS id,resource FROM ${table}`).all()) openAsValue(key, row.resource, `${table}:${row.id}`);
           }
-        } catch { fail('authorization storage cannot be decrypted with the restored key'); }
+        } catch { failLostKeys('authorization storage cannot be decrypted with the restored key'); }
         report.as_sqlite = 'ok, key verified';
       }
       else report.as_sqlite = 'ok';

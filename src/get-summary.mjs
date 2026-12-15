@@ -1,5 +1,7 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
+import { formatUseStates } from './owner-use.mjs';
 import { verificationLines } from './forge-verification.mjs';
+import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
 // terminalSafe. A job that is not finished gets the command that moves it on, never a decision.
@@ -10,9 +12,12 @@ export function formatGetSummary(job, { id, cli }) {
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
+  else if (job.timing) lines.push('Work started: unknown (no start receipt observed)');
   if (job.timing?.ended_at) lines.push(`Job ended: ${job.timing.ended_at}`);
   if (job.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
+  if (job.result_delivery?.delivery === 'unknown')
+    lines.push(`Result delivery: unknown (${job.result_delivery.uncertain_reason ?? 'no reason recorded'}). The result is recoverable: ${cli} inbox`);
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);
@@ -21,12 +26,18 @@ export function formatGetSummary(job, { id, cli }) {
   if (workerRuns.length) lines.push('', ...workerRuns);
   const checked = verificationLines(job.verification_evidence);
   if (checked.length) lines.push('', ...checked);
+  const verification = checkEvidenceLines(report?.delegated_result?.verification, report?.delegated_result?.receipts?.e5_check_runs, cli);
+  if (verification.length) lines.push('', ...verification);
+  if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
+  if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
   if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
+  const use = state === 'finished' ? formatUseStates(job.use_states) : null;
+  if (use) lines.push('', use);
   const partial = partialPatch(job);
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
@@ -35,6 +46,55 @@ export function formatGetSummary(job, { id, cli }) {
   if (next) lines.push('', `Next: ${next}`);
   lines.push(`Full record: ${cli} get ${id} --json`);
   return lines.join('\n');
+}
+
+// What a check result proves, in words that never turn an exit code into test results (v3 W5).
+const EVIDENCE_WORDS = {
+  attested_exit: 'attested exit only (the owner host saw each check command exit; no test cases were observed)',
+  observed_cases: 'test cases observed independently',
+  none: 'none (no check ran)'
+};
+const checkWords = check => check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? (check.reason === 'no_tests_ran' ? 'exited 0 but ran no tests' : 'exited with an error') : `not run${check.reason ? ` (${check.reason})` : ''}`;
+const testWords = count => count ? `${count.tests} tests, ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped` : 'test count unavailable (no test summary printed)';
+function runFactLine(check) {
+  if (!check.selector) return null;
+  const { plan } = check.selector, tool = check.toolchain ?? {};
+  return `    plan ${plan.id} v${plan.version}; ${testWords(check.test_count)}; node ${tool.node ?? 'unknown'}; environment lock ${tool.environment_lock_sha256 ?? 'none'}; candidate ${check.candidate?.tree_digest ?? 'unknown'}; ${check.started_at} to ${check.finished_at}`;
+}
+// v3 Amendment 3 item 3: a result whose check ran an owner setup command says its dependencies are not pinned and not offline.
+const DEPENDENCY_WORDS = {
+  owner_setup: "installed by the owner's setup command at the base commit; not pinned, not offline.",
+  base_lockfile: "prepared by the bridge from the base commit's lockfile; not offline.",
+  none: 'none (the owner check has no setup command).'
+};
+function checkEvidenceLines(verification, receipts, cli = 'dalan') {
+  if (!verification?.checks?.length) return [];
+  const ran = verification.checks.filter(check => check.state === 'passed' || check.state === 'failed').length;
+  const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
+    ? `attested exit only, for the ${ran} of ${verification.checks.length} checks that ran (no test cases were observed)`
+    : EVIDENCE_WORDS[verification.evidence] ?? EVIDENCE_WORDS.none;
+  const reason = verification.reason === 'evidence_below_minimum'
+    ? 'the owner plan requires observed test cases, and this version of Dalan cannot observe them yet; the check itself did not fail, and the owner can lower the minimum to attested exit' : verification.reason;
+  const coverage = verification.coverage;
+  const coverageLines = Array.isArray(coverage?.covered) && Array.isArray(coverage?.omitted) ? [
+    `  Checks covered: ${coverage.covered.join(', ') || 'none'}.`,
+    `  Checks omitted: ${coverage.omitted.join(', ') || 'none'}.`
+  ] : [];
+  // The newest run of each check is the one the verification used.
+  const runOf = new Map((Array.isArray(receipts) ? receipts : []).filter(run => run?.check_id).map(run => [run.check_id, run]));
+  return [`Verification: ${verification.state}${reason ? ` (${reason})` : ''}. Evidence: ${evidence}.`,
+    ...coverageLines,
+    ...verification.checks.flatMap(check => {
+      const run = runOf.get(check.check_id), dependencies = check.dependencies ?? run?.dependencies;
+      const lines = [`  ${check.check_id}: ${checkWords(check)}; evidence ${check.evidence ?? 'none'}${check.evidence_required === 'observed_cases' ? '; independently observed test cases required' : ''}`, runFactLine(check)].filter(Boolean);
+      if (DEPENDENCY_WORDS[dependencies]) lines.push(`    dependencies: ${DEPENDENCY_WORDS[dependencies]}`);
+      if (check.state !== 'passed' && run?.output_artifact_id) {
+        const tail = typeof run.output_tail === 'string' && run.output_tail ? run.output_tail.split('\n') : [];
+        if (tail.length) lines.push(`    last ${tail.length} line${tail.length === 1 ? '' : 's'} of ${run.phase ?? 'check'} output (redacted):`, ...tail.map(line => `      ${line}`));
+        lines.push(`    full output: ${cli} artifact ${run.output_artifact_id} --output FILE`);
+      }
+      return lines;
+    })];
 }
 
 function partialPatch(job) {

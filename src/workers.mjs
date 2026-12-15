@@ -11,7 +11,8 @@ import { parseExecution, ADAPTER_QUALIFICATIONS } from './execution.mjs';
 const fail=message=>{throw new Error(`workers: ${message}`);};
 const object=(v,keys)=>{if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!keys.includes(k))) fail(`expected object with keys ${keys.join(', ')}`);};
 const text=v=>{if(typeof v!=='string'||!v||v.length>2048) fail('connection fields must be non-empty strings');return v;};
-const legacyWorker={connections:[],capabilities:new Set(['t3']),guidance:'resume'};
+// The built-in legacy worker is the hosted worker, which holds its own GitHub access.
+const legacyWorker={connections:[],capabilities:new Set(['t3']),guidance:'resume',unmediatedEffects:true};
 // Enrollment never revives an ended relationship. A new relationship requires an explicit future transition.
 export function ensureWorkerRelationship(db,worker,pattern='outbound_only') {
   db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at)
@@ -94,7 +95,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish']);
+    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish','unmediated_effects']);
     if(config.publish!==undefined&&!['patch','draft_pr'].includes(config.publish)) fail(`${name}.publish must be "patch" or "draft_pr"`);
     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
     if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
@@ -117,9 +118,12 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(config.workspaceAllowed!==undefined&&typeof config.workspaceAllowed!=='boolean') fail(`${name}.workspaceAllowed must be boolean`);
     // auto_implementation: the owner lets the bridge pick this worker for implementation work that names no worker.
     if(config.auto_implementation!==undefined&&typeof config.auto_implementation!=='boolean') fail(`${name}.auto_implementation must be boolean`);
+    // unmediated_effects: the owner declares whether this worker can act outside Dalan with its own credentials (for
+    // example push to GitHub). Absent means undeclared: its expired jobs stay held instead of being released by the fence.
+    if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...repoSettings,
+    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');
@@ -145,7 +149,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
   }};
 }
 
-const destinationFields=['operator','provider','data_categories','retention','training','terms'];
+const destinationFields=['operator','provider','data_categories','retention','training','terms','region'];
 function parseDestinationDeclaration(value) {
   object(value,destinationFields);
   const result={};
@@ -158,10 +162,17 @@ function parseDestinationDeclaration(value) {
     } else {
       if(entry!==null&&(typeof entry!=='string'||!entry.trim()||entry.length>2048))
         fail('destination.'+field+' must be null or a nonempty string of at most 2048 characters');
-      result[field]=entry;
+      // An omitted or null region must leave old, approved revisions unchanged.
+      if(field!=='region'||entry!==null) result[field]=entry;
     }
   }
   return result;
+}
+// Read-only owner view. Do not derive declarations from names, connections, or permissions.
+export function workerDestinationDeclarations(profile) {
+  return Object.fromEntries([...profile.workers].map(([worker,config])=>[
+    worker,Object.fromEntries(destinationFields.map(field=>[field,config.destination?.[field]??'undeclared'])),
+  ]));
 }
 // The digest of the connections a worker has now. A retry compares it with the approved snapshot without a full disclosure.
 export function connectionsDigest(profile,worker) {
@@ -173,7 +184,7 @@ export function connectionsDigest(profile,worker) {
 }
 // Identity covers the normalized declaration, worker, execution and connection identities.
 // Repository policy is a separate current restriction, not part of destination identity.
-export function destinationDisclosure(profile,worker,execution,assignment={}) {
+export function destinationDisclosure(profile,worker,execution,assignment={},{repoConfirmed=()=>false}={}) {
   if(!profile?.workers||!profile.workers.has(worker))throw new Error('destination configuration unavailable for worker '+worker);
   const declaration=profile.workers.get(worker).destination;
   if(declaration===undefined)return null;
@@ -190,8 +201,8 @@ export function destinationDisclosure(profile,worker,execution,assignment={}) {
   const revision='sha256:'+createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const repositories=(assignment.inputs??[]).filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
   return {...identity,revision,
-    assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]===null?'unknown':'declared']))},
-    policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)),repositories}};
+    assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]==null?'unknown':'declared']))},
+    policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)||repoConfirmed(repo)),repositories}};
 }
 export function destinationDifferences(approved,current) {
   const fields=['worker','execution','connections_digest',...destinationFields];

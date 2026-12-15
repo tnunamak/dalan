@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 test('admission and report parity over the bridge', async t => {
   const root=path.join(os.homedir(),'.tmp');
@@ -49,7 +50,7 @@ test('admission and report parity over the bridge', async t => {
     });
     req.on('error',reject);
     req.setTimeout(5000,()=>req.destroy(new Error('fixture admin request timed out')));
-    req.end(body?JSON.stringify(body):undefined);
+    req.end(body?JSON.stringify(withConsumer(route,body)):undefined);
   });
   const rpc=async(method,params={})=>{
     const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
@@ -83,6 +84,9 @@ test('admission and report parity over the bridge', async t => {
       assert.equal((await admin(`/get?id=${requestId}&peek=1`)).value.status,'queued');
     } finally {
       assert.equal((await admin('/break',{clear:true})).status,200);
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, so this
+      // fixture job must not stay queued ahead of the jobs the next test claims.
+      assert.equal((await admin('/cancel',{id:requestId,reason:'Fixture done'})).status,200);
     }
   });
 

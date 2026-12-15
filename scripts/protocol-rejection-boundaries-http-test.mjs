@@ -33,7 +33,7 @@ try {
       inputs:implementation?[{github_repo:'example-owner/fixture',base_sha:base}]:[],
       execution_scope:implementation?'implementation':'read-only',scope_paths:implementation?['.']:[],expected_output:'evidence',
       protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:adapter.baseMs+retention}};
-    ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',execution:'worker',owner_token:token,command_key:'submit'}));
+    ok(await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment,delivery:'none',execution:'worker',owner_token:token,command_key:'submit'}));
     return {id,token};
   }
   const {id,token}=await submit('snapshot-rejection',{implementation:true});

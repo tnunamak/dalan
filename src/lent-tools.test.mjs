@@ -328,6 +328,20 @@ test('a claim whose lease has run out cannot start a run, even while the job row
   } finally { f.cleanup(); }
 });
 
+test('a run starts only for the session holding the current claim, not another subject of the same worker (W1-20)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'held_only', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'command', argv: ['/bin/true'] } }));
+    const subject = f.store.db.prepare("SELECT subject FROM claims WHERE request_id='req_00000001'").get().subject;
+    const hash = f.registry.listTools('dot').tools.find(t => t.name === 'held_only').schema_hash;
+    const call = (context, key) => f.registry.callTool({ worker: 'dot', tool: 'held_only', class: 'write', args: {}, schema_hash: hash, idempotency_key: key, context });
+    await assert.rejects(call({ subject: `${subject}-earlier-epoch` }, 'k-stale'), error => error.code === 'no_active_claim');
+    assert.equal(f.lent.forRequest('req_00000001').length, 0, 'a refused start leaves no run record');
+    const started = await call({ subject }, 'k-holder');
+    assert.ok(started.result?.run_id ?? started.run_id, `the holding session starts its run: ${JSON.stringify(started)}`);
+  } finally { f.cleanup(); }
+});
+
 test('a submitted archive snapshot is read-class and claim-scoped, without a runner', async () => {
   const f = fixture();
   const text = 'x'.repeat(4095) + 'é\nfinal receipt\n';

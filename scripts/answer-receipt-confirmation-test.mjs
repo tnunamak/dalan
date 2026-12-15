@@ -7,7 +7,8 @@ import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
 const originalHome=process.env.HOME;
 const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'answer-receipt-'));
 process.env.HOME=scratch;
-const a=new DotBridgeAdapter();
+// The questions-v1 catalog carries both the question tools and release; the default fixture profile has no release.
+const a=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'questions-v1'}});
 const owner='fixture-owner-capability';
 const text='fixture committed answer';
 const question='fixture-question';
@@ -35,6 +36,8 @@ try {
   await submit(id);
   const first=await claim(id,'W1','fixture-first');
   ok(await a.mcp('W1','ask_question',{request_id:id,claim_id:first.claim_id,question_id:question,text:'Please confirm the fixture'}),'ask');
+  // The question parks the asking run; the run proves its stop with release before the answer arrives.
+  ok(await a.mcp('W1','release',{request_id:id,claim_id:first.claim_id,epoch:first.epoch}),'release');
 
   // Fault at the client boundary: the real owner HTTP call commits, but the caller
   // does not retain or use the response. Restart before confirming that receipt.
@@ -47,16 +50,15 @@ try {
   assert.ok((await reply(id,owner,'different fixture answer')).error,'modified text cannot overwrite the answer');
   assert.ok((await reply(id,'different-fixture-owner')).error,'a different owner cannot confirm it');
 
-  await a.control({op:'advance',to:61000});
-  await a.tick();
   const next=await claim(id,'W2','fixture-second');
   assert.equal(next.epoch,first.epoch+1);
   const regranted=snapshot(id);
   assert.deepEqual(ok(await reply(id),'retry after regrant'),expected(id));
   assert.deepEqual(snapshot(id),regranted);
   assert.ok((await a.mcp('W1','consume_answer',{request_id:id,claim_id:first.claim_id,question_id:question})).error);
-  assert.ok((await a.mcp('W2','consume_answer',{request_id:id,claim_id:next.claim_id,question_id:question})).error);
-  for (const [who,grant] of [['W1',first],['W2',next]]) {
+  // The owner retries never renew authority: only the successor's own consume reads the answer, once.
+  assert.equal(ok(await a.mcp('W2','consume_answer',{request_id:id,claim_id:next.claim_id,question_id:question}),'successor consume').answer,text);
+  for (const [who,grant] of [['W1',first]]) {
     const observed=await a.mcp(who,'get',{request_id:id,claim_id:grant.claim_id});
     assert.equal(JSON.stringify(observed).includes(text),false,'worker get never replays the old answer');
   }
@@ -72,6 +74,7 @@ try {
   const humanClaim=await claim(humanId,'W1','fixture-human');
   ok(await a.mcp('W1','ask_question',{request_id:humanId,claim_id:humanClaim.claim_id,question_id:question,
     purpose:'human_decision',text:'Inert human-purpose fixture'}),'human-purpose ask');
+  ok(await a.mcp('W1','release',{request_id:humanId,claim_id:humanClaim.claim_id,epoch:humanClaim.epoch}),'human release');
   assert.ok((await reply(humanId)).error,'owner capability alone is not human approval');
   assert.equal(a.q1('SELECT answered_at FROM job_questions WHERE request_id=? AND question_id=?',humanId,question)?.answered_at,null);
   console.log('answer-receipt-confirmation-test: ok');

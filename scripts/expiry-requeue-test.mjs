@@ -306,7 +306,8 @@ try {
   // F6. Migration 59 preserves a populated schema-58 database, not just an empty fixture.
   {
     const file=join(home,'populated-v58.db');let s=new Store(file,{now:()=>now,limits});
-    for(const id of ['mg_queued','mg_claimed','mg_finished']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
+        // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; jobs are submitted in claim order; mg_queued stays queued.
+    for(const id of ['mg_claimed','mg_finished','mg_queued']) s.submit(payload(id,iso(now+HOUR)),{mode:'none'},'','owner');
     const c=s.claim('mg_claimed','dot','local-principal',6),f=s.claim('mg_finished','dot','local-principal',6);
     s.finish('mg_finished',f.claim_id,'completed','done','ok');
     // DROP and ADD may reorder SQLite columns without changing the saved data.
@@ -318,7 +319,7 @@ try {
     const before=snapshot();
     s.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===83,'F6 expected schema 83');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===86,'F6 expected schema 86');
     deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
@@ -329,7 +330,7 @@ try {
   // migration 59 on a fresh database: column present, existing rows default to 0.
   {
     const s=fresh('migration');
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===83,'schema 83 after migration 59');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===86,'schema 86 after migration 59');
     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);

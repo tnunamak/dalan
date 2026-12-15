@@ -87,6 +87,17 @@ try {
   await refused(id,()=>observer.observeStop(id,{},cmd),/unauthorized/);
   const next=job('new-epoch');
   now+=1001;
+  // v3 W1.2: an expired native epoch is held until real stop proof; a confirmed observation of the held epoch is that proof.
+  assert.deepEqual(store.sweepStaleLeases().held,[next.id]);
+  await assert.rejects(async()=>store.claim(next.id,'next','subject',20,null,'dot','next-acq',1000,
+    {key:'next',revision:store.protocolRevision(next.id),epoch:next.c.epoch}),/stop_unproved/);
+  evidence.set('held',{binding:next.b,verified:true,stopped:false,remaining_pids:[42]});
+  await observer.observeStop(next.id,authority,input(next.id,'held-running','unverified','held'));
+  assert.equal(store.stopUnprovedHold(next.id,next.c.claim_id).resolved_at,null,'an unverified stop keeps the hold');
+  evidence.set('held-stop',valid(next.b));
+  await observer.observeStop(next.id,authority,input(next.id,'held-stop','confirmed','held-stop'));
+  const proved=store.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=?').get(next.id);
+  assert.equal(proved.resolution,'stop_proved');assert.match(proved.resolved_by,/^observer:observer-1: held-stop/);
   const c2=store.claim(next.id,'next','subject',20,null,'dot','next-acq',1000,
     {key:'next',revision:store.protocolRevision(next.id),epoch:next.c.epoch});
   evidence.set('old',valid(next.b));

@@ -1,6 +1,6 @@
 # A question can outlive its parent's run
 
-Run `node scripts/question-relationship-e2e.mjs` from the repository root. This standalone acceptance test runs the same worker conversation twice: an owner using the CLI with `--deliver none` and `dalan wait`, and an owner using a T3 destination. It uses an isolated HOME, a real server process, real SQLite transactions and authenticated MCP worker calls. The deterministic demo worker is the script's `worker` function; it calls the real claim, question, renewal, consumption and finish handlers. No model or live T3 service runs.
+Run `node scripts/question-relationship-e2e.mjs` from the repository root. This standalone acceptance test runs the same worker conversation twice: an owner using the CLI with `--consumer owner-digest` and `dalan wait`, and an owner using a T3 destination. It uses an isolated HOME, a real server process, real SQLite transactions and authenticated MCP worker calls. The deterministic demo worker is the script's `worker` function; it calls the real claim, question, renewal, consumption and finish handlers. No model or live T3 service runs.
 
 The parent finishes its run before the worker asks whether to return JSON or plain text. The question remains identified as `Q` on the job. The CLI owner discovers it through `dalan wait` (exit 3), then lists it through `dalan questions`. The T3 owner receives one question notification on its bound thread. Two scheduler passes must not produce a duplicate.
 

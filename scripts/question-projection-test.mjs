@@ -16,21 +16,27 @@ const job=id=>{
 };
 const identified=(id,grant)=>{
   store.askQuestion(id,grant.claim_id,'Q','identified question','subject');
+  store.releaseWorkerClaim(id,grant.claim_id,grant.epoch,undefined,{subject:'subject'});
   store.answerQuestion(id,'Q','identified answer');
-  store.consumeAnswer(id,grant.claim_id,'Q','subject');
+  const next=store.claim(id,'worker','subject',100);
+  store.consumeAnswer(id,next.claim_id,'Q','subject');
+  return next;
 };
 try {
-  const later=job('later');identified('later',later);
+  let later=job('later');later=identified('later',later);
+  now++;store.progress('later',later.claim_id,'resumed with the answer','subject');
   assert.equal(adapter.deriveState('later'),'running','consumed identified question alone must not remain waiting');
   now++;store.progress('later',later.claim_id,'QUESTION: Which second option?','subject');
   assert.equal(adapter.deriveState('later'),'awaiting_input','later native legacy waiting must survive identified consumption');
   now++;store.note('later','legacy answer');
   assert.equal(adapter.deriveState('later'),'running');
 
+  // A legacy question on the asking run cannot be asked again once a parked question ends that run's grant, so the old
+  // run's legacy waiting must not leak into the successor's state.
   const earlier=job('earlier');store.progress('earlier',earlier.claim_id,'QUESTION: legacy first','subject');
-  now++;identified('earlier',earlier);
-  assert.equal(adapter.deriveState('earlier'),'awaiting_input','identified consumption cannot answer an independent legacy question');
-  now++;store.note('earlier','legacy answer');
+  now++;const resumed=identified('earlier',earlier);
+  assert.equal(adapter.deriveState('earlier'),'leased','a superseded run\'s legacy waiting does not project onto its successor');
+  now++;store.progress('earlier',resumed.claim_id,'resumed with the answer','subject');
   assert.equal(adapter.deriveState('earlier'),'running');
-  console.log('PASS identified-only consumption, both legacy question orders and ordinary owner-note resolution project native facts');
+  console.log('PASS identified-only consumption, legacy question after consumption, a superseded legacy question and ordinary owner-note resolution project native facts');
 } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}

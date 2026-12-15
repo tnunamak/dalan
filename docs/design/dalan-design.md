@@ -25,16 +25,16 @@ The dimensions come from a published taxonomy of remote-agent delegation (lifecy
 | Action surface | Workers act through bridge tools (read, apply patch, run an owner-approved check, call an owner-registered tool). Owner-lent commands run on the owner's computer only when the owner configures them. | Live | Lent commands have no isolation option: they run as the owner's user with network access. |
 | Durability and lineage | Every state change is a fenced transaction. A lost reply on submit or claim is recovered with the original operation's identity (tested and model-checked). | Live | Nothing important. Lineage content is the Context gap. |
 | Job graphs | Deliberately not in the protocol. A job can follow one finished job. | Live | Nothing, until measured demand shows a gain. |
-| Verification | Only the bridge can issue "verified". A worker can only attest. | Live, never fires | Every delegated result in a 7-day window was "not run". Most had no owner check plan. The W5 design has no code. |
-| Integration | The worker never pushes. The owner's computer applies the sealed patch or opens a draft pull request. | Live (W3 built, not wired) | When the base branch has moved, the change is published on the old base without a new check. |
-| Acceptance | The owner records a decision: accepted, applied, not useful, or stale. | Live | Two thirds of finished work never gets a decision. A decision does not say whether a person, an agent or a policy made it, and it is not tied to the exact result bytes. |
+| Verification | Only the bridge can issue "verified". A worker can only attest. | Live, never fires | Every delegated result in a 7-day window was "not run". Most had no owner check plan. The forge-check and check-plan routes of DD9 are in release 0.9.78; W5 slices 2 to 5 are not built by decision (DD9). |
+| Integration | The worker never pushes. The owner's computer applies the sealed patch or opens a draft pull request. | Live (W3 wired) | A moved base publishes the original verified commit with a "base advanced since verification" receipt, never a rebase (v3:479). Publication needs the job's passed owner host check (v3:455). A draft opens only on a fenced route: one owner service and one gh login (v3:476 as amended). |
+| Acceptance | The owner records a decision: accepted, applied, not useful, or stale. A read-only result its named consumer received is accepted by rule (actor kind policy, bound to the result digest) unless a decision already exists. A patch result is never decided by receipt. | Partly live | Two thirds of finished work never got a decision before consumers were named; the receipt rule closes that for read-only work only. Steward decisions are stamped policy. Whether acceptance counts change only because agents accept their own work is not yet measured. |
 | Authority | Separate, revocable grants: owner capability, claim lease, connection, tool grants, destination approvals. Every effect checks current authority. | Live | Tool grants never expire. |
 | Approval gates | Applying a patch binds to its digest and base. Merging is gated by the forge's own rules on the exact head. | Live | No approval binds to the head that a draft pull request publishes. The destination gate is off on every worker. |
 | Data flow | Worker profiles can declare provider, operator, data categories, retention and training use. | Live, unused | No worker declares them. There is no region field. Job text is kept forever, and no command removes it. |
 | Cost per accepted result | Not decided. | Missing | No cost or effort is recorded, so cost per accepted result cannot be computed. |
 | Attention | v3 sets notice caps per chain, binding and owner. | Designed | The caps are not in code. Review minutes and interrupts are not measured. |
 | Steering | Questions and answers are fenced to the current attempt and acknowledged. A correction makes a new revision. | Live | A running worker gets no acknowledged correction, and cancel does not stop its compute. |
-| Delivery and wake | Workers: webhook push where the worker supports it, otherwise polling. Requesters: inbox recovery for all; native wake for Claude Code (MCP Tasks) and T3. | Partly live | In a 7-day window, 8,055 of 8,056 jobs had no result delivery. The W2 return path is built, not wired. An exited session is never woken. |
+| Delivery and wake | Workers: webhook push where the worker supports it, otherwise polling. Requesters: inbox recovery for all; native wake for Claude Code (MCP Tasks) and T3; opt-in resume of an exited Claude Code session (`dalan wake on`). Every job also names a consumer, separate from the route; delivery says where a result went, a consumption receipt says the consumer took it in. `--deliver none` alone no longer implies anyone will read it. | Partly live | In a 7-day window, 8,055 of 8,056 jobs had no result delivery. Wake on result is built, off by default and refused for now (v3 Amendment 5: no automatic start until host receipt and quiet hours are live): it resumes an exited Claude Code session once per result, within 2 per chain, 6 per session and 12 per owner per day. The W2 fence is not wired; a per-job permit stands in. Other harnesses are not built. |
 | Vendor reliability | Failure types: expired, owner cancelled, lease expired, worker blocked, usage break, adapter error, check failed and more (`src/failure-type.mjs#failureTypes`). | Live, partly | Most types are guessed from the worker's prose. Break detection works only for a worker named `dot`. There is no type for a usage cap or a provider refusal. |
 | Hosting boundary | One Node service on the owner's computer, a public HTTPS route for hosted workers, built-in OAuth, SQLite. | Live | Gozar is loaded even when the owner brings their own proxy. Owner names (`dot`) remain in the core. GitHub is the only forge. |
 | Portability | Jobs live in the bridge, not in the client, so switching the requesting client keeps them. Adapters exist for MCP, MCP Tasks, A2A and ACP. | Live | A queued job cannot move to another worker. |
@@ -125,11 +125,65 @@ Acceptance by kind of work:
 
 **Would be wrong if:** an isolated lent command can read a file under the owner's home directory.
 
+### DD9. Checks for any repository come from the forge and the owner's check plan; W5's own check machinery is not built
+
+**Governed by:** target-architecture-v3.md Amendment 3 (2026-12-14, PR #983). It supersedes this proposal where they differ.
+
+W5 designs a second way to check a change: a durable finish intake, a supervised offline check, a dependency broker that fetches only admitted package objects, and an adapter that must be qualified for each language and package manager. The supervised offline check, the dependency broker and the qualified adapters have no code. The finish intake reuses the existing finish path.
+
+**Decision:** do not build W5 slices 2 to 5. In v1 a change is checked in two ways, both live in release 0.9.78:
+- the repository's own CI on the exact head of the pull request (DD3; shown by `dalan get` since #974). A pull request exists only where the owner, or the owner's tooling, opened it. This decision enables no draft or branch effect. A result with no pull request has no forge check and says "not checked".
+- the owner's check plan, run on the owner's computer and set up with `dalan checks enable` (#946). The owner approves the plan digest, including the setup command. Repository content and detection can propose a plan. They never approve it. The setup command installs dependencies for Python, Rust and other non-JS repositories (#947). Those dependencies are not pinned and not offline, and the result says so.
+
+Neither way is an offline check, and a result never says it is.
+
+W5.1 and items 1 and 2 of W5.3 stay mandatory now: staged intake and one intake transaction, so a finish is accepted once even while another job's check is busy. Only the item 3 supervisor and the linked-verification intent wait. They end when each is built and passes its W5.4 rows. The measurement of a finish that was lost or recorded twice while a check was running stays as the falsifier. It is not a gate before a build.
+
+**Reason:** hosted coding agents (Copilot's coding agent, Codex cloud) check agent work with the repository's own CI and nothing else. A broker and a qualified adapter per package manager re-implement trust decisions that the package manager and the repository's lockfile already make, and they must be redone for each language. One owner who already trusts the repository's CI and setup command gains little from them.
+
+**Trigger to build the deferred parts:** an owner whose repository can be checked by neither route is told "not checked". That request is the trigger. It is not a failure.
+
+**Would be wrong if:** a repository that an owner plan could check is reported "not checked" with no plan offered, a result for a repository that neither route can check reads as checked, a finish is lost or duplicated while a host check runs, or a result reads as offline or pinned when its check ran an owner setup command.
+
+### DD10. Do not wire W6's tenant enrollment, origin proof or human composer
+
+**Governed by:** target-architecture-v3.md Amendment 4 (2026-12-14, PR #983). It supersedes this proposal where they differ.
+
+W6 is built as modules with tests (`src/w6-*.mjs`) but no command or route calls them. They provide: enrollment that keeps several owners (tenants) apart on one host, an external proof that a public address belongs to the owner, a journal for moving a bridge to a new release or restoring it, a composer that proves a job came from a human's own typing, and a direct-intent contract for that composer.
+
+**Decision:** do not wire them. The onboarding outcome they were for is delivered by smaller changes in release 0.9.78:
+- a shorter first run, repository tools added later, and no route service when the owner brings their own address (#973);
+- adding and removing workers after install (#943);
+- a return to an earlier release with jobs intact, and backups (#976). The return is forward repair. Backups open as read-only archives. There is no managed writable restore until W6 enrollment is built. The cutover journal stays unwired and is not a way to restore;
+- first MCP calls that work in any client (#962).
+
+**Mandatory now:** every route is confirmation-required. The owner confirms once, at pairing, for the relationship's standing scope. A submit outside that scope needs a fresh confirmation. It is never a per-job click: the model prepares a W4 preview only, and approval is the authenticated actor's exact commit under that preview. Also mandatory now:
+- one owner per bridge (the one-owner lock);
+- the W6.1 roles;
+- plan-digest approvals;
+- a pairing grants no repository, check, spend, publication or recipient access;
+- an owner-managed HTTPS origin is recorded as owner-asserted and shown as "origin unverified";
+- a credential or result goes only to a recipient the owner selected exactly (role, binding generation, origin, expiry and policy).
+
+**Reason:** the same as DD1. A bridge has one owner, so separating tenants protects against a contention that does not exist. The composer and the first-job proof (W7) depend on the W1 allocator and the W4 commitment, which are not wired (DD1), and on per-harness qualification that has no route today. The modules stay in the tree with their tests, so the decision can be reversed without new design. Each deferred part ends when it is built and passes its named gate rows. Until then, enrolling a second tenant, qualifying a route that needs origin proof, and enabling the composer, the direct-act contract or the attestor are refused.
+
+**Would be wrong if:** one bridge serves more than one owner, a job is admitted from a relationship the owner did not pair through the owner-opened pairing window, a job outside the standing scope is admitted without an authenticated actor's fresh confirmation (a present failure, not evidence to reverse DD10), or a credential or result goes to an origin the owner did not select exactly.
+
+### DD11. Every job names who takes its result, and taking it is recorded
+
+**Decision:** a job is admitted with a named consumer (an agent session, a T3 thread, the steward, or the owner's digest by explicit choice), stored apart from its delivery route. A submit that names none is refused on the current contract version. An older-version submit that names none is admitted as `unnamed-legacy` until the cutover release in `W1_LEGACY_ADMISSION_CUTOVER_RELEASE` (0.9.82, v3 lines 59 and 62) and refused from it (Lead ruling D2 with audit ruling (g), 12-14). The error carries the fix, which says to update the plugin. Rows admitted earlier keep reading as `unnamed-legacy`. When the consumer reads the result (get, wait, inbox mark-read, recovery, a steward pass) one receipt is recorded per job and consumer, with the time, the result digest and the path. A different caller, a listing, a notice, a wake or a peek records nothing, and a session name picked up from the environment is never a receipt by itself. A read-only result that its consumer received is accepted by policy under DD5; a patch is not. Receiving a result also settles that job's waiting notice. Status lists finished results with no receipt, by consumer kind, with the oldest age.
+
+**Why a new receipt record:** none of the existing records can hold it. The consumed event is one per job with no consumer or digest; the result acknowledgment table is T3 delivery evidence; waiter delivery rows are delivery. Receipt evidence stays distinct from delivery evidence.
+
+**Reason:** in a 7-day window 8,055 of 8,056 jobs had no result delivery, and two thirds of finished work was never decided, because nothing said who was meant to read it. Message systems separate delivery from consumption: AMQP consumer acknowledgment is not a broker's publish confirm, and Kafka consumer groups record consumed offsets per group and partition, apart from the log itself. Naming the consumer at admission is what lets an unread result be counted against someone.
+
+**Would be wrong if:** a result is marked received by something other than its consumer, or agents choose `owner-digest` only to silence the refusal and nobody reads the digest (the status count by kind would show it).
+
 ## Who closes each gap
 
 | Gap | Owner |
 |---|---|
-| Wire W2 (result return and wake), W3 (publication), W5 (checks for any repository), W6 (onboarding); follow-up with result; acknowledged corrections; hosting and owner names in core; onboarding steps; attention caps; DD3 | the "finish the product for any client and repo" work |
+| Wire W2 (result return and wake) and W3 (publication); W5 and W6 by DD9 and DD10; follow-up with result; acknowledged corrections; hosting and owner names in core; onboarding steps; attention caps; DD3 | the "finish the product for any client and repo" work |
 | DD4 pickup deadline and re-placement; typed vendor faults; storing the admission verdict and scope rewrite | the "hosted workers finish reliably" work |
 | A moved base becomes a new candidate with new checks; decisions as a landing outcome for every job kind; landing as a product feature | the "orchestration on the product" work |
 | DD2 label, DD5, DD6, DD7, DD8; cost and effort per accepted result | the design-audit work that wrote this page |

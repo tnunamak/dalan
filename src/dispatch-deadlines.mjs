@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {PickupEvidence,migratePickupEvidence} from './pickup-evidence.mjs';
 
 // Pickup is about a queued job; start is about one lease. Neither is a queue poll.
 export function migrateDispatchDeadlines(db) {
@@ -29,10 +30,12 @@ export function migrateDispatchDeadlines(db) {
       observable INTEGER NOT NULL,
       started_at TEXT,
       lapsed_at TEXT,
-      closed_at TEXT
+      closed_at TEXT,
+      policy TEXT
     );
     CREATE INDEX IF NOT EXISTS start_current_worker ON start_deadlines(worker,opened_at,claim_id) WHERE closed_at IS NULL;
   `);
+  migratePickupEvidence(db);
 }
 
 export function pickupAge(row,now) {
@@ -203,6 +206,7 @@ export class DispatchDeadlines {
   constructor(db,{observeSettlements=false}={}) {
     this.db=db;
     this.observeSettlements=observeSettlements===true;
+    this.evidence=new PickupEvidence(db);
     if(this.observeSettlements) this.db.exec(roundIndexes);
   }
   selectLapsedRound(context) {
@@ -424,28 +428,37 @@ export class DispatchDeadlines {
     const open=this.db.prepare(`INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms)
       VALUES(?,?,?,?,?,?) ON CONFLICT(request_id) WHERE closed_at IS NULL DO NOTHING`);
     let inserted=0;
-    for(const job of jobs) inserted+=open.run(job.request_id,worker,wakeId,capacity.state,at,bound).changes;
+    for(const job of jobs) {
+      inserted+=open.run(job.request_id,worker,wakeId,capacity.state,at,bound).changes;
+      // An accepted wake is a transport receipt for this job, never started work.
+      this.evidence.stage({requestId:job.request_id},'receipt',at);
+    }
     if(this.observeSettlements&&inserted) this.#recordSettlement(at,0,0,{stage:'pickup_registered',source:'accepted_wake'});
   }
-  claim({requestId,claimId,worker,at,bound,observable}) {
+  claim({requestId,claimId,worker,at,bound,observable,policy=null}) {
     this.#requireObservationTransaction();
+    // A grant is the matching healthy closure of this job's pickup stall.
+    this.evidence.stage({requestId},'granted',at);
     this.db.prepare(`UPDATE pickup_deadlines SET closed_at=?,closed_reason=CASE WHEN worker=? THEN 'claimed' ELSE 'claimed_elsewhere' END,claim_id=?
       WHERE request_id=? AND closed_at IS NULL`).run(at,worker,claimId,requestId);
     this.db.prepare('UPDATE start_deadlines SET closed_at=? WHERE request_id=? AND closed_at IS NULL').run(at,requestId);
-    this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable)
-      VALUES(?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable));
+    this.db.prepare(`INSERT INTO start_deadlines(claim_id,request_id,worker,opened_at,bound_ms,observable,policy)
+      VALUES(?,?,?,?,?,?,?)`).run(claimId,requestId,worker,at,bound,Number(observable),policy);
     if(this.observeSettlements) this.#recordSettlement(at,0,0,{stage:'grant_recorded',source:'claim_grant'});
   }
   started(claimId,at,source) {
     this.#requireObservationTransaction();
     const {changes}=this.db.prepare(`UPDATE start_deadlines SET started_at=?
       WHERE claim_id=? AND observable=1 AND started_at IS NULL AND closed_at IS NULL`).run(at,claimId);
+    if(changes) this.evidence.stage({claimId},'started',at);
     if(this.observeSettlements&&changes&&milestoneSources.work_started.includes(source)) {
       this.#recordSettlement(at,0,0,{stage:'work_started',source});
     }
   }
   closePickup(requestId,reason,at) {
-    return this.db.prepare('UPDATE pickup_deadlines SET closed_at=?,closed_reason=? WHERE request_id=? AND closed_at IS NULL').run(at,reason,requestId);
+    const result=this.db.prepare('UPDATE pickup_deadlines SET closed_at=?,closed_reason=? WHERE request_id=? AND closed_at IS NULL').run(at,reason,requestId);
+    if(result.changes) this.evidence.closeTerminal(requestId,reason,at);
+    return result;
   }
   clock(worker,at,allLanesStarted) {
     if(allLanesStarted) {
@@ -495,7 +508,7 @@ export class DispatchDeadlines {
     for(const row of rows) awaitingWake.delete(row.request_id);
     const pickupItems=rows.map(row=>({request_id:row.request_id,state:row.lapsed_at?'lapsed':'open',
       opened_at:row.opened_at,age_ms:pickupAge(row,now),bound_ms:row.bound_ms,capacity_state:row.capacity_state,
-      wake_id:row.wake_id,lapsed_at:row.lapsed_at,paused_since:row.paused_since}));
+      wake_id:row.wake_id,lapsed_at:row.lapsed_at,paused_since:row.paused_since,...this.evidence.fields(row,now)}));
     const startItems=starts.map(row=>({request_id:row.request_id,claim_id:row.claim_id,state:!row.observable?'not_observable':row.lapsed_at?'lapsed':'open',
       opened_at:row.opened_at,age_ms:Math.max(0,now-Date.parse(row.opened_at)),bound_ms:row.observable?row.bound_ms:null,lapsed_at:row.lapsed_at}));
     const pickupLapsed=rows.filter(row=>row.lapsed_at).length;

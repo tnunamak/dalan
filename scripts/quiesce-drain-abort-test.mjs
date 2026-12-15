@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
@@ -88,7 +89,7 @@ async function abortWith(signal,code,reqId,otherId,note) {
 }
 const admin=(route,method='GET',body)=>new Promise((resolve,reject)=>{
   const q=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});
-  q.on('error',reject);q.end(method==='GET'?undefined:JSON.stringify(body??{}));
+  q.on('error',reject);q.end(method==='GET'?undefined:JSON.stringify(withConsumer(route,body??{})));
 });
 try {
   start();

@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { readLines, listGenerations } from '../src/request-log.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const root = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = path.join(os.homedir(), '.tmp');
@@ -94,7 +95,7 @@ async function request(body, auth = bearer, method = 'POST') {
 const rpc = (method, params = {}, auth = bearer) => request(JSON.stringify({ jsonrpc: '2.0', id: 'private-rpc-id', method, params }), auth);
 const tool = (name, args = {}, auth = bearer) => rpc('tools/call', { name, arguments: args }, auth);
 const admin = body => new Promise((resolve, reject) => {
-  const bytes = JSON.stringify(body);
+  const bytes = JSON.stringify(withConsumer('/submit', body));
   const req = http.request({ socketPath: adminSocketPath(path.join(home, '.local/share/dot-bridge')), path: '/submit', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes) } }, res => {
     let value = '';
     res.on('data', chunk => { value += chunk; });

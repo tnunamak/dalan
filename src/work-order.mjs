@@ -10,6 +10,7 @@
 // preflight) and maps what they throw to typed reasons {code, field, message, fix}. It writes nothing to the store: the same
 // call serves `submit --dry-run` and the real submit, so a preview cannot disagree with the decision. The checks read the pinned
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
+import { acceptabilityOf } from './refusal-acceptability.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
 import { HOST_CHECK_SCOPE_FIX, safeExcludedScopePath } from './requester-advice.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
@@ -95,6 +96,7 @@ const rules = [
     ? { verdict: 'reject', code: 'capability_unsupported', field: 'required_capabilities', message: `${m[1]} ${m[2]}`, fix: 'drop this required capability or run the job where the backend supports it' }
     : { verdict: 'defer', code: 'capability_unavailable', field: 'required_capabilities', message: `${m[1]}: ${m[2]}`, fix: 'wait until the host provides it (install the executor), or submit with --execution worker', retry: true, blocking: true }],
   [/^(?:worker|dot) queue is full \((\d+) queued, in-flight cap (\d+)\)/, m => ({ verdict: 'defer', code: 'queue_full', field: 'max_queued', message: m.input, fix: 'wait for queued work to drain, or raise max_queued', retry: true })],
+  [/^settlement_(capacity_full|service_unverified): /, m => ({ verdict: 'defer', code: `settlement_${m[1]}`, field: 'assignment', message: m.input, fix: m[1] === 'capacity_full' ? 'wait for open jobs to end, or ask the operator to raise settlement_capacity' : 'wait for the bridge to show it is ending overdue jobs again', retry: true })],
   [/^background_capacity_full$/, () => ({ verdict: 'defer', code: 'background_capacity_full', field: 'priority', message: 'background lane is full', fix: 'wait for background work to drain', retry: true })],
   [/^invalid (assignment|delivery|max_queued|review|background|allow_main|exclude_sensitive|required_capabilities|execution|sensitive scope override|dry_run|queue_anyway|\w+)\b/, m => ({ verdict: 'reject', code: 'invalid_schema', field: m[1].replace(/ /g, '_'), message: m.input, fix: `correct ${m[1]} (see docs/usage.md, Submit)` })],
   [/^unknown sensitive scope override/, m => ({ verdict: 'reject', code: 'unknown_override', field: 'sensitive_scope_override', message: m.input, fix: 'use an exception id from the submission policy' })],
@@ -111,6 +113,12 @@ export function reasonsFromError(error) {
   if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
       fix:'Use named checks authorized by the repository owner verification plan.'}];
+  if(error?.code==='invalid_publication')
+    return [{verdict:'reject',code:error.code,field:'publication',message,
+      fix:'Set publication to patch_only, branch or draft (dalan submit --publication VALUE, or assignment.publication).'}];
+  if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
+    return [{verdict:'reject',code:error.code,field:'return_mode',message,
+      fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];
   if(error?.code==='context_too_large'||message==='context_too_large')
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   const out = [];
@@ -151,7 +159,7 @@ export const strongest = reasons => reasons.reduce((v, r) => rank[r.verdict] > r
 // Reasons as the public shape {code, field, message, fix, ...hints}.
 // A `blocking` defer is a host that cannot run the job at all (no executor, unmet check prerequisite): it always refuses, and
 // --queue-anyway does not apply, because a queued job would only fail later.
-const publicReason = ({ verdict, retry, blocking, ...r }) => r;
+const publicReason = ({ verdict, retry, blocking, ...r }) => ({ ...r, acceptable: acceptabilityOf(r.code) });
 function inputShape(inputs=[]) {
   const repositoryPins=[];
   for(const input of listOf(inputs)) {

@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 import { requesterTransportReceipt } from '../src/requester-transport-receipt.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const seed = Number(process.env.CLAIM_REPLY_SEED ?? 20261007);
@@ -71,7 +72,7 @@ async function start() {
 }
 function admin(path, payload) {
   return new Promise((resolve, reject) => {
-    const body = payload ? JSON.stringify(payload) : '';
+    const body = payload ? JSON.stringify(withConsumer(path, payload)) : '';
     const req = http.request({ socketPath: join(home, '.local/share/dot-bridge/admin.sock'),
       path, method: payload ? 'POST' : 'GET',
       headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }

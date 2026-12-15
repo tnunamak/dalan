@@ -20,7 +20,7 @@ fs.writeFileSync(path.join(trial, '.dalan-trial'), '');
 const binDir = path.join(tmp, 'bin');
 fs.mkdirSync(binDir);
 fs.symlinkSync(path.resolve('bin/dalan.mjs'), path.join(binDir, 'dalan'));
-const env = extra => { const e = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: realHome, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
+const env = extra => { const e = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: realHome, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER']) if (!(k in extra)) delete e[k]; return e; };
 const dalan = (args, extra = { DALAN_HOME: trial }, input) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: env(extra), encoding: 'utf8', input });
 const dataRoot = dalan(['paths', '--data-root']).stdout.trim();
 const job = path.join(tmp, 'first-job.json');
@@ -28,7 +28,7 @@ fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_error
 const quote = value => `'${value}'`;
 
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {
-  for (const args of [['status'], ['submit', '--file', job]]) {
+  for (const args of [['status'], ['submit', '--file', job, '--consumer', 'owner-digest']]) {
     const run = dalan(args);
     assert.equal(run.status, 1, run.stderr);
     assert.match(run.stderr, /^dalan: cannot reach the bridge: the trial bridge in .* is not running \(connect (ENOENT|ECONNREFUSED) /m, args[0]);
@@ -82,7 +82,7 @@ test('submit names a missing job file, bad JSON and a missing field, with what t
   const none = dalan(['submit']);
   assert.equal(none.status, 1);
   assert.match(none.stderr, /^dalan: submit needs a job: pass --file PATH, --stdin or --brief TEXT/m);
-  assert.match(none.stderr, /dalan submit --worker local --execution none --deliver none --file first-job\.json/);
+  assert.match(none.stderr, /dalan submit --worker local --execution none --consumer owner-digest --file first-job\.json/);
 
   const missing = dalan(['submit', '--file', path.join(tmp, 'nothing.json')]);
   assert.equal(missing.status, 1);
@@ -217,7 +217,7 @@ test('a one-dash request ID reaches each command as data, not an option', async 
       ['note','--json',id,'fixture note'],
       ['abandon',id,'--reason','fixture reason','--json'],
       ['decide',id,'accepted','--note','fixture decision','--json'],
-      ['integrate',id,'--reason','fixture integration','--json'],
+      ['integrate',id,'--revision','a'.repeat(40),'--receipt','example/repo@fixture','--reason','fixture integration','--json'],
       ['apply','--release',id,'--json'],
       ['acknowledge-result','--event','fixture-event',id,'--receipt','fixture-receipt','--json'],
       ['cancel-if-queued','--command-key','fixture-key',id,'--json'],
@@ -265,7 +265,7 @@ test('a one-dash request ID reaches each command as data, not an option', async 
       ['POST','/note',{id,text:'fixture note'},'fixture-owner'],
       ['POST','/abandon',{id,reason:'fixture reason'},'fixture-operator'],
       ['POST','/decide',{id,decision:'accepted',note:'fixture decision'},'fixture-owner'],
-      ['POST','/lifecycle',{id,type:'integrated',reason:'fixture integration'},'fixture-operator'],
+      ['POST','/lifecycle',{id,type:'integrated',revision:'a'.repeat(40),receipt:'example/repo@fixture',reason:'fixture integration'},'fixture-operator'],
       ['GET',`/get?id=${id}`,null,'fixture-owner'],
       ['POST','/decide',{id,decision:'applied',phase:'release',force:true,reason:'released by the owner (dalan apply --release)',via:'apply'},'fixture-owner'],
       ['GET',`/get?id=${id}&peek=1`,null,'fixture-owner'],

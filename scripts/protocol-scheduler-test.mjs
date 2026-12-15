@@ -9,6 +9,8 @@ fs.mkdirSync(root,{recursive:true});
 const dir=fs.mkdtempSync(path.join(root,'protocol-scheduler-'));
 let now=100000;
 const store=new Store(path.join(dir,'state.db'),{now:()=>now});
+// Native protocol jobs are held (not requeued) on expiry; the sweep reports them on .held.
+const swept=()=>{const r=store.sweepStaleLeases();return [...r,...r.held];};
 function make(id) {
   store.submit({schema_version:1,request_id:id,brief:'scheduler boundary',inputs:[],expected_output:'one',execution_scope:'read-only',
     protocol:{profile:'job-v0',source:'git:BASE',scope:'read:fixture',policy:'P0',destination:'owner-inbox',retain_until_ms:1000000}},
@@ -20,18 +22,20 @@ try {
   now=100030;
   store.progress('fixed-progress',a.claim_id,'working','subject',false,'dot',null,{key:'p',revision:2});
   now=100100;
-  assert(store.sweepStaleLeases().includes('fixed-progress'),'progress cannot postpone a fixed deadline');
+  assert(swept().includes('fixed-progress'),'progress cannot postpone a fixed deadline');
+  store.transaction(()=>store.resolveStopUnprovedInTransaction('fixed-progress',a.claim_id,'stop_proved','test: stop proved')); // qualified stop proof lets the next sweep requeue the held job
+  assert(store.sweepStaleLeases().includes('fixed-progress'));
   const expired=store.protocolFacts('fixed-progress').at(-1);
-  assert.equal(expired.type,'expired');assert.equal(expired.state,'queued');
+  assert.equal(expired.type,'expired');assert.equal(expired.state,'queued'); // a native job is held at expiry; the owner-side abandon, not the sweep, requeues it
   assert.equal(expired.revision,store.protocolRevision('fixed-progress'));
   now=101000;
   const b=make('fixed-renew');
   now=101020;
   store.renewClaim('fixed-renew',b.claim_id,100,{key:'r',revision:2},'subject','dot');
   now=101100;
-  assert(!store.sweepStaleLeases().includes('fixed-renew'),'renewal must prevent premature expiry');
+  assert(!swept().includes('fixed-renew'),'renewal must prevent premature expiry');
   now=101120;
-  assert(store.sweepStaleLeases().includes('fixed-renew'),'expiry is inclusive at the renewed deadline');
+  assert(swept().includes('fixed-renew'),'expiry is inclusive at the renewed deadline');
   now=102000;
   const c=make('claim-policy-retry');
   assert.deepEqual(store.claim('claim-policy-retry','worker','subject',11,null,'dot','acq',100,{key:'claim',revision:1}),c,

@@ -2,6 +2,7 @@
 // Skip expiry at store level with an injected clock: a queued worker assignment skipped_by_worker for >= 6 h (default) with
 // passed_over >= 3 is cancelled with cancelled_reason 'skipped_by_worker' and a lifecycle event; everything else is untouched.
 import http from 'node:http';
+import {withConsumer} from './lib/test-consumer.mjs';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -21,6 +22,9 @@ const mark=(id,{at=now,passed=5}={})=>s.db.prepare('UPDATE assignments SET skipp
 const submit=(id,target)=>s.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,target);
 try {
   for(const id of ['sk_old','sk_young','sk_fewpass','sk_claimed','sk_unmarked']) submit(id);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the claimed row gets its own
+  // profile (domain) so it can be claimed while the older queued rows stay queued.
+  s.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]','sk_claimed');
   mark('sk_old'); mark('sk_young'); mark('sk_fewpass',{passed:2}); mark('sk_claimed');
   const c=s.claim('sk_claimed','dot','local-principal',6);
   now+=5*HOUR+59*MIN;
@@ -128,7 +132,7 @@ try {
     const start=()=>{out='';port=undefined;dead=false;srv=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,detached:true,stdio:['ignore','pipe','pipe']});srv.once('exit',()=>{dead=true;});srv.stdout.on('data',b=>{out+=b;const m=/^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(out);if(m)port=Number(m[1]);});srv.stderr.on('data',()=>{});};
     const until=async what=>{const end=Date.now()+15000;while(!port&&!dead&&Date.now()<end)await new Promise(r=>setTimeout(r,20));assert(port,what);};
     const stop=async()=>{if(srv&&!dead){try{process.kill(-srv.pid,'SIGTERM');}catch{}while(!dead)await new Promise(r=>setTimeout(r,20));}};
-    const admin=(route,method,body)=>new Promise((resolve,reject)=>{const q=http.request({socketPath:join(h,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-operator-key':readFileSync(join(h,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});q.on('error',reject);q.end(JSON.stringify(body??{}));});
+    const admin=(route,method,body)=>new Promise((resolve,reject)=>{const q=http.request({socketPath:join(h,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-operator-key':readFileSync(join(h,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});q.on('error',reject);q.end(JSON.stringify(withConsumer(route,body??{})));});
     try {
       start();await until('server did not start');
       const secret=readFileSync(join(h,'.config/dalan/env'),'utf8').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1];

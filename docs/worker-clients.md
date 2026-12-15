@@ -71,7 +71,7 @@ A native client needs the exact redirect that `pending` shows. Add `--replace` o
 
 **Check:** `claude mcp login` prints `Authenticated with "WORKER". Its tools are now available in Claude Code.`
 
-**Run the job.** Submit a job with `--deliver none`, then prompt Claude Code to use only the Dalan server: list pending jobs, claim the job, report progress and finish it. If your Claude Code account has other MCP connectors, name the server in the prompt so the worker does not use them. `dalan wait REQUEST_ID` returns `finished` when the job is done.
+**Run the job.** Submit a job with `--consumer owner-digest`, then prompt Claude Code to use only the Dalan server: list pending jobs, claim the job, report progress and finish it. If your Claude Code account has other MCP connectors, name the server in the prompt so the worker does not use them. `dalan wait REQUEST_ID` returns `finished` when the job is done.
 
 To remove the registration later, run `claude mcp remove --scope user WORKER`.
 

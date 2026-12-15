@@ -3,8 +3,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
+import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried } from './service-update-rehearsal.mjs';
+import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
+import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
+import { autoUpdateUnits } from './service-auto-update.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
+import { historyState } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -193,6 +199,25 @@ function rewriteUnit(file, current, home) {
   lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --quiet`);
   atomic(file, lines.join('\n')); fs.chmodSync(file, st.mode & 0o777); return before;
 }
+// At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
+// from the unit this update wrote plus any auto-update unit that is exactly what this release would generate.
+function recordManifest(receipt, unitFile, home) {
+  receipt.manifest_schema = MANIFEST_SCHEMA;
+  receipt.operation_id = randomUUID();
+  if (!unitFile) return;
+  const dir = path.dirname(unitFile), names = [path.basename(unitFile)];
+  if (Array.isArray(receipt.managed_entries)) { receipt.managed_entries = mergeManagedEntries(receipt.managed_entries, managedEntries(dir, names)); return; }
+  const unrecorded = [];
+  try {
+    for (const [name, text] of Object.entries(autoUpdateUnits({ home, unit: receipt.unit, node: receipt.node }).files)) {
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) continue;
+      if (fs.lstatSync(file).isFile() && fs.readFileSync(file, 'utf8') === text) names.push(name); else unrecorded.push(file);
+    }
+  } catch { /* the units cannot be generated for this receipt: record the main unit only */ }
+  receipt.managed_entries = managedEntries(dir, names);
+  if (unrecorded.length) receipt.managed_entries_unrecorded = unrecorded;
+}
 function select(home, repo) {
   const current = path.join(home, 'current'), tmp = path.join(home, `.current-${randomUUID()}`);
   fs.symlinkSync(path.relative(home, repo), tmp); fs.renameSync(tmp, current);
@@ -255,9 +280,68 @@ function readJournal(home) {
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   return { file, tx };
 }
+// Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
+// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. A live database that cannot be read keeps the earlier behavior;
+// a snapshot copy that cannot be read when a live database exists is refused, because nothing proves what the rollback would discard.
+function refuseRollbackPastNewRows(home, tx) {
+  const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
+  const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
+  if (!fs.existsSync(live)) return;
+  let now;
+  try { now = historyState(live); } catch { return; }
+  let before = null;
+  if (fs.existsSync(saved)) { try { before = historyState(saved); } catch { before = undefined; } }
+  const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
+  if (before && before.history_digest === now.history_digest) return;
+  if (before === null && rows(now) === 0) return;
+  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
+}
+// The guard decides twice and rewrites nothing in between. Once before the service is stopped (a cheap early exit), and once after it has stopped and
+// drained, when no writer is left, so a claim taken during the drain is seen. Only the second answer is final: if it refuses, the service is started
+// again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
+// saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
+function rollbackRefusal(home, tx) {
+  try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (error.code === 'rollback_past_new_commit') return error; throw error; }
+}
+// What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
+// answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
+// sentence is written, so a candidate that crashed before the check does not stay down for lack of anyone to start it.
+async function serviceStateSentence(probe, home, running, { control, restartIfDown = false } = {}) {
+  const answer = async () => { try { return await probeReady(probe, home, running, 3000); } catch { return null; } };
+  let live = await answer();
+  if (!live && restartIfDown && control) { try { await control(running, 'restart'); } catch { /* the sentence says whether it runs */ } live = await answer(); }
+  return live ? `The service is running release ${live.version}.` : 'The service is not answering. Start it again; the release selected now is the only one that can open your data.';
+}
+// A refused rollback leaves the candidate selected, so the install receipt must name it, exactly as a commit does: the next update expects the running
+// release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
+// candidate too and is removed. Returns a sentence when the receipt could not be moved forward; the refusal stands either way.
+function adoptCandidate(home, tx) {
+  try {
+    if (!tx.candidate) return '';
+    const { file, value } = readReceipt(home);
+    const version = JSON.parse(fs.readFileSync(path.join(tx.candidate, 'package.json'), 'utf8')).version;
+    value.repo = tx.candidate; value.version = version;
+    if (tx.candidate_integrity) value.release_integrity = tx.candidate_integrity; else delete value.release_integrity;
+    recordManifest(value, tx.unitFile, home);
+    atomic(file, JSON.stringify(value));
+    fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
+    return '';
+  } catch (error) { return ` The install record could not be moved to the release selected now (${String(error.message).slice(0, 200)}); run \`dalan service install\` again before the next update.`; }
+}
+function keepForward(home, tx, refusal, state = '') {
+  const adoption = adoptCandidate(home, tx);
+  const kept = path.join(home, `update-backup.kept-${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}`);
+  fs.mkdirSync(kept, { mode: 0o700 });
+  fs.renameSync(path.join(home, 'update-transaction.json'), path.join(kept, 'update-transaction.json'));
+  fs.renameSync(path.dirname(tx.snapshot), path.join(kept, 'update-backup'));
+  refusal.message += `${state ? ` ${state}` : ''}${adoption} The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
+  refusal.kept = kept;
+  return refusal;
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
+  refuseRollbackPastNewRows(home, tx);
   select(home, tx.oldRepo);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item));
@@ -273,7 +357,12 @@ function restoreFromJournal(home, tx) {
     catch { return 'backup cleanup failed after recovering a committed update'; }
     return null;
   }
-  if (tx.phase === 'switched') restoreFiles(home, tx);
+  if (tx.phase === 'switched') {
+    validateSnapshot(tx);
+    const refusal = rollbackRefusal(home, tx);
+    if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
+    restoreFiles(home, tx);
+  }
   discardJournal(home, tx);
 }
 // Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
@@ -287,10 +376,23 @@ export function recoverService({ home }) {
     const journal = readJournal(home);
     if (!journal) return { outcome: 'nothing_pending' };
     const warning = restoreFromJournal(home, journal.tx);
+    if (warning?.forward) return { outcome: 'rolled_forward', code: 'rollback_past_new_commit', message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } finally { release(); }
 }
-async function recover(home, control, probe, healthTimeoutMs) {
+// What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
+function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain }) {
+  let packageVersion = null, currentLink = null;
+  try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
+  try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
+  return {
+    serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
+    artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
+    executable: { package_version: packageVersion, current_link: currentLink },
+    store: { database_restored: !!databaseRestored, drain: drain ?? null },
+  };
+}
+async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
   const journal = readJournal(home);
   if (!journal) return;
   const { tx } = journal, oldReceipt = tx.oldReceipt;
@@ -299,12 +401,28 @@ async function recover(home, control, probe, healthTimeoutMs) {
     await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
+    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
     validateSnapshot(tx);
-    await control(oldReceipt, 'stop'); restoreFiles(home, tx);
+    let refusal = rollbackRefusal(home, tx), stopped = false;
+    if (!refusal) {
+      await control(oldReceipt, 'stop'); stopped = true;
+      refusal = rollbackRefusal(home, tx);
+      if (refusal) { try { await control(oldReceipt, 'restart'); } catch { /* the state sentence says whether it runs */ } }
+    }
+    if (refusal) {
+      const running = { ...oldReceipt, repo: tx.candidate ?? tx.oldRepo };
+      keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
+      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: false });
+      return;
+    }
+    // The old release is about to serve again: the fence must name it before it starts.
+    atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
+    restoreFiles(home, tx);
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
+    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
   }
   discardJournal(home, tx);
 }
@@ -343,10 +461,17 @@ function recordResult(file, result, startedAtMs) {
     return false;
   }
 }
-const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain']);
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
+// After the switch, the running service must carry the identity the update promised. Only fields both sides report are compared.
+export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
+  if (Number.isInteger(schemaTo) && Number.isInteger(live.schema_version) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', `schema ${live.schema_version}, expected ${schemaTo}`];
+  if (typeof issuer === 'string' && live.issuer_generation !== undefined && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', 'the issuer key generation changed'];
+  if (typeof live.enable_workspace === 'boolean' && live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', `workspace gate ${live.enable_workspace}, expected ${!!workspace}`];
+  return null;
+}
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}` };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -357,7 +482,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
   const probe = seams.probeService ?? defaultProbe, candidateProbe = seams.probeCandidate ?? defaultCandidate;
   const control = seams.controlService ?? defaultControl, pruneVersions = seams.pruneVersions ?? prune;
-  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart;
+  const sealRestart = seams.sealServiceRestart ?? sealServiceRestart, rehearseMigration = seams.rehearseMigration ?? defaultRehearse, readCarried = seams.carriedUncertain ?? defaultCarried;
   const healthTimeoutMs = seams.healthTimeoutMs ?? HEALTH_TIMEOUT_MS;
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) fail('healthTimeoutMs must be a positive finite duration');
   if (check) {
@@ -395,11 +520,22 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const releaseLock = acquireUpdateLock(home);
   const resultFile = path.join(home, 'update-result.json');
   let result, attempted, recoveryWarning, phase = 'recover';
+  const crashRecovery = {};
   try {
-    recoveryWarning = await recover(home, control, probe, healthTimeoutMs);
+    recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
+    // A home that now looks synced or network-mounted fails closed, whether or not the install recorded a declaration.
+    const storage = observeServiceHome(home, { observe: seams.observeHomeStorage, statfs: seams.statfs, exists: seams.exists });
+    const storageRefusal = homeStorageRefusal(storage);
+    if (storageRefusal) fail(storageRefusal);
+    // A generated file the owner edited by hand is never overwritten. A legacy receipt (no manifest) is never refused here.
+    const edited = handEdited(verifyManagedEntries(receipt));
+    if (edited.length) {
+      result = { outcome: 'managed_entry_drift', phase, message: driftRefusal(edited[0]).replace('then run install again', 'then run update again') };
+      return result;
+    }
     let current = path.join(home, 'current');
     let oldRepo = fs.existsSync(current) ? fs.realpathSync(current) : receipt.repo;
     if (!oldRepo || !fs.existsSync(oldRepo)) fail('current service repository is missing');
@@ -439,27 +575,33 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const liveAgain = await probe(home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
+    // The candidate migrates a private copy of the live database before anything is switched.
+    phase = 'rehearse_migration';
+    let rehearsal;
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
+    catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
     phase = 'switch';
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared' };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
-    let stopRequested=false;
+    let stopRequested=false, drain, carried;
     try {
       // Older bridges still use the complete process stop as their snapshot barrier.
       if(liveAgain.restart_drain===true) {
         phase='drain';
-        await sealRestart(home);
+        drain = await sealRestart(home) ?? undefined;
         phase='switch';
       }
+      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       stopRequested=true;
       await control(receipt, 'stop');
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
       snapshot(home, txDir);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
-      tx.phase = 'switched'; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
       select(home, candidate);
       if (unitFile) rewriteUnit(unitFile, current, home);
@@ -467,8 +609,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
       phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
+      const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
+      if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
       phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
+      recordManifest(receipt, unitFile, home);
+      receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
@@ -488,7 +634,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw error;
       }
       tx.phase = 'committed';
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -496,6 +642,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
+      if (drain) error.drain = drain;
+      if (carried) error.carried_uncertain = carried;
       if(!stopRequested) {
         discardJournal(home,tx);
         throw error;
@@ -505,18 +653,35 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError;
+      let rollbackError, databaseRestored = false, readback;
       try {
-        if (tx.phase === 'switched') validateSnapshot(tx);
+        if (tx.phase === 'switched') {
+          validateSnapshot(tx);
+          const refusal = rollbackRefusal(home, tx);
+          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { control, restartIfDown: true }));
+        }
         await control(receipt, 'stop');
+        if (tx.phase === 'switched') {
+          // The service has stopped and drained: this answer sees every row it wrote, and is the one that counts.
+          const refusal = rollbackRefusal(home, tx);
+          if (refusal) {
+            try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
+            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
+          }
+        }
+        // The old release is about to serve again: the fence must name it before it starts.
+        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') restoreFiles(home, tx);
+        databaseRestored = tx.phase === 'switched';
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
+        readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; throw e; }
-      error.updateOutcome = 'rolled_back';
+      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
+      error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
+      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain });
       throw error;
     }
     return result;
@@ -529,6 +694,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   } finally {
     try {
       if (result) {
+        if (crashRecovery.receipt && !result.rollback_receipt) result.rollback_receipt = crashRecovery.receipt;
         if (recoveryWarning) result.cleanup_warning = [recoveryWarning, result.cleanup_warning].filter(Boolean).join('; ');
         recordResult(resultFile, result, startedAtMs);
       }
@@ -539,14 +705,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
 // Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
-  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain',
+  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
+  'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
@@ -571,5 +738,5 @@ export function serviceStatus({ home }) {
       last_result = { status: 'unavailable', reason: 'malformed' };
     }
   }
-  return { version, auto_update: receipt.auto_update ?? false, last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
+  return { version, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, trust: trustFromReceipt(receipt), last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
 }

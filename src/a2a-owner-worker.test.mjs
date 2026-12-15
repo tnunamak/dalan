@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from './store.mjs';
 import {parseWorkers,destinationDisclosure} from './workers.mjs';
-import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
+import {createA2aOwnerWorker,loadA2aOwnerConfig} from './a2a-owner-worker.mjs';
 
 test('production owner worker seam uses an ordinary approved Store claim, fake SDK endpoint, and authoritative receipt',async()=>{
   const root=mkdtempSync(join(tmpdir(),'a2a-route-'));
@@ -149,4 +149,18 @@ test('lost reply after peer acceptance recovers the same outbound job with indep
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,1);
     assert.equal(offerCount,1);assert.throws(()=>store.owner(payload.request_id,'different-owner'));
   }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('the startup loader and the offline check share one parser: private file, token and known worker are required',()=>{
+  const root=mkdtempSync(join(tmpdir(),'a2a-config-')),file=join(root,'route.json');
+  const workers=parseWorkers({workers:{'approved-a2a':{}}},{builtin:true});
+  try{
+    writeFileSync(file,JSON.stringify({worker:'approved-a2a'}));chmodSync(file,0o600);
+    assert.equal(loadA2aOwnerConfig({file,token:'fixture-token',workers}).worker,'approved-a2a');
+    assert.throws(()=>loadA2aOwnerConfig({file:'relative.json',token:'t',workers}),/absolute/);
+    assert.throws(()=>loadA2aOwnerConfig({file,token:'',workers}),/missing/);
+    assert.throws(()=>loadA2aOwnerConfig({file,token:'t',workers:parseWorkers({workers:{other:{}}},{builtin:true})}),/missing/);
+    chmodSync(file,0o644);
+    assert.throws(()=>loadA2aOwnerConfig({file,token:'t',workers}),/mode-0600/);
+  }finally{rmSync(root,{recursive:true,force:true});}
 });

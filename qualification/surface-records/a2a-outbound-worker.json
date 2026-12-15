@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "record_kind": "a2a_surface_observation_record_not_route_record",
+  "status": "observed",
+  "observed_on": "2026-12-14",
+  "rows": [
+    "CS-10",
+    "CS-18",
+    "CS-22",
+    "CS-46",
+    "CS-53"
+  ],
+  "pins": {
+    "dalan_commit": "e4d65abd7dba1f335028c8f6eea8d9136626888b",
+    "a2a_js_sdk": "1.3.0",
+    "protocol": "A2A 1.0 JSON-RPC over HTTPS",
+    "remote_worker": {
+      "endpoint": "https://a2a.vivid.fish/",
+      "kind": "deterministic a2a-samples helloworld variant, Python a2a-sdk 1.4.1, Docker, in-memory task store, streaming and push off",
+      "card_sha256": "cf153cd0971881e5e07ca2d332dc8b8ab5004c6fa35f3ab757006000f0335efb"
+    }
+  },
+  "environment": {
+    "bridge": "throwaway built-in-auth bridge started from the pinned commit with its own home; not the live bridge",
+    "remote": "real remote worker at the endpoint above",
+    "store_binding": {
+      "method": "bridge_db_readonly",
+      "database": "throwaway bridge.db, copied read-only after the run",
+      "copy": "~/.tmp/cs-1214/a2a/evidence-phase-a/bridge-phase-a.db"
+    },
+    "fault_injection": "a preload wraps fetch to log every request to the remote and, once per armed flag, performs the real request and then loses the reply"
+  },
+  "live_bridge": "not_observed",
+  "receipts": [
+    {
+      "receipt_id": "cs10-decline-before-bytes",
+      "scenario": "destination_declined_before_send",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qcs10u_ad9ce4d3",
+      "evidence_file": "evidence-phase-a/cs10.json",
+      "facts": {
+        "no_revision": {
+          "request_id": "qcs10_1371ebff",
+          "status": 400,
+          "body": "{\"request_certainty\":\"unconfirmed\",\"error\":\"{\\\"error\\\":\\\"destination_approval_required\\\",\\\"request_id\\\":\\\"qcs10_1371ebff\\\",\\\"current\\\":{\\\"schema_version\\\":1,\\\"w",
+          "assignment_rows": 0,
+          "destination_approval_rows": 0
+        },
+        "stale_revision": {
+          "request_id": "qcs10_8359b4ab",
+          "status": 400,
+          "body": "{\"request_certainty\":\"unconfirmed\",\"error\":\"{\\\"error\\\":\\\"destination_changed\\\",\\\"request_id\\\":\\\"qcs10_8359b4ab\\\",\\\"approved_revision\\\":\\\"sha256:0000000000000000",
+          "assignment_rows": 0,
+          "destination_approval_rows": 0
+        },
+        "unclaimed_step": {
+          "error": "a2a_claim_or_destination_unavailable"
+        },
+        "remote_requests_before": 0,
+        "remote_requests_after": 0,
+        "note": "both submissions stored no assignment and no destination approval; remote request log unchanged (0 to 0). Admission refusals carry request_certainty unconfirmed, not declined."
+      }
+    },
+    {
+      "receipt_id": "offer-recover-result",
+      "scenario": "offer_recover_result",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a1_73c0219e",
+      "evidence_file": "evidence-phase-a/j1.json",
+      "operation_id": "dln_2bca840f560c0b24100c99c58fcfbf1b95e69ccdfa5d4a86",
+      "facts": {
+        "operation_id": "dln_2bca840f560c0b24100c99c58fcfbf1b95e69ccdfa5d4a86",
+        "remote_task_id": "5c19a784-77f5-45af-8e8c-91ba9eb6b124",
+        "remote_context_id": "36ae1b43-8abd-4ae9-897d-8750d2737230",
+        "recover": true,
+        "result_receipt_id": "report_a9c2b4fd-ad35-42a3-986c-82e2bb3056f9",
+        "remote_rpcs": [
+          "SendMessage",
+          "GetTask"
+        ],
+        "note": "owner read returned the same receipt; after the finish the step refuses (claim ended), the owner result path is the replay"
+      }
+    },
+    {
+      "receipt_id": "lost-reply-recover-no-reoffer",
+      "scenario": "lost_reply_recover",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a2_72270083",
+      "evidence_file": "evidence-phase-a/j2.json",
+      "operation_id": "dln_b1bf7c705c0e8cc184b6bae57ea39781816c5328acb4fda1",
+      "facts": {
+        "operation_id": "dln_b1bf7c705c0e8cc184b6bae57ea39781816c5328acb4fda1",
+        "offer": "acceptance_unresolved",
+        "recover": "acceptance_unresolved",
+        "offer_again": "acceptance_unresolved",
+        "unknown_operation": "a2a_unknown_operation",
+        "remote_rpcs": [
+          "SendMessage"
+        ],
+        "reply_dropped_after_real_remote_request": true,
+        "note": "the remote did receive the offer; Dalan kept it unresolved (no qualified reconciler) and sent exactly one SendMessage. Recovery did not return the remote task id."
+      }
+    },
+    {
+      "receipt_id": "question-answer-result",
+      "scenario": "question_answer_result",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a3_d24aeb20",
+      "evidence_file": "evidence-phase-a/j3.json",
+      "operation_id": "dln_e3ec1e516b009ae85303d4110528beaa2500a7b136f95795",
+      "facts": {
+        "operation_id": "dln_e3ec1e516b009ae85303d4110528beaa2500a7b136f95795",
+        "remote_task_id": "a45a4dc4-06bb-4d62-a445-62bedea9929a",
+        "remote_context_id": "09167f65-85cc-4f18-832a-e3d402014085",
+        "question_id": "a2a_b8229e65d01f7af45a3de4715c70e7f3af69e9c5",
+        "answer_step_before_owner_answer": "a2a_question_binding_mismatch",
+        "answer_operation_id": "dln_ad85d5d665a87dd5aff1b1b5305ec83b2a001a5980131547",
+        "answer_replayed_on_second_call": true,
+        "result_receipt_id": "report_19028162-1688-432c-833b-3c7aaa489ded",
+        "result": "Received 4 words, 35 characters. Opening: Answer to clarification: production",
+        "remote_rpcs": [
+          "SendMessage",
+          "GetTask",
+          "SendMessage",
+          "GetTask"
+        ]
+      }
+    },
+    {
+      "receipt_id": "cancel-acknowledged-stop-not-observed",
+      "scenario": "cancel_acknowledged",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a4_3a91817b",
+      "evidence_file": "evidence-phase-a/j4.json",
+      "operation_id": "dln_faa2fc1f375d3962e64f1abbcd98e2676910973f1b46b8d5",
+      "facts": {
+        "operation_id": "dln_faa2fc1f375d3962e64f1abbcd98e2676910973f1b46b8d5",
+        "remote_task_id": "761d282f-79e0-443a-8cb3-6df491788628",
+        "working_before_cancel": "working",
+        "cancel": {
+          "state": "canceled",
+          "cancel_request_acknowledged": true,
+          "compute_stopped": null
+        },
+        "cancel_again": {
+          "state": "canceled",
+          "cancel_request_acknowledged": true,
+          "compute_stopped": null
+        },
+        "remote_rpcs": [
+          "SendMessage",
+          "GetTask",
+          "CancelTask",
+          "GetTask"
+        ],
+        "compute_stopped": null,
+        "stop_observed": false,
+        "note": "one CancelTask for two cancel steps. compute_stopped stays null; the remote reporting canceled is its own claim, not an independent stop observation."
+      }
+    },
+    {
+      "receipt_id": "wrong-owner-capability-refused",
+      "scenario": "wrong_owner_capability",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a5_0d471613",
+      "evidence_file": "evidence-phase-a/j56.json",
+      "facts": {
+        "wrong_capability": {
+          "offer": {
+            "http": 400,
+            "code": "owner_access_unavailable",
+            "request_certainty": "not_sent"
+          },
+          "inspect": {
+            "http": 400,
+            "code": "owner_access_unavailable",
+            "request_certainty": "not_sent"
+          },
+          "cancel": {
+            "http": 400,
+            "code": "owner_access_unavailable",
+            "request_certainty": "not_sent"
+          },
+          "recover": {
+            "http": 400,
+            "code": "owner_access_unavailable",
+            "request_certainty": "not_sent"
+          }
+        },
+        "missing_operator_key": {
+          "error": "invalid operator key"
+        },
+        "missing_owner_capability": "owner_access_unavailable",
+        "remote_requests_during_refusals": 0
+      }
+    },
+    {
+      "receipt_id": "second-claim-never-resends",
+      "scenario": "second_claim_no_reoffer",
+      "outcome_kind": "real_remote_throwaway_bridge",
+      "outcome": "passed",
+      "issuer": "cs-a2a-qualification-run",
+      "observed_on": "2026-12-14",
+      "work_id": "qa2a5_0d471613",
+      "evidence_file": "evidence-phase-a/j56.json",
+      "facts": {
+        "unresolved_offer_job": {
+          "request_id": "qa2a2_72270083",
+          "epoch_after_reclaim": 2,
+          "offer": {
+            "error": "a2a_operation_conflict"
+          },
+          "remote_requests_after_reclaim": 0
+        },
+        "accepted_offer_job": {
+          "request_id": "qa2a5_0d471613",
+          "epoch_after_reclaim": 2,
+          "offer": {
+            "error": "a2a_operation_conflict"
+          },
+          "recover_original_operation": {
+            "error": "a2a_unknown_operation"
+          },
+          "inspect": "acceptance_unresolved",
+          "cancel": "acceptance_unresolved",
+          "remote_requests_after_reclaim": 0
+        },
+        "limitation": "a new claim does not resend, but it also cannot follow or cancel the original remote task: its binding is per claim, so the original operation is unknown and inspect and cancel report acceptance_unresolved"
+      }
+    }
+  ],
+  "not_observed": [
+    "the live bridge at the install home",
+    "automatic dispatch (the step is operator driven)",
+    "remote deduplication or lookup by message id",
+    "independent stop observation",
+    "any remote other than the single reference worker",
+    "restart recovery of a pending operation on the outbound route"
+  ]
+}

@@ -51,7 +51,7 @@ async function checkNativeTaskFallback() {
       actions.push(command);
       let body, error = false;
       if (command === 'submit') {
-        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--worker', 'alpha', '--execution', 'none', '--json']);
+        assert.deepEqual(flags, ['--stdin', '--caller-waiting', '--native-tasks', '--deliver', 'none', '--worker', 'alpha', '--execution', 'none', '--json']);
         assert.equal(JSON.parse(input).request_id, state.id);
         error = state.name === 'declined';
         body = error ? { error: 'Fixture admission refused.', request_certainty: 'declined', verdict: 'reject', request_id: state.id }
@@ -407,8 +407,8 @@ git('add', 'README.md');
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
 const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
-const env = { PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
+const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
 let server, mcp;
@@ -438,6 +438,9 @@ try {
     const workersFile = path.join(home, '.config/dalan/workers.json');
     const workers = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
     workers.workers[WORKER].adapter = 'protocol-v0';
+    // The fixture worker holds no credentials of its own. Declaring that lets the fence release its question-parked
+    // run (v3 Amendment 6); an undeclared worker's run stays held until stop proof.
+    workers.workers[WORKER].unmediated_effects = false;
     fs.writeFileSync(workersFile, JSON.stringify(workers), { mode: 0o600 });
     updateWorkerRepoPolicy(workersFile, WORKER, 'allow', 'example/fixture');
     const fd = fs.openSync(log, 'w', 0o600);
@@ -509,11 +512,11 @@ try {
   // tools/list: exact names, schemas and annotations.
   const tools = (await rpc('tools/list', {})).result.tools;
   const expectedOrdinaryNames = [
-    'dalan_accept', 'dalan_answer', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
+    'dalan_accept', 'dalan_answer', 'dalan_artifact', 'dalan_cancel', 'dalan_correct', 'dalan_forecast',
     'dalan_inbox', 'dalan_jobs', 'dalan_note', 'dalan_publish', 'dalan_questions', 'dalan_result', 'dalan_status',
     'dalan_submit', 'dalan_tell', 'dalan_tools', 'dalan_untell', 'dalan_wait', 'dalan_work_answer',
     'dalan_work_artifact', 'dalan_work_correct', 'dalan_work_follow', 'dalan_work_offer', 'dalan_work_questions',
-    'dalan_work_recover', 'dalan_work_withdraw',
+    'dalan_work_recover', 'dalan_work_use', 'dalan_work_withdraw',
   ];
   const toolNames = listed => listed.map(tool => tool.name).sort();
   assert.deepEqual(toolNames(tools), expectedOrdinaryNames, 'one ordinary entry per tool on the legacy wire');
@@ -590,17 +593,17 @@ try {
   const status = await call('dalan_status', {});
   assert.notEqual(status.isError, true, JSON.stringify(status));
   assert.equal(typeof textOf(status), 'object');
-  assert.deepEqual(textOf(status).supported_assignment_versions, [1], 'dalan_status lists the accepted job format versions');
+  assert.deepEqual(textOf(status).supported_assignment_versions, [1, 2], 'dalan_status lists the accepted job format versions');
   assert.equal(typeof textOf(status).version, 'string');
   // A job in an unsupported format is refused with a typed, actionable code through the real CLI and bridge.
-  for (const sent of [2, 0]) {
+  for (const sent of [3, 0]) {
     const refused = await call('dalan_submit', { assignment: { schema_version: sent, request_id: `req_${randomUUID()}`, brief: 'Format version fixture', inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' }, execution: 'none' });
     assert.equal(refused.isError, true, JSON.stringify(refused));
     const body = textOf(refused);
     assert.equal(body.code, 'assignment_version_unsupported', JSON.stringify(body));
-    assert.deepEqual(body.supported_versions, [1]);
+    assert.deepEqual(body.supported_versions, [1, 2]);
     assert.equal(body.sent_version, sent);
-    assert.match(body.fix[0], sent === 2 ? /dalan update/ : /send schema_version 1/i);
+    assert.match(body.fix[0], sent === 3 ? /dalan update/ : /send schema_version 2/i);
   }
 
   // Use the real private route over one disposable bridge, with independent receipt homes.
@@ -621,7 +624,7 @@ try {
   fs.mkdirSync(otherReceipts, { mode: 0o700, recursive: true });
   const otherProof = randomBytes(32).toString('hex');
   const foreignSubmit = await adminRequest(recentSocket, '/submit', { method: 'POST',
-    payload: { assignment: foreign, owner_token: otherProof, worker: WORKER, execution: 'none' } });
+    payload: { assignment: foreign, owner_token: otherProof, worker: WORKER, execution: 'none', consumer: 'owner-digest' } });
   assert.equal(foreignSubmit.status, 'queued');
   fs.writeFileSync(ownerReceiptFile(otherReceipts, foreign.request_id),
     JSON.stringify({ request_id: foreign.request_id, token: otherProof }), { mode: 0o600 });
@@ -680,7 +683,7 @@ try {
   assert.deepEqual(textOf(badForecast).reasons, textOf(dryRun).reasons);
 
   // The CLI verbs: `dalan forecast` is a dry-run submit and queues nothing; `dalan correct` refuses a flag in the request id slot.
-  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
+  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
   const cliId = `req_${randomUUID()}`;
   const cliForecast = await cli(['forecast', '--stdin', '--execution', 'none', '--json'], JSON.stringify({ ...assignment, request_id: cliId }));
   assert.equal(cliForecast.code, 0, cliForecast.stderr);
@@ -732,7 +735,7 @@ try {
     const reply = textOf(pinned);
     assert.ok(JSON.stringify(reply).includes(pinnedId));
     assert.equal(reply.recovery.get, `dalan get ${pinnedId}`, 'the submit response gives the caller a durable work handle immediately');
-    assert.equal(reply.next, 'Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.', 'MCP polling is stated honestly instead of claiming a wake');
+    assert.ok(reply.next.startsWith('Check dalan_status or dalan_result later; a later session finds the result with dalan_inbox.') && /No wake is registered/.test(reply.next), 'MCP polling is stated honestly instead of claiming a wake');
   } finally { pinnedDb.close(); }
   for (const name of ['dalan_forecast', 'dalan_submit']) {
     const previewId = `req_${randomUUID()}`;
@@ -783,7 +786,22 @@ try {
   assert.notEqual(notFinished.isError, true);
   assert.notEqual(textOf(notFinished).status, 'finished');
 
-  const { claim_id } = await workerCall('claim', { request_id: requestId, claimant: 'acme-agent' });
+  // Claims follow one fair queue order. A claim of a job that is not next is refused as allocation_order;
+  // the owner settles the fixture jobs queued ahead of it, as a real owner would, until the queue serves it.
+  const claimAsNext = async id => {
+    for (let round = 0; round < 32; round++) {
+      try { return await workerCall('claim', { request_id: id, claimant: 'acme-agent' }); }
+      catch (error) {
+        assert.match(error.message, /allocation_order/, 'only the fair order refuses this claim');
+        const ahead = (await workerCall('list_pending', {})).assignments.map(item => item.request_id);
+        assert.ok(ahead.includes(id), `${id} stays queued after the refusal`);
+        assert.notEqual(ahead[0], id, 'a refused job is not first in list_pending');
+        assert.notEqual((await call('dalan_cancel', { request_id: ahead[0] })).isError, true);
+      }
+    }
+    throw new Error(`the queue never served ${id}`);
+  };
+  const { claim_id } = await claimAsNext(requestId);
   // Messaging reaches only this disposable bridge and its fixture worker.
   const noteText = 'é'.repeat(2048);
   const note = await call('dalan_note', { request_id: requestId, text: noteText });
@@ -853,8 +871,12 @@ try {
   assert.match(mismatch.content[0].text, /answer_text_mismatch|different text/);
   const answeredQuestions = textOf(await call('dalan_questions', { id: requestId }));
   assert.equal(answeredQuestions.questions.find(q => q.question_id === questionId).answer, answerText);
-  await workerCall('consume_answer', { request_id: requestId, claim_id, question_id: questionId });
-  await workerCall('finish', { request_id: requestId, claim_id, outcome: 'completed', summary: 'mcp roundtrip report', result: 'mcp roundtrip report' });
+  // The question parked the asking run. This catalog has no release; the fence is the release basis for this no-effect
+  // job on a worker that declared no unmediated effects, so a successor
+  // claim consumes the answer and finishes.
+  const { claim_id: nextClaim } = await claimAsNext(requestId);
+  await workerCall('consume_answer', { request_id: requestId, claim_id: nextClaim, question_id: questionId });
+  await workerCall('finish', { request_id: requestId, claim_id: nextClaim, outcome: 'completed', summary: 'mcp roundtrip report', result: 'mcp roundtrip report' });
   const waited = await call('dalan_wait', { request_id: requestId, timeout_seconds: 20 });
   assert.notEqual(waited.isError, true, JSON.stringify(waited));
   assert.equal(textOf(waited).status, 'finished');
@@ -887,7 +909,7 @@ try {
   assert.equal((await modernRpc('tasks/cancel', { taskId: forged })).error?.code, -32602);
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
 
-  const { claim_id: delegatedClaim } = await workerCall('claim', { request_id: delegatedId, claimant: 'acme-agent' });
+  const { claim_id: delegatedClaim } = await claimAsNext(delegatedId);
   await workerCall('ask_question', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question', text: 'Which phrase goes in the task report?' });
   const input = (await modernRpc('tasks/get', { taskId: handle })).result;
   assert.equal(input.status, 'input_required');
@@ -908,8 +930,9 @@ try {
   assertAck(await modernRpc('tasks/update', answer));
   assertAck(await modernRpc('tasks/update', answer));
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
-  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedClaim, question_id: 'task.question' });
-  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedClaim, outcome: 'completed', summary: 'native task report', result: 'native task report' });
+  const { claim_id: delegatedNext } = await claimAsNext(delegatedId);
+  await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedNext, question_id: 'task.question' });
+  await workerCall('finish', { request_id: delegatedId, claim_id: delegatedNext, outcome: 'completed', summary: 'native task report', result: 'native task report' });
 
   // Read the same task in another stdio process, simulating a host reconnect.
   const terminalFrame = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tasks/get', params: { taskId: handle, _meta: modern } }) + '\n';
@@ -927,7 +950,7 @@ try {
   const stopping = await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: stoppingId } } });
   const stoppingHandle = { taskId: stopping.result.taskId };
   // A human-only decision never becomes a form that grants permission through this route.
-  const { claim_id: stoppingClaim } = await workerCall('claim', { request_id: stoppingId, claimant: 'acme-agent' });
+  const { claim_id: stoppingClaim } = await claimAsNext(stoppingId);
   await workerCall('ask_question', { request_id: stoppingId, claim_id: stoppingClaim, question_id: 'human.question', text: 'Approve this decision?', purpose: 'human_decision' });
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
   assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
@@ -1030,7 +1053,7 @@ try {
   // The original owner can recover exact bytes; a worker read remains redacted.
   const bigId = `req_${randomUUID()}`;
   await call('dalan_submit', { assignment: { ...assignment, request_id: bigId }, execution: 'none' });
-  const bigClaim = await workerCall('claim', { request_id: bigId, claimant: 'acme-agent' });
+  const bigClaim = await claimAsNext(bigId);
   const secretLine = `token ${'ghp_'}${'a1B2c3D4e5F6g7H8i9J0k1L2'}`;
   const exactReport=`${secretLine}\n${'x'.repeat(60_000)}`;
   await workerCall('finish', { request_id: bigId, claim_id: bigClaim.claim_id, outcome: 'completed', summary: 'big', result: exactReport });

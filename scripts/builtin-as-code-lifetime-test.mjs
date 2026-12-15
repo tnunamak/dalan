@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { initAsFiles } from '../src/as-files.mjs';
 import { createAs } from '../src/as.mjs';
+const planOf = (as, code) => as.ops.pending().pending.find(p => p.code.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'as-code-life-'));
 const realNow = Date.now; let offset = 0;
@@ -43,7 +44,7 @@ try {
     return { jar, loc, verifier, pairing: html.match(/class="code">([A-Z0-9-]+)</)?.[1] };
   }
   async function finish(flow) {
-    const approved = await as.ops.approve({ code: flow.pairing, worker: 'lark', replace: true });
+    const approved = await as.ops.approve({ code: flow.pairing, worker: 'lark', replace: true, plan_digest: planOf(as, flow.pairing) });
     const done = await hit(pub + flow.loc, flow.jar); assert.equal(done.status, 303);
     const resume = await hit(done.headers.get('location'), flow.jar);
     return { code: new URL(resume.headers.get('location')).searchParams.get('code'), approved };
@@ -83,8 +84,8 @@ try {
   assert.equal(late.status, 400); assert.equal(late.body.error, 'invalid_grant'); assert.equal(late.body.access_token, undefined);
   offset = 0;
   const unknown = await hit(`${pub}/secret/oauth/interaction/not-a-real-session`);
-  assert.equal(unknown.status, 400); const errorPage = await unknown.text();
-  assert.match(errorPage, /Connection attempt invalid or expired/); assert.match(errorPage, /Start a new connection from the app/); assert.match(errorPage, /Attempts last 10 minutes\. If yours ran out, ask the bridge owner to start a new one\./);
+  assert.equal(unknown.status, 404); const errorPage = await unknown.text();
+  assert.match(errorPage, /Connection attempt unavailable/); assert.match(errorPage, /Ask the bridge owner to start a new one/);
   console.log('PASS authorization-code 600-second lifetime, 90-second exchange, expiry, binding, PKCE, replay revocation, and generic interaction error');
 } finally {
   offset = 0; Date.now = realNow;

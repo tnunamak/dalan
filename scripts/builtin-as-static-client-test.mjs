@@ -117,7 +117,7 @@ class Bridge {
     await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
   }
   cli(args, input) {
-    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: this.env, encoding: 'utf8', input });
+    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8', input });
     return { code: result.status, stdout: result.stdout, stderr: result.stderr, json: () => JSON.parse(result.stdout) };
   }
   sql(query, ...args) {
@@ -139,6 +139,7 @@ class Bridge {
     return { status: response.status, body: text ? JSON.parse(text) : null };
   }
   async startWindow(worker) {
+    this.cli(['connect', 'stop', '--json']); // a window is never extended: a new one needs a new start
     const result = this.cli(['connect', 'start', '--worker', worker, '--json']);
     assert.equal(result.code, 0, 'could not open pairing window');
   }

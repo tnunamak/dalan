@@ -45,7 +45,7 @@ function run(cmd, args, home, state) {
     child.stdin.end();
   });
 }
-const submit = ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', '--deliver', 'none', '--wait', '--timeout', '1'];
+const submit = ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--wait', '--timeout', '1'];
 
 test('piped: the request ID and worker prompt appear on stderr before the wait ends; stdout stays one JSON result; timeout exits 124', async () => {
   const home = fresh('piped'), b = await bridge(home);

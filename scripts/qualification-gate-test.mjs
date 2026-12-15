@@ -9,6 +9,8 @@ import {createWorkerInstructionRelease} from '../src/worker-release-instructions
 import Ajv from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
+import {ROUTE_IDS,loadRouteRecords,stateProblems,capabilityProblems} from '../qualification/route-records.mjs';
+import {cancellationProblems,caseId,expectedCancellation} from '../qualification/cancellation-cases.mjs';
 
 const root=new URL('..',import.meta.url);
 const ajv=new Ajv({allErrors:true});addFormats(ajv);
@@ -64,6 +66,42 @@ const records=Object.keys(ADAPTER_QUALIFICATIONS).map(id=>{
   return record;
 });
 assert.deepEqual(fs.readdirSync(new URL('qualification/',root)).filter(f=>f.endsWith('.json')).sort(),records.map(r=>r.adapter_id+'.json').sort(),'every committed adapter must be registered');
+// Client routes (v3 "Route records and live proof"): each selected route has one record, and no record may claim more
+// than its receipts earn. Set DALAN_BRIDGE_DB to re-read every receipt's work and attempt ids from a bridge database.
+const routeRecords=loadRouteRecords();
+assert.deepEqual(routeRecords.map(r=>r.route.route_id).sort(),[...ROUTE_IDS].sort(),'every selected route needs exactly one record');
+const bridgeDb=process.env.DALAN_BRIDGE_DB?new DatabaseSync(process.env.DALAN_BRIDGE_DB,{readOnly:true}):null;
+for(const record of routeRecords) {
+  assert(validate(record),JSON.stringify(validate.errors));
+  assert.deepEqual(stateProblems(record,{db:bridgeDb,records:routeRecords}),[]);
+  // Per-revision cancellation: "observed" must name a case the cancellation test defines (it runs them all).
+  assert.deepEqual(cancellationProblems(record),[],`${record.route.route_id} cancellation map`);
+}
+bridgeDb?.close();
+{
+  const base=routeRecords[0],cancelled=changes=>{const r=structuredClone(base);changes(r.cancellation);return r;};
+  const refused=(changes,pattern)=>{const r=cancelled(changes);assert.match(cancellationProblems(r).join('\n'),pattern);};
+  refused(m=>{m['2025-11-25'].explicit_cancel.case='2025-11-25/no-such-case';},/names case/);
+  refused(m=>{m['2025-11-25'].explicit_cancel={state:'observed',case:caseId('2025-11-25','explicit_cancel'),reason:'x'};},/carries no reason/);
+  refused(m=>{m['2025-06-18'].shared_stream_loss={state:'observed',case:caseId('2025-06-18','shared_stream_loss')};},/does not exist|cannot observe/);
+  refused(m=>{m['2024-11-05'].shared_stream_loss={state:'unqualified'};},/needs a reason/);
+  refused(m=>{delete m['2026-07-28'];},/exactly the advertised revisions/);
+  refused(m=>{m['2023-01-01']=m['2025-11-25'];},/exactly the advertised revisions/);
+  refused(m=>{delete m['2025-03-26'].resumption;},/must name exactly/);
+  assert.match(cancellationProblems((()=>{const r=structuredClone(base);delete r.cancellation;return r;})()).join(),/no cancellation map/);
+  assert.equal(validate(cancelled(m=>{m['2025-11-25'].explicit_cancel={state:'observed'};})),false,'schema refuses an observed entry with no case');
+  assert.equal(validate(cancelled(m=>{m['2025-11-25'].explicit_cancel={state:'unqualified'};})),false,'schema refuses an unqualified entry with no reason');
+  assert.equal(validate(cancelled(m=>{delete m['2025-11-25'];})),false,'schema refuses a map missing an advertised revision');
+  assert.deepEqual(base.cancellation,expectedCancellation());
+}
+// A route record that claims a capability without a live receipt is refused, and each parity route cites real evidence.
+for(const id of ['t3-child-worker-a','t3-child-worker-b','mcp-stdio','cli']) {
+  const record=routeRecords.find(r=>r.route.route_id===id);
+  assert(record.capabilities.length>0&&record.capabilities.every(c=>c.declared==='yes'&&c.observed==='not_tested'),`${id} claims only what is declared, none observed`);
+  const claimed=structuredClone(record);claimed.capabilities[0].observed='passed';
+  assert(stateProblems(claimed).length>0,`${id}: a passed capability without a receipt must be refused`);
+}
+assert.equal(routeRecords.find(r=>r.route.route_id==='codex-lane').qualification.state,'not_run');
 const protocol=records.find(r=>r.adapter_id==='protocol-v0');
 const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
 // Exercise the release decision on real receipt rows in a disposable store. A

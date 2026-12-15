@@ -6,7 +6,7 @@ const types=Object.freeze({
   accepted:'dev.dalan.owner.job.accepted',result_accepted:'dev.dalan.owner.job.result_accepted',started:'dev.dalan.owner.job.started',
   progress:'dev.dalan.owner.job.progress',blocked:'dev.dalan.owner.job.blocked',
   completed:'dev.dalan.owner.job.completed',abandoned:'dev.dalan.owner.job.abandoned',
-  cancelled:'dev.dalan.owner.job.cancelled',question_open:'dev.dalan.owner.question.open',
+  cancelled:'dev.dalan.owner.job.cancelled',artifact_ready:'dev.dalan.owner.job.artifact_ready',question_open:'dev.dalan.owner.question.open',
   question_answered:'dev.dalan.owner.question.answered',question_declined:'dev.dalan.owner.question.declined',
   question_consumed:'dev.dalan.owner.question.consumed',
 });

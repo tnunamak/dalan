@@ -6,22 +6,23 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyPatch, materializeDecision, publicationVerificationLine } from '../src/patch-apply.mjs';
+import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount } from '../src/patch-apply.mjs';
+import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 
 // BEGIN isolated pre-open permission check
 {
   const source = fs.readFileSync(new URL('../src/patch-apply.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('    let pr_url;'), end = source.indexOf('    // The existing scoped branch', start);
+  const start = source.indexOf('    let pr_url=null;'), end = source.indexOf('    // The existing scoped branch', start);
   assert.ok(start >= 0 && end > start);
   const AsyncFunction = (async () => {}).constructor;
-  const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary',
+  const body = new AsyncFunction('recheck', 'ghCmd', 'branch', 'repo', 'ghRepo', 'targetBase', 'title', 'summary', 'draft',
     source.slice(start, end) + 'return pr_url;');
   let opens = 0;
   await assert.rejects(body(async () => { throw new Error('approval withdrawn in fixture'); },
     () => { opens++; return 'https://github.com/example/repo/pull/1'; },
-    'review-branch', 'example/repo', 'example/repo', 'main', 'Fixture', 'Fixture'),
+    'review-branch', 'example/repo', 'example/repo', 'main', 'Fixture', 'Fixture', true),
   /branch review-branch exists; draft pull request not confirmed. approval withdrawn/);
   assert.equal(opens, 0);
 }
@@ -81,8 +82,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024,
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified',
+    source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
@@ -133,6 +135,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     report: {
       receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
+      delegated_result: { requirements: { publication: 'branch' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: {
         base_sha: base, diff_sha256: 'b'.repeat(64),
         patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
@@ -144,7 +147,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? gates.policy : ({}),
@@ -165,7 +168,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return { pr_url: 'fixture-result-no-provider' };
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
-    publicationVerificationLine, () => {}, 'materialize-audit.jsonl',
+    publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -182,7 +185,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const perJob = { mode: 'per_pr', grant: ['repo:fixture/repo'] };
+  const perJob = { mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
   for (const policy of [perJob, { ...perJob, mode: 'standing' }]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
     const preview = await probe.run({ dryRun: true });
@@ -213,6 +216,27 @@ test('a publication preview never writes, and a per-job approval cannot replace 
   const approved = materializeFenceProbe([], { publication_authority: covering }, { policy: perJob });
   assert.equal((await approved.run({ approve: true })).published, true);
   assert.deepEqual(approved.events, ['scratch', 'download', 'existing-writer:branch', 'existing-writer:draft']);
+});
+
+test('publication needs the job\'s own passed owner check receipt, and refuses before any write without it (W3-12)', async () => {
+  const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
+  const policy = { mode: 'standing', grant: ['repo:fixture/repo'] };
+  for (const [verification, reason] of [[undefined, 'check_receipt_absent'], [{ state: 'not_run', reason: 'owner_plan_not_recorded' }, 'check_receipt_absent'],
+    [{ state: 'failed', checks: [{ check_id: 'unit', state: 'failed' }] }, 'check_failed']]) {
+    const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
+    const row = probe.row;
+    const report = { ...row.report, delegated_result: verification === undefined ? undefined : { verification } };
+    const gated = materializeFenceProbe([], { publication_authority: covering, report }, { policy });
+    for (const options of [{}, { approve: true }, { standingOnly: true }]) {
+      const result = await gated.run(options);
+      assert.equal(result.reason, reason); assert.equal(result.published, false); assert.equal(result.decision.push, false);
+    }
+    assert.equal(gated.events.filter(event => event.startsWith('existing-writer')).length, 0, reason + ': no branch and no draft');
+  }
+  // A receipt that changes between the decision and the push stops the push.
+  const flipped = materializeFenceProbe([current => { current.report.delegated_result.verification.state = 'failed'; }], { publication_authority: covering }, { policy });
+  await assert.rejects(flipped.run(), /result changed before publication; nothing pushed/);
+  assert.equal(flipped.events.filter(event => event.startsWith('existing-writer')).length, 0);
 });
 
 test('recording a decision and applying locally do not go through publication', async () => {
@@ -387,13 +411,16 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     createHash('sha1').update('commit ' + rawCommit.length + '\0').update(rawCommit).digest('hex');
   const body = Buffer.from('sealed fixture patch');
   const commands = [];
-  const ref = 'refs/heads/dalan/fixture-request';
+  // The branch is named for the commit it holds: fixture owner and repository, base `main`, parent `base`, first publication.
+  const legacyRef = 'refs/heads/dalan/fixture-request';
+  const ref = encodePublicationRef(['fixture', 'github.com', 'fixture', 'repo', 'fixture', 'repo', 'refs/heads/main', base, 'fixture-request', 1, head]).ref;
   const seal = createHash('sha256').update(body).digest('hex');
   const row = stdout => ({ status: 0, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   let remoteReads = 0;
   const forgeCommands = [];
   const gitReply = (args, input, env, encoding) => {
+    if (args.includes('--show-object-format')) return row('sha1');
     commands.push(args);
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
     if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
@@ -443,6 +470,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
     }
     if (args.includes('rev-parse') && args.includes('HEAD')) return row(postCheck ? 'e'.repeat(40) : head);
+    // The target branch is not on this fictional remote, so nothing can have moved; the published branch's reads are counted below.
+    if (args.includes('ls-remote') && args.at(-1) === 'refs/heads/main') return row('');
     if (args.includes('ls-remote')) {
       const observed = ++remoteReads === 2 && finalTip !== undefined ? finalTip : remoteHead;
       return row(observed ? observed + ' ' + ref : '');
@@ -457,7 +486,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const producer = new Function(
     'path', 'materializeRepo', 'spawnSync', 'process', 'ghEnv', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
-    'redactSinkText', 'shellWord', 'prerequisiteError',
+    'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
     source.slice(marker, end) + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -471,17 +500,19 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
         return row('https://github.com/fixture/repo/pull/1');
       }
       if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
-      if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' dalan/fixture-request fixture/repo main open true'));
+      if (args.includes('api')) return row(draftObservation('fixture/repo ' + remoteHead + ' ' + ref.slice('refs/heads/'.length) + ' fixture/repo main open true'));
       throw new Error('unexpected synthetic forge command');
     },
     { env: { DALAN_GIT: 'fixture-git', DALAN_GH: 'fixture-gh' } }, () => ({}), () => ({}),
     { writeFileSync: () => {} }, (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     () => { commands.push(['old-working-tree-apply']); }, createHash, bytes => bytes.toString('utf8'), artifactSecretRule, artifactSecretRuleEpoch,
     text => text, text => text, (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code }),
+    ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef, ghLoginCount,
+    (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
   );
   const run = () => producer({
     dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, description,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1, draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
@@ -578,7 +609,7 @@ test('materialize records final head drift or unavailable readback without anoth
       assertUnverifiedBranchReadback(error, {initial:'exact_prepared_head',final}, wording);
       return error.publicationCode === 'identity' && error.remote_effect?.draft_attempted === false;
     });
-    assert.equal(f.commands.filter(args => args.includes('ls-remote')).length,2);
+    assert.equal(f.commands.filter(args => args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
     assert.equal(f.commands.filter(args => args.includes('push')).length,0);
     assert.equal(f.forgeCommands.filter(args => args.includes('create')).length,0);
   }
@@ -595,7 +626,7 @@ test('materialize preserves an exact independent draft observation after final b
     assert.ok(!rendered.includes(f.head) && !rendered.includes('/pull/1'));
     return error.publicationCode==='identity';
   });
-  assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,2);
+  assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
   assert.ok(!f.commands.some(args=>args.includes('push') || args.includes('fetch')));
   assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
   assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
@@ -614,7 +645,7 @@ test('materialize distinguishes well-formed adverse draft identity from malforme
     });
     assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
     assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
-    assert.equal(f.commands.filter(args=>args.includes('ls-remote')).length,1);
+    assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,1);
     assert.ok(!f.commands.some(args=>args.includes('push')));
   }
 });

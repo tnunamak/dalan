@@ -21,7 +21,7 @@ for(const protocol of [false,true]) {
       execution_scope:'read-only',expected_output:'fixture result',
       ...(protocol?{protocol:{profile:'job-v0',...intent,scope:'fixture',destination:'owner',
         retain_until_ms:adapter.baseMs+100000}}:{})};
-    ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',owner_token:token}));
+    ok(await adapter.admin('POST','/submit',{assignment,delivery:'none',owner_token:token,consumer:'owner-digest'}));
     const mcp=async(name,args)=>ok(await adapter.mcp('W1',name,{request_id:id,...args}));
     const claim=await mcp('claim',{claimant:'the worker',acquisition_id:'first',lease_ms:60000,
       ...(protocol?{command_key:'claim',expected_revision:1}:{})});

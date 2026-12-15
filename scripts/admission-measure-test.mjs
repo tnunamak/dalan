@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { withConsumer } from './lib/test-consumer.mjs';
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-measure-'));
 process.env.HOME=home;
 const {measureRefusals,measureTerminalFacts}=await import('./admission-measure.mjs');
@@ -34,7 +35,7 @@ try {
   assert.equal(mixed.deduplicated_intent_denominator.value,null,'hashed labels do not prove intent identity');
   let now=Date.parse(at),seq=0;const s=new Store(path.join(home,'facts.db'),{now:()=>now,capacity:20,backgroundMaxInFlight:20});
   const put=()=>{const id=`measure_${++seq}`,p={schema_version:1,request_id:id,brief:'x',inputs:[],expected_output:'x',execution_scope:'read-only'};s.submit(p,{mode:'none'},'',`owner-${id}`);return id;};
-  const expired=put();s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,expired);s.lifecycle(expired,'cancelled','system','expired',null);
+  const expired=put();s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=?,cancelled_reason='expired' WHERE request_id=?").run(at,expired);s.transaction(()=>s.lifecycle(expired,'cancelled','system','expired',null));
   const cancelled=put();s.cancel(cancelled,'expired');assert.equal(s.get(cancelled).failure_type,'owner_cancelled');assert.equal(s.get(cancelled).expired,undefined);
   const leaseThenCancel=put(),claim=s.claim(leaseThenCancel,'fixture','local-principal',20);s.abandon(leaseThenCancel,{actor:'system',reason:'lease_expired'});s.cancel(leaseThenCancel,'owner stopped after requeue');
   const blocked=put(),c=s.claim(blocked,'fixture','local-principal',20);s.lifecycle(blocked,'check_failed','system','prior independent check failure',{claim_id:c.claim_id,epoch:1,worker:'dot'});s.finish(blocked,c.claim_id,'blocked','reason: other, opaque explanation','');
@@ -74,7 +75,7 @@ try {
       });
     });
     const requestAssignment=(raw,route='/submit-preview')=>new Promise((resolve,reject)=>{
-      const body=typeof raw==='string'?raw:JSON.stringify(raw);
+      const body=typeof raw==='string'?raw:JSON.stringify(withConsumer(route,raw));
       const req=request({socketPath,path:route,method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
         const parts=[];res.on('data',chunk=>parts.push(chunk));res.on('error',reject);
         res.on('end',()=>{try{resolve({status:res.statusCode,value:JSON.parse(Buffer.concat(parts).toString())});}catch(error){reject(error);}});

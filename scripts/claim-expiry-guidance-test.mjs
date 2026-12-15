@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {QUESTION_PARK_MAX_MS} from '../src/w2-question-park.mjs';
 import {HANDOFF_ACQUISITION_PREFIX,Store,loadRedeliveryLimits} from '../src/store.mjs';
 const root=process.env.DOT_BRIDGE_TEST_TMP??path.join(os.homedir(),'.tmp');
 fs.mkdirSync(root,{recursive:true});
@@ -21,17 +22,27 @@ try {
   const a=make('expired-question');
   store.askQuestion('expired-question',a.claim_id,'Q','Which?','subject');
   now+=100;
-  const before=JSON.stringify(store.questions('expired-question'));
-  const answer=refusal(()=>store.answerQuestion('expired-question','Q','too late'));
-  assert.equal(answer.error,'lease_expired');
-  assert.match(answer.message,/Ask the worker to reclaim.*new question with a new ID/);
-  assert.equal(JSON.stringify(store.questions('expired-question')),before);
+  // A lapsed lease alone no longer makes the answer stale: the parked question stays open until the park itself ends.
   store.sweepStaleLeases();
-  const swept=refusal(()=>store.answerQuestion('expired-question','Q','still late'));
-  assert.equal(swept.error,'STALE_EPOCH');assert.match(swept.message,/new question with a new ID/);
-  store.claim('expired-question','worker','subject',10);
-  assert.match(refusal(()=>store.answerQuestion('expired-question','Q','old epoch')).message,/new question with a new ID/);
-  assert.equal(JSON.stringify(store.questions('expired-question')),before);
+  assert.equal(store.answerQuestion('expired-question','Q','after the lease lapsed').answered,true);
+  {
+    // Past the park's own deadline the refusal is the actionable stale_question, and it changes nothing.
+    let parkNow=100000;
+    const parked=new Store(path.join(dir,'park.db'),{now:()=>parkNow,elapsedNow:()=>parkNow,limits:{leaseMs:100}});
+    try {
+      parked.submit({schema_version:1,request_id:'park-expired',brief:'guidance',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},null,'owner');
+      const grant=parked.claim('park-expired','worker','subject',10);
+      parked.askQuestion('park-expired',grant.claim_id,'Q','Which?','subject');
+      parked.releaseWorkerClaim('park-expired',grant.claim_id,grant.epoch,undefined,{subject:'subject'});
+      parkNow+=QUESTION_PARK_MAX_MS+1;
+      parked.settlement.drain();
+      const before=JSON.stringify(parked.questions('park-expired'));
+      const late=refusal(()=>parked.answerQuestion('park-expired','Q','too late'));
+      assert.equal(late.error,'stale_question');
+      assert.equal(late.message,'This question is no longer open for answers.');
+      assert.equal(JSON.stringify(parked.questions('park-expired')),before);
+    } finally {parked.db.close();}
+  }
   const cancelled=make('cancelled-and-expired');store.cancel('cancelled-and-expired');now+=100;
   const result=refusal(()=>store.finish('cancelled-and-expired',cancelled.claim_id,'completed','late','late','subject'));
   assert.equal(result.error,'assignment_cancelled');
@@ -108,6 +119,9 @@ try {
     // A working worker sends notes between successfully recorded check groups.
     // A stopped attempt sends nothing. Once its idle deadline passes, polling
     // or a late report from that attempt must leave the replacement's lease alone.
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the handoff job
+    // above would requeue behind a new tail sequence and head the queue, so cancel it before this unrelated job.
+    configured.cancel(next);
     const local='local-checks';
     configured.submit({schema_version:1,request_id:local,brief:'Check in groups',inputs:[],
       expected_output:'Each check result',execution_scope:'read-only'},{mode:'none'},null,'owner');

@@ -12,8 +12,9 @@ import { refuseDuringUpdate, updateWindowOpen } from '../src/service-update-gate
 function assertLocalJournalGate() {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-update-gate-fixture-'));
   const file=path.join(home,'update-transaction.json');
-  const expectedRefusal=()=>[503,{'content-type':'application/json','retry-after':'15'},
-    {error:'service_updating',retryable:true}];
+  const expectedRefusal=()=>[503,{'content-type':'application/problem+json','content-length':186,'retry-after':'15'},
+    {type:'urn:dalan:problem:service-updating',title:'Service Unavailable',status:503,detail:'service_updating',
+      code:'service_updating',error:'service_updating',retryable:true}];
   function project() {
     let allowed=0, code, headers, body;
     if(updateWindowOpen(home)) {

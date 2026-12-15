@@ -14,7 +14,7 @@ import { DOCS_BASE, docsUrl } from '../src/docs-url.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-first-run-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
-const env = (home, extra = {}) => { const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'DALAN_ENABLE_T3_TOOLS', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
+const env = (home, extra = {}) => { const e = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_CONSUMER: 'owner-digest', ...extra }; for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'DALAN_ENABLE_T3_TOOLS', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID']) if (!(k in extra)) delete e[k]; return e; };
 const dalan = (args, home, extra) => spawnSync(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra), encoding: 'utf8' });
 const run = (args, home, extra, input) => new Promise(resolve => {
   const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { env: env(home, extra) });
@@ -208,7 +208,13 @@ test('plain status prints the summary; --json keeps the full status document', a
     assert.match(installed.stdout, /^Next: .*; list your jobs: dalan inbox --all$/m);
     const json = await run(['status', '--json'], fresh('status-real'), { DALAN_HOME: home });
     assert.equal(json.code, 0, json.stderr);
-    assert.deepEqual(JSON.parse(json.stdout), sampleStatus);
+    const { wake, caller_routes: callerRoutes, ...statusDoc } = JSON.parse(json.stdout);
+    assert.equal(callerRoutes.find(r => r.route_id === 'codex-lane').qualified, false);
+    assert.match(plain.stdout, /^Codex lane requester: unqualified — Unqualified/m);
+    assert.equal(typeof wake?.enabled, 'boolean');
+    assert.deepEqual(statusDoc, { ...sampleStatus, trust: { isolation: 'same_uid_operator_trusted', operation: 'owner_operated', origin_assurance: 'none', recorded: false } });
+    assert.match(plain.stdout, /^Origin: no remote origin recorded$/m);
+    assert.match(plain.stdout, /^Isolation: same-UID, operator-trusted; not tenant-isolated \(install predates this record\)$/m);
   } finally { await bridge.close(); }
 });
 

@@ -83,7 +83,7 @@ try {
     line(1800000,'t3_thread_list',1000000),line(60000,'read_file',2000),line(-60000,'t3_thread_list',999),JSON.stringify({at:at(60000),kind:'mcp_outcome',tool:null,response_bytes:50}),
     ''].join('\n')+line(1000,'t3_thread_list',777).slice(0,40),{mode:0o600});
   const denied=await new Promise((resolve,reject)=>{const req=http.request({socketPath:join(root,'admin.sock'),path:'/break-usage-backfill',method:'POST',headers:{'content-type':'application/json'}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify({id:brk.id,since:brk.since,windows:{}}));});
-  assert.deepEqual(denied,{status:400,body:{error:'invalid operator key'}},'backfill without the operator key');
+  assert.deepEqual(denied,{status:400,body:{error:'invalid operator key',detail:'invalid operator key',status:400,title:'Bad Request',type:'urn:dalan:problem:http-400'}},'backfill without the operator key');
   for(const argv of [['break-usage-backfill'],['break-usage-backfill','--id','0'],['break-usage-backfill','--id','99','--log',logFile],['break-usage-backfill','--id','1','--bogus']]) assert.equal((await cli(...argv,'--json')).code,1,`accepted ${argv.join(' ')}`);
   const filled=await ok('break-usage-backfill','--id',String(brk.id),'--log',logFile,'--json');
   assert.equal(filled.updated,true,JSON.stringify(filled));

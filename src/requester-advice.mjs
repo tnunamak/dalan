@@ -1,4 +1,5 @@
 import { secretContentRule } from './redaction.mjs';
+import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
 export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, set scope_paths to ["."] and name the allowed edits in the brief. To keep the narrow scope, use --execution worker or --execution none; neither runs checks on the bridge host.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
@@ -6,7 +7,7 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, s
 const facts = new Map(Object.entries({
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
-  pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','Restore the exact revision on the approved worker and check the original request before retrying. Do not substitute another revision.'],
+  pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
   invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
@@ -31,6 +32,7 @@ const facts = new Map(Object.entries({
   validity_expired:['activation','The preparation deadline has passed.','Refresh and verify the inputs before a new authorized offer.'],
   expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],
   owner_cancelled:['activation','The job was cancelled.','Recover the original outcome; cancellation alone is not proof that it never started.'],
+  worker_authority_revoked:['activation','The owner removed the worker this job was queued for.','Offer the work again to an eligible approved worker; this job will not be picked up.'],
   skipped_by_bridge:['activation','The bridge stopped offering this job.','Check the current worker and exact job before planning another offer.'],
   worker_pin_required:['admission','This work needs an approved worker selection.','Select an already approved worker for this exact offer.'],
   no_eligible_worker:['admission','No configured worker is currently eligible for this request.','Check which approved workers match the work and wait for eligibility or correct the exact offer.'],
@@ -48,20 +50,45 @@ const facts = new Map(Object.entries({
   check_metadata_unreadable:['runner','The check configuration could not be read.','Verify the registered check metadata at the pinned revision.'],
   check_failed:['runner','A check failure was observed.','Inspect the authorized check evidence for the exact work.'],
   worker_blocked:['runner','The worker reported being blocked.','Read the original report for the authorized next step.'],
-  provider_refused:['runner','The execution provider refused the work.','Read the original provider outcome; do not retry a policy refusal via another route.'],
+  provider_refused:['runner','The execution provider refused the work.','Read the original provider outcome; a policy refusal does not change by choosing another route.'],
   lease_expired:['runner','The worker lease ended.','Recover the original work and check whether another attempt holds it.'],
-  delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile delivery before sending it again.'],
-  delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state before any resend.'],
+  delivery_unconfirmed:['delivery','Result delivery has not been confirmed.','Read the original result directly and reconcile its delivery state.'],
+  delivery_failed:['delivery','A result delivery attempt failed.','Read the original result and inspect its delivery state.'],
   unknown_request:['response','No job with this ID exists on the bridge, so nothing was queued.','Resubmit the identical offer with the same request_id and subagent_id.'],
   owner_access_unavailable:['response','The original work is unavailable to this requester.','Use the original owner context and retained work identity to recover it.'],
-  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then retry the read or check the original request before repeating a mutation.'],
-  owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity before repeating any action.'],
-  owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome, then retry from the same owner context.'],
+  owner_response_unavailable:['response','The bridge reply is unavailable.','Restore the bridge connection, then read the original request to learn whether anything was sent.'],
+  owner_result_unconfirmed:['response','The owner reply could not be confirmed.','Recover the original request with the same identity and read its state.'],
+  owner_request_refused:['response','No supported refusal detail was returned.','Run `dalan get ID` (or dalan_result) for this job to read the original outcome from the same owner context.'],
+  input_ref_required:['admission','The brief names an input that this job does not bind to bytes this requester owns.','Bind every [[input:ALIAS]] in input_files to the exact repository file or sealed artifact, then resubmit.'],
+  input_unverified:['admission','A job input does not match its declared repository pin, digest, size, generation or media type, is not a confined regular file, or is not kept until the job\'s deadline plus its readback period.','Prepare the input again (a fresh sealed upload or the exact pinned file) and resubmit with its exact fields.'],
+  immutable_input_unsupported:['admission','A job input is not an immutable input this bridge supports (a full commit ID, a supported artifact kind, projection and media type).','Pin a full commit ID, or prepare the input as a supported sealed artifact with a supported media type, and resubmit.'],
+  bounded_archive_read_unqualified:['runner','This bridge build has no valid qualification for its archive reader, so it reads no archive input.','Ask the bridge operator to install a build whose archive reader qualification record matches its reader.'],
+  bounded_archive_read_scope_unknown:['runner','The archive read is not under a live claim on a job that has that archive input.','Read only an archive input your claimed job names, by its alias.'],
+  input_scope_revoked:['activation','A job input was revoked or granted again as a new generation after the job was admitted, so the job will not start with it. Its original deadline still ends it.','Send a new job that names the input\'s current generation; this job is not rebound or substituted.'],
+  input_bytes_unavailable:['activation','A job input\'s admitted bytes are gone or changed, so the job will not start with them. Its original deadline still ends it.','Prepare the input as a new sealed artifact and send a new job that names it.'],
+  settlement_capacity_full:['admission','The bridge already holds as many open jobs as it can promise to settle.','Wait for open jobs to end, or ask the bridge operator to raise settlement_capacity in limits.json.'],
+  settlement_service_unverified:['activation','The bridge cannot show that it is ending overdue jobs on time.','Wait for the bridge to recover, or ask the operator to read `dalan status` and the bridge log for settlement_drain_error.'],
+  settlement_fault:['activation','This job is held for repair after the bridge could not end it cleanly.','Read the job with `dalan get ID`; the operator repairs it. Other jobs are not affected.'],
+  clock_unverified:['activation','The bridge cannot bound the current time, so it grants no new right. This is an early gate refusal, not expiry; no deadline moved.','Wait for the bridge to verify its clock, or ask the operator to check the host clock and read settlement.clock in `dalan status --json`.'],
+  settlement_version_unverified:['admission','The bridge found settlement records from a newer Dalan version and paused new intake.','Ask the operator to reconcile them (`dalan settlement reconcile-version`) or to run the newer Dalan version.'],
+  deadline_unverified:['activation','The job is too close to its settlement deadline to start safely.','Let the job end at its deadline and submit a new job if the work is still needed.'],
+  blocked_binding_changed:['activation','The worker credential that held this job changed (a re-pairing or a new grant), so the job cannot continue under it.','Submit the work as a new job for the worker\'s current connection, or cancel this job; otherwise it ends at its original deadline.'],
+  eligibility_unverified:['activation','The bridge could not show in time that this held job may be offered to its returning worker.','Nothing to do: a later poll offers it if time allows; otherwise it ends at its original deadline.'],
+  principal_unverified:['activation','The caller does not name one verified worker credential.','Connect the worker with its own credential (`dalan connect start --worker NAME`), then poll again.'],
+  settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
+  confirmation_required:['admission','This job is outside the worker relationship\'s standing scope, so the owner must confirm the exact preview before it is admitted.','Show the preview to the owner. They confirm with `dalan approve ID --revision DIGEST`; then submit the same request again. No job exists until then.'],
+  confirmation_stale:['admission','The preview changed or expired before the owner confirmed it, so nothing was admitted.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
+  confirmation_declined:['admission','The owner declined this exact job, so no job was created.','Change the job, or ask the owner; the owner is not asked about this exact job a second time.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
   relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan relationships` to see it; `dalan worker allow` or `dalan connect start --worker NAME` restores it.'],
   capability_not_enabled:['runner','Workspace tools are not enabled for this worker.','Set DALAN_ENABLE_WORKSPACE=1 in the bridge service environment and give this worker the workspace grant (`dalan init --enable-workspace` when creating its profile), then restart the bridge.'],
   sensitive_policy_unavailable:['runner','The owner\'s sensitive-path policy file is missing, unreadable or not mode 0600.','Restore a valid ~/.config/dot-bridge/submission-policy.json and run `chmod 600 ~/.config/dot-bridge/submission-policy.json`.'],
+  recipient_not_registered:['admission','That destination is not a registered recipient; job content goes only to the none, t3 or resume destinations the owner registered.','Submit with delivery none, t3:<thread-id> or resume:<harness>:<session-id>, or have the owner register the recipient first.'],
+  human_confirmation_required:['admission','Approval is recorded only by a person at a terminal, and this command has no terminal.','Run the same command in a terminal and type the first six characters of the digest it shows, or use the browser page to read the same preview.'],
+  pairing_plan_changed:['admission','The pairing facts changed after the preview, so the approval was not applied.','Read the fresh preview (dalan connect approve CODE --worker NAME --preview), compare it, then approve it again.'],
+  pairing_window_too_long:['admission','A pairing window may last at most 10 minutes.','Start a window of 10 minutes or less. To continue after it ends, run dalan connect start again.'],
+  pairing_window_open:['admission','A pairing window is already open and cannot be extended.','Wait for it to end, or run dalan connect stop, then run dalan connect start again.'],
   rate_limited:['runner','Too many calls in the last minute.','Wait for the stated retry_after seconds, then call again.'],
   systemd_unavailable:['runner','Host tools need Linux with a systemd user manager.','Run the bridge on Linux with `systemctl --user` working; on macOS and Windows host tools are not supported on this platform.'],
 }));
@@ -74,7 +101,7 @@ export function refusalText(code,detail='') {
 const verdicts=new Set(['clarify','reject','defer']);
 export function adviceFor(code) {
   const fact=typeof code==='string'?facts.get(code):undefined;
-  return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2]}:null;
+  return fact?{stage:fact[0],code,cause:fact[1],fix:fact[2],acceptable:acceptabilityOf(code)}:null;
 }
 
 // The refused string as the requester wrote it, when it is safe to echo: a repository path, or a host-style spelling
@@ -152,7 +179,10 @@ const pinnedInputRefusal='github_repo and full base_sha required';
 const isPinnedInputRefusal=error=>error?.message===pinnedInputRefusal||
   (Array.isArray(error?.reasons)&&error.reasons.some(reason=>reason?.message===pinnedInputRefusal));
 
-export function requesterErrorFields(error,{mutationSent=false, action}={}) {
+// The refusal's class comes from its cause when the bridge named one; an unconfirmed send is unknown whatever its cause.
+const classOf=fields=>['owner_result_unconfirmed','owner_response_unavailable'].includes(fields.code)?fields.code:(fields.cause_code??fields.code);
+export const requesterErrorFields=(error,options)=>{const fields=requesterErrorFieldsUnclassed(error,options);return withAcceptability(fields,classOf(fields));};
+function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
@@ -232,7 +262,7 @@ export function requesterTransportFields({action,requestId,mutation}, {mayHaveRe
   const uncertain = mutation && mayHaveReachedBridge;
   const reason = uncertain ? 'owner_result_unconfirmed' : 'owner_response_unavailable';
   const item = adviceFor(reason), id=safeId(requestId);
-  return {error:item.cause,code:reason,cause_code:reason,request_certainty:uncertain?'unconfirmed':'not_sent',
+  return {error:item.cause,code:reason,cause_code:reason,acceptable:acceptabilityOf(reason),request_certainty:uncertain?'unconfirmed':'not_sent',
     ...(safeId(action)?{action}:{}),...(id?{request_id:id}:{}),fix:[item.fix],requester_advice:[item]};
 }
 export const publicOwnerDenial = () => requesterErrorFields({owner_access_unavailable:true});

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { UNSUPPORTED_FS_MAGIC } from './home-storage.mjs';
 import { generateKeyPairSync, randomBytes, randomUUID, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 
 // Text that comes from a vendor: no control, format or separator characters (terminal escapes, bidi overrides), bounded length.
@@ -172,6 +173,11 @@ export function saveAsCallbacks(dir, callbacks) {
 // ID-token, session and interaction lifetimes, plus skew. Legacy null stamps remain retained.
 // How long one pairing attempt stays open for the owner to approve.
 export const PAIRING_MINUTES = 10;
+// Hard cap for one pairing window. It does not follow PAIRING_MINUTES or --minutes.
+export const PAIRING_WINDOW_MAX_MINUTES = 10;
+// A pairing code is the secret of one pairing: 26 characters of a 32-letter alphabet are 130 bits from crypto randomness.
+export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+export const PAIRING_CODE_LENGTH = 26;
 export const LIFETIMES = Object.freeze({ idToken: 600, session: 3600, interaction: 600, skew: 75 });
 export const JWKS_RETAIN_MS = (LIFETIMES.idToken + LIFETIMES.skew) * 1000;
 export const COOKIE_RETAIN_MS = (Math.max(LIFETIMES.session, LIFETIMES.interaction) + LIFETIMES.skew) * 1000;
@@ -232,10 +238,9 @@ const newEcKey = () => ({ ...generateKeyPairSync('ec', { namedCurve: 'P-256' }).
 // Never unlink this database: every starter and rotation must contend on the same inode.
 export function acquireAsOwner(dir) {
   assertPrivateDir(dir);
-  // Linux magic values from linux/magic.h. These filesystems cannot provide the local ownership guarantee.
   if (process.platform === 'linux') {
     const type = Number(fs.statfsSync(dir).type) >>> 0;
-    if ([0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x65735546].includes(type)) fail('AS state must use a local filesystem; NFS, SMB/CIFS and FUSE are unsupported. For a trial, use a short directory on a local disk: dalan try --home /short/local/path (not your real home or an existing bridge home)');
+    if (UNSUPPORTED_FS_MAGIC.has(type)) fail('AS state must use a local filesystem; NFS, SMB/CIFS and FUSE are unsupported. For a trial, use a short directory on a local disk: dalan try --home /short/local/path (not your real home or an existing bridge home)');
   }
   // Keep this path private: a same-process raw open/close can release SQLite's POSIX lock.
   const file = path.join(dir, 'as-owner.sqlite');

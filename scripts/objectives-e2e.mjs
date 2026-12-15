@@ -12,14 +12,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { drainerRequestId, fixLoopRequestId } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname), home=fs.mkdtempSync(join(tmpdir(),'dalan-bridge-objectives-'));
 const root=join(home,'.local/share/dalan'); let port;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms)), pass=message=>console.log(`PASS ${message}`), sha=c=>c.repeat(40);
 const payload=(id,extra={})=>({schema_version:1,request_id:id,brief:'objectives e2e',inputs:[],expected_output:'one result',execution_scope:'read-only',...extra});
-const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'0'};
+const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1',DALAN_CONSUMER:'owner-digest',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'0'};
 const cli=(args,input='')=>new Promise(done=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,stdio:['pipe','pipe','pipe']});let out='',err='';c.stdout.on('data',b=>out+=b);c.stderr.on('data',b=>err+=b);const parse=t=>{try{return JSON.parse(t);}catch{return t.trim();}};c.on('close',code=>done({code,out,err,value:out.trim()?parse(out):parse(err)}));c.stdin.end(input);});
-const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(root,'admin.sock'),path:route,method,headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),...headers}},res=>{let t='';res.on('data',b=>t+=b);res.on('end',()=>done({status:res.statusCode,value:JSON.parse(t)}));});req.on('error',fail);req.end(bytes);});
+const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>{const bytes=body?JSON.stringify(withConsumer(route,body)):'';const req=http.request({socketPath:join(root,'admin.sock'),path:route,method,headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),...headers}},res=>{let t='';res.on('data',b=>t+=b);res.on('end',()=>done({status:res.statusCode,value:JSON.parse(t)}));});req.on('error',fail);req.end(bytes);});
 const meta=id=>{const db=new DatabaseSync(join(root,'bridge.db'),{readOnly:true});try{return {...db.prepare('SELECT objective_key,revision,task_kind,source FROM assignments WHERE request_id=?').get(id)};}finally{db.close();}};
 const receipt=id=>JSON.parse(fs.readFileSync(join(root,'receipts',createHash('sha256').update(id).digest('hex')+'.json'),'utf8'));
 let service=null;

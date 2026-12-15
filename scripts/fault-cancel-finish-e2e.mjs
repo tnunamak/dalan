@@ -13,6 +13,7 @@ import { Store } from '../src/store.mjs';
 import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function listeningPort(stdout) {
@@ -69,7 +70,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
   }
   async function admin(route,payload,headers={}) {
     return new Promise((done,reject)=>{
-      const body=payload?JSON.stringify(payload):'';
+      const body=payload?JSON.stringify(withConsumer(route,payload)):'';
       const req=http.request({socketPath:adminSocketPath(defaultPath(home,'.local/share/dot-bridge')),path:route,
         method:payload?'POST':'GET',headers:{...headers,'content-type':'application/json','content-length':Buffer.byteLength(body)}},res=>{
         let text='';res.on('data',b=>text+=b);res.on('end',()=>{try{done({status:res.statusCode,body:JSON.parse(text)});}catch(e){reject(e);}});
@@ -110,7 +111,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     await stop();await t3Fixture.close();for(const server of sockets){server.closeAllConnections();await new Promise(r=>server.close(r));}
     await rm(home,{recursive:true,force:true});
   }
-  return {home,dbPath,start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets};
+  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets};
 }
 
 async function main() {
@@ -123,9 +124,9 @@ async function main() {
   const h=await harness('cancel-finish');
   try {
     await h.start();
-    const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set();
+    const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set(),finishedFixtures=new Map();
     async function check(f,claim,cancelled,report) {
-      const row=await h.get(f.id),notices=row.delivery.filter(n=>n.kind==='t3');
+      const row=await h.get(f.id),notices=(await h.ownerGet(f)).delivery.filter(n=>n.kind==='t3');
       assert.equal(Object.hasOwn(row.claim,'claim_id'),false,'worker get exposes claim_id');
       assert.equal(Object.hasOwn(row.claim.activity,'acquisition_id'),false,'worker get exposes acquisition_id');
       assert.equal((await h.ownerGet(f)).claim.claim_id,claim.claim_id,'owner get changed claim identity');
@@ -146,7 +147,7 @@ async function main() {
         h.inspect(s=>assert.deepEqual(s.db.prepare("SELECT scope,outcome,actor FROM lifecycle_events WHERE request_id=? AND type='withdraw_work'").all(f.id).map(e=>({...e})),[{scope:'job:'+f.id,outcome:'done',actor:'owner'}]));
         h.inspect(s=>{assert.equal(s.db.prepare('SELECT count(*) n FROM late_evidence WHERE request_id=?').get(f.id).n,1);assert.equal(s.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(f.id).n,0);});
       } else {
-        counts.finished++;finishedIds.add(f.id);
+        counts.finished++;finishedIds.add(f.id);finishedFixtures.set(f.id,f);
         assert.ok(!report.error,JSON.stringify(report));assert.equal(row.report.receipt_id,report.receipt_id);
         assert.equal(cancelled.status,400);assert.equal(cancelled.body.error,'already finished');
         assert.equal(row.status,'finished');assert.equal(report.late,false);assert.equal(report.result_authority,true);assert.equal(report.status,'finished');assert.equal(row.report.result_authority,true);
@@ -183,7 +184,7 @@ async function main() {
       await check(f,claim,cancelled,report);
     }
     await h.waitFor(async()=>{
-      for(const id of finishedIds)if(!(await h.get(id)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'))return false;
+      for(const id of finishedIds)if(!(await h.ownerGet(finishedFixtures.get(id))).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'))return false;
       return true;
     },'authorized sends',30000);
     await sleep(600);

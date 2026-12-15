@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import {withConsumer} from './lib/test-consumer.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +32,7 @@ function admin(payload,route='/submit') {
   return new Promise((resolve,reject)=>{
     const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{
       let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));
-    });req.on('error',reject);req.end(JSON.stringify(payload));
+    });req.on('error',reject);req.end(JSON.stringify(withConsumer(route,payload)));
   });
 }
 try {

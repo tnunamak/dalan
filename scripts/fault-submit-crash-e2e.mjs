@@ -63,7 +63,7 @@ function submit(payload, discard = false) {
   // The discard case drops the entire response body after headers, guaranteeing
   // a committed-but-unacknowledged case without pretending a received JSON body was lost.
   return new Promise(resolve => {
-    const body = JSON.stringify({ delivery: 't3:' + thread, assignment: payload, owner_token: 'test-owner-' + payload.request_id });
+    const body = JSON.stringify({ delivery: 't3:' + thread, assignment: payload, owner_token: 'test-owner-' + payload.request_id, consumer: 'owner-digest' });
     const req = http.request({
       socketPath: join(home, '.local/share/dot-bridge/admin.sock'),
       path: '/submit', method: 'POST', agent: false,

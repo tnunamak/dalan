@@ -403,7 +403,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   let port = null;
   const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
   const runDalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-    { env: { ...baseEnv, DALAN_PORT: String(port) }, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+    { env: { ...baseEnv, DALAN_PORT: String(port), ...(args[0] === 'connect' && args[1] === 'approve' ? { DALAN_HUMAN_SEAM: 'parent' } : {}) }, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
       error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic((stderr || stdout || error.message).trim(), 4000)}`)) : resolve(stdout)));
 
   // The trial owns `demo/` and the `req_*.json` request files in its home. Its one authority change is the demo grant.
@@ -522,16 +522,17 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     writeWorkerInstructions(home);
 
     for (const pattern of [...DEFAULT_CALLBACKS, ...options.callbacks]) await dalan(['connect', 'allow-callback', pattern]);
+    await dalan(['connect', 'stop']); // a window left from an earlier run cannot be extended
     await dalan(['connect', 'start', '--worker', WORKER]);
 
     const submit = async () => {
       const requestId = `req_${randomUUID()}`;
       const file = path.join(home, `${requestId}.json`);
       fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: BRIEF, inputs: [], expected_output: `Text report containing: ${REPORT}.`, execution_scope: 'read-only' }), { mode: 0o600 });
-      await dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+      await dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
       return requestId;
     };
-    const job = async requestId => JSON.parse(await dalan(['get', requestId, '--json']));
+    const job = async requestId => JSON.parse(await dalan(['get', requestId, '--consumer', 'owner-digest', '--json']));
     const pendingNow = async () => parsePending(JSON.parse(await dalan(['connect', 'pending', '--json'])));
 
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
@@ -553,7 +554,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
         const file = path.join(home, `${requestId}.json`);
         fs.writeFileSync(file, JSON.stringify({ schema_version: 1, request_id: requestId, brief: 'Read README.md at the pinned commit and report its title. Do not run checks or change files.',
           inputs: [{ github_repo: repoName, base_sha: demoRepo.sha }], expected_output: 'README title and pinned revision; no patch or check claim.', scope_paths: ['README.md'], execution_scope: 'read-only' }), { mode: 0o600 });
-        return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--file', file, '--json']);
+        return dalan(['submit', '--worker', WORKER, '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--file', file, '--json']);
       };
       let refusal = null;
       const deniedId = `req_${randomUUID()}`;

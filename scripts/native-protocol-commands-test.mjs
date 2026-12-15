@@ -12,7 +12,7 @@ const subject='subject',worker='dot',owner='owner-capability';
 try{
  const open=()=>new Store(file,{now:()=>now});
  store=open();
- assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
+ assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,86);
  const submit=p=>store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
  const claim=(id,key,revision,acquisition='acquisition',lease=100,who=subject,w=worker)=>store.claim(id,'fixture',who,10,null,w,acquisition,lease,{key,revision});
  const row=id=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
@@ -97,18 +97,24 @@ try{
  const expired=snapshot(p.request_id);
  assert.throws(()=>store.renewClaim(p.request_id,first.claim_id,100,renewCtx,subject,worker),/lease_expired/);
  assert.equal(snapshot(p.request_id),expired);
- const successor=claim(p.request_id,'successor',5,'successor',100);
+ // Native protocol jobs are held on expiry: the old run must give proof it stopped (release) before a successor may claim.
+ assert.throws(()=>claim(p.request_id,'successor',5,'successor',100),/stop_unproved/);
+ store.sweepStaleLeases();store.releaseWorkerClaim(p.request_id,first.claim_id,first.epoch,'stopped',{subject,worker});
+ const successor=claim(p.request_id,'successor',6,'successor',100);
  assert.equal(successor.epoch,2);assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+220);
  assert.throws(()=>claim(p.request_id,'first',1),/stale_authority/);
  // Abandon cannot shorten fixed deadline; explicit resume still needs cessation/expiry.
  store.abandon(p.request_id);
- assert.equal(store.protocolRevision(p.request_id),7);
+ assert.equal(store.protocolRevision(p.request_id),8);
  assert.equal(store.protocolFacts(p.request_id).at(-1).type,'abandoned');
  assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+220);
- assert.throws(()=>claim(p.request_id,'too-early',7,'third'),/claim_busy/);
- now=base+220;const third=claim(p.request_id,'third',7,'third',100);
+ assert.throws(()=>claim(p.request_id,'too-early',8,'third'),/claim_busy/);
+ now=base+220;const third=claim(p.request_id,'third',8,'third',100);
  assert.equal(third.epoch,3);assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+320);
- now=base+320;store.resume(p.request_id,subject);
+ // A held native job refuses resume too (stop_unproved); the old run releases, then the next epoch runs to the same fresh deadline.
+ now=base+320;assert.throws(()=>store.resume(p.request_id,subject),/stop_unproved/);
+ store.sweepStaleLeases();store.releaseWorkerClaim(p.request_id,third.claim_id,third.epoch,'stopped',{subject,worker});
+ claim(p.request_id,'fourth',store.protocolRevision(p.request_id),'fourth',100);
  assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+420);
  // Existing arbitrary payload metadata must never silently become strict registration.
  const historical=payload('historical');delete historical.protocol;submit(historical);
@@ -117,6 +123,8 @@ try{
  assert.equal(store.isProtocolJob(historical.request_id),false);
  assert.equal(store.protocolRevision(historical.request_id),null);
  // Legacy stays unregistered; compatibility get only records liveness.
+ // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the unclaimed 'historical' job is older, so cancel it before claiming 'legacy'.
+ store.cancel(historical.request_id);
  const legacy=payload('legacy');delete legacy.protocol;submit(legacy);
  const c=store.claim('legacy','fixture',subject,10,null,worker,'legacy',100);
  assert.equal(Date.parse(row('legacy').lease_deadline_at),now+100);assert.equal(store.isProtocolJob('legacy'),false);

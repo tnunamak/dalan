@@ -18,7 +18,7 @@ let port = await reservedPort(), pub = `http://127.0.0.1:${port}`;
 const env = { ...process.env, HOME: root, DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_TEST_OAUTH: '1', NODE_ENV: 'test' };
 fs.mkdirSync(config, { recursive: true });
 fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { lark: {} } }), { mode: 0o600 });
-const cli = (...args) => spawnSync(process.execPath, ['bin/dot-worker.mjs', 'connect', ...args, '--json'], { cwd: repo, env, encoding: 'utf8' });
+const cli = (...args) => spawnSync(process.execPath, ['bin/dot-worker.mjs', 'connect', ...args, '--json'], { cwd: repo, env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8' });
 const owner = (...args) => { const r = cli(...args); assert.equal(r.status, 0, 'owner command failed'); return JSON.parse(r.stdout); };
 assert.equal(spawnSync(process.execPath, ['bin/dot-worker.mjs', 'as-init', '--public-url', pub], { cwd: repo, env, stdio: 'ignore' }).status, 0);
 let child;
@@ -66,7 +66,8 @@ try {
     const results = await Promise.all(Array.from({ length: 8 }, () => register()));
     assert.equal(results.filter(r => r.status === 201).length, 5, 'window must admit exactly five clients');
     assert.ok(results.filter(r => r.status === 429).length === 3, 'excess clients must be refused');
-    owner('start', '--worker', 'lark');
+    const again = cli('start', '--worker', 'lark');
+    assert.notEqual(again.status, 0, 'an open window was extended'); assert.match(again.stderr + again.stdout, /pairing_window_open/);
     assert.equal((await register()).status, 429, 'extending a window reset its budget');
     owner('reset');
     assert.equal((await register()).status, 201, 'reset did not restore registration');

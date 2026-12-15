@@ -3,6 +3,9 @@
 
 import path from 'node:path';
 import { docsUrl } from './docs-url.mjs';
+import { terminalSafeLine } from './terminal-safe.mjs';
+import { trustLines } from './service-trust.mjs';
+import { callerRouteLines } from './caller-route-status.mjs';
 
 const CONNECT_URL = docsUrl('README.md', 'connect-your-own-worker');
 
@@ -46,13 +49,20 @@ function workerLine(name, w, { now, oldestMs }) {
 // Reasons specific to the owner thread's transport are shown as their code; they only occur once a thread is configured.
 const attentionReasons={no_owner_thread:'no alert route configured, alerts are only logged',
   not_accepted:'the last alert was refused',send_unconfirmed:'the last alert may not have arrived',
-  local_alert_state_unavailable:'the alert record could not be read'};
+  local_alert_state_unavailable:'the alert record could not be read',
+  service_not_running:'the service is not running',snapshot_unavailable:'the service gave no snapshot',snapshot_stale_or_unsupported:'the service snapshot was stale or unsupported',
+  not_reported:'the service snapshot did not report alert state',update_in_progress:'an update is in progress',sealing:'the service is restarting'};
+// v3 W2b-23/27: docs/t3-wake-fence-r4.md says the fence is not atomic and a resumed parent looks eligible.
+export const T3_STOP_FENCE_LINE='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
 export function ownerAttentionLine(attention) {
   if(!attention) return null;
   const route=attention.channel==='none'?'none':attention.channel==='unknown'?'unknown':'owner thread';
-  const state=attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
+  const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
 }
+// One plain line per delivery route: how far it is proven and what it can read back.
+export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
+
 export function formatStatusSummary(status, { home, url = null, trial = false, now = Date.now(), cli = 'dalan', envHome = null } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   // The bridge reports the oldest queued age for all workers together, so it is shown only when one worker has queued work.
@@ -62,14 +72,30 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
+  for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const details=Object.entries(fields).map(([label,value])=>`${terminalSafeLine(label)}: ${terminalSafeLine(value==='undeclared'?value:JSON.stringify(value))}`);
+    lines.push(`Worker ${terminalSafeLine(name)} destination declarations (not verified): ${details.join(' · ')}`);
+  }
+  // How each worker is woken, as the owner declared it and as the bridge saw it. Manual and unknown are never called unattended.
+  for (const [name, w] of byWorker) {
+    const mode = w.wake_mode;
+    if (mode) lines.push(`Worker ${terminalSafeLine(name)} wake mode: ${terminalSafeLine(mode.evidenced_mode)}${mode.declared_mode ? ` (owner declared ${terminalSafeLine(mode.declared_mode)})` : ''}${mode.unattended ? '' : ', not unattended'}. ${terminalSafeLine(mode.evidence)}`);
+  }
+  for(const route of status?.routes??[]) lines.push(routeLine(route));
+  if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
+  if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
   }
+  const use = status?.use_states;
+  if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
+  if (status?.trust) lines.push(...trustLines(status.trust));
   const total = workers.reduce((n, w) => n + w.total, 0) || (status?.counts ?? []).reduce((n, c) => n + c.count, 0);
   const next = paused ? `resume handing out jobs: ${cli} resume`
     : workers.some(w => w.queued) ? `send your worker the queued job (to connect a worker first, see ${CONNECT_URL}); list your jobs: ${cli} inbox --all`

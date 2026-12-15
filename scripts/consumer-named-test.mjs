@@ -1,0 +1,643 @@
+// A job names its consumer when it is admitted; the consumer's read of the result is recorded as a consumption receipt,
+// separate from delivery; and a read-only result its consumer took in is accepted by rule. Real Store and real bridge; the
+// CLI part uses a stand-in bridge that keeps exactly what the CLI sends.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Store } from '../src/store.mjs';
+import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
+import { DALAN_VERSION } from '../src/contract-versions.mjs';
+
+const repo = path.resolve(new URL('..', import.meta.url).pathname);
+const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-consumer-'));
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+const fresh = name => { const dir = path.join(tmp, name); fs.mkdirSync(dir, { recursive: true }); return dir; };
+const scrub = (home, extra = {}) => {
+  const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra };
+  for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'npm_command', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER']) if (!(k in extra)) delete e[k];
+  return e;
+};
+const run = (args, home, extra = {}) => new Promise(resolve => {
+  const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: scrub(home, extra) });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
+  child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
+});
+const job = (id = `req_${randomUUID()}`, version = 1) => ({ schema_version: version, request_id: id, brief: 'consumer fixture', inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
+
+// A stand-in bridge on the admin socket: answers submits and records every body and read it sees.
+async function standIn(home) {
+  const init = spawnSync(process.execPath, ['bin/dalan.mjs', 'init', '--worker', 'local', '--public-url', 'http://127.0.0.1:8799'], { cwd: repo, env: scrub(fresh('init'), { DALAN_HOME: home, DALAN_LOOPBACK: '1' }), encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { cwd: repo, env: scrub(fresh('paths'), { DALAN_HOME: home }), encoding: 'utf8' }).stdout.trim();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const seen = [], reads = [];
+  const server = http.createServer((req, res) => {
+    let body = ''; req.on('data', b => { body += b; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/submit' || req.url === '/submit-preview') {
+        const sent = JSON.parse(body); seen.push({ url: req.url, sent });
+        return res.end(JSON.stringify(req.url === '/submit' ? { request_id: sent.assignment.request_id, status: 'queued', duplicate: false, execution: 'none' } : { verdict: 'accept', reasons: [], warnings: [] }));
+      }
+      if (req.url.startsWith('/get') || req.url.startsWith('/wait') || req.url === '/owner-mark-read') {
+        reads.push({ url: req.url, body });
+        return res.end(JSON.stringify({ request_id: 'req_standin0', status: 'finished', results: [], marked: 0, artifacts: [], report: { summary: 'x' } }));
+      }
+      res.statusCode = 404; res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+  await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
+  return { seen, reads, close: () => new Promise(resolve => server.close(resolve)) };
+}
+const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
+
+// The CLI as installed at another release: the same files, with package.json naming that version. Symlinks are preserved so
+// the release is read from the copy (src/contract-versions.mjs reads ../package.json).
+function cliAtRelease(version) {
+  const dir = fresh(`release-${version}`);
+  if (!fs.existsSync(path.join(dir, 'package.json'))) {
+    for (const name of fs.readdirSync(repo)) if (name !== 'package.json' && name !== '.git') fs.symlinkSync(path.join(repo, name), path.join(dir, name));
+    const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, version }));
+  }
+  return (args, home, extra = {}) => new Promise(resolve => {
+    const child = spawn(process.execPath, ['--preserve-symlinks', '--preserve-symlinks-main', path.join(dir, 'bin/dalan.mjs'), ...args], { cwd: dir, env: scrub(home, extra) });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
+    child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
+  });
+}
+
+test('the CLI sends an older job with no consumer before the cutover release, with a warning, and refuses it from the cutover', async () => {
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.82');
+  const home = fresh('refuse'), b = await standIn(home);
+  try {
+    const before = cliAtRelease('0.9.81');
+    for (const more of [[], ['--deliver', 'none']]) {
+      const out = await before(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
+      assert.equal(out.code, 0, out.stderr);
+      assert.match(out.stderr, /names no consumer/);
+      assert.match(out.stderr, /from Dalan 0\.9\.82 this submit will be refused/);
+      assert.match(out.stderr, /--consumer owner-digest/);
+    }
+    assert.equal(b.seen.length, 2);
+    for (const { sent } of b.seen) {
+      assert.equal(sent.assignment.schema_version, 1, 'sent on contract version 1, which the bridge admits as unnamed-legacy');
+      assert.equal('consumer' in sent, false, 'no consumer is sent; the bridge stores unnamed-legacy');
+    }
+    const at = cliAtRelease('0.9.82');
+    for (const more of [[], ['--deliver', 'none']]) {
+      const out = await at(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
+      assert.notEqual(out.code, 0, 'from the cutover a submit with no consumer must fail');
+      assert.match(out.stderr, /consumer_required/);
+      assert.match(out.stderr, /update the Dalan plugin/);
+      assert.match(out.stderr, /--consumer owner-digest/);
+      assert.match(out.stderr, /--consumer steward/);
+      assert.match(out.stderr, /agent session/);
+    }
+    assert.equal(b.seen.length, 2, 'nothing more was sent');
+    for (const cli of [before, at]) {
+      const dry = await cli(submitArgs('--dry-run'), fresh('real'), { DALAN_HOME: home });
+      assert.equal(dry.code, 0, 'a dry run stores nothing and needs no consumer');
+      assert.doesNotMatch(dry.stderr, /names no consumer/, 'a dry run gives no warning');
+    }
+  } finally { await b.close(); }
+});
+
+test('the CLI names the consumer from the agent session, a thread, or an explicit choice', async () => {
+  const home = fresh('names'), b = await standIn(home);
+  try {
+    const sentConsumer = async (more, extra) => {
+      const before = b.seen.length;
+      const out = await run(submitArgs(...more), fresh('real'), { DALAN_HOME: home, ...extra });
+      assert.equal(out.code, 0, out.stderr);
+      const { sent } = b.seen[before];
+      return { consumer: sent.consumer, delivery: sent.delivery };
+    };
+    assert.deepEqual(await sentConsumer([], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' }), { consumer: 'session:claude:sess-abc-1', delivery: 'none' }, 'a Claude Code session');
+    assert.equal((await sentConsumer([], { CODEX_THREAD_ID: 'thr-xyz-9' })).consumer, 'session:codex:thr-xyz-9', 'a Codex thread');
+    assert.equal((await sentConsumer(['--consumer', 'owner-digest'], {})).consumer, 'owner-digest');
+    assert.equal((await sentConsumer(['--consumer', 'steward'], {})).consumer, 'steward');
+    assert.deepEqual(await sentConsumer(['--thread', 'thread-1234567890'], {}), { consumer: 't3:thread-1234567890', delivery: 't3:thread-1234567890' }, '--thread');
+    assert.equal((await sentConsumer(['--deliver', 't3:thread-abcdefghij'], {})).consumer, 't3:thread-abcdefghij', '--deliver t3:');
+    assert.equal((await sentConsumer(['--deliver', 'none', '--consumer', 'owner-digest'], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).consumer, 'owner-digest', 'an explicit choice beats the session; --deliver none names nothing');
+    assert.equal((await sentConsumer([], { DALAN_CONSUMER: 'steward' })).consumer, 'steward', 'a script names its consumer once in the environment');
+    const bad = await run(submitArgs('--consumer', 'nobody-i-know'), fresh('real'), { DALAN_HOME: home });
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.stderr, /invalid --consumer/);
+  } finally { await b.close(); }
+});
+
+test('reads send the names they speak as', async () => {
+  const home = fresh('reads'), b = await standIn(home);
+  try {
+    const id = `req_${randomUUID()}`, file = path.join(fresh('jobfile'), 'job.json');
+    fs.writeFileSync(file, JSON.stringify(job(id)));
+    assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], fresh('real'), { DALAN_HOME: home })).code, 0);
+    const got = await run(['get', id, '--json', '--consumer', 'owner-digest'], fresh('real'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: 'sess-r-1' });
+    assert.equal(got.code, 0, got.stderr);
+    const url = new URL('http://x' + b.reads.at(-1).url);
+    assert.deepEqual(url.searchParams.get('reader').split(','), ['owner-digest', 'session:claude:sess-r-1']);
+    await run(['wait', id, '--timeout', '1', '--json'], fresh('real'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: 'sess-r-1' });
+    assert.equal(new URL('http://x' + b.reads.find(r => r.url.startsWith('/wait')).url).searchParams.get('reader'), 'session:claude:sess-r-1');
+  } finally { await b.close(); }
+});
+
+test('every internal submit path names a consumer', () => {
+  const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
+  const has = (file, pattern, why) => assert.match(read(file), pattern, `${file}: ${why}`);
+  has('bin/dot-worker.mjs', /\.\.\.\(consumer\?\{consumer\}:\{\}\)/, 'the CLI submit body carries the consumer it derived');
+  has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun&&admissionConsumer\(undefined,body\.schema_version,!w1LegacyAdmissionClosed\(\)\)===UNNAMED_LEGACY\)/, 'the CLI applies the bridge admission rule to a job with no consumer');
+  has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle\)/, 'continuing work offers, follow-ups and corrections');
+  has('src/mcp-stdio.mjs', /flags\.push\('--consumer'/, 'dalan_submit, dalan_forecast and dalan_correct pass an explicit consumer to the CLI');
+  has('bin/dot-acp-agent.mjs', /body\.consumer=`subagent:/, 'the editor (ACP) agent');
+  has('src/a2a-requester.mjs', /consumer:`subagent:\$\{existing\.context_id\}`/, 'the A2A requester');
+  has('src/try.mjs', /'--consumer', 'owner-digest', '--file'/, 'dalan try');
+  has('src/try-hosted.mjs', /'--consumer', 'owner-digest', '--file'/, 'the hosted trial');
+  has('src/server.mjs', /admissionConsumer\(/, 'the bridge decides the consumer of every /submit');
+  has('bin/dot-worker.mjs', /\.\.\.\(action\?\{action\}:\{\}\)/, 'the CLI submit body carries the action');
+  has('src/mcp-stdio.mjs', /flags\.push\('--action'/, 'dalan_submit, dalan_forecast and dalan_correct pass an action to the CLI');
+  has('src/mcp-stdio.mjs', /action:args\.action/, 'continuing work offers and follow-ups pass the action');
+  has('src/server.mjs', /admissionAction\(/, 'the bridge decides the action of every /submit');
+  has('src/pull-queue.mjs', /options\.consumer/, 'policy work admitted from the queue');
+  // A silent --deliver none must not remain in anything a person copies from.
+  const silent = [];
+  for (const file of ['README.md', 'docs/usage.md', 'src/cli-help.mjs', ...fs.readdirSync(path.join(repo, 'docs/cookbook')).map(f => `docs/cookbook/${f}`)]) {
+    for (const [n, line] of read(file).split('\n').entries()) if (/deliver none/.test(line) && !/--consumer|consumer/.test(line) && /submit/.test(line)) silent.push(`${file}:${n + 1}`);
+  }
+  assert.deepEqual(silent, [], 'examples that submit with --deliver none must name their consumer');
+});
+
+// ---- the Store ----
+
+const sha = text => createHash('sha256').update(text).digest('hex');
+function makeStore(name) {
+  const file = path.join(fresh(name), 'bridge.db'); let clock = Date.parse('2026-12-14T00:00:00.000Z');
+  const store = new Store(file, { now: () => clock });
+  const submit = (id, consumer, extra = {}) => {
+    store.submit({ ...job(id), ...extra }, 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, consumer);
+    return id;
+  };
+  const finish = (id, { patch = false, outcome = 'completed' } = {}) => {
+    store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+    store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'dot', `claim_${id}`, new Date(clock).toISOString());
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,?,'s','r',?,?)").run(id, `claim_${id}`, outcome, `report_${id}`, new Date(clock).toISOString());
+    if (patch) store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,'patch','/x',1,?,1,?)").run(`art_${id}`, id, `claim_${id}`, sha('p' + id), new Date(clock).toISOString());
+  };
+  return { store, submit, finish, file, tick: ms => { clock += ms; } };
+}
+const reportDigest = sha(JSON.stringify({ outcome: 'completed', result: 'r', summary: 's' }));
+const dump = (store, table) => JSON.stringify(store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+
+test('a job stores its consumer; a row stored with none (admitted before the cutover) reads as unnamed-legacy; get shows both', () => {
+  const { store, submit } = makeStore('store-name');
+  submit('req_name_00000001', 'session:claude:s1');
+  submit('req_name_00000002', null);
+  assert.equal(store.get('req_name_00000001').consumer, 'session:claude:s1');
+  assert.equal(store.get('req_name_00000002').consumer, 'unnamed-legacy');
+  assert.deepEqual(store.get('req_name_00000001').consumption, []);
+});
+
+test('existing jobs migrate to unnamed-legacy and are neither decided nor moved', () => {
+  const { store, submit, finish, file } = makeStore('store-migrate');
+  const id = submit('req_mig_000000001', 'steward'); finish(id);
+  const before = dump(store, 'assignments').replace(/"(?:consumer|action)":(?:"[^"]*"|null),?/g, '').replace(/,(?=[}\]])/g, '');
+  const decisionsBefore = dump(store, 'decisions');
+  store.db.exec('DROP TABLE consumption_receipts; ALTER TABLE assignments DROP COLUMN consumer;');
+  store.db.close();
+  const reopened = new Store(file);
+  const row = reopened.db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
+  assert.deepEqual({ ...row }, { consumer: 'unnamed-legacy', status: 'finished' });
+  assert.equal(dump(reopened, 'decisions'), decisionsBefore, 'the migration decides nothing');
+  assert.equal(dump(reopened, 'assignments').replace(/"(?:consumer|action)":(?:"[^"]*"|null),?/g, '').replace(/,(?=[}\]])/g, ''), before, 'the migration moves nothing');
+  assert.equal(reopened.receiveResult(id, ['unnamed-legacy'], 'get'), null, 'a legacy job has no named consumer to receive it');
+  assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE name='consumption_receipts'").get());
+});
+
+test('only the named consumer\'s read is a receipt; replays change nothing; delivery records are untouched', () => {
+  const { store, submit, finish, tick } = makeStore('store-receipt');
+  const id = submit('req_rcpt_00000001', 'session:claude:s1'); finish(id);
+  const watched = ['notifications', 'legacy_result_acks', 'lifecycle_events'].filter(t => store.db.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(t));
+  const snapshot = () => Object.fromEntries(watched.map(t => [t, dump(store, t)]));
+  // Not receipts: another caller, a listing, a notice, a peek, a read with no names.
+  const before = snapshot();
+  assert.equal(store.receiveResult(id, ['session:claude:other'], 'get'), null);
+  assert.equal(store.receiveResult(id, [], 'get'), null);
+  store.ownerInbox(id); store.get(id);
+  assert.equal(store.recordConsumed(id, 'get', ['steward']), true, 'the owner read still records the existing consumed event');
+  assert.deepEqual(store.consumptionFor(id), [], 'a different caller\'s read is not the consumer\'s');
+  assert.equal(store.latestDecision(id), null, 'and decides nothing');
+  const afterOther = snapshot();
+  // The consumer reads.
+  tick(1000);
+  store.recordConsumed(id, 'get', ['session:claude:s1']);
+  const [receipt] = store.consumptionFor(id);
+  assert.deepEqual({ ...receipt }, { consumer: 'session:claude:s1', at: receipt.at, result_digest: reportDigest, path: 'get' });
+  // Replays: one consumption per job and consumer, the first one stays.
+  tick(1000);
+  store.recordConsumed(id, 'wait', ['session:claude:s1']); store.receiveResult(id, ['session:claude:s1'], 'recover');
+  assert.equal(store.consumptionFor(id).length, 1);
+  assert.deepEqual({ ...store.consumptionFor(id)[0] }, { ...receipt });
+  // Delivery evidence is not changed or reused: the consumed lifecycle event is the old owner read marker and was there already.
+  const after = snapshot();
+  assert.deepEqual(after.notifications ?? null, before.notifications ?? null);
+  assert.deepEqual(after.legacy_result_acks ?? null, before.legacy_result_acks ?? null);
+  assert.equal(afterOther.lifecycle_events, after.lifecycle_events, 'a receipt writes no lifecycle event');
+  assert.equal(store.get(id).consumption.length, 1, 'dalan get --json shows it');
+  // A job still running has nothing to receive.
+  const open = submit('req_rcpt_00000002', 'session:claude:s1');
+  assert.equal(store.receiveResult(open, ['session:claude:s1'], 'get'), null);
+});
+
+test('a read-only result its consumer took in is accepted by policy, bound to the digest; a patch is not; a person\'s decision stands', () => {
+  const { store, submit, finish } = makeStore('store-accept');
+  const readOnly = submit('req_acc_000000001', 'session:claude:s1'); finish(readOnly);
+  store.receiveResult(readOnly, ['session:claude:s1'], 'get');
+  const decision = store.latestDecision(readOnly);
+  assert.deepEqual({ decision: decision.decision, actor: decision.actor, actor_kind: decision.actor_kind, via: decision.via, result_digest: decision.result_digest },
+    { decision: 'accepted', actor: 'system', actor_kind: 'policy', via: 'consumed', result_digest: reportDigest });
+  store.receiveResult(readOnly, ['session:claude:s1'], 'wait');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM decisions WHERE request_id=?').get(readOnly).n, 1, 'one decision per receipt');
+
+  const patch = submit('req_acc_000000002', 'session:claude:s1'); finish(patch, { patch: true });
+  store.receiveResult(patch, ['session:claude:s1'], 'get');
+  assert.equal(store.consumptionFor(patch).length, 1, 'the receipt is still recorded');
+  assert.equal(store.latestDecision(patch), null, 'a patch is decided by apply, merge or close, not by being read');
+  const build = submit('req_acc_000000003', 'session:claude:s1', { execution_scope: 'implementation' }); finish(build);
+  store.receiveResult(build, ['session:claude:s1'], 'get');
+  assert.equal(store.latestDecision(build), null, 'an implementation job is not decided by receipt either');
+
+  const decided = submit('req_acc_000000004', 'steward'); finish(decided);
+  store.decide(decided, 'not_useful', { note: 'a person said no' });
+  store.receiveResult(decided, ['steward'], 'steward-pass');
+  assert.equal(store.latestDecision(decided).decision, 'not_useful', 'an existing decision is never overwritten');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM decisions WHERE request_id=?').get(decided).n, 1);
+});
+
+test('reading a blocked or failed result, or a replaced one, records the receipt but accepts nothing', () => {
+  const { store, submit, finish } = makeStore('store-accept-not');
+  for (const outcome of ['blocked', 'failed']) {
+    const id = submit(`req_acc_${outcome}_0001`, 'session:claude:s1'); finish(id, { outcome });
+    store.receiveResult(id, ['session:claude:s1'], 'get');
+    assert.equal(store.consumptionFor(id).length, 1, `${outcome}: the receipt is recorded`);
+    assert.equal(store.latestDecision(id), null, `${outcome}: read to learn why, not accepted`);
+  }
+  const old = submit('req_acc_revised_001', 'session:claude:s1'); finish(old);
+  store.newerRevision = id => id === old ? 'req_acc_revised_002' : null;
+  store.receiveResult(old, ['session:claude:s1'], 'get');
+  assert.equal(store.consumptionFor(old).length, 1);
+  assert.equal(store.latestDecision(old), null, 'a revised result is stale, so reading it accepts nothing');
+});
+
+test('marking a result read in the inbox is not a receipt and decides nothing', () => {
+  const { store, submit, finish } = makeStore('store-mark-read');
+  const id = submit('req_mark_00000001', 'session:claude:s1'); finish(id);
+  store.markInboxRead(id, 'inbox-mark-read', ['session:claude:s1']);
+  assert.deepEqual(store.consumptionFor(id), []);
+  assert.equal(store.latestDecision(id), null);
+});
+
+test('a policy decision keeps the actor kind it was sent with', () => {
+  const { store, submit, finish } = makeStore('store-steward');
+  const id = submit('req_stew_000000001', 'steward'); finish(id);
+  assert.equal(store.decide(id, 'applied', { via: 'cli', actor_kind: 'policy' }).actor_kind, 'policy');
+});
+
+// ---- the bridge ----
+
+async function bridgeUp(name, prepare) {
+  const home = fresh(name);
+  const env = { ...scrub(home), DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
+  const socket = path.join(home, '.local/share/dalan/admin.sock');
+  if (prepare) {
+    fs.mkdirSync(path.join(home, '.local/share/dalan'), { recursive: true });
+    const prepared = new Store(path.join(home, '.local/share/dalan/bridge.db'));
+    prepare(prepared); prepared.db.close();
+  }
+  const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '', errors = '';
+  await new Promise((resolve, reject) => {
+    service.stdout.on('data', b => { output += b; if (output.includes('admin socket')) resolve(); });
+    service.stderr.on('data', b => { errors += b; });
+    service.on('exit', () => reject(new Error(`server exited early: ${errors}`)));
+  });
+  const call = (route, method = 'GET', payload, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', ...headers } }, res => {
+      let text = ''; res.on('data', b => { text += b; }); res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', reject); req.end(payload === undefined ? undefined : JSON.stringify(payload));
+  });
+  const stop = () => new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });
+  return { home, call, stop, db: () => new Store(path.join(home, '.local/share/dalan/bridge.db')) };
+}
+const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', ...extra });
+
+test('the bridge refuses a current-version submit with no consumer, and an older one from the cutover release; the fix says to update the plugin', async () => {
+  const bridge = await bridgeUp('http-admit');
+  try {
+    const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
+    const refused = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2)));
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, 'consumer_required');
+    assert.match(refused.body.fix.join(' '), /owner-digest/);
+    assert.match(refused.body.fix.join(' '), /update the Dalan plugin/);
+    assert.equal(refused.body.request_certainty, 'declined');
+    assert.equal(await count(), 0, 'a refusal creates no job');
+    const preview = await bridge.call('/submit-preview', 'POST', submitBody(job(undefined, 2)));
+    assert.equal(preview.body.code ?? preview.body.reasons?.[0]?.code ?? JSON.stringify(preview.body), 'consumer_required');
+    const held = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { after: { prior_id: 'req_unknown_prior', prior_token: 'x' } }));
+    assert.equal(held.body.code, 'consumer_required', 'a held chain job is refused now, not when its predecessor ends');
+    assert.equal(await count(), 0);
+
+    const named = job(undefined, 2);
+    const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1', action: 'read and answer the owner\'s question' }));
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    // The running release decides the older contract: admitted as unnamed-legacy before the cutover, refused from it.
+    const closed = w1LegacyAdmissionClosed(DALAN_VERSION);
+    const legacy = job(undefined, 1);
+    const old = await bridge.call('/submit', 'POST', submitBody(legacy));
+    if (closed) {
+      assert.equal(old.status, 400, 'an older client that names no consumer is refused from the cutover');
+      assert.equal(old.body.code, 'consumer_required');
+      assert.match(old.body.fix.join(' '), /update the Dalan plugin/);
+    } else assert.equal(old.status, 200, `before the cutover (${DALAN_VERSION} < ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE}) an older client is still admitted: ${JSON.stringify(old.body)}`);
+    const legacyNamed = job(undefined, 1);
+    const oldNamed = await bridge.call('/submit', 'POST', submitBody(legacyNamed, { consumer: 'owner-digest' }));
+    assert.equal(oldNamed.status, 200, 'contract version 1 is still accepted when it names a consumer');
+    const bad = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { consumer: 'fix_pipeline' }));
+    assert.equal(bad.status, 400);
+    assert.equal(await count(), closed ? 2 : 3);
+    const stored = bridge.db();
+    try {
+      assert.equal(stored.get(named.request_id).consumer, 'session:claude:s1');
+      assert.equal(stored.get(legacyNamed.request_id).consumer, 'owner-digest');
+      if (!closed) assert.equal(stored.get(legacy.request_id).consumer, UNNAMED_LEGACY);
+      assert.equal(stored.db.prepare("SELECT count(*) n FROM assignments WHERE consumer='unnamed-legacy'").get().n, closed ? 0 : 1);
+    } finally { stored.db.close(); }
+  } finally { await bridge.stop(); }
+});
+
+test('an older client with no consumer is admitted before the W1 cutover release and refused at and after it', () => {
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.82', 'the cutover follows the flip (v3 lines 59 and 62)');
+  const at = release => (sent, version) => admissionConsumer(sent, version, !w1LegacyAdmissionClosed(release));
+  const refused = fn => assert.throws(fn, error => error.code === 'consumer_required' && /update the Dalan plugin/.test(error.fix[0]));
+  for (const release of ['0.9.80', '0.9.81']) {
+    assert.equal(at(release)(undefined, 1), UNNAMED_LEGACY, `${release} keeps contract version 1 admitted`);
+    refused(() => at(release)(undefined, 2));
+  }
+  for (const release of ['0.9.82', '0.9.83', '0.10.0', '1.0.0']) {
+    refused(() => at(release)(undefined, 1));
+    refused(() => at(release)(undefined, 2));
+  }
+  for (const release of ['0.9.81', '0.9.82'])
+    for (const version of [1, 2]) assert.equal(at(release)('owner-digest', version), 'owner-digest', 'a named consumer is admitted on both sides');
+  refused(() => admissionConsumer(undefined, 1));
+});
+
+test('a retry keeps its admitted consumer: an exact or consumer-less retry returns the receipt, a different consumer is refused', async () => {
+  const bridge = await bridgeUp('http-consumer-retry');
+  try {
+    const sent = { consumer: 'session:claude:s1', action: 'merge the fix' };
+    const direct = job(undefined, 2);
+    const first = await bridge.call('/submit', 'POST', submitBody(direct, sent));
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const exact = await bridge.call('/submit', 'POST', submitBody(direct, sent));
+    assert.equal(exact.status, 200, JSON.stringify(exact.body));
+    assert.equal(exact.body.duplicate, true, 'an exact retry returns the original receipt');
+    const omitted = await bridge.call('/submit', 'POST', submitBody(direct, { action: sent.action }));
+    assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+    assert.equal(omitted.body.duplicate, true, 'a retry that omits the consumer keeps the admitted one');
+    const changed = await bridge.call('/submit', 'POST', submitBody(direct, { ...sent, consumer: 'owner-digest' }));
+    assert.equal(changed.status, 400, JSON.stringify(changed.body));
+    assert.equal(changed.body.code, 'consumer_changed', JSON.stringify(changed.body));
+    const stored = bridge.db();
+    try { assert.equal(stored.get(direct.request_id).consumer, 'session:claude:s1', 'no retry rewrites the admitted consumer'); }
+    finally { stored.db.close(); }
+
+    // Policy work follows the same retry rules.
+    const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
+    const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
+    assert.equal((await routed(sent)).status, 200);
+    assert.equal((await routed(sent)).status, 200, 'an exact policy retry is accepted');
+    const policyOmitted = await routed({ action: sent.action });
+    assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
+    const policyChanged = await routed({ ...sent, consumer: 'owner-digest' });
+    assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
+    assert.equal(policyChanged.body.code, 'consumer_changed', JSON.stringify(policyChanged.body));
+  } finally { await bridge.stop(); }
+});
+
+test('each read path records the receipt for the named consumer only, and a listing records none', async () => {
+  const ids = {};
+  const bridge = await bridgeUp('http-reads', store => {
+    const t = new Date().toISOString();
+    for (const name of ['get', 'wait', 'inbox', 'recover', 'steward', 'peek', 'other', 'listing']) {
+      const id = ids[name] = `req_http_${name}_0001`;
+      store.submit(job(id), 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, name === 'steward' ? 'steward' : 'session:claude:s1');
+      store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+      store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'dot', `claim_${name}`, t);
+      store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id, `claim_${name}`, `report_${name}`, t);
+    }
+  });
+  const owner = { 'x-owner-capability': 'owner-x' };
+  const receipts = () => { const s = bridge.db(); try { return s.db.prepare('SELECT request_id,consumer,path FROM consumption_receipts ORDER BY request_id').all().map(r => ({ ...r })); } finally { s.db.close(); } };
+  try {
+    const me = encodeURIComponent('session:claude:s1');
+    // The session's own reads.
+    assert.equal((await bridge.call(`/get?id=${ids.get}&reader=${me}`, 'GET', undefined, owner)).status, 200);
+    const read = await bridge.call(`/get?id=${ids.get}&reader=${me}`, 'GET', undefined, owner);
+    assert.equal(read.body.consumption.length, 1, 'dalan get --json shows the receipt');
+    assert.equal(read.body.decision.actor_kind, 'policy');
+    assert.equal((await bridge.call(`/wait?id=${ids.wait}&timeout=1&reader=${me}`, 'GET', undefined, owner)).status, 200);
+    assert.equal((await bridge.call('/owner-mark-read', 'POST', { items: [{ id: ids.inbox, capability: 'owner-x' }], reader: 'session:claude:s1' })).status, 200);
+    assert.equal((await bridge.call(`/get?id=${ids.recover}&peek=1&receive=recover&reader=${me}`, 'GET', undefined, owner)).status, 200);
+    assert.equal((await bridge.call(`/get?id=${ids.steward}&peek=1&receive=steward-pass&reader=steward`, 'GET', undefined, owner)).status, 200);
+    // Not receipts: marking read (it fetches no result), a peek that is only a status read, another caller, a listing.
+    await bridge.call(`/get?id=${ids.peek}&peek=1&reader=${me}`, 'GET', undefined, owner);
+    await bridge.call(`/get?id=${ids.other}&reader=${encodeURIComponent('session:claude:someone-else')}`, 'GET', undefined, owner);
+    await bridge.call(`/get?id=${ids.other}&peek=1&receive=recover&reader=${encodeURIComponent('steward')}`, 'GET', undefined, owner);
+    await bridge.call('/owner-states', 'POST', { items: [{ id: ids.listing, capability: 'owner-x' }], reader: 'session:claude:s1' });
+    assert.deepEqual(receipts(), [
+      { request_id: ids.get, consumer: 'session:claude:s1', path: 'get' },
+      { request_id: ids.recover, consumer: 'session:claude:s1', path: 'recover' },
+      { request_id: ids.steward, consumer: 'steward', path: 'steward-pass' },
+      { request_id: ids.wait, consumer: 'session:claude:s1', path: 'wait' },
+    ].sort((a, b) => a.request_id < b.request_id ? -1 : 1));
+    const s = bridge.db();
+    try { for (const name of ['peek', 'other', 'listing']) assert.equal(s.latestDecision(ids[name]), null, `${name}: nothing decided`); }
+    finally { s.db.close(); }
+  } finally { await bridge.stop(); }
+});
+
+// ---- naming without a route; the waiting notice; status ----
+
+test('a consumer names itself from the environment ahead of the session, and naming one sets no delivery route', async () => {
+  const home = fresh('env-order'), b = await standIn(home);
+  try {
+    const sent = async extra => {
+      const before = b.seen.length;
+      const out = await run(submitArgs(), fresh('real'), { DALAN_HOME: home, ...extra });
+      assert.equal(out.code, 0, out.stderr);
+      return b.seen[before].sent;
+    };
+    const both = await sent({ DALAN_CONSUMER: 't3:thread-1234567890', CLAUDE_CODE_SESSION_ID: 'sess-abc-1' });
+    assert.equal(both.consumer, 't3:thread-1234567890', 'DALAN_CONSUMER comes before the session id');
+    assert.equal(both.delivery, 'none', 'a t3 consumer with no --deliver keeps delivery none');
+    assert.equal((await sent({ CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).consumer, 'session:claude:sess-abc-1');
+    const explicit = await run(submitArgs('--consumer', 'owner-digest'), fresh('real'), { DALAN_HOME: home, DALAN_CONSUMER: 't3:thread-1234567890' });
+    assert.equal(explicit.code, 0, explicit.stderr);
+    assert.equal(b.seen.at(-1).sent.consumer, 'owner-digest', '--consumer comes before DALAN_CONSUMER');
+  } finally { await b.close(); }
+});
+
+test('no receipt for a submit, a listing, a notice, a wake, another session, or a peek', () => {
+  const { store, submit, finish } = makeStore('no-receipt');
+  const me = 'session:claude:mine', id = submit('req_nor_000000001', me);
+  finish(id);
+  const none = (why) => assert.deepEqual(store.consumptionFor(id), [], why);
+  none('a submit');
+  store.ownerInbox(id); store.get(id); store.db.prepare('SELECT * FROM assignments').all();
+  none('a listing or a peek (get without a receive path)');
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES('n_session_start','t3',?,NULL,?)").run(id, new Date().toISOString());
+  none('a notice');
+  store.lifecycle(id, 'delivery_sent', 'bridge', 'resume:claude:mine');
+  none('a wake');
+  store.recordConsumed(id, 'get', ['session:claude:other']); store.receiveResult(id, ['session:claude:other'], 'get');
+  none('a read from another session');
+  store.receiveResult(id, [me], 'get');
+  assert.equal(store.consumptionFor(id).length, 1, 'only the real read by the consumer records');
+});
+
+test('a consumed result settles its waiting notice; a one-time migration settles old ones; unread results keep theirs', () => {
+  const { store, submit, finish, file } = makeStore('settle-notice');
+  const waiting = (id, n) => store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,'wait',?,NULL,?)").run(n, id, new Date().toISOString());
+  const state = n => ({ ...store.db.prepare('SELECT state,terminal_reason,last_error FROM notifications WHERE id=?').get(n) });
+  const read = submit('req_set_000000001', 'owner-digest'), unread = submit('req_set_000000002', 'owner-digest'), old = submit('req_set_000000003', 'owner-digest');
+  for (const [id, n] of [[read, 'n1'], [unread, 'n2'], [old, 'n3']]) { finish(id); waiting(id, n); }
+  store.recordConsumed(read, 'get', ['owner-digest']);
+  assert.deepEqual(state('n1'), { state: 'delivered', terminal_reason: 'result consumed', last_error: '' }, 'consumption settles it in the same step');
+  assert.equal(state('n2').state, 'pending', 'an unread result still owes its notice');
+  // A read by someone other than the named consumer writes the owner-read event but leaves the notice owed.
+  store.recordConsumed(unread, 'get', ['session:claude:someone-else']);
+  assert.equal(state('n2').state, 'pending', 'a read by another caller does not settle the consumer notice');
+  // A notice left pending by an earlier version: the database predates consumers, the job was read once, the notice is still
+  // pending. A fourth job was never read. The backfill runs on the open that adds the consumer column, and only then.
+  const never = submit('req_set_000000004', 'owner-digest'); finish(never); waiting(never, 'n4');
+  store.consumeOnce(old, 'get'); store.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL WHERE id='n3'").run();
+  store.db.exec('DROP TABLE consumption_receipts; ALTER TABLE assignments DROP COLUMN consumer;');
+  store.db.close();
+  const reopened = new Store(file);
+  assert.deepEqual({ ...reopened.db.prepare('SELECT state,terminal_reason FROM notifications WHERE id=?').get('n3') }, { state: 'delivered', terminal_reason: 'result consumed' });
+  assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n4'").get().state, 'pending', 'the migration leaves unread results alone');
+  // Later opens do not run the backfill again.
+  reopened.consumeOnce(never, 'get'); reopened.db.prepare("UPDATE assignments SET consumer='owner-digest' WHERE request_id=?").run(never);
+  reopened.db.prepare("UPDATE assignments SET consumer='unnamed-legacy' WHERE request_id=?").run(never);
+  reopened.db.prepare("UPDATE notifications SET state='pending',terminal_reason=NULL,terminal_at=NULL WHERE id='n4'").run();
+  reopened.db.close();
+  const rerun = new Store(file);
+  assert.equal(rerun.db.prepare("SELECT state FROM notifications WHERE id='n4'").get().state, 'pending', 'the backfill does not run on every open');
+});
+
+test('status counts finished results with no receipt, per consumer kind, with the oldest age', () => {
+  const { store, submit, finish, tick } = makeStore('status-unreceipted');
+  const a = submit('req_st_0000000001', 'session:claude:s1'); finish(a);
+  tick(60_000);
+  const b = submit('req_st_0000000002', 'session:codex:s2'); finish(b);
+  const c = submit('req_st_0000000003', 't3:thread-1234567890'); finish(c);
+  const d = submit('req_st_0000000004', 'steward'); finish(d);
+  const e = submit('req_st_0000000005', null); finish(e);
+  const f = submit('req_st_0000000006', 'owner-digest'); finish(f);
+  store.receiveResult(f, ['owner-digest'], 'get');
+  submit('req_st_0000000007', 'steward');
+  const now = Date.parse('2026-12-14T00:00:00.000Z') + 120_000;
+  const got = store.unreceiptedResults(now);
+  assert.deepEqual(got, { session: { count: 2, oldest_age_seconds: 120 }, t3: { count: 1, oldest_age_seconds: 60 }, steward: { count: 1, oldest_age_seconds: 60 }, 'unnamed-legacy': { count: 1, oldest_age_seconds: 60 } });
+});
+
+test('the bridge refuses a version 2 job with no action, stores a given one, and keeps version 1 without one', async () => {
+  const bridge = await bridgeUp('http-action');
+  try {
+    const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
+    const named = { consumer: 'owner-digest' };
+    const none = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), named));
+    assert.equal(none.status, 400, JSON.stringify(none.body));
+    assert.equal(none.body.code, ACTION_REQUIRED);
+    assert.match(none.body.fix.join(' '), /--action TEXT/);
+    assert.equal(none.body.request_certainty, 'declined');
+    assert.equal(await count(), 0, 'a refusal stores nothing');
+    const held = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, after: { prior_id: 'req_unknown_prior', prior_token: 'x' } }));
+    assert.equal(held.body.code, ACTION_REQUIRED, 'a held chain job is refused now');
+    for (const bad of ['', '   ', 'x'.repeat(ACTION_MAX_CHARS + 1), 'merge\u0007it', 'two\nlines', 7]) {
+      const refused = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, action: bad }));
+      assert.equal(refused.status, 400, JSON.stringify(bad));
+      assert.equal(refused.body.code, 'invalid_action', JSON.stringify(bad));
+    }
+    assert.equal(await count(), 0);
+
+    const withAction = job(undefined, 2);
+    const ok = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: `  ${'y'.repeat(ACTION_MAX_CHARS)}  ` }));
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const v1 = job(undefined, 1);
+    assert.equal((await bridge.call('/submit', 'POST', submitBody(v1, named))).status, 200);
+    const stored = bridge.db();
+    try {
+      assert.equal(stored.get(withAction.request_id).action, 'y'.repeat(ACTION_MAX_CHARS), 'stored trimmed, 280 characters is allowed');
+      assert.equal(stored.get(v1.request_id).action, null, 'version 1 stores no action');
+      assert.equal(stored.get(v1.request_id).consumer, 'owner-digest');
+    } finally { stored.db.close(); }
+
+    // An exact retry returns the original receipt; a changed action under the same request ID is changed intent.
+    const again = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'y'.repeat(ACTION_MAX_CHARS) }));
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.duplicate, true);
+    assert.equal(again.body.request_id, withAction.request_id);
+    const omitted = await bridge.call('/submit', 'POST', submitBody(withAction, named));
+    assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
+    assert.equal(omitted.body.duplicate, true, 'a retry that omits the action keeps the admitted one and returns the original receipt');
+    const changed = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'something else' }));
+    assert.equal(changed.status, 400, JSON.stringify(changed.body));
+    assert.equal(changed.body.code, 'action_changed');
+    assert.equal(await count(), 2);
+    const got = await bridge.call(`/get?id=${withAction.request_id}&peek=1`, 'GET', undefined, { 'x-owner-capability': 'owner-x' });
+    assert.equal(got.body.action, 'y'.repeat(ACTION_MAX_CHARS), JSON.stringify(got.body).slice(0, 300));
+    assert.equal(got.body.consumer, 'owner-digest');
+
+    // Policy work: the same retry rules (an omitted action keeps the admitted one; a different one is changed intent).
+    const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
+    const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { ...named, execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
+    const first = await routed({ action: 'merge the fix' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal((await routed({ action: 'merge the fix' })).status, 200, 'an exact policy retry is accepted');
+    const policyOmitted = await routed({});
+    assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
+    const policyChanged = await routed({ action: 'something else' });
+    assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
+    assert.equal(policyChanged.body.code, 'action_changed');
+  } finally { await bridge.stop(); }
+});
+
+test('the CLI sends --action, and refuses a version 2 job with none before anything is sent', async () => {
+  const home = fresh('cli-action'), b = await standIn(home);
+  try {
+    const sent = await run(submitArgs('--consumer', 'owner-digest', '--action', 'answer the owner\'s question', '--json'), home);
+    assert.equal(sent.code, 0, sent.stderr);
+    assert.equal(b.seen.at(-1).sent.action, 'answer the owner\'s question');
+    const v1 = await run(submitArgs('--consumer', 'owner-digest', '--json'), home);
+    assert.equal(v1.code, 0, v1.stderr);
+    assert.equal('action' in b.seen.at(-1).sent, false, 'version 1 sends none');
+    const file = path.join(home, 'v2.json'); fs.writeFileSync(file, JSON.stringify(job(undefined, 2)));
+    const before = b.seen.length;
+    const refused = await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], home);
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stderr, /action_required/);
+    assert.match(refused.stderr, /--action TEXT/);
+    assert.equal(b.seen.length, before, 'nothing was sent');
+  } finally { await b.close(); }
+});

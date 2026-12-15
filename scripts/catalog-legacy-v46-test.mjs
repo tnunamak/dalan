@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const goldenFile = path.join(root, 'scripts/fixtures/catalog.golden.json');
@@ -79,7 +80,7 @@ function admin(socketPath, route, body, owner) {
     });
     request.setTimeout(10000, () => request.destroy(new Error('fixture admin timeout')));
     request.on('error', reject);
-    request.end(body ? JSON.stringify(body) : undefined);
+    request.end(body ? JSON.stringify(withConsumer(route, body)) : undefined);
   });
 }
 async function stop(child) {

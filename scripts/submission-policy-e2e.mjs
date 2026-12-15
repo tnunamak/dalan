@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import {withConsumer} from './lib/test-consumer.mjs';
 import {EventEmitter} from 'node:events';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -35,7 +36,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const operatorFixture='b81a'.repeat(16);
 function git(args) { const r=spawnSync('git',args,{encoding:'utf8',env});assert.equal(r.status,0,r.stderr);return r.stdout.trim(); }
 function cli(args,input='') { return new Promise(resolve=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env});let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>resolve({code,stdout,stderr}));c.stdin.end(input);}); }
-function admin(route,body,headers={}) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(body));}); }
+function admin(route,body,headers={}) { return new Promise((resolve,reject)=>{const req=http.request({socketPath:path.join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json',...headers}},res=>{let b='';res.on('data',s=>b+=s);res.on('end',()=>resolve({code:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));}); }
 async function submit(a,extra={},headers={}) { return admin('/submit',{delivery:'none',assignment:a,owner_token:'policy-test-owner',...(a.execution_scope==='implementation'?{execution:'none'}:{}),...extra},headers); }
 async function denied(a,pattern,extra={}) {
   const r=await submit(a,extra);

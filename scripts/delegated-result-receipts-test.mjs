@@ -18,6 +18,9 @@ import { normalizeCheck } from '../src/projects.mjs';
 import { scheduleCommittedVerification } from '../src/delegated-verification-followup.mjs';
 import { parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 import { hostReadiness } from '../src/execution.mjs';
+import { workspaceRoot } from '../src/paths.mjs';
+import { withRequesterLocalContext } from '../src/requester-local-context.mjs';
+import { delegatedInputs } from '../src/delegated-receipts-store.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -178,7 +181,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   f.store.db.exec('DROP TABLE delegated_result_receipts; ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=79;');
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,86);
     assert.deepEqual(snap(store),before);
     assert.equal(receipts(store,id),undefined);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
@@ -454,6 +457,47 @@ test('a crash-equivalent or full materialization slots settle visible obligation
     assert.equal(result().verification.reason,mode==='startup'?'verification_materialization_interrupted':'verification_materialization_not_scheduled');
   }
 });
+test('a frozen job that sealed no change settles as nothing to check, not a materialization failure',async t=>{
+  const {store}=fixture(t), id='frozen-no-change';
+  const claim=start(store,id), repo='fixture/repo';
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+    checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+  store.transaction(()=>recordFrozenRequirements(store.db,id,
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+  store.db.prepare('INSERT INTO workspaces(request_id,claim_id,base_sha,path,created_at) VALUES(?,?,?,?,?)')
+    .run(id,claim.claim_id,'a'.repeat(40),join(workspaceRoot(),'worktrees',id),store.stamp());
+  const receipt=finish(store,id,claim);
+  const result=()=>store.get(id).report.delegated_result;
+  assert.equal(result().verification.reason,'verification_pending');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  let launched=false;
+  assert.equal(await workspace.scheduleCommittedMaterialization(id,receipt.receipt_id,async()=>{launched=true;return null;}),null);
+  assert.equal(launched,false);
+  assert.deepEqual([result().verification.state,result().verification.reason],['not_run','no_change_to_check']);
+  assert.equal(result().obligations.find(o=>o.kind==='verification')?.receipt?.reason,'no_change_to_check');
+});
+test('a frozen job result reaches no requester route until its owner check settles',t=>{
+  const {store}=fixture(t), id='frozen-held-delivery';
+  const claim=start(store,id), repo='fixture/repo';
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+    checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+  store.transaction(()=>recordFrozenRequirements(store.db,id,
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+  const receipt=finish(store,id,claim);
+  const delivery=store.db.prepare(`SELECT n.id,n.kind FROM delegated_result_obligations o JOIN notifications n ON n.id=o.operation_id
+    WHERE o.report_id=? AND o.kind='delivery'`).get(receipt.receipt_id);
+  assert.ok(delivery);
+  const pushed=()=>store.due().some(row=>row.id===delivery.id);
+  assert.equal(pushed(),false);
+  assert.equal(store.claimWaiterDelivery(id,0),null);
+  assert.equal(store.verificationSettling(id),true);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store});
+  workspace.finishVerificationNotRun(id,receipt.receipt_id,'verification_materialization_not_scheduled');
+  assert.equal(store.verificationSettling(id),false);
+  assert.equal(store.get(id).report.delegated_result.verification.reason,'verification_materialization_not_scheduled');
+  if(delivery.kind!=='wait') assert.equal(pushed(),true);
+  assert.equal(store.claimWaiterDelivery(id,0)?.id,delivery.id);
+});
 test('materialization cannot start without a matching durable report receipt',async t=>{
   const {store}=fixture(t),id='materialize-no-report';
   start(store,id);
@@ -616,4 +660,24 @@ test('E5 never substitutes stale first-party output for a new candidate on the s
   assert.equal(checks,0,'previous bytes cannot authorize the new candidate’s check');
   assert.equal(out.verification.state,'not_run');
   assert.equal(out.receipts[0].exit_code,null);
+});
+
+test('the result receipt names its input identities: repository pins and the selected text manifest, never the text',t=>{
+  const {store}=fixture(t),id='receipt-inputs';
+  const text='Selected fixture text for input identity.\n';
+  const manifest={version:1,kind:'requester_text',display_name:'Plan.md',encoding:'utf-8',
+    byte_length:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')};
+  const plain={schema_version:1,request_id:id,brief:'Summarize the notes.',inputs:[],
+    execution_scope:'read-only',expected_output:'fixture'};
+  const payload=withRequesterLocalContext(plain,{manifest,text});
+  store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'worker');
+  const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000);
+  store.finish(id,claim.claim_id,'completed','done','exact result',subject,null,worker);
+  const value=receipts(store,id);
+  assert.deepEqual(value.inputs,{repositories:[],selected_context:{display_name:'Plan.md',byte_length:manifest.byte_length,sha256:manifest.sha256}});
+  assert.ok(!JSON.stringify(value).includes('Selected fixture text'),'the receipt never carries the selected text');
+  assert.deepEqual(delegatedInputs(JSON.stringify({inputs:[{github_repo:'o/r',base_sha:sha}],brief:'b'})),
+    {repositories:[{github_repo:'o/r',base_sha:sha}],selected_context:'none'});
+  assert.equal(delegatedInputs(JSON.stringify({inputs:[],brief:'no inputs'})),'none');
+  assert.equal(delegatedInputs('{not json'),'none');
 });

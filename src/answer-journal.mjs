@@ -19,7 +19,7 @@
 //       throws answer_state_unknown; nothing is ever prepared again.
 //   reconcile(job, questionId, deps)      -> {state, ...}   (never sends an answer)
 //       Settle a saved attempt by reading the server back (deps.readQuestion). state is one of:
-//       "none" (no journal) | "committed" | "confirmed" (the server holds our text; the journal is now committed) |
+//       "none" (no journal) | "committed" | "stale" (grant ended; the answer was not applied) | "confirmed" (the server holds our text; the journal is now committed) |
 //       "pending" (the server has no answer; the saved envelope can still be sent) |
 //       "conflict" (the server holds a different answer) | "unknown" (the server cannot be asked).
 //   deps: {receiptsDir, io (fs, injectable for tests), readRevision() -> integer|null, post(envelope) -> reply, readQuestion() -> {answer}|undefined,
@@ -28,7 +28,7 @@
 //
 // File: <receipts>/<job>.answers/<question>.json, mode 0600, fsync on file and directory.
 //   {v:1, job, question_id, key:"answer:<question_id>", text, expected_revision, state}
-// A committed entry uses text_sha256 instead of plaintext. Legacy committed entries become digest-only
+// A committed or stale entry uses text_sha256 instead of plaintext. Legacy committed entries become digest-only
 // when prepare or reconcile touches that question; there is no sweep.
 // state: "prepared" (envelope saved, outcome not known) | "committed" (the server applied it or holds the same
 // answer) | "unknown" (the server cannot be asked: retention or authority loss).
@@ -39,7 +39,8 @@ import { createHash, randomBytes } from 'node:crypto';
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_ANSWER_BYTES = 4096;
-const STATES = new Set(['prepared', 'committed', 'unknown']);
+const STATES = new Set(['prepared', 'committed', 'stale', 'unknown']);
+const digestOnly = state => state === 'committed' || state === 'stale';
 const READBACK = /command_conflict|revision_conflict|ALREADY_ANSWERED/;
 const STATE_LOST = /TOMBSTONE|invalid owner capability|unauthorized|no job ".*" in this bridge home|owner capability/i;
 
@@ -86,7 +87,7 @@ function corruptJournal(file) {
 
 function validatedJournal(entry, file, job, questionId) {
   const legacyText = entry && typeof entry.text === 'string' && !Object.hasOwn(entry, 'text_sha256');
-  const committedDigest = entry?.state === 'committed' && !Object.hasOwn(entry, 'text')
+  const committedDigest = digestOnly(entry?.state) && !Object.hasOwn(entry, 'text')
     && typeof entry.text_sha256 === 'string' && /^[a-f0-9]{64}$/u.test(entry.text_sha256);
   const ok = entry && entry.v === 1 && entry.job === job && entry.question_id === questionId && entry.key === `answer:${questionId}`
     && (legacyText || committedDigest) && STATES.has(entry.state)
@@ -161,9 +162,9 @@ function createJournal(file, entry, io) {
   } finally { io.rmSync(tmp, { force: true }); }
 }
 function setState(file, entry, state, io = fs) {
-  if (entry.state === state && (state !== 'committed' || !Object.hasOwn(entry, 'text'))) return;
+  if (entry.state === state && (!digestOnly(state) || !Object.hasOwn(entry, 'text'))) return;
   const next = {...entry, state};
-  if (state === 'committed') {
+  if (digestOnly(state)) {
     next.text_sha256 ??= sha256(next.text);
     delete next.text;
   }
@@ -172,7 +173,7 @@ function setState(file, entry, state, io = fs) {
     io.renameSync(tmp, file);
     fsyncDir(path.dirname(file), io);
     Object.assign(entry, next);
-    if (state === 'committed') delete entry.text;
+    if (digestOnly(state)) delete entry.text;
   } finally { io.rmSync(tmp, {force: true}); }
 }
 
@@ -214,7 +215,7 @@ export async function prepare(job, questionId, text, { receiptsDir, readRevision
   if (!matches) throw new AnswerJournalError('answer_text_mismatch',
     `question ${questionId} on ${job} already has a saved answer attempt with different text. Nothing was sent. Run the same command with the saved text to finish that attempt`,
     [`the saved attempt is in ${file}`]);
-  if (entry.state === 'committed') setState(file, entry, 'committed', io);
+  if (digestOnly(entry.state)) setState(file, entry, entry.state, io);
   return { job, questionId, file, entry };
 }
 
@@ -234,12 +235,17 @@ async function settle(prepared, readQuestion, cause, io = fs) {
 export async function send(prepared, { post, readQuestion, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const { job, questionId, file, entry } = prepared;
   if (entry.state === 'committed') return answered(job, questionId, { journal: 'committed' });
+  if (entry.state === 'stale') return {request_id:job,question_id:questionId,disposition:'stale'};
   // The envelope is frozen here. A retry sends these exact fields: same key, same expected revision, same text.
   const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
   for (let attempt = 1; ; attempt++) {
     try {
       const reply = await post(envelope);
-      setState(file, entry, 'committed', io);
+      if (reply?.disposition === 'stale') {
+        if(reply.request_id!==job||reply.question_id!==questionId)
+          throw new AnswerJournalError('answer_receipt_mismatch','The stale answer receipt did not match the original question. The saved attempt was kept.');
+        setState(file, entry, 'stale', io);
+      } else setState(file, entry, 'committed', io);
       return reply;
     } catch (error) {
       const kind = classify(error);
@@ -260,9 +266,9 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
   const file = journalPath(receiptsDir, job, questionId);
   const entry = readJournal(file, job, questionId, io);
   if (!entry) return { state: 'none' };
-  if (entry.state === 'committed') {
-    setState(file, entry, 'committed', io);
-    return { state: 'committed' };
+  if (digestOnly(entry.state)) {
+    setState(file, entry, entry.state, io);
+    return { state: entry.state };
   }
   const settled = await settle({ job, questionId, file, entry }, readQuestion, undefined, io);
   return { state: settled.state };

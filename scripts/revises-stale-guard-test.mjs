@@ -43,7 +43,9 @@ if(process.argv[2]==='--decide-child') {
     const order=/WITHOUT ROWID/i.test(sql)?columns.filter(c=>c.pk).sort((a,b)=>a.pk-b.pk).map(c=>'"'+c.name.replaceAll('"','""')+'"').join(','):'rowid';
     return [[name,s.db.prepare(`SELECT * FROM ${name} WHERE request_id=? ORDER BY ${order}`).all(id)]];
   }));
-  const claim=id=>s.claim(id,'W1','local-principal',100);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order. Earlier steps leave queued rows
+  // behind, so each claimed job moves into its own profile (domain) first; the revises behavior under test does not depend on queue order.
+  const claim=id=>{ s.db.prepare("UPDATE assignments SET required_capabilities=? WHERE request_id=? AND status='queued'").run(JSON.stringify([`w1-fixture-${id}`]),id); return s.claim(id,'W1','local-principal',100); };
   const decisions=id=>s.db.prepare('SELECT decision,actor,via,note FROM decisions WHERE request_id=? ORDER BY id').all(id).map(r=>({...r}));
   const accepted=id=>s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='accepted'").get(id).n;
   const links=()=>s.db.prepare('SELECT request_id,prior_id,input_revision FROM job_revisions ORDER BY rowid').all().map(r=>({...r}));
@@ -162,11 +164,14 @@ if(process.argv[2]==='--decide-child') {
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'the open question row is unchanged by the correction');
     restart();
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'and by a restart');
-    assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
+    assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='question_parked');
+    s.releaseWorkerClaim('job_c_old_0001',cGrant.claim_id,cGrant.epoch);
     s.answerQuestion('job_c_old_0001','Q1','src/a.mjs');
-    s.consumeAnswer('job_c_old_0001',cGrant.claim_id,'Q1');
+    const cNext=claim('job_c_old_0001');
+    assert.throws(()=>s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
+    s.consumeAnswer('job_c_old_0001',cNext.claim_id,'Q1');
     assert.equal(s.markNotesSeenByHolder('job_c_old_0001','local-principal'),true);
-    s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r');
+    s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r');
     stale(()=>s.decide('job_c_old_0001','accepted'));
     pass('(c)/(d) an open question survives a correction and a restart, is answered and consumed, and the finished result is then stale');
 

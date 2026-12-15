@@ -1,4 +1,5 @@
 import { createNoneDestination } from './none.mjs';
+import { refusalText } from '../requester-advice.mjs';
 
 const t3ThreadIdPattern = /^[A-Za-z0-9._:%-]+$/;
 export const maxT3ThreadIdLength = 1024;
@@ -18,17 +19,32 @@ const split=value=>{
   return colon<0?[value,undefined]:[value.slice(0,colon),value.slice(colon+1)];
 };
 
-export function registerDestination(name,{parse,load,version='1',...builtIn}={}) {
+// Every route declares how far it is proven (v3 W2: keep compatibility routes visibly distinct from new qualifications)
+// and what it can read back. Only a route with turn readback may prove a turn; every other route is notification only.
+export const ROUTE_QUALIFICATIONS=Object.freeze(['qualified','compatibility']);
+export const ROUTE_READBACKS=Object.freeze(['none','transport','turn']);
+
+export function registerDestination(name,{parse,load,version='1',qualification,readback,...builtIn}={}) {
   if(typeof name!=='string'||!/^[a-z][a-z0-9-]*$/.test(name)||typeof parse!=='function'||typeof load!=='function'||typeof version!=='string'||!/^\S{1,64}$/.test(version))
     throw new TypeError('invalid destination registration');
+  if(!ROUTE_QUALIFICATIONS.includes(qualification)||!ROUTE_READBACKS.includes(readback))
+    throw new TypeError(`destination ${name} must declare qualification (${ROUTE_QUALIFICATIONS.join('|')}) and readback (${ROUTE_READBACKS.join('|')})`);
   if(destinations.has(name)) throw new Error(`destination already registered: ${name}`);
-  destinations.set(name,{parse,load,version,...builtIn});
+  destinations.set(name,{parse,load,version,qualification,readback,...builtIn});
 }
+
+const routeSummary={none:'inbox only: the result waits in your inbox, nothing is sent',
+  transport:'notification only: shows the message was sent, never that a turn started',
+  turn:'turn readback: shows the receiving turn started'};
+const qualificationRecord=(name,adapter)=>({name,form:adapter.form??`${name}:<address>`,qualification:adapter.qualification,
+  readback:adapter.readback,notification_only:adapter.readback!=='turn',summary:routeSummary[adapter.readback]});
+export const routeQualification=name=>destinations.has(name)?qualificationRecord(name,destinations.get(name)):null;
+export const routeQualifications=()=>[...destinations].map(([name,adapter])=>qualificationRecord(name,adapter));
 
 export const destinationVersion=name=>destinations.get(name)?.version;
 
 registerDestination('none',{
-  version:'1',form:'none', bare:true,
+  version:'1',form:'none', bare:true, qualification:'qualified', readback:'none',
   routeLabel:'inbox',
   routes:(value,address)=>address===undefined,
   parse:address=>address===undefined?{mode:'none',threadId:null}:null,
@@ -39,7 +55,7 @@ const legacyThreadDestination='t3';
 export const assignmentDeliveryMuted=row=>Boolean(row?.[`${legacyThreadDestination}_muted`]);
 
 registerDestination(legacyThreadDestination,{
-  version:'1',
+  version:'1', qualification:'compatibility', readback:'transport',
   form:'t3:<thread-id>',
   // This destination can prove a bound host ACK for a legacy terminal result.
   // Its terminal notifications carry its own name as their kind, plus 'wait'.
@@ -50,15 +66,22 @@ registerDestination(legacyThreadDestination,{
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
 
+// A session id is passed to a harness command line: never a flag, and a Claude Code id is always a UUID.
+const claudeSessionId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const validResumeSession=(harness,id)=>validT3ThreadId(id)&&id.length<=128&&!id.startsWith('-')&&(harness!=='claude'||claudeSessionId.test(id));
+
+// The Store keeps a resume route whole in its delivery column ('resume:<harness>:<session>') and leaves thread_id empty
+// (store deliveryColumns), so a stored row names its session only through delivery_mode. Returns '<harness>:<session>' or null.
+export const resumeRouteOf=row=>{ const value=String(row?.delivery_mode??''); return value.startsWith('resume:')&&value.length>7?value.slice(7):null; };
 export function parseResumeAddress(address) {
   if(typeof address!=='string'||address.length>1057) return null;
   const [harness,sessionId]=split(address);
-  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)||!validT3ThreadId(sessionId)) return null;
+  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)||!validResumeSession(harness,sessionId)) return null;
   return {mode:'resume',address,harness,sessionId,threadId:address};
 }
 
 registerDestination('resume',{
-  version:'1',form:'resume:<harness>:<session-id>',
+  version:'1', qualification:'compatibility', readback:'transport',form:'resume:<harness>:<session-id>',
   // Store routes use the bare mode for loading and retain the complete address as thread_id.
   routes:(value,address)=>value==='resume'||!!parseResumeAddress(typeof value==='string'?address:value?.address),
   parse:parseResumeAddress,
@@ -97,7 +120,10 @@ export function parseDelivery(value) {
     if(parsed) return parsed;
   }
   const forms=[...destinations].map(([name,adapter])=>adapter.form??`${name}:<address>`);
-  throw new Error(`invalid delivery; expected ${forms.join(' or ')}`);
+  const expected=`invalid delivery; expected ${forms.join(' or ')}`;
+  // A mode no adapter registered is not a recipient the owner selected; it never reaches a sender.
+  const mode=typeof value==='string'?split(value)[0]:value?.mode;
+  throw new Error(destinations.has(mode)?expected:refusalText('recipient_not_registered',expected+'.'));
 }
 
 export const destinationName=delivery=>{

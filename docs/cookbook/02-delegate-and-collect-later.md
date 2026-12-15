@@ -7,7 +7,7 @@ Use this when the job can run in the background while you continue your own work
 Submit without waiting:
 
 ```sh
-dalan submit --worker WORKER --execution none --deliver none --brief "Summarize the tradeoffs of a message queue versus a work queue." --json
+dalan submit --worker WORKER --execution none --consumer owner-digest --brief "Summarize the tradeoffs of a message queue versus a work queue." --json
 ```
 
 Keep your `request_id`. Come back whenever you like:

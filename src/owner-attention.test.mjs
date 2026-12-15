@@ -4,9 +4,16 @@ import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ownerAttention } from './owner-attention.mjs';
+import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
+import { migrateW2Effects, createW2Effects } from './w2-effects.mjs';
 import { NotifyLedger } from './notify-ledger.mjs';
 
+const ledgerFor=db=>{
+  migrateW2Effects(db);
+  const effects=createW2Effects({db,clock:()=>Date.now(),rootOf:id=>id,readyOf:()=>null,gates:{check:()=>null}});
+  const transact=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}};
+  return {effects,transact};
+};
 function fixture(t,threadId) {
   const db=new DatabaseSync(':memory:');
   db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT)');
@@ -14,8 +21,9 @@ function fixture(t,threadId) {
   const ledger=new NotifyLedger(join(dir,'notify.db'));
   const calls=[],logs=[];
   let reply={written:true};
-  const create=id=>ownerAttention({db,threadId:id,ledger,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
-    stamp:()=>new Date().toISOString(),send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}});
+  const led=ledgerFor(db);
+  const create=id=>(bindOwnerAttention(db,led.effects,id),ownerAttention({...led,db,threadId:id,ledger,log:x=>logs.push(x),sanitize:(title,message)=>({title,message}),
+    stamp:()=>new Date().toISOString(),send:async args=>{calls.push(args);if(reply instanceof Error)throw reply;return reply;}}));
   t.after(()=>{ledger.close();db.close();rmSync(dir,{recursive:true,force:true});});
   return {create,calls,logs,route:create(threadId),reply:x=>{reply=x;}};
 }

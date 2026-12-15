@@ -48,7 +48,7 @@ A client you have not listed here follows the same flow: give it the complete MC
 3. As requester, save the [first-job JSON](manual-setup.md#submit-finish-and-read-the-result) from the manual setup with a new request ID, then submit it to this worker.
 
    ```sh
-   dalan submit --worker NAME --execution none --deliver none --file first-job.json --json
+   dalan submit --worker NAME --execution none --consumer owner-digest --file first-job.json --json
    ```
 
    The response contains that request ID. In a new ChatGPT conversation, use **+** to attach the connector. Send the manual setup's worker prompt with this request ID. Submission alone does not start ChatGPT.

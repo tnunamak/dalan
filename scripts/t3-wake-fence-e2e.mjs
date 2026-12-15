@@ -17,6 +17,7 @@ import { reservedPort } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
+import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
@@ -125,7 +126,8 @@ if(sub==='inspect'||sub==='read') {
 } else {console.error('unexpected t3code call');process.exit(9);}
 `, { mode: 0o755 });
   await mkdir(join(home, '.config/dalan'), { recursive: true, mode: 0o700 });
-  await writeFile(join(home, '.config/dalan/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10 }), { mode: 0o600 });
+  // The scenarios leave up to ten jobs claimed at once, above the default pool cap of eight seats.
+  await writeFile(join(home, '.config/dalan/limits.json'), JSON.stringify({ max_claimed_outer_assignments: 10, worker_max_claims: { dot: 10 } }), { mode: 0o600 });
   await setState('finished');
   t3Fixture = await startT3ResultFixture({ home, threadId: thread, fakeCommand: join(home, 'bin', 't3code'), messageFile: 'transcript.jsonl', authorizeTicket: () => ++tickets <= ticketLimit });
   Object.assign(env, t3Fixture.env);
@@ -160,7 +162,9 @@ if(sub==='inspect'||sub==='read') {
   assert(query('SELECT answer FROM job_questions WHERE request_id=?', first)[0].answer === null, 'delivery marked the question answered');
   const inbox = (await cli('inbox', '--all', '--json')).value;
   assert(inbox.items.some(i => i.request_id === first && i.group === 'question'), 'delivered but unanswered question left the inbox');
-  assert((await cli('get', first)).value.status === 'claimed', 'wake receipt changed the job status');
+  // The ask parked the job (W2.3): its run ended and it waits out of the queue. The wake must not move that park.
+  assert(query('SELECT state FROM question_parks WHERE request_id=?', first)[0]?.state === 'parked', 'wake receipt changed the parked question');
+  assert(['claimed', 'queued'].includes((await cli('get', first)).value.status), 'wake receipt changed the job status');
   log('F30: delivery is a receipt only; the question stays open in dalan inbox');
 
   // Resend with the commandId the server used: T3 replays it, so there is still one message.
@@ -227,6 +231,94 @@ if(sub==='inspect'||sub==='read') {
     'a receipt replay or a refused retry added a second message');
   log('a lost destination receipt stays uncertain across a bridge restart; one effect, changed destination and missing authority refused');
 
+  // T14, exact route. The advertised native destination is one thread in one environment. A recovered event names that
+  // exact target: the stored binding, the original event key, and the receiver's own receipt for it. Another thread or
+  // environment is refused and adds nothing to the transcript.
+  const otherThread = '00000000-0000-4000-8000-0000000000f9';
+  async function assertExactRoute(id, notice, label) {
+    const row = query('SELECT thread_id,environment_id,delivery_adapter,delivery_address,target_worker FROM assignments WHERE request_id=?', id)[0];
+    assert(row.delivery_adapter === 't3' && row.delivery_address === thread && row.thread_id === thread, `${label}: stored route is not the exact target thread ${JSON.stringify(row)}`);
+    assert(query('SELECT COUNT(*) n FROM notifications WHERE request_id=? AND id=?', id, notice.id)[0].n === 1, `${label}: the event key is not unique`);
+    const lines = await transcript(), at = lines.findIndex(text => text.includes(`[dot-bridge event ${notice.id}]`));
+    assert(at >= 0, `${label}: the exact event is not in the destination`);
+    const before = lines.length, receipt = await dispatchT3Result(thread, environmentId, id, notice.id, `${label} replay`);
+    assert(receipt?.sequence === at + 1, `${label}: the recovered receipt is not the receiver's receipt for this event (${JSON.stringify(receipt)} at ${at})`);
+    await rejects(dispatchT3Result(otherThread, environmentId, id, notice.id, `${label} other thread`), /thread binding changed|HTTP 404/);
+    await rejects(dispatchT3Result(thread, 'other-fixture-environment', id, notice.id, `${label} other environment`), /environment binding changed/);
+    assert((await transcript()).length === before && (await marked(notice.id)).length === 1, `${label}: a replay or a wrong-target send added a message`);
+  }
+  await assertExactRoute(lost, lostNotice, 'question');
+  log('exact route, question: the recovered event names the exact thread, environment and event key; other targets refused');
+
+  // T14, refusal: the worker stops on its own execution-risk check. The bridge records it as a provider refusal and sends
+  // the owner-visible refusal to the same destination under the same cuts as a question or a completion.
+  const refusalText = tag => `BLOCKED: The checkout tripped an execution-risk notice, so no build commands were run. ${tag}`;
+  const finishRefused = async (id, claimId, tag) => tool('finish', { request_id: id, claim_id: claimId, outcome: 'blocked', summary: refusalText(tag), result: refusalText(tag) }).catch(error => ({ error: String(error) }));
+  const resultNotice = id => notices(id).find(n => n.kind === 't3');
+  // (a) Host accepted, acknowledgement lost before the local receipt commit (the bridge dies), then restart.
+  const refusedLost = `req_${randomUUID()}`;
+  await stop(); await start('after_t3_send', refusedLost);
+  await submit(refusedLost);
+  const refusedClaim = await tool('claim', { request_id: refusedLost, claimant: 'dot' });
+  assert(refusedClaim.claim_id, `claim ${refusedLost}: ${JSON.stringify(refusedClaim)}`);
+  await finishRefused(refusedLost, refusedClaim.claim_id, 'first');
+  await waitFor(() => (service.exitCode !== null || service.signalCode !== null), 'crash after the refusal was sent');
+  const refusedNotice = resultNotice(refusedLost);
+  assert(refusedNotice && refusedNotice.state !== 'delivered', `refusal delivery committed before the crash: ${JSON.stringify(refusedNotice)}`);
+  assert((await marked(refusedNotice.id)).length === 1, 'T3 did not take the refusal before the crash');
+  const ticketsAtRefusalCrash = tickets;
+  await start();
+  await waitFor(() => resultNotice(refusedLost)?.state === 'delivered', 'restart reconciles the lost refusal acknowledgement');
+  assert(tickets === ticketsAtRefusalCrash, `restart dispatched the refusal again (${tickets - ticketsAtRefusalCrash} extra)`);
+  assert((await marked(refusedNotice.id)).length === 1, 'restart duplicated the refusal');
+  assert(notices(refusedLost).filter(n => n.kind === 't3').length === 1 && resultNotice(refusedLost).id === refusedNotice.id, 'restart changed the refusal event identity');
+  assert((await cli('get', refusedLost)).value.report?.outcome === 'refused_by_provider', 'the refusal report was lost');
+  log('refusal cut: host accepted, acknowledgement lost, restart: one receipt under the original event key, zero resends');
+  await assertExactRoute(refusedLost, refusedNotice, 'refusal');
+  log('exact route, refusal: the recovered refusal names the exact thread, environment and event key; other targets refused');
+
+  // The same cut for a completion, at the exact target.
+  const doneLost = `req_${randomUUID()}`;
+  await stop(); await start('after_t3_send', doneLost);
+  await submit(doneLost);
+  const doneClaim = await tool('claim', { request_id: doneLost, claimant: 'dot' });
+  await tool('finish', { request_id: doneLost, claim_id: doneClaim.claim_id, outcome: 'completed', summary: 'done', result: 'done' }).catch(() => null);
+  await waitFor(() => (service.exitCode !== null || service.signalCode !== null), 'crash after the completion was sent');
+  const doneNotice = resultNotice(doneLost);
+  assert(doneNotice && doneNotice.state !== 'delivered' && (await marked(doneNotice.id)).length === 1, `completion cut did not land after send: ${JSON.stringify(doneNotice)}`);
+  const ticketsAtDoneCrash = tickets;
+  await start();
+  await waitFor(() => resultNotice(doneLost)?.state === 'delivered', 'restart reconciles the lost completion acknowledgement');
+  assert(tickets === ticketsAtDoneCrash && (await marked(doneNotice.id)).length === 1 && resultNotice(doneLost).id === doneNotice.id, 'restart resent the completion or changed its event identity');
+  await assertExactRoute(doneLost, doneNotice, 'completion');
+  log('exact route, completion: host accepted, acknowledgement lost, restart: one receipt at the exact thread, environment and event key');
+
+  // (b) Host accepted but no receipt came back and nothing can read it back: the refusal stays uncertain, visible in the
+  // inbox, and is never sent a second time.
+  const refusedBlind = `req_${randomUUID()}`;
+  await submit(refusedBlind);
+  const blindClaim = await tool('claim', { request_id: refusedBlind, claimant: 'dot' });
+  await writeFile(join(home, 'drop-receipt'), '1');
+  ticketLimit = tickets + 1;
+  await finishRefused(refusedBlind, blindClaim.claim_id, 'QRECEIPT');
+  await waitFor(async () => { const n = resultNotice(refusedBlind); return n && (await marked(n.id)).length === 1; }, 'destination accepted the refusal without returning a response');
+  await stop();
+  const blindNotice = resultNotice(refusedBlind);
+  assert(blindNotice.state !== 'delivered', 'the bridge recorded a refusal receipt it never received');
+  ticketLimit = Infinity;
+  await start();
+  const afterRefusal = `req_${randomUUID()}`;
+  await submit(afterRefusal);
+  await ask(afterRefusal, 'QAFTERREFUSAL', 'Question after the refusal restart?');
+  await waitFor(() => questionNotice(afterRefusal)?.state === 'delivered', 'a wake after the restart is delivered');
+  assert(resultNotice(refusedBlind)?.state === 'uncertain', `an unacknowledged accepted refusal must stay uncertain: ${JSON.stringify(resultNotice(refusedBlind))}`);
+  assert((await marked(blindNotice.id)).length === 1, 'restart sent the unacknowledged refusal a second time');
+  assert(resultNotice(refusedBlind).id === blindNotice.id, 'restart changed the refusal event identity');
+  assert((await cli('inbox', '--all', '--json')).value.items.some(i => i.request_id === refusedBlind), 'the uncertain refusal is not recoverable from the inbox');
+  assert((await cli('get', refusedBlind)).value.report?.outcome === 'refused_by_provider', 'the refusal report is not readable');
+  await assertExactRoute(refusedBlind, blindNotice, 'uncertain refusal');
+  log('refusal cut, no readback: the accepted refusal stays uncertain and inbox-recoverable with zero resends at the exact target');
+
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
   for (const state of ['interrupted', 'stopped']) {
@@ -249,7 +341,12 @@ if(sub==='inspect'||sub==='read') {
     assert(reopened.kind === 'wait' && reopened.state === 'pending' && tickets === ticketsBefore && (await transcript()).length === linesBefore, `${state}: restart sent or lost the held wake`);
     assert(JSON.stringify(JSON.parse(query('SELECT parent_generation g FROM assignments WHERE request_id=?', held)[0].g)) === JSON.stringify({ threadId: thread, environmentId, runId: r4ThreadStates.finished.latestRun.runId, ordinal: 1 }), `${state}: generation lost across restart`);
     // F21: the result of this job also reaches an ended parent only as retained evidence.
-    const finished = await tool('finish', { request_id: held, claim_id: claim.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
+    // The question parked the job, so the asking run cannot finish it. The owner answers and a new run reports; the
+    // fence proves the asking run stopped, so no release is needed.
+    assert((await cli('answer', held, 'QH', 'Answer while the parent is away')).code === 0, `${state}: answer`);
+    const nextRun = await tool('claim', { request_id: held, claimant: 'dot', acquisition_id: `resume-${state}` });
+    assert(nextRun.claim_id && nextRun.parked_answer?.answer === 'Answer while the parent is away', `${state}: resumed claim ${JSON.stringify(nextRun)}`);
+    const finished = await tool('finish', { request_id: held, claim_id: nextRun.claim_id, outcome: 'blocked', summary: 'reason: other, stopped parent', result: 'result for an ended parent' });
     assert(!finished.error, `finish: ${JSON.stringify(finished)}`);
     await waitFor(() => notices(held).some(n => n.kind === 'wait' && n.body === null && n.last_error === 'thread held: latest run interrupted'), `${state}: result held`);
     await sleep(300);
@@ -348,6 +445,9 @@ if(sub==='inspect'||sub==='read') {
   assert(questionNotice(blind) && questionNotice(blind).state !== 'delivered' && tickets === ticketsBlind && (await transcript()).length === linesBlind, 'an unobservable parent was woken or reported delivered');
   log('F23: an unreadable parent is never woken and never reported delivered');
 
+  // Route-wave evidence (dry run): the request ids this fixture used for each packet scenario.
+  emitFixtureEvidence({ fixture: 'scripts/t3-wake-fence-e2e.mjs', dbFile, scenarios: { submit: first, end_turn: first, recover: parked, clarification: first, restart_recovery: lost } });
+
   // 7. Migration: the column is nullable and idempotent. A database without it gains it and reads NULL.
   await stop();
   const raw = new DatabaseSync(dbFile);
@@ -363,9 +463,9 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 83, 'schema version is not 83');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 86, 'schema version is not 86');
   } finally { reopened.db.close(); }
-  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 83');
+  log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();
   console.log('t3-wake-fence e2e passed');
 } catch (error) { console.error(`FAIL ${error.stack || error}`); process.exitCode = 1; }

@@ -2,8 +2,10 @@
 // A receipt is historical evidence, not liveness, approval, or managed readiness.
 import fs from 'node:fs';
 import path from 'node:path';
+import { observeServiceHome, storageObservationRecord } from './home-storage.mjs';
 import { defaultPath } from './paths.mjs';
 import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
+import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
 
 const maxReceiptBytes = 64 * 1024;
@@ -52,15 +54,30 @@ export function readServiceReadiness(home) {
     if (Object.hasOwn(receipt, 'install_home_sha256') &&
         !matchesStoredServiceHome(receipt, serviceHomeDirectoryDigest(home, parent))) return unknown('installer-home-binding-mismatch');
     if (!installPlanBindingMatches(receipt)) return unknown('installer-plan-binding-mismatch');
-    if (receipt.enrollment_pending) return report('enrollment-pending', 'installer-enrollment-pending');
-    if (receipt.install_phase === 'prepared') return report('prepared', 'installer-install-prepared');
-    if (receipt.install_phase === 'completed') return report('completed', 'installer-install-completed');
-    return report('recorded', 'installer-record-present');
+    const manifest = verifyManagedEntries(receipt);
+    const recorded = (installation, reason) => ({ ...report(installation, reason), managed_entries: manifest.status,
+      ...(manifest.drifted.length ? { managed_entries_drifted: manifest.drifted.map(entry => entry.path) } : {}) });
+    if (receipt.enrollment_pending) return recorded('enrollment-pending', 'installer-enrollment-pending');
+    if (receipt.install_phase === 'prepared') return recorded('prepared', 'installer-install-prepared');
+    if (receipt.install_phase === 'completed') return recorded('completed', 'installer-install-completed');
+    return recorded('recorded', 'installer-record-present');
   } catch (error) {
     return error.code === 'ENOENT' ? missing() : unusable();
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+// `dalan doctor --readiness` adds where the home lives. Read-only (statfs and lstat). When storage is not supported-and-observed,
+// the reason names it and the install record's own reason moves to `installer_reason`; readiness stays unqualified in every case.
+export function withHomeStorage(result, home, observe = observeServiceHome) {
+  if (!home) return { ...result, home_storage: null };
+  let observed;
+  try { observed = observe(home); } catch { observed = { fstype: 'unknown', sync_markers: [], supported: 'unknown', reason: 'the storage could not be observed' }; }
+  const home_storage = storageObservationRecord(observed);
+  if (home_storage.supported === true) return { ...result, home_storage };
+  return { ...result, home_storage, installer_reason: result.reason,
+    reason: home_storage.supported === false ? 'home-storage-unsupported' : 'home-storage-not-observed', ...(observed.reason ? { storage_reason: observed.reason } : {}) };
 }
 
 export function formatServiceReadiness(result) {
@@ -73,6 +90,8 @@ export function formatServiceReadiness(result) {
     'installer-plan-binding-mismatch': 'The install record no longer matches its recorded setup plan.',
     'installer-install-prepared': 'Service setup was prepared, but the installer has not recorded completion.',
     'installer-install-completed': 'The installer recorded successful setup for this bridge home.',
+    'home-storage-unsupported': 'This bridge home is on network or synced storage, which cannot keep it safe. Move it to a local, unsynced disk with dalan service install --home NEW and restore from a backup.',
+    'home-storage-not-observed': 'Whether this bridge home is on local, unsynced storage could not be observed. Check by hand that it is.',
     'installer-record-present': 'A legacy service install record is present without a completion milestone.',
   };
   return `${detail[result.reason]} Running state was not checked. Managed readiness is unqualified.`;

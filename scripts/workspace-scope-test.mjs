@@ -17,6 +17,8 @@ try {
  run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);run('git',['rm','-q','-r','retired'],repo);run('git',['commit','-qm','retire dir'],repo);const retiredHead=run('git',['rev-parse','HEAD'],repo);run('git',['checkout','-q',base],repo);
  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
  const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);
+ // Each case keeps its claim for the whole file; raise the W1 pool cap K (default 8) so the cases never share one.
+ store.setPoolCap('dot',64,1,'operator');
  const open=(scope_paths)=>{const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};if(scope_paths!==undefined)assignment.scope_paths=scope_paths;store.submit(assignment,'thread','environment','owner');return [id,store.claim(id,'dot','subject',10).claim_id];};
  const edit=(file,from,to)=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
 

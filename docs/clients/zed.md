@@ -8,7 +8,7 @@ Zed gets the plain-tool path: it has no native MCP Tasks and no push, so Dalan o
 
 | Capability | Zed | What Dalan offers instead |
 |---|---|---|
-| MCP tools | Yes | `dalan_submit`, `dalan_forecast`, `dalan_wait`, `dalan_result`, `dalan_questions`, `dalan_answer`, `dalan_cancel`, `dalan_accept`, `dalan_jobs`, `dalan_status`, `dalan_note`, `dalan_tell`, `dalan_untell` |
+| MCP tools | Yes | `dalan_submit`, `dalan_forecast`, `dalan_wait`, `dalan_result`, `dalan_artifact`, `dalan_questions`, `dalan_answer`, `dalan_cancel`, `dalan_accept`, `dalan_jobs`, `dalan_status`, `dalan_note`, `dalan_tell`, `dalan_untell` |
 | Native MCP Tasks | No | `dalan_delegate` is not offered; use `dalan_submit`, then `dalan_wait` |
 | Push (told when a job finishes) | No | The agent calls `dalan_wait`, which holds 120 seconds by default (at most 1800) and can be called again |
 | Elicitation (server asks you questions) | No | The agent shows a waiting question with `dalan_questions` and sends your answer with `dalan_answer` |

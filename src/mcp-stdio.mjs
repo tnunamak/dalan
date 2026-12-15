@@ -3,6 +3,7 @@ import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 import { requesterTransportFields } from './requester-advice.mjs';
+import { withAcceptability } from './refusal-acceptability.mjs';
 // `dalan mcp`: a local MCP server on stdio. It lets an agent on the bridge computer submit jobs, wait for them and read
 // their results as tool calls. It is not the worker-facing endpoint in server.mjs. Each tool runs the matching `dalan`
 // CLI command with --json, so owner receipts, admin-socket access, assignment checks and verdicts stay in one place.
@@ -29,10 +30,15 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
+import { returnRoute as sessionReturnRoute, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
+import { newSessionNotice } from './work-recovery.mjs';
+import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
+import { consumerCandidates } from './consumer.mjs';
+import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -59,23 +65,30 @@ const workExecutionScopes = ['read-only','implementation'];
 const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
   assignment: { type: 'object', description: 'The assignment. Only brief is needed for a text question. Left out, these are filled in for you: request_id (a new req_ ID; if you set one: 8-128 letters, digits, _ or -; cannot start with a dash), schema_version 1, inputs [] (no repository), expected_output "A plain-text answer.", execution_scope "read-only". Set execution_scope to "implementation" for a change. Other fields are those `dalan submit` accepts. Shortcut: pass top-level brief (or task) and worker instead of an assignment.',
-    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', const: 1 }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
+    required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
-        description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' } } },
+        description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' },
+      publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
+  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in: session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
+  action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
+  return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
 const jobProperties = { brief: { type: 'string', description: 'Shorthand for a plain-text job (the same as `dalan submit --brief`): the job text, read-only, no repository. Same as task. Add worker if the profile has several.' }, ...submitProperties };
 
+// Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
+const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
+const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
     description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
@@ -146,6 +159,11 @@ export const TOOLS = [
     description: `Read the current state of a job, with the worker's report once it has finished. Secrets are redacted and output is capped at ${RESULT_CAP_BYTES / 1024} KiB.`,
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id'], properties: { request_id: existingRequestId } },
     annotations: { title: 'Read a job result', readOnlyHint: true, openWorldHint: false } },
+  { name: 'dalan_artifact', title: 'Read an exact job artifact',
+    description: `Return the exact sealed bytes of one artifact listed in a job's result, checked against its listed sha256. Larger than ${MCP_ARTIFACT_MAX_BYTES / 1024} KiB: refused with the command to fetch it as a file. Use the request ID and an artifact ID from dalan_result.`,
+    inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'artifact_id'], properties: {
+      request_id: existingRequestId, artifact_id: workArtifactId } },
+    annotations: { title: 'Read an exact job artifact', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_questions', title: 'Read job questions',
     description: 'Read identified questions with the local owner receipt. Several can be open at once; answer each by its question_id, then wait again. Human-only questions still require operator action.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: existingRequestId } },
@@ -216,15 +234,15 @@ const continuingAssignment = {
 };
 const continuingDestination={destination_revision:{type:'string',pattern:'^sha256:[a-f0-9]{64}$',
   description:'Exact output of the existing owner-approved destination review. Never guess or infer it.'}};
-// Inline only small exact files, well inside the JSON-RPC frame cap after base64 encoding.
-const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
-const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
   description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
+patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
+// Default for a v3-silent point: dalan_work_follow appends the predecessor's report to a literal brief. Set false to send briefs as written.
+const FOLLOW_CARRIES_PRIOR_RESULT = true;
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
-    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment']),
+    {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID. After an unconfirmed offer, use the complete recovery arguments from its reply.',
     {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},['subagent_id'],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
@@ -242,6 +260,10 @@ const workTools = [
   workTool('dalan_work_withdraw','Withdraw unaccepted work','Withdraw only still-queued work and return the exact keyed disposition; never cancel a grant.',
     {...workIdProps,command_key:{type:'string',pattern:'^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$'}},
     ['subagent_id','request_id','command_key'],false,true),
+  workTool('dalan_work_use','Record use of a work result','Record what the requester did with a finished result: accepted, applied, useful_no_change, useful_negative or not_useful. Returns a typed receipt; the same use again returns the original receipt. This is not delivery, consumption or verification.',
+    {...workIdProps,use:{type:'string',enum:['accepted','applied','useful_no_change','useful_negative','not_useful'],description:'What happened to the result. The same closed set as dalan decide.'},
+      reason:{type:'string',maxLength:4096,description:'Optional short reason, kept with the receipt.'}},
+    ['subagent_id','request_id','use']),
 ];
 const submitTool = TOOLS[0];
 const { dry_run: _dryRun, ...delegateProperties } = submitTool.inputSchema.properties;
@@ -285,7 +307,7 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
   return new Promise(resolve => {
     if(signal?.aborted){resolve({code:null,termination:'aborted'});return;}
     let child;
-    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env, stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { child = spawn(process.execPath, [CLI, ...args, '--json'], { env: { ...env, DALAN_ENTRY_ROUTE: 'mcp_stdio' }, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { resolve({ code: null, termination: 'exec_failed' }); return; }
     let stdout = '', stderr = '', done = false, timedOut = false, closeTimer;
     const onStdout = chunk => { stdout += chunk; };
@@ -313,7 +335,11 @@ function runCli(args, { input, timeoutMs = 60_000, env = process.env, signal } =
 const parseJson = text => { try { return JSON.parse(text); } catch { return undefined; } };
 // stderr may hold warnings before the final error JSON line.
 const lastJsonLine = text => text.trim().split('\n').reverse().map(parseJson).find(v => v && typeof v === 'object');
-const hasWaitReport = value => !!value && (Object.hasOwn(value,'receipt_id')||Object.hasOwn(value,'report_result')||value.report_summary!=null);
+const hasWaitReport = value => isRecord(value) && (Object.hasOwn(value,'receipt_id')||
+  Object.hasOwn(value,'report_result')||value.report_summary!=null||value.report!=null||value.delegated_result!=null);
+// The authenticated wait route supplies an opaque receipt. Do not synthesize one or use it as a new lookup key.
+const validWaitReceipt = receipt => typeof receipt==='string'&&receipt.length>0&&receipt.length<=128&&
+  !/[^A-Za-z0-9_-]/u.test(receipt);
 
 const RETRYABLE_CLI_READS = new Set(['forecast', 'wait', 'get', 'questions', 'status', 'recent-jobs', 'inbox']);
 export function cliError(run, label, requestId) {
@@ -358,6 +384,9 @@ function capped(value,allowOwnerExact=false,ownerHistory=false) {
 // The one exit for tool results: every message and value is redacted, success or error.
 const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory=false }) => {
   if (message !== undefined) return { content: [{ type: 'text', text: redactSinkText(message) }], isError: true };
+  // The one place typed requester refusals are serialized: each states whether the work could have been accepted.
+  if (isError && typeof value?.code === 'string')
+    value = value.acceptable === undefined ? withAcceptability(value) : value.acceptable === 'yes_after_fix' ? value : withAcceptability(value, value.code, value.acceptable);
   const { text, structured } = capped(value,allowOwnerExact,ownerHistory);
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
@@ -454,6 +483,16 @@ async function noWorkerWarning(value, worker) {
   return { warning: `Queued, but no worker is connected, so nothing will run this job yet. Connect a worker (${CONNECT_WORKER_URL}) and check dalan_status.` };
 }
 
+// Where a finished result belongs: an explicit return_to, else this session, whether or not wake on result is on. Whether a turn
+// starts there is decided later by the wake gates; a refused wake leaves the result in the inbox. A malformed return_to is refused.
+// Any failure to find a session leaves no binding (the CLI then names why); a job is never held back for it.
+export function wakeRoute(returnTo) {
+  try { return sessionReturnRoute({ returnTo, dataDir: defaultPath(serviceHomeFor(), '.local/share/dot-bridge') }); }
+  catch (error) { if (returnTo !== undefined) throw error; return 'none'; }
+}
+// Why a job has no return binding, when the route is none: the caller said none, or no session was found.
+const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
+
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   let args = rawArgs, filled = [];
   const shorthand = expandShorthand(rawArgs);
@@ -461,16 +500,21 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   catch (e) { return { isError: true, value: { error: e.message, code: e.code ?? 'request_incomplete', request_certainty: 'not_sent' } }; }
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
+  const route = forecast || args.dry_run ? 'none' : wakeRoute(rawArgs.return_to);
+  // An explicit none is the caller's opt-out. With no route the CLI binds the calling session itself.
+  if (route !== 'none' || (rawArgs.return_to === 'none' && !forecast && !args.dry_run)) flags.push('--deliver', route);
   if (args.worker) flags.push('--worker', args.worker);
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
   if (args.priority_class === 'background') flags.push('--background');
+  if (rawArgs.consumer !== undefined) flags.push('--consumer', String(rawArgs.consumer));
+  if (rawArgs.action !== undefined) flags.push('--action', String(rawArgs.action));
   if (args.requirements?.length) flags.push('--require-capability', args.requirements.join(','));
   for (const [key, flag] of [['dry_run', '--dry-run'], ['queue_anyway', '--queue-anyway'], ['refuse_defer', '--refuse-defer']]) if (!forecast && args[key]) flags.push(flag);
   const run = await runCli(['submit', '--stdin', ...flags], { input: JSON.stringify(assignment) });
   const value = run.code === null ? undefined : parseJson(run.stdout);
   // A dry run exits non-zero for clarify, reject and defer but still prints the verdict on stdout.
-  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: SUBMIT_NEXT }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
+  if (value !== undefined) return { value: { ...(forecast ? {} : await noWorkerWarning(value, args.worker)), ...projectAnswer(forecast ? forecastAnswer(value) : { ...value, next: [SUBMIT_NEXT, w2ReturnStatement(value.return_record)].filter(Boolean).join(' ') }), ...(filled.length ? { filled_in: filled } : {}) }, isError: run.code !== 0 && (value.verdict ? value.verdict !== 'admissible' : true) };
   const error = cliError(run, forecast || args.dry_run ? 'forecast' : 'submit', assignment.request_id);
   if (error.value !== undefined) error.value = projectAnswer(forecast && error.value.verdict ? forecastAnswer(error.value) : error.value);
   return error;
@@ -501,6 +545,8 @@ async function readCli(command, id, flags = []) {
   const value = run.code === 0 ? parseJson(run.stdout) : undefined;
   return value !== undefined ? { value } : cliError(run, command, id);
 }
+// A continuing offer names its consumer: the explicit choice, else the agent session this server runs in, else the subagent handle.
+const workConsumer = (args, handle) => args.consumer ?? consumerCandidates({ env: process.env })[0] ?? `subagent:${handle}`;
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
@@ -542,14 +588,17 @@ const handlers = {
     if(value===undefined) {
       // The CLI writes diagnostics to stderr. Unparsed stdout is never a diagnostic.
       const diagnostic=cliError({...run,stdout:''}, 'wait', args.request_id);
-      if(hasWaitReport(diagnostic.value)) return invalidReply();
+      if(hasWaitReport(diagnostic.value)||diagnostic.value?.status==='finished') return invalidReply();
       return asResult(diagnostic);
     }
-    if(value && (Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
+    if(!isRecord(value)||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code)
+      return invalidReply();
+    const finished=value.status==='finished', reportBearing=hasWaitReport(value);
+    if((finished||Object.hasOwn(value,'request_id')||Object.hasOwn(value,'receipt_id')) && value.request_id!==args.request_id)
       return asResult({isError:true,value:{code:'wait_identity_mismatch',request_id:args.request_id,error:'The wait reply did not identify the requested job. Recover the original job.'}});
-    if(!value||!Object.hasOwn(requesterWaitExitCodes,value.status)||requesterWaitExitCodes[value.status]!==run.code||
-      (value.status!=='finished'&&hasWaitReport(value))) return invalidReply();
-    return asResult({value,allowOwnerExact:true});
+    // The wait schema has a flat report. A nested report is not an owner-wait reply, even with a matching outer ID.
+    if(finished ? value.report!=null || (reportBearing&&!validWaitReceipt(value.receipt_id)) : reportBearing) return invalidReply();
+    return asResult({value,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
@@ -611,11 +660,11 @@ const handlers = {
 
 // Leave the existing CLI a private receipt for a confirmed assignment. Only
 // the bridge's matching reply authorizes recording it under this request ID.
-function rememberContinuingReceipt(directory, requestId, token) {
+function rememberContinuingReceipt(directory, requestId, token, delivery='none') {
   const file=ownerReceiptFile(directory,requestId);
   fs.mkdirSync(directory,{recursive:true,mode:0o700});
   try {
-    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery:'none'})+'\n',{createOnly:true});
+    writeAtomic(file,JSON.stringify({request_id:requestId,token,body:'{}',delivery})+'\n',{createOnly:true});
   } catch(error) {
     if(error.code!=='EEXIST')throw error;
     const stat=fs.lstatSync(file);
@@ -635,7 +684,9 @@ function localWorkLink() {
     call:(route,options)=>adminRequest(socket,route,options),
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
     homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
-    remember:(id,token)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token),
+    remember:(id,token,delivery)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token,delivery),
+    returnRoute:wakeRoute,
+    readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -682,12 +733,12 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
-  function receiptStatus(id,token) {
+  function receiptStatus(id,token,delivery='none') {
     if(!remember)return {};
-    try { remember(id,token); return {cli_receipt:'saved'}; }
+    try { remember(id,token,delivery); return {cli_receipt:'saved'}; }
     catch { return {cli_receipt:'unavailable'}; }
   }
   const ownerUnsupported=()=>unavailable('owner_work_capability_unavailable','The local bridge does not expose the continuing work owner capability. No fallback was used.');
@@ -705,6 +756,41 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       if(holder)holder.token=homeToken;
       return value;
     }
+  }
+  // One bounded, verified read of a sealed artifact listed on the job. handle is the continuing-work subagent, or
+  // undefined for the plain dalan_artifact verb, which the request's own owner authority alone authorizes.
+  async function readArtifact(work,id,token,handle,holder) {
+    const plain=handle===undefined, suffix='?id='+esc(work);
+    const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
+    let view;
+    try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
+    catch { throw reject(); }
+    if(view?.request_id!==work||(!plain&&holder.token===token&&view.subagent_id!==handle))throw reject();
+    const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    if(matches.length!==1)throw reject();
+    const {sha256,size}=matches[0];
+    if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
+      typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
+      // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
+      if(!plain&&view.subagent_id!==handle)throw reject();
+      return asResult({isError:true,value:{code:'work_artifact_inline_limit',
+        error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
+        request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
+        next_step:'With the original saved owner receipt in the same bridge home, run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
+    }
+    if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
+      !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
+    let body;
+    try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
+      responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
+    catch {throw reject();}
+    if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
+      createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
+    const structuredContent={...(plain?{}:{subagent_id:handle}),request_id:work,artifact_id:id,sha256,size};
+    return {structuredContent,content:[{type:'resource',resource:{
+      uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
+      blob:body.bytes.toString('base64'),
+    }}]};
   }
   async function history(handle,token,after=0,allowMissing=false) {
     if(!Number.isSafeInteger(after)||after<0) throw fail('after must be a non-negative safe integer');
@@ -729,6 +815,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
+      if(name==='dalan_artifact') {
+        if(typeof homeCredential!=='function') throw ownerUnsupported();
+        const token=homeCredential(rawArgs.request_id);
+        return await readArtifact(rawArgs.request_id,rawArgs.artifact_id,token,undefined,{token});
+      }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
@@ -821,10 +912,23 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         await history(handle,token,0,prior===undefined);
-        const payload={assignment:a,subagent_id:handle,delivery:'none',owner_token:token,command_key:a.request_id,
+        // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
+        // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
+        if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
+          let before=null;
+          try { before=await sendOwner(prior,'/get?id='+esc(prior)+'&peek=1&receive=recover&subagent_id='+esc(handle),token,'GET',undefined,{token}); } catch { /* an unreadable predecessor leaves the brief as written */ }
+          if(before?.report&&typeof before.report.result==='string') {
+            const carried=withPriorResult(a,prior,{summary:before.report.summary??'',result:before.report.result},before.report.outcome??before.status);
+            // A brief already near its limit (for example with attached text) is sent as written rather than refused.
+            if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
+          }
+        }
+        const delivery=returnRoute(rawArgs.return_to);
+        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
+          ...(args.overlap===true?{overlap:true}:{}),
           continuing_worker_selection:true,...(args.destination_revision?{destination_revision:args.destination_revision}:{}),
           // A plain request (defaults filled for implementation work) asks for the usual landing: the owner's tools open a PR for it.
           ...(name==='dalan_work_offer'&&!correcting&&filled.length&&a.execution_scope==='implementation'?{meta:{objective_key:'plain-request'}}:{}),
@@ -837,7 +941,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission']),selected_worker:reply.selected_worker??null,...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -849,7 +953,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
         const fingerprint=args.offer_fingerprint;
         const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
           code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
-        const route='/get'+suffix+'&peek=1&subagent_id='+esc(handle)+
+        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(consumerCandidates({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
           (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
         try { result=await sendOwner(work,route,token,'GET',undefined,holder); }
@@ -872,47 +976,24 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
+        const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),
-          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token)}});
+          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
+          ...(notice?{session_notice:notice}:{})}});
       }
-      if(name==='dalan_work_artifact') {
-        const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
-        let view;
-        try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
-        catch { throw reject(); }
-        if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
-        const id=args.artifact_id;
-        const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
-        if(matches.length!==1)throw reject();
-        const {sha256,size}=matches[0];
-        if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
-          typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
-          // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
-          if(view.subagent_id!==handle)throw reject();
-          return asResult({isError:true,value:{code:'work_artifact_inline_limit',
-            error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
-            request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
-            next_step:'With the original saved owner receipt in the same bridge home, run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
-        }
-        if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
-          !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
-        let body;
-        try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
-          responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
-        catch {throw reject();}
-        if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
-          createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-        const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
-        return {structuredContent,content:[{type:'resource',resource:{
-          uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
-          blob:body.bytes.toString('base64'),
-        }}]};
-      }
+      if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
       if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
         mutationSent=true;
         return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
+      }
+      if(name==='dalan_work_use') {
+        mutationSent=true;
+        const receipt=await sendOwner(work,'/use',token,'POST',{id:work,subagent_id:handle,use:args.use,...(args.reason===undefined?{}:{reason:args.reason})},holder);
+        if(receipt?.request_id!==work||receipt.subagent_id!==handle)
+          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying.');
+        return asResult({value:receipt});
       }
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
@@ -933,6 +1014,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};
         return asResult({isError:true,value:{...fields,...recoveryFor(fields)}});
       }
+      if(e?.code==='subagent_offer_unresolved'&&e.kind==='http')
+        return asResult({isError:true,value:{code:e.code,error:String(e.message).slice(0,400),unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined',selected_worker:null}});
       if(e instanceof SafeError&&!pendingOffer)throw e;
       const fields={selected_worker:null,...requesterErrorFields(e,{mutationSent,action:name==='dalan_work_offer'||name==='dalan_work_follow'||correcting?'submit':undefined})};
       return asResult({isError:true,value:{...fields,...recoveryFor(fields)}});
@@ -944,7 +1027,9 @@ export async function localRequesterWork(name,args) {
 }
 
 const tasks = createTaskRoute({
-  submit: args => submitJob(args, args.priority_class === 'background' ? [] : ['--caller-waiting']), readJob, readQuestions,
+  // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
+  // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
+  submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--native-tasks']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
 });
 
@@ -1043,6 +1128,10 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
+        }
+        if(params.name==='dalan_artifact') {
+          const tool=TOOLS.find(t=>t.name==='dalan_artifact');
+          return ok(await invokeTool(tool,params.arguments,args=>requesterWork(tool.name,args)));
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {

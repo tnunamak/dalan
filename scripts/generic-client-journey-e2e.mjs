@@ -26,8 +26,8 @@ async function check(id, name, fn) {
 class Bridge {
   constructor(name) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); }
   get env() { return { ...process.env, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test' }; }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
-  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('close', code => resolve({ code, stdout, stderr })); }); }
+  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
+  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('close', code => resolve({ code, stdout, stderr })); }); }
   async init() {
     this.port = await reservedPort();
     this.pub = `http://127.0.0.1:${this.port}`;
@@ -230,7 +230,13 @@ try {
     assert.equal((await vendor.register()).status, 201);
     const flow = await vendor.begin({});
     const approvals = await Promise.all([1, 2, 3].map(() => bridge.cliAsync(['connect', 'approve', flow.code, '--worker', 'lark', '--replace', '--json'])));
-    assert.equal(approvals.filter(a => a.code === 0).length, 1, approvals.map(a => a.stderr.slice(0, 80)).join(' | '));
+    // v3 rule (g): the repeats get the original connection back, so all three answer and only one of them made it.
+    // A repeat that arrives while the first is still committing is refused; every answer that is given is the one connection.
+    const answered = approvals.filter(a => a.code === 0);
+    assert.ok(answered.length >= 1, approvals.map(a => a.stderr.slice(0, 80)).join(' | '));
+    const results = answered.map(a => JSON.parse(a.stdout));
+    assert.equal(new Set(results.map(r => r.connection_id)).size, 1, 'concurrent approvals of one code made more than one connection');
+    assert.equal(results.filter(r => !r.already_approved).length, 1, 'exactly one approval is the original');
     const stranger = await hit(vendor.resolveLocation(flow.loc), { jar: new Jar() });
     assert.notEqual(stranger.status, 303 && stranger.headers.get('location')?.includes('/auth/') ? 999 : 0, undefined);
     const strangerFinish = await vendor.finish({ ...flow, jar: new Jar() });

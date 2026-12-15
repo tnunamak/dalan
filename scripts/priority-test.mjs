@@ -35,6 +35,9 @@ try {
   defaultCap.db.prepare('UPDATE assignments SET caller_waiting=1 WHERE request_id=?').run(waiting.request_id);
   assert.equal(defaultCap.listPending()[0].request_id,waiting.request_id);
   assert.equal(defaultCap.freeLanes('subject','dot',8,8),8,'a queued background job does not consume a lane');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen
+  // H,H,H,L order, so the waiting normal job is granted first; the next grant serves background.
+  assert.ok(defaultCap.claim(waiting.request_id,'dot','subject',8).claim_id);
   assert.ok(defaultCap.claim('req_default_0','dot','subject',8).claim_id);
   defaultCap.db.close();
 
@@ -52,7 +55,7 @@ try {
   legacy.exec('DROP INDEX assignments_pending_priority; ALTER TABLE assignments DROP COLUMN priority; PRAGMA user_version=18;');
   legacy.close();
   const migrated=new Store(copy);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,83);
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(migrated.db.prepare("SELECT priority FROM assignments WHERE request_id='req_legacy_shape'").get().priority,'normal','migration backfills existing assignments as normal');
   migrated.db.close();
   console.log('PASS priority ordering, yielding, lane-based background admission, status classes, and real-shaped v18 migration');

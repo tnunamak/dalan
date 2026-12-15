@@ -11,6 +11,7 @@ import { handleFrame } from './mcp-stdio.mjs';
 import { requesterClientProfile } from './requester-client-profile.mjs';
 import { requesterWaitMaxFor, requesterWaitMaxSec } from './requester-wait-budget.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { isSealed, openSealed, readSealedHeader } from './upgrade-snapshot.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'refusals-'));
@@ -79,15 +80,21 @@ const openOld = (file, version) => {
   return db;
 };
 
-test('an upgrade keeps a consistent 0600 copy and prunes to the 3 newest', () => {
+const KEY = Buffer.alloc(32, 9);
+
+test('an upgrade keeps a consistent, encrypted 0600 copy and prunes to the 3 newest', () => {
   const dir = tmp(), file = path.join(dir, 'bridge.db'), db = openOld(file, 40);
   const made = [];
-  for (let i = 0; i < 5; i++) made.push(backupBeforeMigration(db, file, 40, { now: Date.UTC(2026, 11, 14, 10, 0, i) }));
+  for (let i = 0; i < 5; i++) made.push(backupBeforeMigration(db, file, 40, { now: Date.UTC(2026, 11, 14, 10, 0, i), key: KEY }));
   const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak')).sort();
   assert.deepEqual(copies, made.slice(2).map(name => path.basename(name)));
   assert.match(copies[0], /^bridge\.db\.pre-v40-20261214T100002Z\.bak$/);
   for (const copy of copies) assert.equal(fs.statSync(path.join(dir, copy)).mode & 0o777, 0o600);
-  const copy = new DatabaseSync(path.join(dir, copies[2]), { readOnly: true });
+  assert.ok(isSealed(path.join(dir, copies[2])));
+  assert.equal(readSealedHeader(path.join(dir, copies[2])).header.schema, 40);
+  const plain = path.join(dir, 'opened.db');
+  openSealed(path.join(dir, copies[2]), KEY, plain);
+  const copy = new DatabaseSync(plain, { readOnly: true });
   assert.equal(copy.prepare('SELECT x FROM t').get().x, 1);
   assert.equal(copy.prepare('PRAGMA user_version').get().user_version, 40);
   copy.close(); db.close();
@@ -97,8 +104,24 @@ test('an upgrade keeps a consistent 0600 copy and prunes to the 3 newest', () =>
 test('a copy that cannot be made stops the upgrade and names the path', () => {
   const dir = tmp(), file = path.join(dir, 'bridge.db'), db = openOld(file, 40);
   fs.mkdirSync(path.join(dir, 'blocked'));
-  assert.throws(() => backupBeforeMigration(db, path.join(dir, 'blocked', 'missing', 'bridge.db'), 40), /pre_upgrade_backup_failed: .*blocked.*Free disk space/s);
+  assert.throws(() => backupBeforeMigration(db, path.join(dir, 'blocked', 'missing', 'bridge.db'), 40, { key: KEY }), /pre_upgrade_backup_failed: .*blocked.*Free disk space/s);
+  // With no owner key there is no copy and no plain fallback; the typed refusal tells the owner what to restore.
+  assert.throws(() => backupBeforeMigration(db, file, 40), error => error.code === 'owner_key_required' && /will not fall back to a plain copy/.test(error.message));
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes('.bak') || name.includes('.sealing-')), []);
   db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('an upgrade whose owner key is missing is refused with owner_key_required, and the database is not upgraded', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  new Store(file, { allowDefaultHomeMigration: true }).db.close();
+  const db = new DatabaseSync(file); db.exec('PRAGMA user_version=70'); db.close();
+  fs.rmSync(`${file}.secrets/storage.key`);
+  assert.throws(() => new Store(file, { allowDefaultHomeMigration: true }), error => error.code === 'owner_key_required' && /storage key is missing.*the database was not upgraded/s.test(error.message));
+  const check = new DatabaseSync(file, { readOnly: true });
+  assert.equal(check.prepare('PRAGMA user_version').get().user_version, 70);
+  check.close();
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes('.bak') || name.includes('.sealing-')), []);
   fs.rmSync(dir, { recursive: true });
 });
 

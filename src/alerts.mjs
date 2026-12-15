@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
+import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
 
 function config() {
@@ -185,6 +186,45 @@ async function dispatchDeadlineAlerts(store,status,send) {
       });
   }
 }
+// The 180 s / 360 s pickup notices recorded by the due scan. One page per episode and stage; a retry reuses the key.
+// A job the steward ended because its owner checks are absent or failed. The pass lists it once, so it pages at once (no 30-minute
+// episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
+async function stewardRefusedAlerts(store,steward,send) {
+  for(const {object:job,reason} of steward.refused??[]) {
+    const condition=`steward_refused:${job}`;
+    if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
+    const why=reason==='check_failed'?'its owner host checks failed':'no passed owner host check is recorded for it';
+    const published=await send('Dalan attention',`steward_publication_refused: the steward will not publish job ${job}: ${why}. Run dalan get ${job}; turn on owner checks with dalan checks enable OWNER/REPO and submit the work again, or apply it yourself with dalan apply ${job} --dir DIR.`,
+      `alert:steward-refused:${job}`);
+    if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+  }
+}
+async function pickupNoticeAlerts(store,send) {
+  for(const episode of store.deadlines.evidence.unsent()) {
+    const published=await send('Dalan attention',`pickup_stall ${episode.stage}: request ${episode.request_id} has been eligible for pickup without a grant: ${episode.reason}. Inspect with dalan status --json.`,
+      `alert:pickup:${episode.pickup_id}:${episode.episode}:${episode.stage}`);
+    if(published)store.deadlines.evidence.markSent(episode,store.stamp());
+  }
+}
+// One episode per worker: eligible queued work and no verified live subscription.
+// A poll or a valid lease does not count as push, so only the subscription count decides.
+// Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
+const WORKER_PUSH_MISSING='worker_push_missing:';
+function workerPushMissingConditions(store,status) {
+  const conditions={};
+  for(const [worker,view] of Object.entries(status.by_worker??{})) {
+    const push=view.event_subscription;
+    const queued=push?.eligible_queued??0;
+    conditions[WORKER_PUSH_MISSING+worker]={
+      active:queued>0&&push.verified_live_subscriptions===0,
+      message:()=>`worker_push_missing: worker ${worker} has ${queued} eligible queued assignment(s) and no verified live subscription (${push.state}). Polling still works; push wake is not established by a poll or a lease. Inspect with dalan status --json.`
+    };
+  }
+  // A worker removed from the status must not leave its episode open.
+  for(const {condition} of store.db.prepare("SELECT condition FROM alert_episodes WHERE active=1 AND substr(condition,1,?)=?").all(WORKER_PUSH_MISSING.length,WORKER_PUSH_MISSING))
+    if(!conditions[condition])conditions[condition]={active:false};
+  return conditions;
+}
 const activeChecks=new WeakMap();
 export function checkAlerts(store,log,ownerAttention) {
   if(activeChecks.has(store)) return activeChecks.get(store);
@@ -198,6 +238,15 @@ async function checkAlertsNow(store,log,ownerAttention) {
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   store.sweepDispatchDeadlines();
+  // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
+  const faults=store.settlement.unalertedFaults();
+  if(faults.length) {
+    const message=`settlement_fault: ${faults.length} job(s) could not be ended cleanly and are held for repair: ${faults.map(f=>`${f.request_id??`${f.kind} ${f.obligation_id}`} (${f.repair_class}, ${f.incident_id})`).join(', ')}. Other jobs are not affected.`;
+    if(await send('Dalan attention',message,`alert:settlement_fault:${faults[0].incident_id}`)) store.settlement.markFaultsAlerted(faults.map(f=>f.incident_id));
+  }
+  // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
+  for(const n of store.settlement.pendingIncidentNotices())
+    if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {
@@ -212,12 +261,16 @@ async function checkAlertsNow(store,log,ownerAttention) {
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
+  await pickupNoticeAlerts(store,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;
   const expiresAt=status.subscription.expires_at?Date.parse(status.subscription.expires_at):null;
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
+  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[],refused:[]};}
+  const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
+  const firstError=steward.errors[0];
   const conditions={
     claim_denied:{active:denied.count>0,message:()=>`claim_denied: the worker reported that its reviewer denied the claim of ${denied.count} queued assignment(s): ${denied.request_ids.join(', ')}${denied.capacity_hold_until?`. It was a capacity overrun, so re-wakes hold until a claimed assignment ends (at most until ${denied.capacity_hold_until})`:''}. The worker will not retry them and the bridge no longer re-wakes them; cancel or resubmit. Inspect with dalan get ID.`},
     skipped_by_worker:{active:status.skipped_by_worker.count>0,message:()=>`skipped_by_worker: the worker listed but did not claim ${status.skipped_by_worker.count} queued assignment(s) despite free lanes: ${status.skipped_by_worker.request_ids.join(', ')}. They now list after their peers; cancel and re-issue, or take the work yourself.`},
@@ -228,8 +281,11 @@ async function checkAlertsNow(store,log,ownerAttention) {
     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
     stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
+    steward_stale:{active:steward.enabled&&steward.stale,message:()=>`steward_stale: the steward schedule is on but ${steward.last_pass_at?`its last pass finished ${minutes((steward.age_seconds??0)*1000)} min ago`:'no pass has finished yet'}, so finished patches are not being published and failing pull requests are not being repaired. ${stewardFix}`},
+    steward_failing:{active:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
+  Object.assign(conditions,workerPushMissingConditions(store,status));
   for(const [name,{active,message}] of Object.entries(conditions)) {
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
@@ -250,6 +306,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
       store.db.prepare('UPDATE alert_episodes SET active=0,started_at=NULL,last_change_at=?,attention_sent_at=NULL WHERE condition=?').run(now,name);
     }
   }
+  await stewardRefusedAlerts(store,steward,send);
   const denials=store.denialNotes();
   if(denials.matches.length) {
     const quote=redactNote(denials.matches[0]).slice(0,80), more=denials.matches.length>1?` (+${denials.matches.length-1} more)`:'';

@@ -27,10 +27,21 @@ function readLog(file) {
 }
 
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha }, now = new Date()) {
+// A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
+// the head is still the original verified commit. archive_only marks it stale.
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, base_moved, stale }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
-  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha }) + '\n', { mode: 0o600 });
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
+}
+
+// Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
+// than the newest. A republication on a moved base is a new commit, so it gets a new generation and a new branch name; the same head
+// asked for again keeps its name.
+export function nextGeneration(grantFile, { request_id, repo, patch_sha256 }, head_sha) {
+  const rows = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.request_id === request_id && row.patch_sha256 === patch_sha256
+    && String(row.repo).toLowerCase() === repo.toLowerCase() && Number.isSafeInteger(row.generation) && row.generation >= 1);
+  return rows.find(row => row.head_sha === head_sha)?.generation ?? Math.max(0, ...rows.map(row => row.generation)) + 1;
 }
 
 // The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
@@ -40,6 +51,14 @@ export function readPublication(grantFile, requestId, { repo = null, patchSha256
     prNumber(row.pr_url, row.repo) !== null &&
     (!repo || row.repo.toLowerCase() === repo.toLowerCase()) && (!patchSha256 || row.patch_sha256 === patchSha256);
   return readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid).at(-1) ?? null;
+}
+
+// The job a branch was published for. A branch Dalan named after the job (dalan/<id>) says so itself; a content-addressed one
+// (dalan/v1/<hash>) says nothing, so only the publication record can answer, and a branch with no record belongs to no known job.
+export function readPublicationByBranch(grantFile, branch, { repo = null } = {}) {
+  const found = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.branch === branch && typeof row.request_id === 'string'
+    && (!repo || String(row.repo).toLowerCase() === repo.toLowerCase())).at(-1);
+  return found ? { request_id: found.request_id, repo: found.repo, patch_sha256: found.patch_sha256, head_sha: found.head_sha, generation: found.generation ?? null } : null;
 }
 
 // Two reads by commit SHA with the requester's own gh. Throws a forge_ci_unreadable error with gh's (redacted) words.
@@ -94,14 +113,17 @@ const FIXES = {
   host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
   worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],
   dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
+  dependency_preparation_failed: ['The owner host could not prepare the check\'s dependencies (its setup command or a tool failed); this is not a test failure. Read the setup output with dalan get {id}, fix the setup entry for {repo} in checks.json, then resubmit.', publish],
   scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
+  credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
   host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
+  check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
     'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
-    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost'].map(reason => [reason, hostCouldNotRun(reason)])),
+    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly'].map(reason => [reason, hostCouldNotRun(reason)])),
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
@@ -134,9 +156,10 @@ export const jobPatchSha256 = job => { const sha = job?.report?.workspace_eviden
 
 const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].filter(key => forge[key]).map(key => [key, forge[key]]));
 /** The answer for one finished job. forge is the result of forgeVerdict, or {reason} when no forge read applies. */
-export function verificationEvidence(job, { forge = null, repo = jobRepo(job) } = {}) {
+export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null } = {}) {
   const id = job?.request_id ?? 'ID';
   const verification = job?.report?.delegated_result?.verification ?? null;
+  // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
   const decisive = evidence.find(entry => entry.label === 'bridge_verified') ?? evidence.find(entry => entry.label === 'forge_ci');
   if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
@@ -165,7 +188,7 @@ function answerJob(job, { grantFile, read = readForgeChecks, now = Date.now() })
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
   catch (error) { forge = { reason: 'forge_ci_unreadable', detail: String(error?.message ?? error).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
-  return verificationEvidence(job, { forge, repo });
+  return verificationEvidence(job, { forge, repo, publication });
 }
 
 // The terminal lines of `dalan get`: who checked it, or why nobody did and what to do.

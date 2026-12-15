@@ -22,9 +22,9 @@ try {
     as.addStaticClient(snapshot.client_id, { client_id: snapshot.client_id, redirect_uris: [snapshot.redirect_uri], token_endpoint_auth_method: 'none' });
     as.closeWindow();
     const pairing = as.pairingFor(`interaction-${worker}`, snapshot, as.openWindow(worker, 5));
-    assert.equal(as.reserve(pairing.code), true);
+    assert.equal(as.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}), true);
     const grantId = `grant-${worker}`;
-    connections[worker] = as.commitApproval({ code: pairing.code, worker, grantId, snapshot, replace: false }).connection_id;
+    connections[worker] = as.commitApproval({ code: pairing.code, worker, grantId, snapshot, replace: false, plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'} }).connection_id;
     as.upsert('Grant', grantId, { clientId: snapshot.client_id }, worker === 'lark' ? 60 : 3600);
     for (const suffix of ['a', 'b']) store.subscribe(`sub-${worker}-${suffix}`, `http://127.0.0.1/${worker}/${suffix}`, 'whsec_fixture', new Date(now + 86400000).toISOString(), 'owner', worker, { builtin: true, connection_id: connections[worker], connection: { worker } });
     const payload = { schema_version: 1, request_id: `req-${worker}`, brief: 'runtime expiry', inputs: [], expected_output: 'report', execution_scope: 'read-only' };

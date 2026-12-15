@@ -103,7 +103,7 @@ Any shell or coding agent that can run `dalan` can be the requester. Run these c
    ```
 
    ```sh
-   dalan submit --worker local --execution none --deliver none --file first-job.json --json
+   dalan submit --worker local --execution none --consumer owner-digest --file first-job.json --json
    ```
 
    **Check:** the response contains your `request_id`; use it as `REQUEST_ID` below. If the response is lost, submit the same file with the same options again: the bridge recognizes the same job.

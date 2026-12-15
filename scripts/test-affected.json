@@ -1,4 +1,5 @@
 [
+  "scripts/acp-build-route-test.mjs",
   "scripts/bin-aliases-test.mjs",
   "scripts/claim-expiry-guidance-test.mjs",
   "scripts/dalan-help-test.mjs",

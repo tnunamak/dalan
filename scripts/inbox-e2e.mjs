@@ -55,6 +55,14 @@ import { startAdapter } from './acp-client.mjs';
   assert.equal(projected.delivered_t3,3,'legacy aggregate still includes old and decided transport-only rows');
   assert.deepEqual(projected.unknown,['unavailable-owner-state']);
   assert.match(formatInbox(projected),/notice-only .*notice delivered; result read not observed/);
+  // T9: outside what the bridge still knows, the limit is stated, never "inbox empty".
+  assert.match(formatInbox(projected),/1 receipt the bridge does not recognise, so its work is not listed: unavailable-owner-state/);
+  const lost=buildInbox([{request_id:'gone-1',error:'not_owned'},{request_id:'gone-2',error:'not_owned'}],'owner fixture');
+  assert.equal(lost.total,0);
+  assert.match(formatInbox(lost),/^2 receipts the bridge does not recognise, so their work is not listed: gone-1, gone-2$/);
+  assert.notEqual(formatInbox(lost),'inbox empty');
+  const many=buildInbox(Array.from({length:7},(_,i)=>({request_id:`gone-${i}`,error:'not_owned'})),'owner fixture');
+  assert.match(formatInbox(many),/7 receipts .*: gone-0, gone-1, gone-2, gone-3, gone-4 and 2 more$/);
 }
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
@@ -66,9 +74,11 @@ const home=await mkdtemp(join(scratch,'home-'));
 let port=null;
 const producer='producer-thread-aaaa',other='producer-thread-bbbb';
 const env={...process.env,HOME:home,DALAN_HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_DRAINED_INTERVAL_MS:'100',PATH:`${join(home,'bin')}:${process.env.PATH}`,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin','t3code'),T3CODE_HOME:join(home,'.t3-unused')};
-for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID']) delete env[k];
+for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+// Submits name their consumer by flag; reads speak as nobody, so this file's own reads are not receipts.
+const withConsumer=argv=>argv.includes('submit')&&!argv.includes('--consumer')?[...argv,'--consumer','owner-digest']:argv;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function run(argv,input,extra={}) { return new Promise(r=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>r({code,stdout,stderr}));child.stdin.end(input);}); }
+function run(argv,input,extra={}) { argv=withConsumer(argv); return new Promise(r=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>r({code,stdout,stderr}));child.stdin.end(input);}); }
 function start(argv,extra={}) { const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['ignore','pipe','pipe']});let stdout='',stderr='',exited=false;child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);const done=new Promise(r=>child.on('close',code=>{exited=true;r({code,stdout,stderr});}));return {child,done,get exited(){return exited;}}; }
 function adminSubmit(assignment,route='/submit') { return new Promise((resolve,reject)=>{const bytes=JSON.stringify({assignment,owner_token:'synthetic-owner-token-'.padEnd(64,'x'),delivery:'none'});const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:route,method:'POST',headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes)}},res=>{let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));});req.on('error',reject);req.end(bytes);}); }
 async function waitFor(test,label) { for(let t=0;t<5000;t+=25) { if(await test()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
@@ -141,6 +151,11 @@ try {
   box=await inbox(); assert.deepEqual(ids(box,'finished_unread'),[b.request_id]); assert.equal(consumed(),1);
   await cli('get',b.request_id,'--json'); await cli('get',foreign.request_id,'--json');
   assert.equal((await inbox('--all')).total,0,'only undecided items remain');
+  // 2b. The bridge, not a receipt file, stores the owner's inbox position; the stream route needs the operator key.
+  { const db=new DatabaseSync(join(home,'.local/share/dot-bridge/bridge.db'),{readOnly:true});
+    try { const rows=db.prepare('SELECT after_seq,request_id FROM w2_inbox_positions').all(); assert.equal(rows.length,1,'one owner position'); assert.ok(rows[0].after_seq>0); assert.equal(rows[0].request_id,null); } finally { db.close(); } }
+  const noKey=await new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox',method:'GET'},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});req.on('error',reject);req.end();});
+  assert.ok(noKey>=400,'owner-inbox without the operator key must be refused');
   // 3. Start at the real owner-scoped lookup for an identified question or a legacy question note.
   const questionSteps=id=>[
     `dalan questions ${id} --json`,
@@ -189,7 +204,8 @@ try {
   assert.deepEqual(blockerItem.next,[`dalan get ${q.request_id} --json`]);
   assert.equal(consumed(),beforeQuestionReads,'questions, legacy notes and blocker guidance do not consume a result');
   // 4. Expiry cancels a queued request; the owner sees the reason until it reads it. An owner cancel is not listed.
-  const soon=new Date(Date.now()+1500).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
+  // The deadline leaves room for a slow CLI submit on a busy host; the bridge refuses a deadline that passed before admission.
+  const soon=new Date(Date.now()+4000).toISOString(), prepared=new Date(Date.now()-60000).toISOString();
   const expiring=await submit(producer,'expiring task',{prepared_at:prepared,valid_until:soon});
   const mine=await submit(); await cli('cancel',mine,'--json');
   await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'expiry cancellation to appear');
@@ -240,7 +256,7 @@ try {
   assert.equal(via().n,3);
   assert.equal(writeDb(db=>db.prepare("SELECT count(*) n FROM assignments WHERE request_id=? AND owner_read_at IS NOT NULL").get(fresh.request_id).n),0);
   // A cancelled-by-expiry row is marked through owner_read_at.
-  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+1200).toISOString()});
+  const exp2=await submit(producer,'expiring two',{prepared_at:new Date(Date.now()-60000).toISOString(),valid_until:new Date(Date.now()+4000).toISOString()});
   await waitFor(async()=>(await inbox()).counts.cancelled_unread===1,'second expiry');
   m=await cli('inbox','--mark-read',exp2,'--json'); assert.equal(json(m).marked,1);
   assert.equal((await inbox()).counts.cancelled_unread,0);
@@ -300,7 +316,7 @@ try {
     const hints=human.stderr.trim().split('\n');assert.equal(hints.length,1);assert(hints[0].length<=800);
     // The hint names the CLI as this test runs it: node and the path of bin/dalan.mjs, which is not on PATH here.
     const cliRun=`node '${new URL('../bin/dalan.mjs',import.meta.url).pathname}'`;
-    assert.equal(hints[0].split('. List your jobs')[0],`Next: send your worker the job, then run: ${cliRun} wait ${id} (check it any time with: ${cliRun} get ${id})`);assert(!hints[0].includes('no waiter'));
+    assert.equal(hints[0].split('. List your jobs')[0].split('. No wake is registered')[0],`Next: send your worker the job, then run: ${cliRun} wait ${id} (check it any time with: ${cliRun} get ${id})`);assert(!hints[0].includes('no waiter'));
     if(bound) assert(hints[0].includes('inbox --producer '+bound));else assert(!hints[0].includes('inbox --producer'));
     const conflict=await recoverySubmit(JSON.stringify({...body,brief:body.brief+' changed'}),['--json','--producer-thread',other]);
     assert.notEqual(conflict.code,0);noLeak(conflict);assert.equal(await readFile(receiptFile,'utf8'),bytes);

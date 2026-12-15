@@ -35,6 +35,9 @@ if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
 // Tests make their own commits. A developer's global git config (commit signing with a key that this machine lacks, for
 // example) must not decide whether they pass. A caller can still set GIT_CONFIG_GLOBAL to use another file.
 if (invoked) process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
+// Tests are scripts, not agent sessions: a submit must name its consumer, and the suite names one for all of them. A test that
+// checks the refusal clears this variable itself.
+if (invoked) process.env.DALAN_CONSUMER ??= 'owner-digest';
 // One host-check reservation per suite, inherited by every segment and bridge.
 if (invoked) process.env.DALAN_HOST_CHECK_UNIT_SUFFIX = `suite-${process.pid}-${randomUUID()}`;
 let suiteRoot = null, suiteHome = null;

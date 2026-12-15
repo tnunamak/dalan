@@ -6,7 +6,8 @@ import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 // Serializes first-open migration and cleanup across Store processes, not normal Store operations.
 export function acquireSubscriptionStorage(file) {
   if (file === ':memory:') return { key: randomBytes(32), release() {} };
-  const dir = `${fs.realpathSync(file)}.secrets`;
+  // A restore may take this lock when the database file itself is gone, so resolve the folder and keep the name.
+  const dir = `${fs.existsSync(file) ? fs.realpathSync(file) : path.join(fs.realpathSync(path.dirname(path.resolve(file))), path.basename(file))}.secrets`;
   try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
   // Persist the directory entry before any encrypted database transaction.
   const parentFd = fs.openSync(path.dirname(dir), 'r'); try { fs.fsyncSync(parentFd); } finally { fs.closeSync(parentFd); }

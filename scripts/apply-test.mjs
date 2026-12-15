@@ -223,7 +223,7 @@ let reservation = null, dropConfirm = false, correctionAfterReserve = false, rel
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -277,7 +277,7 @@ try {
   assert.equal(ungranted.code, 0, ungranted.stderr);
   assert.equal(JSON.parse(ungranted.stdout).decision.push, false);
   for (const key of ['org:EXAMPLE-OWNER', 'repo:example-owner/EXAMPLE-REPO', 'repo:example-owner/other-repo', 'org:example-owne']) {
-    grantFile(JSON.stringify({grant:[key],mode:'standing'}));
+    grantFile(JSON.stringify({grant:[key],mode:'standing',draft:true}));
     const trial = await preview();
     assert.equal(trial.code, 0, trial.stderr);
     const result = JSON.parse(trial.stdout);
@@ -341,7 +341,8 @@ try {
     child.stderr.on('data',b=>stderr+=b);
     child.on('close',code=>resolve({code,stdout,stderr}));
   });
-  const branch='refs/heads/dalan/'+RID;
+  const legacyBranch='refs/heads/dalan/'+RID;
+  let branch;
   const worktrees=git(checkout,'worktree','list','--porcelain');
   const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads'),'');
   const denied=await materialize();
@@ -351,7 +352,7 @@ try {
   grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],mode:'standing'}));
   assert.equal((await materialize('--approve')).code,0);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr',draft:true}));
   fs.writeFileSync(fail,'');
   assert.notEqual((await materialize('--approve')).code,0);
   empty();
@@ -362,17 +363,26 @@ try {
   const published=await materialize('--approve');
   fs.unlinkSync(createFails);
   assert.equal(published.code,0,published.stderr);
-  assert.equal(JSON.parse(published.stdout).branch,'dalan/'+RID);
+  // The branch is named for the commit it holds, not for the job alone.
+  const publishedBranch=JSON.parse(published.stdout).branch;
+  assert.match(publishedBranch,/^dalan\/v1\/[a-f0-9]{40}$/);
+  branch='refs/heads/'+publishedBranch;
   assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
   assert.equal(git(bare,'cat-file','-t',branch+':new.txt'),'blob');
   assert.equal(git(bare,'show','-s','--format=%ae',branch),'materialize@example.test');
   const args=JSON.parse(fs.readFileSync(trace,'utf8').trim());
   assert.ok(args.includes('--draft'));
   assert.equal(args[args.indexOf('--base')+1],'main');
-  assert.equal(args[args.indexOf('--head')+1],'dalan/'+RID);
+  assert.equal(args[args.indexOf('--head')+1],publishedBranch);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   git(checkout,'push','--force',bare,'HEAD:'+branch);
-  assert.notEqual((await materialize('--approve')).code,0);
+  // This result carries no timestamp, so a rerun makes a different commit: it gets a new
+  // generation and a new branch name, and never touches the branch someone else moved.
+  const reforce=await materialize('--approve');
+  assert.equal(reforce.code,0,reforce.stderr);
+  const second=JSON.parse(reforce.stdout);
+  assert.notEqual(second.branch,publishedBranch);
+  assert.equal(second.generation,2);
   assert.equal(git(bare,'rev-parse',branch),CLI_BASE);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
 

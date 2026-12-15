@@ -30,8 +30,12 @@ try {
   assert.equal(snapshot().safe_to_switch, false);
   store.answerQuestion(id, 'Q:1', 'yes');
   assert.deepEqual(snapshot().open_questions, []);
-  store.consumeAnswer(id, grant.claim_id, 'Q:1', 'subject-1');
-  store.finish(id, grant.claim_id, 'completed', 'done', 'result', 'subject-1');
+  // The asking run's grant ended when the question parked; its successor consumes the answer.
+  const epoch = store.db.prepare('SELECT epoch FROM claims WHERE request_id=?').get(id).epoch;
+  store.releaseWorkerClaim(id, grant.claim_id, epoch, undefined, { subject: 'subject-1' });
+  const next = store.claim(id, 'W1', 'subject-1', 60000);
+  store.consumeAnswer(id, next.claim_id, 'Q:1', 'subject-1');
+  store.finish(id, next.claim_id, 'completed', 'done', 'result', 'subject-1');
   assert.deepEqual(snapshot(), empty, 'finished job and answered question are clear');
 
   // src/store.mjs#Store.migrate defines these columns; no host check is started.
@@ -114,12 +118,12 @@ try {
   assert.throws(snapshot, { code: 'answer_journal_corrupt' }, 'corruption must not become safe');
   fs.rmSync(journalPath(receiptsDir, id, 'Q:1'));
 
-  // src/store.mjs#Store.finish permits a blocked result with an unanswered audit question.
+  // A declined parked question ends the job as blocked and keeps the unanswered question on record.
   const blockedId = 'inventory-blocked';
   store.submit({ ...payload, request_id: blockedId }, { mode: 'none' }, null, 'owner');
   const blockedGrant = store.claim(blockedId, 'W1', 'subject-1', 60000);
   store.askQuestion(blockedId, blockedGrant.claim_id, 'Q', 'choose', 'subject-1');
-  store.finish(blockedId, blockedGrant.claim_id, 'blocked', 'reason: other, cannot proceed', 'audit', 'subject-1');
+  store.declineContinuingQuestion(blockedId, 'owner', 'Q');
   assert.deepEqual(snapshot().open_jobs, []);
   assert.deepEqual(snapshot().open_questions, [{ job: blockedId, question_id: 'Q' }]);
   assert.equal(snapshot().safe_to_switch, false, 'terminal unanswered audit question is retained');

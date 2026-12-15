@@ -30,7 +30,7 @@ The table lists the common commands. Run `dalan help --all` to see every command
 | `dalan setup --client NAME [--write]` | Prints, or with `--write` merges, the local MCP entry for an agent client on this computer. See the [client matrix](clients/README.md). |
 | `dalan status --explain` | Explains queue depth and active claims. |
 | `dalan doctor --json` | Reports local execution readiness and configuration warnings. |
-| `dalan submit --worker NAME --execution none --deliver none --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. |
+| `dalan submit --worker NAME --execution none --consumer owner-digest --file job.json --json` | Queues a job without requesting host checks or automatic owner delivery. `--consumer owner-digest` names you as the reader of its result. |
 | `dalan wait REQUEST_ID` | Waits for completion, a question, a blocker, cancellation or timeout. The default timeout is 300 seconds. |
 | `dalan get REQUEST_ID --json` | Reads progress, report, artifacts and evidence; marks the result read. |
 | `dalan inbox --all --json` | Finds receipts across requester sessions without marking results read. Covers the last 72 hours unless you pass `--since`. |

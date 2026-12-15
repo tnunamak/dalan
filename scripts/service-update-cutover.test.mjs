@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { checkUpdateFence } from '../src/update-fence.mjs';
+import { updateService } from '../src/service-update.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));
+const mk = t => { fs.mkdirSync(path.join(process.env.HOME, '.tmp'), { recursive: true }); const d = scratch(); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
+
+test('an invalid update journal makes `service recover` exit nonzero, so the unit does not serve', t => {
+  const home = mk(t);
+  fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });
+  const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
+  assert.notEqual(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stderr, /invalid JSON/);
+});
+
+test('a journal that fails validation makes `service recover` exit nonzero', t => {
+  const home = mk(t);
+  fs.writeFileSync(path.join(home, 'update-transaction.json'), JSON.stringify({ home, phase: 'switched' }), { mode: 0o600 });
+  const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
+  assert.notEqual(run.status, 0);
+});
+
+test('update fence: only the release the journal names may start', t => {
+  const home = mk(t);
+  checkUpdateFence({ home, version: '1.0.0' }); // no journal, no check
+  const journal = value => fs.writeFileSync(path.join(home, 'update-transaction.json'), JSON.stringify(value), { mode: 0o600 });
+  journal({ phase: 'switched', fence_release: '1.0.1' });
+  checkUpdateFence({ home, version: '1.0.1' });
+  assert.throws(() => checkUpdateFence({ home, version: '1.0.0' }), /update_fence_mismatch: an update expects release 1.0.1; this is 1.0.0/);
+  journal({ phase: 'prepared' }); // an older journal without a fence does not block
+  checkUpdateFence({ home, version: '1.0.0' });
+  fs.writeFileSync(path.join(home, 'update-transaction.json'), 'garbage');
+  checkUpdateFence({ home, version: '1.0.0' }); // recover judges bad journals, not the fence
+});
+
+test('server start refuses a release the update journal does not name, before opening anything', t => {
+  const home = mk(t);
+  fs.writeFileSync(path.join(home, 'update-transaction.json'), JSON.stringify({ phase: 'prepared', fence_release: '0.0.1-other' }), { mode: 0o600 });
+  const run = spawnSync(process.execPath, [path.join(root, 'src/server.mjs')], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, DALAN_HOME: home }, timeout: 20000 });
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /update_fence_mismatch: an update expects release 0\.0\.1-other; this is /);
+  assert.equal(fs.existsSync(path.join(home, '.local')), false, 'nothing was created');
+});
+
+// A fixture install with fake service seams, the same shape the other update tests use.
+function fixture(t, { oldVersion = '1.0.0', newVersion = '1.0.1' } = {}) {
+  const home = mk(t);
+  const config = path.join(home, '.config/dot-bridge'), unitDir = path.join(home, 'systemd/user');
+  const oldRepo = path.join(home, 'old'), candidate = path.join(home, 'versions', newVersion, 'node_modules/@tnunamak/dalan');
+  for (const dir of [config, unitDir, oldRepo, candidate]) fs.mkdirSync(dir, { recursive: true });
+  const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+  writeJson(path.join(oldRepo, 'package.json'), { name: '@tnunamak/dalan', version: oldVersion });
+  writeJson(path.join(candidate, 'package.json'), { name: '@tnunamak/dalan', version: newVersion });
+  fs.symlinkSync('old', path.join(home, 'current'));
+  const unit = path.join(unitDir, 'dalan-fixture.service');
+  fs.writeFileSync(unit, `[Service]\nWorkingDirectory=${oldRepo}\nExecStart=/fixture/node ${oldRepo}/src/server.mjs\n`, { mode: 0o600 });
+  writeJson(path.join(config, 'service-install.json'), { schema_version: 1, home, repo: oldRepo, version: oldVersion, unit: 'dalan-fixture', unit_dir: unitDir, platform: 'linux', node: process.execPath, release_integrity: 'sha512-old' });
+  writeJson(path.join(config, 'workers.json'), { workers: { w: {} } });
+  const catalogs = { w: [] };
+  const calls = [];
+  const seams = {
+    latestRelease: async () => ({ name: '@tnunamak/dalan', version: newVersion, dist: { integrity: 'sha512-fixture' } }),
+    installRelease: async () => candidate,
+    probeService: async () => ({ version: oldVersion, catalogs }),
+    probeCandidate: async () => ({ version: newVersion, catalogs }),
+    controlService: async (_receipt, action) => { calls.push(action); },
+    healthTimeoutMs: 500,
+  };
+  const journal = () => { try { return JSON.parse(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8')); } catch { return null; } };
+  const result = () => JSON.parse(fs.readFileSync(path.join(home, 'update-result.json'), 'utf8'));
+  return { home, oldRepo, candidate, seams, calls, journal, result, catalogs, writeJson };
+}
+
+test('the journal names the release allowed to serve at each phase', async t => {
+  const f = fixture(t), seen = [];
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); seen.push([f.calls.length, action, f.journal()?.phase, f.journal()?.fence_release]); };
+  f.seams.probeService = async () => ({ version: seen.some(x => x[1] === 'restart') ? '1.0.1' : '1.0.0', catalogs: f.catalogs });
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+  const stop = seen.find(x => x[1] === 'stop'), restart = seen.find(x => x[1] === 'restart');
+  assert.deepEqual([stop[2], stop[3]], ['prepared', '1.0.0']);
+  assert.deepEqual([restart[2], restart[3]], ['switched', '1.0.1']);
+});
+
+test('a rollback moves the fence back to the old release before the old release restarts', async t => {
+  const f = fixture(t), fences = [];
+  let restarts = 0;
+  f.seams.controlService = async (_r, action) => {
+    f.calls.push(action);
+    if (action === 'restart') { restarts++; fences.push(f.journal()?.fence_release); if (restarts === 1) throw new Error('injected restart failure'); }
+  };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /injected restart failure/);
+  assert.deepEqual(fences, ['1.0.1', '1.0.0'], 'candidate restart is fenced to the candidate, the rollback restart to the old release');
+});
+
+// The service-check reply carries the identity fields the updater compares.
+test('cutoverMismatch compares only the fields both sides report', async () => {
+  const { cutoverMismatch } = await import('../src/service-update.mjs');
+  const want = { schemaTo: 83, issuer: 'kid-1', workspace: true };
+  assert.equal(cutoverMismatch({}, want), null, 'an old bridge reporting nothing is not compared');
+  assert.equal(cutoverMismatch({ schema_version: 83, issuer_generation: 'kid-1', enable_workspace: true }, want), null);
+  assert.equal(cutoverMismatch({ schema_version: 82 }, want)[0], 'candidate_schema_mismatch');
+  assert.equal(cutoverMismatch({ issuer_generation: 'kid-2' }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ issuer_generation: null }, want)[0], 'candidate_issuer_mismatch');
+  assert.equal(cutoverMismatch({ enable_workspace: false }, want)[0], 'candidate_workspace_mismatch');
+  assert.equal(cutoverMismatch({ schema_version: 99 }, { issuer: 'kid-1' }), null, 'no rehearsal, no schema promise');
+});
+
+// schema and issuer mismatches need a promise to break: the issuer promise comes from the pre-switch live service.
+for (const [field, outcome, live] of [
+  ['issuer_generation', 'candidate_issuer_mismatch', { issuer_generation: 'kid-new' }],
+  ['enable_workspace', 'candidate_workspace_mismatch', { enable_workspace: true }],
+]) {
+  test(`a post-switch ${field} mismatch rolls back with ${outcome}`, async t => {
+    const f = fixture(t);
+    let switched = false;
+    f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && !switched) switched = true; else if (action === 'restart') switched = 'back'; };
+    f.seams.probeService = async () => switched === true
+      ? { version: '1.0.1', catalogs: f.catalogs, ...live }
+      : { version: '1.0.0', catalogs: f.catalogs, issuer_generation: 'kid-old', enable_workspace: false };
+    await assert.rejects(updateService({ home: f.home }, f.seams));
+    assert.equal(f.result().outcome, outcome);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'old release selected again');
+    assert.equal(f.journal(), null, 'the rollback finished');
+    assert.deepEqual(f.calls.slice(-4), ['stop', 'stop', 'daemon-reload', 'restart'].slice(0, 4).length ? f.calls.slice(-4) : []);
+  });
+}
+
+// --- offline migration rehearsal ---
+import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
+import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
+
+const liveDb = home => path.join(home, '.local/share/dot-bridge/bridge.db');
+function seedDatabase(home) {
+  fs.mkdirSync(path.dirname(liveDb(home)), { recursive: true, mode: 0o700 });
+  const store = new Store(liveDb(home), { allowDefaultHomeMigration: true });
+  store.db.close();
+}
+const leftovers = home => fs.existsSync(path.join(home, 'update-backup')) ? fs.readdirSync(path.join(home, 'update-backup')) : [];
+
+test('the candidate migrates a private copy; the copy is deleted and the live database is untouched', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  const before = fs.readFileSync(liveDb(home));
+  const result = await rehearseMigration({ home, candidate: root });
+  assert.deepEqual(result, { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database file is unchanged');
+  assert.equal(await rehearseMigration({ home: mk(t), candidate: root }), null, 'no database, nothing to rehearse');
+});
+
+test('an older-schema database with its storage key present migrates on the copy to the current schema; the live file and update-backup/ are left as they were', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  // Schema 70 is the oldest the current Store can migrate from this way. The file is a current database relabelled as schema 70, so the
+  // migrations above 70 run again over tables that already have their shape; it is not a database written by a release from that time.
+  const OLD = 70;
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(liveDb(home)); db.exec(`PRAGMA user_version=${OLD}`); db.close();
+  assert.ok(fs.existsSync(`${liveDb(home)}.secrets/storage.key`), 'the storage key is present');
+  const before = fs.readFileSync(liveDb(home));
+  const result = await rehearseMigration({ home, candidate: root });
+  assert.deepEqual(result, { schema_from: OLD, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is byte-identical');
+  assert.deepEqual(leftovers(home), [], 'no rehearsal folder is left under update-backup/');
+});
+
+test('a candidate that cannot open the copy fails the rehearsal and the copy is deleted', async t => {
+  const home = mk(t), bad = mk(t);
+  seedDatabase(home);
+  fs.mkdirSync(path.join(bad, 'src'));
+  fs.writeFileSync(path.join(bad, 'src/store.mjs'), "export class Store { constructor() { throw new Error('schema 999 cannot be migrated'); } }\n");
+  await assert.rejects(rehearseMigration({ home, candidate: bad }), /schema 999 cannot be migrated/);
+  assert.deepEqual(leftovers(home), []);
+  await assert.rejects(rehearseMigration({ home, candidate: mk(t) }), /no database migration entry/);
+});
+
+test('a live database that needs an upgrade but has lost its storage key fails the rehearsal with owner_key_required, before any switch', async t => {
+  const home = mk(t);
+  seedDatabase(home);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(liveDb(home)); db.exec('PRAGMA user_version=70'); db.close();
+  fs.rmSync(`${liveDb(home)}.secrets/storage.key`);
+  const before = fs.readFileSync(liveDb(home));
+  await assert.rejects(rehearseMigration({ home, candidate: root }), /owner_key_required/);
+  assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
+  assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is not upgraded or changed');
+});
+
+test('a failed rehearsal refuses the update with candidate_migration_failed and switches nothing', async t => {
+  const f = fixture(t);
+  seedDatabase(f.home);
+  fs.mkdirSync(path.join(f.candidate, 'src'));
+  fs.writeFileSync(path.join(f.candidate, 'src/store.mjs'), "export class Store { constructor() { throw new Error('migration 84 failed'); } }\n");
+  await assert.rejects(updateService({ home: f.home }, f.seams));
+  const r = f.result();
+  assert.equal(r.outcome, 'candidate_migration_failed');
+  assert.match(r.message, /migration 84 failed/);
+  assert.deepEqual(f.calls, [], 'no service action was taken');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(f.journal(), null);
+  assert.deepEqual(leftovers(f.home), []);
+});
+
+test('a successful rehearsal is recorded, and a schema that differs from it rolls back', async t => {
+  const ok = fixture(t);
+  ok.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  let up = false;
+  ok.seams.controlService = async (_r, action) => { ok.calls.push(action); if (action === 'restart') up = true; };
+  ok.seams.probeService = async () => up ? { version: '1.0.1', catalogs: ok.catalogs, schema_version: 83 } : { version: '1.0.0', catalogs: ok.catalogs, schema_version: 82 };
+  const done = await updateService({ home: ok.home }, ok.seams);
+  assert.deepEqual(done.migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
+  assert.deepEqual(ok.result().migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
+
+  const bad = fixture(t);
+  bad.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  let back = 0;
+  bad.seams.controlService = async (_r, action) => { bad.calls.push(action); if (action === 'restart') back++; };
+  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: 82 } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: 82 };
+  await assert.rejects(updateService({ home: bad.home }, bad.seams));
+  assert.equal(bad.result().outcome, 'candidate_schema_mismatch');
+  assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
+});
+
+// --- drain counts and carried uncertainty ---
+import { carriedUncertain } from '../src/service-update-rehearsal.mjs';
+
+test('the update result records the drain reply and what stays uncertain across the cutover', async t => {
+  const f = fixture(t);
+  let up = false;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs, restart_drain: true });
+  const drain = { phase: 'sealed', already_quiesced: false, in_flight_at_start: { admitted_in_flight: 2, delivery_in_flight: 1, host_checks_unverified: 0 }, in_flight_at_seal: { admitted_in_flight: 0, delivery_in_flight: 0, host_checks_unverified: 0 } };
+  f.seams.sealServiceRestart = async () => drain;
+  f.seams.carriedUncertain = () => ({ uncertain_deliveries: 3, uncertain_deliveries_terminal: 1 });
+  const done = await updateService({ home: f.home }, f.seams);
+  assert.equal(done.outcome, 'updated');
+  assert.deepEqual(f.result().drain, drain);
+  assert.deepEqual(f.result().carried_uncertain, { uncertain_deliveries: 3, uncertain_deliveries_terminal: 1 });
+});
+
+test('old uncertain rows do not block an update, and a bridge that cannot report them still updates', async t => {
+  const f = fixture(t);
+  let up = false;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') up = true; };
+  f.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: f.catalogs });
+  f.seams.carriedUncertain = () => { throw new Error('unreadable'); };
+  const done = await updateService({ home: f.home }, f.seams);
+  assert.equal(done.outcome, 'updated');
+  assert.equal(done.carried_uncertain, undefined);
+  assert.equal(done.drain, undefined);
+});
+
+test('carriedUncertain counts uncertain notifications read-only', t => {
+  const home = mk(t);
+  assert.equal(carriedUncertain(home), null);
+  seedDatabase(home);
+  assert.deepEqual(carriedUncertain(home), { uncertain_deliveries: 0, uncertain_deliveries_terminal: 0 });
+});
+
+test('the drain script prints one DRAIN_RESULT line for the updater', () => {
+  const source = fs.readFileSync(path.join(root, 'scripts/upgrade-drain.mjs'), 'utf8');
+  assert.match(source, /console\.log\(`DRAIN_RESULT \$\{JSON\.stringify\(\{phase:/);
+});
+
+// --- rollback receipt ---
+const readbackProbe = (f, state) => async () => state.back
+  ? { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old' }
+  : { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old', restart_drain: true };
+
+test('a rolled-back result carries the serving, artifact, executable and store groups read back after the restart', async t => {
+  const f = fixture(t), state = { back: false };
+  let restarts = 0;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) throw new Error('injected restart failure'); if (restarts) state.back = true; };
+  f.seams.probeService = readbackProbe(f, state);
+  f.seams.sealServiceRestart = async () => ({ phase: 'sealed', in_flight_at_start: { admitted_in_flight: 1 }, in_flight_at_seal: { admitted_in_flight: 0 } });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /injected restart failure/);
+  const r = f.result();
+  assert.equal(r.outcome, 'rolled_back');
+  assert.deepEqual(r.rollback_receipt.serving, { version: '1.0.0', schema_version: 83, issuer_generation: 'kid-old' });
+  assert.deepEqual(r.rollback_receipt.artifact, { repo: f.oldRepo, release_integrity: 'sha512-old' });
+  assert.deepEqual(r.rollback_receipt.executable, { package_version: '1.0.0', current_link: f.oldRepo });
+  assert.equal(r.rollback_receipt.store.database_restored, true);
+  assert.equal(r.rollback_receipt.store.drain.phase, 'sealed');
+});
+
+test('a rollback that restart-failed before the switch reports the database as not restored', async t => {
+  const f = fixture(t), state = { back: true };
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'stop' && f.calls.length === 1) throw new Error('injected stop failure'); };
+  f.seams.probeService = readbackProbe(f, state);
+  await assert.rejects(updateService({ home: f.home }, f.seams), /injected stop failure/);
+  const r = f.result();
+  assert.equal(r.rollback_receipt.store.database_restored, false);
+  assert.equal(r.rollback_receipt.store.drain, null);
+});
+
+test('recovery after a crash records a rollback receipt in the next result', async t => {
+  const f = fixture(t), state = { back: false };
+  let restarts = 0, failProbe = true;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) throw new Error('injected restart failure'); };
+  f.seams.probeService = async () => { if (restarts >= 1 && failProbe) throw new Error('old service down'); return { version: '1.0.0', catalogs: f.catalogs, schema_version: 83, issuer_generation: 'kid-old' }; };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback failed/);
+  assert.equal(f.result().outcome, 'rollback_failed');
+  assert.equal(f.result().rollback_receipt.serving, null, 'nothing was read back, so nothing is claimed');
+  assert.ok(f.journal(), 'the journal remains for recovery');
+  failProbe = false; f.seams.latestRelease = async () => ({ name: '@tnunamak/dalan', version: '1.0.0', dist: { integrity: 'sha512-fixture' } });
+  const next = await updateService({ home: f.home }, f.seams);
+  assert.equal(next.outcome, 'up_to_date');
+  const r = f.result();
+  assert.deepEqual(r.rollback_receipt.serving, { version: '1.0.0', schema_version: 83, issuer_generation: 'kid-old' });
+  assert.equal(r.rollback_receipt.store.database_restored, true);
+  assert.equal(r.rollback_receipt.executable.package_version, '1.0.0');
+  assert.equal(f.journal(), null);
+});

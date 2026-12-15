@@ -23,6 +23,7 @@ import { FIXTURE_PROFILE_VERSION } from './profile-version.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import {protocolServiceCapability} from '../../src/protocol-services.mjs';
 import {createInertProtocolFixtures} from '../../src/test-support/protocol-service-fixtures.mjs';
+import {withConsumer} from '../lib/test-consumer.mjs';
 
 const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 const PRELOAD = path.join(path.dirname(new URL(import.meta.url).pathname), 'clock-preload.mjs');
@@ -43,6 +44,8 @@ export const ERROR_MAP = [
   [/^ALREADY_ANSWERED:/, 'ALREADY_ANSWERED'],
   [/^QUESTION_OPEN:/, 'QUESTION_OPEN'],
   [/^STALE_EPOCH:/, 'STALE_EPOCH'],
+  // 06f5e6c1 (W2b-17): an answer to a question whose grant is gone (lost lease or replaced grant) is the plain stale_question refusal.
+  [/^This question is no longer open for answers\.$/, 'STALE_EPOCH'],
   [/^TERMINAL:/, 'TERMINAL'],
   [/^revision_conflict$/, 'REVISION'],
   [/^command_conflict$|^mutation_conflict$|^result_conflict$/, 'KEY_CONFLICT'],
@@ -60,7 +63,7 @@ export const ERROR_MAP = [
   [/^EXISTS:/, 'EXISTS'],
   [/^KEY_CONFLICT:/, 'KEY_CONFLICT'],
   [/request_id conflict/, 'KEY_CONFLICT'],
-  [/contradictory report/, 'KEY_CONFLICT'],
+  [/^\{"error":"already_accepted"/, 'KEY_CONFLICT'],
   [/^invalid claim$/, 'STALE_EPOCH'],
   [/^\{"error":"lease_expired"/, 'LEASE_EXPIRED'],
   [/^\{"error":"assignment_cancelled"/, 'TERMINAL'],
@@ -109,7 +112,7 @@ export class DotBridgeAdapter {
 
   // ---- contract: reset / control ------------------------------------------------------------------------
   async reset() {
-    await this.killServer(); this.abortWaits(); this.cleanupHome();
+    await this.killServer(); this.abortWaits(); this.cleanupHome(); this.revisionShift = new Map();
     fs.mkdirSync(path.join(os.homedir(), '.tmp'), { recursive: true });
     this.home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'cf-'));
     const cfg = path.join(this.home, '.config/dot-bridge');
@@ -196,7 +199,7 @@ export class DotBridgeAdapter {
   async admin(method, pathName, body, capability, { signal,serviceRole } = {}) {
     const serviceCap=serviceRole?protocolServiceCapability(fs.readFileSync(path.join(this.home,'.config/dot-bridge/operator.key'),'utf8').trim(),serviceRole):null;
     const headers = { 'content-type': 'application/json', ...(capability ? { 'x-owner-capability': capability } : {}),...(serviceCap?{'x-protocol-service-capability':serviceCap}:{}) };
-    const r = await request({ socketPath: this.socket, method, pathName, headers, body: body === undefined ? undefined : body, signal });
+    const r = await request({ socketPath: this.socket, method, pathName, headers, body: body === undefined ? undefined : withConsumer(pathName, body), signal });
     let j;
     try { j = JSON.parse(r.text); }
     catch {
@@ -229,7 +232,10 @@ export class DotBridgeAdapter {
   fixtureTime(iso) { return (Date.parse(iso) - this.baseMs) / this.clockScale; }
   commandFields(ctx) {
     const command=ctx.command;
-    return {command_key:command.key,...(command.revision===undefined?{}:{expected_revision:command.revision}),...(command.epoch===undefined?{}:{epoch:command.epoch})};
+    // A frozen v0 fixture counts revisions without the stop observation the adapter adds at a held expiry (op_expire), so a
+    // later command's expected revision moves by the observations this job has had. Replies and events stay native.
+    const shift=this.revisionShift?.get(ctx.requestId)??0;
+    return {command_key:command.key,...(command.revision===undefined?{}:{expected_revision:command.revision+shift}),...(command.epoch===undefined?{}:{epoch:command.epoch})};
   }
   receiptRevision(reply) {
     if(!Number.isSafeInteger(reply?.value?.revision)) throw new Error('native protocol receipt lacks revision');
@@ -463,7 +469,21 @@ export class DotBridgeAdapter {
     const before = this.q1("SELECT status FROM assignments WHERE request_id=?", ctx.requestId)?.status;
     const claimBefore = this.q1("SELECT state FROM claims WHERE request_id=?", ctx.requestId)?.state;
     await this.tick();
-    const claimAfter = this.q1("SELECT state FROM claims WHERE request_id=?", ctx.requestId)?.state;
+    let claimAfter = this.q1("SELECT state FROM claims WHERE request_id=?", ctx.requestId)?.state;
+    // v3 W1.2 (6d4f324d, rows W1-15/W1-21, Lead ruling C): lease expiry alone never frees a native protocol job; its epoch is
+    // held until a qualified observer confirms the run stopped. The v0 service `expire` stands for an expired run that is
+    // gone, so the service delivers that confirmation through the product's real observe_stop path (inert executor
+    // evidence), then the next scheduler pass frees the job. The observation is a real protocol event and revision.
+    const held = claimBefore === 'active' && claimAfter === 'active' &&
+      this.q1('SELECT 1 FROM stop_unproved_holds h JOIN claims c USING(request_id,claim_id) WHERE h.request_id=? AND h.resolved_at IS NULL AND c.state=\'active\'', ctx.requestId);
+    if (held) {
+      const observed = await this.op_observe_stop({ ...ctx, principal: 'service', command: { ...ctx.command, key: `${ctx.command.key}:stop`, revision: this.rev(ctx.job) - (this.revisionShift.get(ctx.requestId) ?? 0), body: { stop: 'confirmed', evidence: 'inert executor stopped at lease expiry' } } });
+      this.trace.push({ kind: 'service', action: 'observe_stop (held epoch at lease expiry)', result: observed.error ?? 'confirmed' });
+      if (observed.error) return observed;
+      (this.revisionShift ??= new Map()).set(ctx.requestId, (this.revisionShift.get(ctx.requestId) ?? 0) + 1);
+      await this.tick();
+      claimAfter = this.q1("SELECT state FROM claims WHERE request_id=?", ctx.requestId)?.state;
+    }
     this.trace.push({ kind: 'scheduler', action: 'drain tick (lease sweep)', claimBefore, claimAfter, statusBefore: before });
     if (claimBefore === 'active' && claimAfter === 'abandoned') return { value: { revision: this.rev(ctx.job) } };
     if (before === 'claimed') return { error: 'NOT_DUE: scheduler tick left the lease in place' , notDue: true };
@@ -492,7 +512,7 @@ export class DotBridgeAdapter {
       const row=this.q1('SELECT binding FROM protocol_stop_enrollments WHERE job=?',ctx.requestId);
       if(row)createInertProtocolFixtures(this.home).stop(JSON.parse(row.binding),ctx.command.body.evidence);
     }
-    const r=await this.admin('POST','/protocol/service/observe-stop',{id:ctx.requestId,key:ctx.command.key,revision:ctx.command.revision,...ctx.command.body},undefined,{serviceRole:ctx.principal==='service'?'observer':undefined});
+    const r=await this.admin('POST','/protocol/service/observe-stop',{id:ctx.requestId,key:ctx.command.key,revision:ctx.command.revision+(this.revisionShift?.get(ctx.requestId)??0),...ctx.command.body},undefined,{serviceRole:ctx.principal==='service'?'observer':undefined});
     return r.error?r:{value:r.value};
   }
 

@@ -1,9 +1,25 @@
 import {createHash} from 'node:crypto';
-const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','question_open','question_answered','question_declined','question_consumed'];
-const mapped=row=>{
-  const q=/^question:(ask|answer|consume|decline):([\w.:-]{1,128})$/.exec(row.reason??'');
-  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined'}[q[1]],question_id:q[2]};
-  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind};
+import {verificationOpen} from './w2-return-journal.mjs';
+const eventKinds=['queued','reserved','accepted','started','progress','blocked','completed','result_accepted','abandoned','cancelled','artifact_ready','question_open','question_answered','question_declined','question_consumed','question_retired','result_expiring','question_parked','input_ready'];
+// artifact_ready carries its identity in `reason`: artifact:<id>:<sha256>:<size>:<revision|->
+const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):(\d+|-)$/;
+// Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
+// and a claim holder's connection that was revoked. They carry a short typed detail and are not part of the W2 return stream.
+const factKinds=['requester_use','provider_timeout','credential_revoked'];
+export const SUBAGENT_OFFER_UNRESOLVED='subagent_offer_unresolved', OVERLAP_REASON='overlap';
+export const SUBAGENT_OFFER_REMEDIES=Object.freeze(['wait','stop','overlap']);
+const mapped=(row,id)=>{
+  if(factKinds.includes(row.kind)){
+    const detail=/^[\w.:-]{1,64}$/.test(row.reason??'')?row.reason:null;
+    return {kind:row.kind,...(detail?{detail}:{})};
+  }
+  const a=artifactReason.exec(row.reason??'');
+  if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
+  const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
+  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
+  // A result still unread this long before its kept-until time. reason holds the window; nothing here says it was delivered.
+  if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d'};
+  return {kind:{claimed:'accepted',accepted:'result_accepted',working:'progress'}[row.kind]??row.kind,...(row.kind==='queued'&&row.reason===OVERLAP_REASON?{overlap:true}:{})};
 };
 export const attemptRef=(id,epoch,claimId)=>claimId==null||epoch==null?null:
   'run_'+createHash('sha256').update(JSON.stringify([id,epoch,claimId])).digest('hex').slice(0,32);
@@ -16,6 +32,7 @@ export function setupContinuingEvents(db){
       source TEXT NOT NULL, reason TEXT, lifecycle_id INTEGER UNIQUE
     );
     CREATE INDEX IF NOT EXISTS continuing_events_by_request ON continuing_events(request_id,seq);
+    CREATE UNIQUE INDEX IF NOT EXISTS continuing_events_expiry_once ON continuing_events(request_id,reason) WHERE kind='result_expiring';
     CREATE TABLE IF NOT EXISTS continuing_question_declines(
       request_id TEXT NOT NULL, question_id TEXT NOT NULL, epoch INTEGER NOT NULL, decided_at TEXT NOT NULL,
       PRIMARY KEY(request_id,question_id),
@@ -39,33 +56,52 @@ export function setupContinuingEvents(db){
 }
 
 export function continuingEvent(db,id,kind,at,claim,reason=null){
-  if(!eventKinds.includes(kind))throw Error('invalid continuing event kind');
+  if(!eventKinds.includes(kind)&&!factKinds.includes(kind))throw Error('invalid continuing event kind');
   db.prepare("INSERT INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason) VALUES(?,?,?,?,?,'live',?)")
     .run(id,claim?.claim_id??null,claim?.epoch??null,kind,at,reason);
 }
 
+/** One artifact_ready per sealed artifact identity; replays and chunks append nothing. */
+export function artifactReadyEvent(db,id,claim,{artifact_id,sha256,size,revision=null},at){
+  const prefix='artifact:'+artifact_id+':';
+  if(db.prepare("SELECT 1 FROM continuing_events WHERE request_id=? AND kind='artifact_ready' AND substr(reason,1,?)=?").get(id,prefix.length,prefix))return false;
+  continuingEvent(db,id,'artifact_ready',at,claim,`${prefix}${sha256}:${size}:${revision??'-'}`);
+  return true;
+}
+
+// v3 Amendment 3 item 4: while a finished job's owner check is open, its completion is not readable yet. A page
+// stops before it, so no cursor passes it and the completion is read once the check settles.
+function untilCheckSettles(db,id,rows){
+  const at=verificationOpen(db,id)?rows.findIndex(row=>row.kind==='completed'):-1;
+  return at<0?{rows,held:false}:{rows:rows.slice(0,at),held:true};
+}
+
 export function continuingPage(db,id,{after=0,limit=50,kind=null}={}){
   if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100||
-      (kind!==null&&!eventKinds.includes(kind)))throw Error('invalid_continuing_cursor');
-  const rows=db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1);
+      (kind!==null&&!eventKinds.includes(kind)&&!factKinds.includes(kind)))throw Error('invalid_continuing_cursor');
+  const {rows,held}=untilCheckSettles(db,id,db.prepare('SELECT seq,claim_id,epoch,kind,at,source,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?').all(id,after,limit+1));
   const scanned=rows.slice(0,limit), has_more=rows.length>limit;
   const events=scanned.flatMap(row=>{
-    const projected=mapped(row);
-    if(!eventKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
+    const projected=mapped(row,id);
+    if(!eventKinds.includes(projected.kind)&&!factKinds.includes(projected.kind)||kind!==null&&kind!==projected.kind)return [];
     return [{seq:row.seq,job_id:id,attempt_id:attemptRef(id,row.epoch,row.claim_id),epoch:row.epoch,at:row.at,
       source:row.source,...projected}];
   });
-  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more};
+  return {job_id:id,events,next_cursor:scanned.at(-1)?.seq??after,has_more,...(held?{held:{reason:'verification_pending'}}:{})};
 }
 
 /** W2 scans past unprojectable history without delivering poison or materializing a different route. */
 export function readContinuingW2Rows(db,id,{after,limit}) {
-  return db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
-    .all(id,after,limit).map(row=>{
-      const kind=mapped(row).kind, visible=eventKinds.includes(kind);
+  return untilCheckSettles(db,id,db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
+    .all(id,after,limit)).rows.map(row=>{
+      const kind=mapped(row,id).kind, visible=eventKinds.includes(kind);
       const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
       return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible};
     });
 }
 
-export const isContinuingEventKind=kind=>eventKinds.includes(kind);
+/** The projected kind of one stored row (unmapped raw kinds pass through; callers test membership). */
+export const continuingKindOf=(row,id)=>mapped(row,id).kind;
+
+export const isContinuingEventKind=kind=>eventKinds.includes(kind)||factKinds.includes(kind);
+

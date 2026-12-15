@@ -1,4 +1,5 @@
 // Additive report receipts. Nothing in this module launches an external effect.
+import { decodeRequesterLocalContext } from './requester-local-context.mjs';
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bytes = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -33,6 +34,22 @@ export function delegatedCandidate(db,{requestId,claimId,epoch,evidence,scopePat
   };
 }
 
+// v3:300 "Return a recoverable original result with input identities": the exact repository pins and the
+// selected text's manifest (name, size, sha256) the job was admitted with. Never the text itself.
+export function delegatedInputs(payload) {
+  let assignment;
+  try { assignment=JSON.parse(payload); } catch { return 'none'; }
+  const repositories=(Array.isArray(assignment?.inputs)?assignment.inputs:[])
+    .filter(input=>typeof input?.github_repo==='string')
+    .map(({github_repo,base_sha,head_sha})=>({github_repo,base_sha:base_sha??null,...(head_sha?{head_sha}:{})}));
+  let selected=null;
+  try {
+    const manifest=decodeRequesterLocalContext(assignment?.brief)?.manifest;
+    if(manifest&&digest(manifest.sha256)) selected={display_name:manifest.display_name,byte_length:manifest.byte_length,sha256:manifest.sha256};
+  } catch { selected=null; }
+  return repositories.length||selected?{repositories,selected_context:selected??'none'}:'none';
+}
+
 const MAX_SIDE_EFFECTS = 32;
 function checkFacts(db,requestId,claimId,candidate) {
   // Latest exact candidate's host telemetry is not evidence of a frozen plan or its check verdict.
@@ -57,13 +74,14 @@ function checkFacts(db,requestId,claimId,candidate) {
 
 export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,notificationId,at,candidate}) {
   if(!db.isTransaction) throw new Error('delegated receipts require the report transaction');
-  const assignment=db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId);
+  const assignment=db.prepare('SELECT created_at,payload FROM assignments WHERE request_id=?').get(requestId);
   const claim=db.prepare('SELECT claimed_at FROM claims WHERE request_id=? AND claim_id=? AND epoch=?')
     .get(requestId,claimId,epoch);
   const first=db.prepare('SELECT at FROM offer_start_evidence WHERE request_id=? AND epoch=?').get(requestId,epoch);
   const check=checkFacts(db,requestId,claimId,candidate);
   const body={
     candidate:candidate??'none',
+    inputs:assignment?delegatedInputs(assignment.payload):'none',
     environment:check.environment,
     // No frozen owner plan is stored at admission in step 1.
     plan:'none',

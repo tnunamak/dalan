@@ -78,8 +78,11 @@ async function main() {
   assert(report?.result === result && report.summary === 'Verdict: the cache key is wrong', `stored report wrong: ${JSON.stringify(report)}`);
   const retry = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result });
   assert(!retry.isError && retry.data.duplicate === true && retry.data.receipt_id === finish.data.receipt_id, `retry without summary must replay the receipt: ${retry.text}`);
-  const changed = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', summary: 'other', result });
-  assert(changed.isError && /different stored report.*do not call finish again/is.test(changed.text), `contradictory finish text: ${changed.text}`);
+  const display = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', summary: 'other', result });
+  assert(!display.isError && display.data.duplicate === true && display.data.receipt_id === finish.data.receipt_id, `a summary-only change must replay the receipt: ${display.text}`);
+  assert((await reportOf(job.requestId))?.summary === 'Verdict: the cache key is wrong', 'a replay must keep the first summary');
+  const changed = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome: 'completed', result: result + 'changed' });
+  assert(changed.isError && /"error":"already_accepted".*do not call finish again/is.test(changed.text), `contradictory finish text: ${changed.text}`);
   const late = await call('progress', { request_id: job.requestId, claim_id: job.claimId, note: 'late' });
   assert(late.isError && /finished or cancelled.*list_pending/is.test(late.text), `terminal progress text: ${late.text}`);
   console.log('PASS finish without summary keeps the result');

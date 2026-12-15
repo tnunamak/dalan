@@ -71,7 +71,7 @@ try {
     res.end(JSON.stringify({ error: 'unexpected fixture request' }));
   });
   await new Promise((resolve, reject) => fixture.once('error', reject).listen(socket, resolve));
-  const a = startAdapter({ ...base, ...execution, DALAN_ACP_BUILD_EXECUTION: 'host', DOT_ACP_SOCKET: socket,
+  const a = startAdapter({ ...base, ...execution, DOT_ACP_WORKER: 'dot', DALAN_ACP_BUILD_EXECUTION: 'host', DOT_ACP_SOCKET: socket,
     DALAN_ACP_BUILD_OWNERS: 'example-org', DALAN_ACP_REPO_CONFIG: config }, repo);
   try {
     await a.init();

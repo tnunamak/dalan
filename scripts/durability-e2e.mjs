@@ -12,6 +12,8 @@ import { Store } from '../src/store.mjs';
 import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { createFixtureSocketLifecycle, startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-durability-'));
 let port=null;
@@ -35,11 +37,11 @@ async function stop() {
   service = null;
 }
 async function cli(...args) {const r=await run([process.execPath,'bin/dalan.mjs',...args,'--json']);return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
-async function admin(route,headers={},method='GET',payload) {return new Promise((resolve,reject)=>{const body=payload?JSON.stringify(payload):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(body);});}
+async function admin(route,headers={},method='GET',payload) {return new Promise((resolve,reject)=>{const body=payload?JSON.stringify(withConsumer(route,payload)):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(body);});}
 async function rpc(secret,method,params={}) {const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});return response.json();}
 async function tool(secret,name,args) {const r=await rpc(secret,'tools/call',{name,arguments:args});return r.result.isError?{error:r.result.content[0].text}:JSON.parse(r.result.content[0].text);}
 function payload(id,brief='durability test') {return {schema_version:1,request_id:id,brief,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'};}
-async function submit(id,brief) {const r=await run([process.execPath,'bin/dalan.mjs','submit','--thread',thread,'--stdin','--json','--queue-anyway'],JSON.stringify(payload(id,brief)));return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
+async function submit(id,brief) {const r=await run([process.execPath,'bin/dalan.mjs','submit','--thread',thread,'--stdin','--json','--queue-anyway','--consumer','owner-digest'],JSON.stringify(payload(id,brief)));return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
 async function db() {return new Store(join(home,'.local/share/dalan/bridge.db'));}
 try {
   const fixtureSockets = createFixtureSocketLifecycle();
@@ -193,6 +195,8 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const eventRow=(await cli('get',eventCrash)).value.delivery.find(n=>n.kind==='event');
   assert(eventRow.state==='delivered'&&eventRow.attempts>=2,'event retry lost stable ID');
   log('T7 event attempt commit crash retries stable event');
+  // Every claim follows one fair queue order, so this unclaimed job must leave the queue before later claims.
+  assert((await cli('cancel',eventCrash)).value.authority_revoked,'cancel event-crash job');
 
   // A failed/ambiguous T3 response without a marker is held, not resent.
   const ambiguous=`req_${randomUUID()}`;await submit(ambiguous);
@@ -294,6 +298,8 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   fakeNow+=2*3600000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===1,'no re-wake past the window after rewakeStaleMs');
   markDelivered('req_redeliver');
   fakeNow+=1200000-90000;assert(redeliveryStore.reannounceQueued(redeliveryLimits).announced===0,'re-woke a stale item inside rewakeStaleMs');
+  // The fair queue order grants only the head job, so the re-wake job leaves the queue first.
+  redeliveryStore.cancel('req_redeliver');
   const claimed='req_redelivery_claimed';
   redeliveryStore.submit(payload(claimed),'thread_fake','env_fake','owner');
   markDelivered(claimed);
@@ -362,6 +368,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   alertStore.db.close();
   log('Stage 3 subscription alert lead, empty-queue lapse, inactive dedup and recovery');
   store.db.close();
+  emitFixtureEvidence({fixture:'scripts/durability-e2e.mjs',dbFile:join(home,'.local/share/dalan/bridge.db'),scenarios:{submit:crashId,clarification:id,restart_recovery:crashId}});
   log('durability e2e');
 } catch(error) {console.error(`FAIL ${error.stack||error}`);process.exitCode=1;}
 finally {await stop();if(t3Fixture)await t3Fixture.close();if(webhook)await new Promise(r=>webhook.close(r));if(ntfy)await new Promise(r=>ntfy.close(r));await rm(home,{recursive:true,force:true});}

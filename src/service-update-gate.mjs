@@ -1,3 +1,4 @@
+import { writeProblem } from './http-problems.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,5 @@ export function updateWindowOpen(home = os.homedir()) {
 
 export const UPDATE_RETRY_SECONDS = 15;
 export function refuseDuringUpdate(res) {
-  res.writeHead(503, { 'content-type': 'application/json', 'retry-after': String(UPDATE_RETRY_SECONDS) });
-  res.end(JSON.stringify({ error: 'service_updating', retryable: true }));
+  writeProblem(res, 503, { code: 'service_updating', error: 'service_updating', retryable: true }, { 'retry-after': String(UPDATE_RETRY_SECONDS) });
 }

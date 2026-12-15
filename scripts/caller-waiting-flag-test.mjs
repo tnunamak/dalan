@@ -1,3 +1,4 @@
+process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,7 +15,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-caller-waiting-'));
 const fixture = path.join(home, 'repo');
 const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', CLAUDE_CODE_SESSION_ID: '',
   CODEX_THREAD_ID: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1',
-  DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture };
+  DOT_BRIDGE_T3_DRY_RUN: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixture, DALAN_CONSUMER: 'owner-digest' };
 delete env.DALAN_HOME;
 delete env.DOT_BRIDGE_HOME;
 
@@ -122,7 +123,8 @@ try {
     const queued = store.listPending('dot').map(row => row.request_id);
     assert.ok(queued.includes(older.request_id));
     assert.ok(queued.includes(waiting.request_id));
-    assert.ok(queued.indexOf(waiting.request_id) < queued.indexOf(older.request_id));
+    // v3 W1 (2b5db453): caller_waiting is recorded but orders no job; the queue is send order.
+    assert.ok(queued.indexOf(older.request_id) < queued.indexOf(waiting.request_id));
 
     const preview = submit(older, '--dry-run', '--caller-waiting');
     assert.match(preview.stderr + preview.stdout, /--caller-waiting cannot be added to a saved request/);

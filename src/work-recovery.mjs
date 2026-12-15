@@ -1,6 +1,17 @@
 import { createHash } from 'node:crypto';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { localAttachmentPublicationRestriction } from './local-attachment-result.mjs';
+import { parseDelivery } from './destinations/index.mjs';
+
+// v3 W2b-32: a session other than the one the job recorded read the work back. The job records its session as the
+// delivery address resume:<harness>:<session-id>; no other identity is added. Omitted when either side is unknown.
+export const NEW_SESSION_NOTICE='Opened in a new session; original session did not resume.';
+export function newSessionNotice(deliveryMode,readingSessionId) {
+  let recorded=null;
+  try { recorded=parseDelivery(deliveryMode); } catch {}
+  if(recorded?.mode!=='resume'||recorded.harness!=='claude'||typeof readingSessionId!=='string'||!readingSessionId)return null;
+  return recorded.sessionId===readingSessionId?null:NEW_SESSION_NOTICE;
+}
 
 const prefix='CHECKPOINT v1: ';
 export const isRecoveryCheckpoint=note=>typeof note==='string'&&note.startsWith(prefix);
@@ -87,6 +98,8 @@ export function saveWorkCheckpoint(store,context,note) {
   return {recorded:true,checkpoint:{sequence:Number(saved.lastInsertRowid),accepted_at,epoch:claim.epoch},duplicate:false};
 }
 
+// Named once so a worker and a requester see the same list of what a fresh epoch lacks.
+export const missingContext=['native_conversation','tool_state','unsaved_progress'];
 const priorMaxBytes=8*1024;
 function priorWorkReference(store,work,grant) {
   const {db}=store;
@@ -160,6 +173,8 @@ export function projectWorkRecovery(store,work,grant=null) {
     prior_runtime_stop:'not_observed_by_bridge_lease',
     checkpoint:latest?{summary:latest.summary,accepted_at:latest.accepted_at,epoch:latest.epoch,sequence:latest.seq,
       evidence:'worker_report_accepted',artifacts}:null,
+    runtime_state:'not_resumed',
+    ...(latest?{missing_context:missingContext}:{}),
     context_availability:!grant?'current_claim_required':latest?'checkpoint_only_no_runtime_state':'no_accepted_checkpoint',
     questions:questionRows.map(({question_id,epoch,purpose})=>({question_id,purpose,epoch,
       state:epoch===grant.epoch?'open':'requires_new_question'}))};

@@ -1,6 +1,6 @@
 # Publish a pull request
 
-Dalan can open a finished patch as a draft on GitHub. It commits at the job's pinned base in a temporary worktree, pushes a new branch `dalan/REQUEST_ID`, and opens a draft. It never merges, replaces an existing branch, or records an owner decision.
+Dalan can open a finished patch as a draft on GitHub. It commits at the job's pinned base in a temporary worktree, pushes a new branch `dalan/v1/HASH` (named for the commit it holds), and opens a draft when your grant says so. It never merges, replaces an existing branch, or records an owner decision.
 
 ## What you need once
 
@@ -38,9 +38,15 @@ When the preview reports `standing_grant`, publication does not need `--approve`
 
 - **Caller.** `dalan materialize` and `dalan_publish` read the job with the owner receipt this bridge home saved when the job was submitted. A caller with only a request ID, or from another home, is refused with `unknown_request`.
 - **Patch.** Only the sealed patch is published: its SHA-256 must match the report, and the result is checked again before the push and before the draft opens.
-- **Destination.** The draft is always a draft, on a new `dalan/REQUEST_ID` branch of the job's repository, pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Destination.** The draft is always a draft, on a new `dalan/v1/HASH` branch of the job's repository (a branch published under the old name `dalan/REQUEST_ID` is still recognized), pushed only to the one remote whose push URL matches it. Uncommitted files in the clone are never used: the commit is built from the job's pinned base in a private index.
+- **Moved base.** Before it publishes, Dalan compares the job's base with the current tip of the target branch. If the base is an older commit of that branch, Dalan still publishes the original verified commit, unchanged: it is never rebased. The pull request body adds a receipt: "Base advanced since verification: this is the original verified commit, made on SHA; BRANCH was at SHA, N commits later, when it was published. It was not rebased, and nothing checked it against the current base." The publication record keeps both commits. A base that is not on the branch (for example after a force-push) is refused. `steward.json` takes `base_advance`: `allow_same_ref` (the default, as above), `archive_only` (the branch only, never a draft, recorded stale; a request that needs a draft stops with `base_moved_archive_only`) or `refuse` (stops with `base_moved_refused`, nothing pushed).
+- **The requester says what to publish.** At submit, the requester states what Dalan may do with the checked patch: `dalan submit --publication patch_only|branch|draft`, or `publication` in the assignment. The bridge freezes it with the owner check plan, so it cannot change later. `patch_only` is never pushed, `branch` pushes a branch and opens no pull request, and `draft` needs a draft pull request (refused as `draft_not_allowed` or `draft_route_unfenced` when none can open). A job that stated nothing is not published (`publication_intent_not_declared`); there is no default. Only host-run implementation work whose repository has an owner check plan commits a `branch` or `draft`; other work still runs, and its publication is refused as `check_receipt_absent`. The editor adapter (ACP) declares `branch` for every build it sends. The owner can still publish less with `--branch-only`.
+- **Checks before publishing.** A job is published only when its own owner host checks passed (`dalan checks enable OWNER/REPO`). Without a passed check the result is `check_receipt_absent`; a failed check is `check_failed`. Nothing is pushed in either case. The repository's CI on the pull request is a second check on top.
+- **Drafts.** `"draft": true` in the grant asks for draft pull requests. A draft opens only on a fenced route: the one owner service, publishing to github.com with one gh login. When gh holds more than one github.com login, Dalan publishes the branch only and says `draft_route_unfenced`; a request that needs a draft is refused with `draft_route_unfenced` before any write. Sign gh out of the other accounts to fix it.
+- **Drafts are off by default.** A standing grant allows the branch push only. A draft pull request needs `"draft": true` on the grant; a missing field is false. Without it Dalan publishes the branch and no pull request.
+- **No worker text in the pull request.** The title is the assignment's title, at most 120 characters, scanned for secrets. The body holds only facts: the job id, the result digest, the base and head commits, the verification state and the line `dalan get REQUEST_ID`. Nothing the worker wrote.
 - **Once per job.** A second call finds the same branch and draft and returns the same URL.
-- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, head commit and draft URL.
+- **Audit.** Each published job adds one line to `materialize-audit.jsonl`, next to `materialize.json`, with the time, request ID, repository, patch digest, branch, generation, head commit and draft URL. The generation counts the published branches of one job; the steward finds a job from its branch through this record, not by reading the branch name.
 
 ## From an agent with no terminal
 
@@ -59,9 +65,13 @@ The MCP tool `dalan_publish` takes `request_id`, `dir` (the absolute path of the
 | `attachment_standing_publication_forbidden` | The job came through an attachment, which cannot publish on a standing grant. Review it, then approve it or apply it. |
 | `attachment_lineage_unverified` | The attachment the job came through could not be verified. Apply the patch yourself with `dalan apply`. |
 | `patch_outside_scope` | The patch changes files outside what the job was allowed to change. It is kept, not pushed. Review it and use `dalan apply`. |
-| `report_not_completed` | The worker did not report a completed result. Read it with `dalan result REQUEST_ID`. |
+| `report_not_completed` | The worker did not report a completed result. This holds with `--approve` too: no owner rule publishes any other outcome. Read it with `dalan result REQUEST_ID`. |
+| `check_receipt_absent`, `check_failed` | No passed owner host check is recorded for this result, or it failed. See *Checks before publishing*. |
+| `publication_intent_not_declared` | The requester did not say at submit what to do with the patch. See *The requester says what to publish*. Apply it yourself, or submit the work again with `--publication branch` or `--publication draft`. |
+| `publication_not_requested` | The requester asked for the patch only (`--publication patch_only`). Apply it yourself with `dalan apply`. |
+| `draft_not_requested` | `--require-draft` was given for a job whose requester asked for a branch only. Publish the branch with `--branch-only`. |
 
-The CLI prints the same meaning and fix after `Not published:`. These failures happen before anything is pushed, and each message names its fix:
+Every refusal before a write has the same three facts, also in `--json`: `outcome` is `refused_before_write`, `refusal` names the cause, and `patch_available` is `true` (apply it with `dalan apply`). The CLI prints the same meaning and fix after `Not published:`. These failures happen before anything is pushed, and each message names its fix:
 
 | Code | What to do |
 |---|---|
@@ -69,8 +79,13 @@ The CLI prints the same meaning and fix after `Not published:`. These failures h
 | `gh_not_signed_in` | Run `gh auth login`. |
 | `no_push_remote` | The clone has no single GitHub push URL for the job's repository. The message lists the remotes found. Run `git -C DIR remote set-url --push origin git@github.com:OWNER/REPO.git`, or `git -C DIR remote add origin ...` when there is no remote. An ssh alias such as `git@ALIAS:OWNER/REPO.git` is accepted when `ssh -G ALIAS` resolves to github.com. |
 | `push_remote_ambiguous` | More than one remote matches. Remove all but one. |
-| `forge_unsupported` | A remote points at a host other than github.com. Dalan publishes to GitHub only. Run `dalan apply REQUEST_ID --dir DIR` and push it yourself. |
+| `forge_unsupported` | A remote points at a host other than github.com (`refusal`: `unsupported_host`). Dalan publishes to GitHub only. Run `dalan apply REQUEST_ID --dir DIR` and push it yourself. |
+| `unsupported_fork` | The clone pushes to another owner's copy of the repository. Dalan publishes only to the repository the job was for, never to a fork. Apply the patch and push it to the fork yourself. |
+| `unsupported_object_format` | The repository uses SHA-256 object names. Dalan publishes SHA-1 repositories only. Apply the patch and push it yourself. |
+| `draft_not_allowed`, `draft_route_unfenced` | `--require-draft` was given and no draft can open: the grant has no `"draft": true`, or the route is not fenced. Publish the branch only with `--branch-only`. |
 | `git_identity_missing` | Run `git -C DIR config user.name "Your Name"` and `git -C DIR config user.email you@example.com`. |
+
+The commit itself is checked in the private index before the push. A patch that leaves the base unchanged ends as `no_change`, with no push and no pull request. A symlink, a submodule commit, an unusual file mode or a Git LFS pointer stays a patch, with `refusal` set to `unsupported_entry:symlink`, `unsupported_entry:gitlink`, `unsupported_entry:mode` or `unsupported_entry:lfs`.
 
 When a `git` or `gh` step fails after these checks, the error ends with the last 600 characters of its own message, with secrets removed.
 

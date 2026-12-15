@@ -9,30 +9,46 @@ import { constants as sqlite } from 'node:sqlite';
 const root='/fixture-w5-artifacts';
 process.env.DALAN_WORKSPACE_ROOT=root;
 const { Workspace }=await import('../src/workspace.mjs');
+// Load every module before the first test runs. Earlier tests mock fs, and on Node 24 a later top-level import
+// would run its module body (contract-versions.mjs reads package.json) while such a mock is still active.
+const { Store }=await import('../src/store.mjs');
+const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
+const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const folder=join(root,'artifacts'), id='art_00000000';
 const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
 
 function storage(t,cut=null) {
-  const stages=[], fds=new Map();
-  let dataWritten=false, fileSynced=false, folderSynced=false, rootSynced=false, row=false;
+  // The artifact is written under a private staging name, read back, then linked to its final name.
+  const stages=[], fds=new Map(), stagePattern=new RegExp('^'+folder+'/\\.stage-'+id+'-[0-9a-f]{8}$');
+  let staged=null, stagedBytes=Buffer.alloc(0), fileSynced=false, linked=false, folderSynced=false, rootSynced=false, row=false;
   const step=(name)=>{stages.push(name);if(name===cut) throw new Error('synthetic power cut: '+name);};
   t.mock.method(fs,'openSync',(name,flags)=>{
-    const fd=name===file?101:name===folder?102:name===root?103:0;
+    const fd=stagePattern.test(name)?101:name===folder?102:name===root?103:0;
     assert.notEqual(fd,0,'all storage stays in the synthetic model');
     assert.equal(fd===101?flags==='wx':flags!=='wx',true);
+    if(fd===101) staged=name;
     fds.set(fd,name);return fd;
   });
-  t.mock.method(fs,'writeFileSync',(fd,value)=>{
-    assert.equal(fds.get(fd),file); assert.deepEqual(value,bytes); step('write');dataWritten=true;
+  t.mock.method(fs,'writeSync',(fd,value,offset,length)=>{
+    assert.equal(fds.get(fd),staged); step('write');
+    stagedBytes=Buffer.concat([stagedBytes,value.subarray(offset,offset+length)]);return length;
   });
+  t.mock.method(fs,'readFileSync',name=>{assert.equal(name,staged);return stagedBytes;});
   t.mock.method(fs,'fsyncSync',fd=>{
-    if(fd===101) {assert.equal(dataWritten,true);step('file sync');fileSynced=true;}
-    else if(fd===102) {assert.equal(fileSynced,true);step('artifact dir sync');folderSynced=true;}
+    if(fd===101) {assert.deepEqual(stagedBytes,bytes);step('file sync');fileSynced=true;}
+    else if(fd===102) {assert.equal(linked,true);step('artifact dir sync');folderSynced=true;}
     else if(fd===103) {assert.equal(folderSynced,true);step('workspace dir sync');rootSynced=true;}
     else assert.fail('unknown sync');
   });
+  t.mock.method(fs,'linkSync',(from,to)=>{
+    assert.equal(from,staged);assert.equal(to,file);assert.equal(fileSynced,true);step('link');linked=true;
+  });
+  t.mock.method(fs,'unlinkSync',name=>{assert.equal(name,staged);});
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
-  t.mock.method(fs,'rmSync',name=>{assert.equal(name,file);dataWritten=false;});
+  t.mock.method(fs,'rmSync',name=>{
+    if(name===file) linked=false;
+    else {assert.equal(name,staged);stagedBytes=Buffer.alloc(0);}
+  });
   const workspace=Object.create(Workspace.prototype);
   workspace.retention=()=>null;
   workspace.store={
@@ -49,29 +65,27 @@ function storage(t,cut=null) {
     try{return workspace.saveArtifactInTransaction('fixture','claim','patch',bytes,id,
       callback=>rollbacks.push(callback));}
     catch(error){for(const fn of rollbacks)fn();throw error;}
-  }, view:()=>({row, restartHasBytes:dataWritten&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
+  }, view:()=>({row, restartHasBytes:linked&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
 }
 
 test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
   const f=storage(t);
   assert.equal(f.save().artifact_id,id);
   assert.deepEqual(f.view(),{row:true,restartHasBytes:true,
-    stages:['write','file sync','artifact dir sync','workspace dir sync','row commit'],openDescriptors:0});
+    stages:['write','file sync','link','artifact dir sync','workspace dir sync','row commit'],openDescriptors:0});
 });
 
-for(const cut of ['write','file sync','artifact dir sync','workspace dir sync','row commit'])
+for(const cut of ['write','file sync','link','artifact dir sync','workspace dir sync','row commit'])
   test('SealGcPowerCut: no sealed snapshot on '+cut+' failure',t=>{
     const f=storage(t,cut);
     assert.throws(()=>f.save(),new RegExp('synthetic power cut: '+cut));
     assert.equal(f.view().row,false);
+    assert.equal(f.view().restartHasBytes,false);
     assert.equal(f.view().openDescriptors,0);
   });
 
 // All check facts are inserted as fictional DB observations. Nothing launches a
 // subprocess, talks to a supervisor, reads real credentials, or opens a socket.
-const { Store }=await import('../src/store.mjs');
-const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
-const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const BASE='1'.repeat(40), DIFF='2'.repeat(64), SEAL='art_fixture_patch';
 const SUBJECT='fixture-subject';
 const STAMP='2026-01-01T00:00:00.000Z';
@@ -88,6 +102,17 @@ function fixture(t) {
     return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000);
   };
   const a=submit('fixture-verifier-a'),b=submit('fixture-finisher-b');
+  // A strict (protocol) job runs the same intake inside its own command receipt.
+  const strictBody=JSON.stringify({source:'fixture-source',policy:'fixture-policy',deliverable:'offline candidate'});
+  const submitStrict=id=>{
+    const data={schema_version:1,request_id:id,brief:'Inert strict finish fixture',execution_scope:'implementation',
+      expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}],scope_paths:[],
+      protocol:{profile:'job-v0',source:'fixture-source',scope:'fixture-scope',policy:'fixture-policy',destination:'owner',
+        retain_until_ms:Date.parse(STAMP)+86400000}};
+    store.submit(data,{mode:'none'},null,SUBJECT,false,null,'normal',null,data,null,'dot','host');
+    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000,
+      {key:'claim',revision:store.protocolRevision(id),epoch:0,args:{artifact_ids:[]}});
+  };
   const add=(id,request,claim,status,stop,error=null,stopEvidence=null,hostInvoked=null)=>{
     store.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,error,
       stop_verified,stop_evidence,delegated_finish_facts) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
@@ -103,18 +128,36 @@ function fixture(t) {
   const captured=[];
   // Stand-in for the separately tested fsync path; the real Store transaction
   // still controls whether these fixture bytes become an authoritative result.
-  workspace.snapshotInTransaction=(requestId,claimId,subject,worker,onRollback)=>{
+  // It keeps the real guard: only a pending finish may capture while a check runs.
+  workspace.snapshotInTransaction=(requestId,claimId,subject,worker,onRollback,{whileCheckRuns=false}={})=>{
+    if(workspace.activeChecks.has(requestId)&&!whileCheckRuns) throw new Error('check still running');
     captured.push([requestId,claimId,subject,worker]);
     onRollback(()=>captured.pop());
+    const seal=requestId==='fixture-finisher-b'?SEAL:'art_fixture_patch_'+requestId.replaceAll('-','_');
+    const {epoch}=store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,
       origin_claim_id,origin_epoch) VALUES(?,?,?,'patch','/fixture/patch',1,?,1,?,?,?)`)
-      .run(SEAL,requestId,claimId,DIFF,STAMP,claimId,b.epoch);
-    return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:SEAL,kind:'patch',size:1,sha256:DIFF}};
+      .run(seal,requestId,claimId,DIFF,STAMP,claimId,epoch);
+    return {base_sha:BASE,diff_sha256:DIFF,diff_bytes:1,patch_artifact:{artifact_id:seal,kind:'patch',size:1,sha256:DIFF}};
+  };
+  // capture: 'busy' is the proved busy no-start; 'pending' is the server's intake when that proof
+  // is fenced or the check is still running; 'plain' is the ordinary finish snapshot.
+  const capture=(requestId,claimId,options)=>rollback=>{
+    const kind=options.capture??'busy',ids=options.artifactIds??[];
+    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback);
+    if(kind==='pending') return workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    return workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
   };
   const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
     options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
-    rollback=>workspace.snapshotBusyFinishInTransaction('fixture-finisher-b',b.claim_id,SUBJECT,'dot',
-      options.artifactIds??[],options.attempt??attempt,rollback),null,options.artifactIds??[]);
+    capture('fixture-finisher-b',b.claim_id,options),null,options.artifactIds??[]);
+  // ctx is fixed per finish key: a replay must repeat the original command exactly.
+  const strictFinish=(job,options={})=>(options.target??store).finish(job.request_id,job.claim_id,'completed','An offline candidate',
+    strictBody,SUBJECT,null,'dot',job.ctx,capture(job.request_id,job.claim_id,options),null,[]);
+  const strict=id=>{
+    const grant=submitStrict(id);
+    return {...grant,request_id:id,ctx:{key:'finish-'+id,revision:store.protocolRevision(id),epoch:grant.epoch,args:{artifact_ids:[]}}};
+  };
   let uploads;
   const upload=(id,text)=>{
     if(!uploads) {
@@ -159,7 +202,7 @@ function fixture(t) {
     assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
     return fresh;
   };
-  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen};
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish};
 }
 
 test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only under commit-time owner authority',async t=>{
@@ -254,17 +297,107 @@ test('BusyVerifierDoesNotLoseOtherFinish: a proved no-start accepts while a diff
   assert.equal(f.store.freeLanes(SUBJECT),free+1);
 });
 
-test('BusyVerifierDoesNotLoseOtherFinish: unknown old same-request effects keep its existing lane',t=>{
+test('BusyVerifierDoesNotLoseOtherFinish: an unconfirmed old same-request effect records the result but keeps its lane',t=>{
   const f=fixture(t);
   const free=f.store.freeLanes(SUBJECT);
   f.add('older-b','fixture-finisher-b',f.b.claim_id,'interrupted',0);
+  f.store.db.prepare("UPDATE check_jobs SET started_at='2025-12-31T23:00:00.000Z' WHERE id='older-b'").run();
+  // The old effect fences only the busy no-start label, and that attempt leaves nothing behind.
   assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
   assert.equal(f.store.get('fixture-finisher-b').report,null);
   assert.equal(f.captured.length,0);
-  assert.equal(f.store.freeLanes(SUBJECT),free);
+  // The server then stores the same finish once as a pending intake.
+  const receipt=f.finish({capture:'pending'});
+  assert.equal(receipt.terminal,true);
+  assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,receipt.receipt_id);
+  assert.equal(f.store.get('fixture-finisher-b').report.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.freeLanes(SUBJECT),free,'an intake receipt is not stop proof: no successor gets the lane');
+  assert.equal(f.finish({capture:'pending'}).receipt_id,receipt.receipt_id);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  // A definitive fence is the one disposition that releases the lane.
   f.store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='older-b'").run();
-  assert.equal(f.finish().terminal,true);
   assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  assert.equal(f.captured.length,1);
+});
+
+test('BusyVerifierDoesNotLoseOtherFinish: a strict protocol job is accepted once while a different job is busy',t=>{
+  const f=fixture(t),s=f.strict('fixture-strict-s');
+  f.add('check-s',s.request_id,s.claim_id,'busy',1,'check_busy',NO_START,false);
+  const free=f.store.freeLanes(SUBJECT);
+  const attempt={check_run_id:'check-s',base_sha:BASE,diff_sha256:DIFF};
+  const receipt=f.strictFinish(s,{attempt});
+  assert.equal(typeof receipt.receipt_id,'string');
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  const accepted=f.store.get(s.request_id).report;
+  assert.equal(accepted.receipt_id,receipt.receipt_id);
+  assert.equal(accepted.workspace_evidence.patch_artifact.sha256,DIFF);
+  assert.equal(accepted.delegated_result.verification.state,'not_run');
+  assert.equal(accepted.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.db.prepare("SELECT status FROM check_jobs WHERE id='check-a'").get().status,'running');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM check_runs').get().n,0);
+  assert.deepEqual(f.strictFinish(s,{attempt}),receipt,'the same finish command replays its receipt');
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('StrictJobBusyFinishKeepsStopFence: a strict finish is stored, and its lane waits for verified stop',t=>{
+  const f=fixture(t),s=f.strict('fixture-strict-fence');
+  f.add('check-fence',s.request_id,s.claim_id,'busy',1,'check_busy',NO_START,false);
+  f.add('older-fence',s.request_id,s.claim_id,'interrupted',0);
+  f.store.db.prepare("UPDATE check_jobs SET started_at='2025-12-31T23:00:00.000Z' WHERE id='older-fence'").run();
+  const attempt={check_run_id:'check-fence',base_sha:BASE,diff_sha256:DIFF};
+  const free=f.store.freeLanes(SUBJECT);
+  assert.throws(()=>f.strictFinish(s,{attempt}),{code:'busy_finish_intake_fenced'});
+  assert.equal(f.store.get(s.request_id).report,null);
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,0);
+  const receipt=f.strictFinish(s,{capture:'pending'});
+  assert.equal(f.store.get(s.request_id).report.receipt_id,receipt.receipt_id);
+  assert.equal(f.store.get(s.request_id).status,'finished');
+  assert.equal(f.store.get(s.request_id).report.delegated_result.verification.reason,'host_busy');
+  assert.equal(f.store.freeLanes(SUBJECT),free,'the unverified old check still holds the lane');
+  assert.deepEqual(f.strictFinish(s,{capture:'pending'}),receipt);
+  assert.equal(f.store.protocolFacts(s.request_id).filter(x=>x.type==='finished').length,1);
+  f.store.db.prepare("UPDATE check_jobs SET stop_verified=1 WHERE id='older-fence'").run();
+  assert.equal(f.store.freeLanes(SUBJECT),free+1);
+  assert.equal(f.captured.length,1);
+});
+
+test('FinishWhileOwnCheckRunsIsAcceptedOnce: one report, no deferral, and the running check is a typed not run',async t=>{
+  for(const kind of ['ordinary','strict']) await t.test(kind,sub=>{
+    const f=fixture(sub);
+    const job=kind==='strict'?f.strict('fixture-strict-running'):{request_id:'fixture-finisher-b',claim_id:f.b.claim_id};
+    f.store.db.prepare("DELETE FROM check_jobs WHERE request_id='fixture-finisher-b'").run();
+    f.add('own-check',job.request_id,job.claim_id,'running',null);
+    f.workspace.activeChecks.add(job.request_id);
+    const free=f.store.freeLanes(SUBJECT);
+    const send=options=>kind==='strict'?f.strictFinish(job,options):f.finish(options);
+    // The ordinary snapshot cannot be taken while the check runs; that was the deferral.
+    assert.throws(()=>send({capture:'plain'}),/check still running/);
+    const receipt=send({capture:'pending'});
+    assert.equal(receipt.deferred,undefined);
+    const report=f.store.get(job.request_id).report;
+    assert.equal(report.receipt_id,receipt.receipt_id);
+    assert.equal(report.workspace_evidence.patch_artifact.sha256,DIFF);
+    const verification=report.delegated_result.verification;
+    assert.equal(verification.state,'not_run');
+    assert.equal(verification.reason,'check_still_running');
+    assert.deepEqual(verification.checks.map(check=>[check.check_id,check.state,check.reason]),
+      [['default','not_run','check_still_running']]);
+    assert.equal(f.store.freeLanes(SUBJECT),free,'a running check still holds the lane after intake');
+    const replay=send({capture:'pending'});
+    assert.equal(replay.receipt_id,receipt.receipt_id);
+    if(kind==='ordinary') assert.equal(replay.duplicate,true);
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(job.request_id).n,1);
+    assert.equal(f.captured.length,1);
+    // The check's grant ended at intake. Its later end changes no report and is never a test failure.
+    f.workspace.activeChecks.delete(job.request_id);
+    f.store.db.prepare("UPDATE check_jobs SET status='failed',error='assignment finished',stop_verified=1,stop_evidence=? WHERE id='own-check'").run(NO_START);
+    assert.equal(f.store.freeLanes(SUBJECT),free+1);
+    const after=f.store.get(job.request_id).report;
+    assert.equal(after.receipt_id,receipt.receipt_id);
+    assert.equal(after.delegated_result.verification.reason,'check_still_running');
+    assert.equal(send({capture:'pending'}).receipt_id,receipt.receipt_id);
+  });
 });
 
 test('IntakeGateOrder: stale or unknown receipts do not link a patch, and stale snapshots roll back',t=>{
@@ -374,6 +507,69 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
     !error.message.includes(accepted.receipt_id)&&!error.message.includes('already_accepted'));
   assert.equal(f.store.get('fixture-finisher-b').report.receipt_id,accepted.receipt_id);
   assert.equal(f.captured.length,1);
+});
+
+// The ordinary (not busy) intake path: the same replay identity as the busy path.
+const ordinaryFinish=(f,options={})=>(options.target??f.store).finish('fixture-finisher-b',f.b.claim_id,options.outcome??'completed',
+  options.summary??'An offline candidate',options.result??'Exact fictional result',SUBJECT,null,'dot',null,
+  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),null,options.artifactIds??[]);
+const alreadyAccepted=receipt=>error=>{
+  const reply=JSON.parse(error.message);
+  return reply.error==='already_accepted'&&reply.request_id==='fixture-finisher-b'&&reply.receipt_id===receipt&&
+    /do not call finish again with other text; call list_pending/i.test(reply.message);
+};
+
+test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinary path keeps the first summary',t=>{
+  const f=fixture(t),ids=['art_fixture_declared_a','art_fixture_declared_b'];
+  const accepted=ordinaryFinish(f,{artifactIds:ids});
+  assert.equal(accepted.duplicate,false);
+  const fresh=f.reopen();
+  const replay=ordinaryFinish(f,{target:fresh,summary:'Regenerated display wording',artifactIds:ids});
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.receipt_id,accepted.receipt_id);
+  assert.equal(fresh.get('fixture-finisher-b').report.summary,'An offline candidate');
+  assert.equal(fresh.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary path',t=>{
+  const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
+  const accepted=ordinaryFinish(f,{artifactIds:[a,b]});
+  for(const artifactIds of [[b,a],[a,b,a]]) {
+    const replay=ordinaryFinish(f,{artifactIds});
+    assert.equal(replay.duplicate,true);
+    assert.equal(replay.receipt_id,accepted.receipt_id);
+  }
+  for(const artifactIds of [[a],[],[a,b,'art_fixture_other']])
+    assert.throws(()=>ordinaryFinish(f,{artifactIds}),alreadyAccepted(accepted.receipt_id));
+});
+
+test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
+  const f=fixture(t),ids=['art_fixture_declared_a'];
+  const accepted=ordinaryFinish(f,{artifactIds:ids});
+  for(const result of ['Exact fictional result\n','Another fictional result'])
+    assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,result,summary:'Regenerated display wording'}),alreadyAccepted(accepted.receipt_id));
+  assert.equal(f.store.get('fixture-finisher-b').report.result,'Exact fictional result');
+  assert.equal(f.store.get('fixture-finisher-b').report.summary,'An offline candidate');
+});
+
+test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
+  const f=fixture(t),ids=['art_fixture_declared_a'];
+  const accepted=ordinaryFinish(f,{artifactIds:ids});
+  for(const outcome of ['blocked','failed'])
+    assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome}),alreadyAccepted(accepted.receipt_id));
+  assert.equal(f.store.get('fixture-finisher-b').report.outcome,'completed');
+});
+
+test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
+  const f=fixture(t);
+  const accepted=ordinaryFinish(f,{artifactIds:['art_fixture_declared_a']});
+  f.store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay')").run();
+  const replay=ordinaryFinish(f,{summary:'Regenerated display wording'});
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.receipt_id,accepted.receipt_id);
+  assert.throws(()=>ordinaryFinish(f,{result:'Another fictional result'}),alreadyAccepted(accepted.receipt_id));
+  assert.throws(()=>ordinaryFinish(f,{outcome:'failed'}),alreadyAccepted(accepted.receipt_id));
 });
 
 function uploadStorage(t) {
@@ -573,7 +769,7 @@ function retirementFixture(t) {
     const ws=Object.create(Workspace.prototype);
     Object.assign(ws,{store,activeChecks:new Set(),sweepMaterializedOrphans:async()=>0,
       freeBytes:async()=>Number.MAX_SAFE_INTEGER,sweepOrphanCaches:async()=>0,
-      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0});
+      sweepSharedCaches:async()=>0,sweepMirrors:async()=>0,sweepPreparedTombstones:()=>0});
     return ws.sweepExpired(()=>{});
   };
   return {f,index,pending,sweep,register,identity,observed,cut:name=>{failing=name;},

@@ -267,9 +267,18 @@ export async function sealServiceRestart(home) {
   const cwd=fileURLToPath(new URL('../',import.meta.url));
   const budget=Number(process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS??300000);
   if(!Number.isSafeInteger(budget)||budget<1000)fail('DALAN_UPGRADE_DRAIN_TIMEOUT_MS must be an integer of at least 1000');
-  await run(process.execPath,['scripts/upgrade-drain.mjs','--until-quiescent'],{
-    cwd,env:{...process.env,HOME:home,DALAN_HOME:home},timeout:budget+20000,
+  // The drain script prints one DRAIN_RESULT line; the updater records it. Output is bounded and only that line is read.
+  const out=await new Promise((resolve,reject)=>{
+    const child=spawn(process.execPath,['scripts/upgrade-drain.mjs','--until-quiescent'],{cwd,env:{...process.env,HOME:home,DALAN_HOME:home},stdio:['ignore','pipe','pipe']});
+    let stdout='',stderr='',done=false;
+    const timer=setTimeout(()=>child.kill('SIGKILL'),budget+20000);
+    child.stdout.on('data',chunk=>{stdout=(stdout+chunk).slice(-16384);});
+    child.stderr.on('data',chunk=>{if(stderr.length<8192)stderr+=chunk.toString().slice(0,8192-stderr.length);});
+    child.on('error',error=>{if(done)return;done=true;clearTimeout(timer);reject(error);});
+    child.on('close',(code,signal)=>{if(done)return;done=true;clearTimeout(timer);code===0?resolve(stdout):reject(new Error(`node failed (${signal||code})${stderr.trim()?`: ${stderr.trim().slice(0,1000)}`:''}`));});
   });
+  const line=out.split('\n').find(l=>l.startsWith('DRAIN_RESULT '));
+  try { return line?JSON.parse(line.slice('DRAIN_RESULT '.length)):null; } catch { return null; }
 }
 
 function checkLoopback(port, timeout = 1500) {

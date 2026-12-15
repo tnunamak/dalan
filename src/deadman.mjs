@@ -1,3 +1,4 @@
+import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { createServer, request as requestHttp, validateHeaderValue } from 'node:http';
 import { request as requestHttps } from 'node:https';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -310,8 +311,9 @@ export class Deadman {
   }
 
   #reply(res, status, body) {
+    if (isProblemCandidate(status, body)) body = problemDocument(status, body);
     const bytes = JSON.stringify(body);
-    res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), 'cache-control': 'no-store' });
+    res.writeHead(status, { 'content-type': status >= 400 && body.type ? PROBLEM_CONTENT_TYPE : 'application/json', 'content-length': Buffer.byteLength(bytes), 'cache-control': 'no-store' });
     res.end(bytes);
   }
 

@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+// A CLI prune pass renames an old prepared entry to `.pruned-<uuid>` and deletes it only on a later CLI pass. On 12-08 the hourly pass
+// stopped and 18 frozen (0500) trees, 13 GB, stayed in the store. The bridge's own hourly cleanup (also run at start) must finish that
+// work, hold a tombstone a live check may still have mounted, and report a store it cannot sweep instead of skipping it silently.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { randomUUID } from 'node:crypto';
+
+// The stores resolve under HOME, so the fixture HOME is set before any bridge module loads.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepared-tombstone-test-')));
+const home = path.join(root, 'home');
+fs.mkdirSync(home, { mode: 0o700 });
+process.env.HOME = home;
+delete process.env.DALAN_HOME; delete process.env.DALAN_WORKSPACE_ROOT;
+const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
+process.on('exit', () => { thaw(root); fs.rmSync(root, { recursive: true, force: true }); });
+
+const { Store } = await import('../src/store.mjs');
+const { Workspace } = await import('../src/workspace.mjs');
+const { preparedNodeStore } = await import('../src/prepared-node-modules.mjs');
+const { preparedGoStore } = await import('../src/prepared-go-modules.mjs');
+
+const H = 3600e3;
+const dalan = path.join(home, '.dalan');
+fs.mkdirSync(dalan, { mode: 0o700 });
+for (const base of [preparedNodeStore({}), preparedGoStore({})]) {
+  assert.ok(base.startsWith(dalan + path.sep), base);
+  fs.mkdirSync(base, { mode: 0o700 });
+}
+// A tombstone as a CLI pass leaves it: a frozen tree (directories 0500) renamed `hoursAgo` ago (ctime moves on rename, so the
+// rename happens at that faked clock: we shift `now` instead of ctime, which a test cannot set).
+function tombstone(base, prefix = '.pruned-') {
+  const dir = path.join(base, `${prefix}${randomUUID()}`), pkg = path.join(dir, 'node_modules', 'pkg');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(pkg, 'index.js'), 'module.exports = 1;\n', { mode: 0o400 });
+  for (const d of [pkg, path.dirname(pkg), dir]) fs.chmodSync(d, 0o500);
+  return dir;
+}
+const store = new Store(path.join(root, 'bridge.db'));
+const workspace = new Workspace(store, false);
+const sweep = async () => { const logs = []; const summary = await workspace.cleanupExpired({ log: entry => logs.push(entry) }); return { summary, logs }; };
+
+test('the bridge cleanup deletes a frozen tombstone over an hour old in the node and Go stores, and keeps a young one', async () => {
+  const nodeOld = tombstone(preparedNodeStore({})), goOld = tombstone(preparedGoStore({}));
+  assert.throws(() => fs.rmSync(nodeOld, { recursive: true }), /EACCES|permission denied/i, 'a plain rm cannot delete the frozen tree');
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * H;
+  let result;
+  try { result = await sweep(); } finally { Date.now = realNow; }
+  assert.equal(fs.existsSync(nodeOld), false, 'the node tombstone is gone');
+  assert.equal(fs.existsSync(goOld), false, 'the Go tombstone is gone');
+  assert.equal(result.summary.prepared_tombstones_removed, 2);
+  assert.equal(result.summary.errors, 0, JSON.stringify(result.logs));
+  const young = tombstone(preparedNodeStore({}));
+  assert.equal((await sweep()).summary.prepared_tombstones_removed, 0);
+  assert.ok(fs.existsSync(young), 'a tombstone renamed under an hour ago stays: a check may still read it');
+});
+
+test('a tombstone is held while a check that started before its rename may still be live', async () => {
+  const dir = tombstone(preparedNodeStore({}));
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES('chk_live','req_live','c','default','x','running',?)")
+    .run(new Date(Date.now() - 60e3).toISOString());
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * H;
+  try {
+    assert.equal((await sweep()).summary.prepared_tombstones_removed, 0);
+    assert.ok(fs.existsSync(dir), 'held while the earlier check runs');
+    store.db.prepare("UPDATE check_jobs SET status='completed',stop_verified=1 WHERE id='chk_live'").run();
+    assert.ok((await sweep()).summary.prepared_tombstones_removed >= 1);
+    assert.equal(fs.existsSync(dir), false, 'deleted once that check has ended');
+  } finally { Date.now = realNow; store.db.prepare("DELETE FROM check_jobs WHERE id='chk_live'").run(); }
+});
+
+test('a store that fails its safety check is reported as a cleanup error, not skipped silently', async () => {
+  const base = preparedNodeStore({});
+  const dir = tombstone(base);
+  fs.chmodSync(base, 0o770); // group-writable: the store check refuses it
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * H;
+  let result;
+  try { result = await sweep(); } finally { Date.now = realNow; fs.chmodSync(base, 0o700); }
+  assert.ok(fs.existsSync(dir), 'nothing is deleted from an unsafe store');
+  assert.ok(result.summary.errors >= 1);
+  const reported = result.logs.find(entry => entry.kind === 'prepared_tombstone_error' && entry.prepared_store === base);
+  assert.ok(reported, JSON.stringify(result.logs));
+  assert.match(reported.reason, /dependencies_invalid: unsafe cache/);
+});

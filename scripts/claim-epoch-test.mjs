@@ -40,7 +40,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,83);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,86);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -56,7 +56,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,83);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,86);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -92,7 +92,8 @@ try {
     const s=open('mismatch');
     try {
       const target='req_new_work', previous='req_finished_work';
-      for(const id of [target,previous]) s.submit(payload(id),{mode:'none'},null,'owner');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the job claimed first is submitted first.
+      for(const id of [previous,target]) s.submit(payload(id),{mode:'none'},null,'owner');
       const old=s.claim(previous,'fixture-holder','subject_a',6);
       s.finish(previous,old.claim_id,'completed','done','done','subject_a');
       const live=s.claim(target,'fixture-holder','subject_a',6);
@@ -251,6 +252,8 @@ try {
       assert.equal(deadline(),began+3*MIN,'the original absolute run limit still wins');
       now=began+3*MIN;
       assert.deepEqual(s.sweepStaleLeases(),[id]);
+      /* // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the swept silent job requeued ahead of this one (new tail sequence), so cancel it; this test is about the epoch, not the queue. */
+      s.cancel(silentId);
       const next=s.claim(id,'next','subject_a',6);
       assert.equal(next.epoch,grant.epoch+1);
       const nextDeadline=deadline();

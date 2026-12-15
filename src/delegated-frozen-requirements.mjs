@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { normalizeCheck, isNamedCheck } from './projects.mjs';
+import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
+import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -23,6 +24,28 @@ export function verificationLaunchRefusal(frozen,checkId,execution,spec=null) {
   return null;
 }
 const refuse = (code, message) => Object.assign(new Error(message), { code });
+
+// What the requester asks Dalan to do with a checked patch (v3:551). patch_only: the patch only, never pushed.
+// branch: a branch, never a pull request. draft: a draft pull request. Absent means nothing was declared,
+// and it stays absent in the frozen record: publication then refuses with publication_intent_not_declared.
+export const PUBLICATION_INTENTS = Object.freeze(['patch_only', 'branch', 'draft']);
+export function publicationIntent(assignment) {
+  if (!Object.hasOwn(assignment, 'publication')) return undefined;
+  if (!PUBLICATION_INTENTS.includes(assignment.publication))
+    throw refuse('invalid_publication', 'publication must be patch_only, branch or draft.');
+  return assignment.publication;
+}
+
+function evidenceMinimums(plan) {
+  if (!Object.hasOwn(plan,'min_evidence')) return {};
+  const map = plan.min_evidence;
+  if (!record(map) || Object.entries(map).some(([id,value]) =>
+    !plan.checks.includes(id) || !['attested_exit','observed_cases'].includes(value))) {
+    throw refuse('owner_verification_min_evidence_invalid',
+      'The owner verification plan min_evidence must map required check IDs to attested_exit or observed_cases.');
+  }
+  return Object.fromEntries(Object.entries(map));
+}
 
 export function migrateFrozenRequirements(db) {
   db.exec(`
@@ -52,12 +75,18 @@ function pinnedImplementationRepo(assignment) {
     /^[a-f0-9]{40}$/i.test(inputs[0].base_sha??'')&&assignment.execution_scope==='implementation'
     ? inputs[0].github_repo:null;
 }
+// The definition a launch compares with (hostCheckAuthorization), so an owner setup command is part of the frozen digest.
+// first_party_build stays out of it: verification still refuses such a check as a changed definition, as before.
 function normalizedDefinition(catalog, checkId) {
-  try { return normalizeCheck(own(catalog,checkId),checkId); }
+  try {
+    const { first_party_build, ...definition } = normalizeOwnerCheck(own(catalog,checkId),checkId);
+    return definition;
+  }
   catch { return null; } // raw argv and config errors are never requester text
 }
 export function freezeRequirements(assignment, ownerConfig) {
   const acceptance=acceptanceList(assignment);
+  const publication=publicationIntent(assignment);
   const repo=pinnedImplementationRepo(assignment);
   const entry=repo===null?null:own(ownerConfig,repo);
   const configured=own(entry,'verification_plan');
@@ -72,6 +101,10 @@ export function freezeRequirements(assignment, ownerConfig) {
     !validIds(configured.checks)||!validIds(allowed)||!record(catalog)) {
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   }
+  const minEvidence = evidenceMinimums(configured);
+  if (own(configured,'allow_partial') !== undefined && typeof configured.allow_partial !== 'boolean') {
+    throw refuse('owner_verification_plan_invalid','The owner verification plan allow_partial must be a boolean.');
+  }
   if (acceptance.some(checkId => !allowed.includes(checkId))) {
     throw refuse('acceptance_check_not_authorized', 'A requested acceptance check is not authorized by this repository’s owner verification plan.');
   }
@@ -80,12 +113,25 @@ export function freezeRequirements(assignment, ownerConfig) {
   if([...normalized.values()].some(check=>!check))
     throw refuse('owner_verification_plan_invalid','The owner verification plan or one of its check definitions is invalid.');
   const checkDigests=Object.fromEntries([...normalized].map(([checkId,definition])=>[checkId,fingerprint(definition)]));
-  return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks]},
-    acceptance:[...acceptance],checkDigests};
+  // Admission reports how each frozen check gets its dependencies, from this same read of the plan.
+  // An invalid setup already refused the plan above, so every listed setup is ready.
+  const setup=[...normalized].filter(([,definition])=>definition.setup).map(([checkId])=>checkId);
+  return {repo,plan:{id:configured.id,version:configured.version,checks:[...configured.checks],
+    ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
+    ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
+    acceptance:[...acceptance],checkDigests,
+    ...(setup.length?{setup_checks:setup}:{}),
+    ...(publication!==undefined?{publication}:{})};
 }
 
 /** Both preview and commit use this gate; optional plan problems do not reject old jobs. */
-export function evaluateFrozenAdmission(assignment,{execution,readConfig,onWarning=()=>{}}) {
+export function evaluateFrozenAdmission(assignment,options) {
+  publicationIntent(assignment);
+  // A branch or a draft is an obligation only when it is committed with the owner check plan that proves the patch (v3:551).
+  // Without a frozen plan nothing commits it: the work still runs, and publication later refuses check_receipt_absent.
+  return frozenPlan(assignment,options);
+}
+function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   const acceptance=acceptanceList(assignment);
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
   if(!pinnedImplementationRepo(assignment)) return freezeRequirements(assignment,{});
@@ -116,7 +162,8 @@ export function readFrozenRequirements(db, requestId) {
 }
 
 export function publicFrozenRequirements(frozen) {
-  return frozen ? { plan:frozen.plan, acceptance:frozen.acceptance } : null;
+  return frozen ? { plan:frozen.plan, acceptance:frozen.acceptance,
+    ...(frozen.publication!==undefined?{publication:frozen.publication}:{}) } : null;
 }
 
 // The receipt must name the frozen plan version. Current policy can keep
@@ -132,6 +179,10 @@ export function isCheckStillPermitted(frozen,currentOwnerConfig,checkId) {
   const planPermission=frozen.plan.checks.includes(checkId)&&plan.checks.includes(checkId);
   const acceptancePermission=frozen.acceptance.includes(checkId)&&allowed.includes(checkId);
   if(!(planPermission||acceptancePermission)) return false;
+  let minima;
+  try { minima = evidenceMinimums(plan); } catch { return false; }
+  if ((own(minima,checkId)??DEFAULT_MIN_EVIDENCE) !==
+      (own(frozen.plan.min_evidence,checkId)??DEFAULT_MIN_EVIDENCE)) return false;
   const definition=normalizedDefinition(own(entry,'checks'),checkId);
   return Boolean(definition&&fingerprint(definition)===frozen.checkDigests[checkId]);
 }

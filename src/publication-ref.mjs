@@ -33,3 +33,11 @@ export function encodePublicationRef(fields) {
   const sha256 = hash.digest('hex');
   return Object.freeze({ sha256, ref: 'refs/heads/dalan/v1/' + sha256.slice(0, 40) });
 }
+
+// The branch names Dalan publishes under. A name made by an earlier version is dalan/<request id>; it names the job and nothing
+// else. A current name is dalan/v1/<hash> and names no job at all: the publication record maps it back.
+export const LEGACY_BRANCH = /^dalan\/([-\w]{8,128})$/;
+export const V1_BRANCH = /^dalan\/v1\/[a-f0-9]{40}$/;
+export const isDalanBranch = name => typeof name === 'string' && (LEGACY_BRANCH.test(name) || V1_BRANCH.test(name));
+// The request id a legacy branch carries, or null (a v1 branch carries none).
+export const legacyRequestId = name => LEGACY_BRANCH.exec(name ?? '')?.[1] ?? null;

@@ -17,7 +17,8 @@ const payload=id=>({schema_version:1,request_id:id,brief:'grant lease test',inpu
 let store;
 try {
   store=open();
-  for(const id of ['default','long','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; req_sweep is claimed before req_persist, so it is submitted before it.
+  for(const id of ['default','long','sweep','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
   const defaultClaim=store.claim('req_default','default-worker','local-principal',6);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_default').lease_ms,2000,'omitted duration did not use configured default');
 
@@ -62,7 +63,6 @@ try {
   assert.equal(store.get('req_long').claim.lease_expires_at,exact.lease_expires_at);
 
   const sweepId='req_sweep';
-  store.submit(payload(sweepId),{mode:'none'},null,'owner');
   store.claim(sweepId,'sweep-worker','local-principal',6,null,'dot',null,500);
   now+=499;
   assert.equal(store.claims().find(claim=>claim.request_id===sweepId).expired,false,'claim diagnostics expired before the stored deadline');
@@ -86,7 +86,7 @@ try {
   raw.exec('ALTER TABLE claims DROP COLUMN lease_ms; PRAGMA user_version=52;');
   raw.close();
   store=open(file,1800);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,83);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_persist').lease_ms,1800,'schema-52 grant did not inherit prior configured lease');
 
   // A blocked regrant keeps the expired old claim and its epoch intact.
@@ -99,7 +99,7 @@ try {
   // Worker policy caps the persisted lease, including sliding and explicit renewal.
   const cap=900000, hour=3600000;
   const capped=new Store(path.join(root,'worker-cap.db'),{now:()=>now,limits:{leaseMs:hour,workerClaimLeaseMs:{muse:cap}},
-    workers:parseWorkers({workers:{dot:{connections:[{issuer:'issuer',subject:'dot',client_id:'dot'}]},muse:{connections:[{issuer:'issuer',subject:'muse',client_id:'muse'}]}}})});
+    workers:parseWorkers({workers:{dot:{unmediated_effects:false,connections:[{issuer:'issuer',subject:'dot',client_id:'dot'}]},muse:{unmediated_effects:false,connections:[{issuer:'issuer',subject:'muse',client_id:'muse'}]}}})});
   try {
     const row=id=>capped.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     const submit=(id,worker,protocol=false)=>capped.submit({...payload(id),...(protocol?{protocol:{profile:'job-v0',source:'test',scope:'test',policy:'test',destination:'test',retain_until_ms:now+24*hour}}:{})},{mode:'none'},null,'owner',false,null,'normal',null,null,null,worker,'worker');

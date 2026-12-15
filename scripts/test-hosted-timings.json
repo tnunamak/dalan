@@ -167,7 +167,6 @@
   "node --test scripts/w1-disclosure-fence-test.mjs": 0.1,
   "node --test scripts/w1-finish-exchange-test.mjs": 0.1,
   "node --test scripts/w1-pickup-observation-test.mjs": 0.1,
-  "node --test scripts/w2-effect-fence-test.mjs": 0.1,
   "node --test scripts/w2-inbox-question-test.mjs": 0.3,
   "node --test scripts/w2-return-journal-test.mjs": 0.8,
   "node --test scripts/w4-r5-clock-watchdog.test.mjs": 0.1,

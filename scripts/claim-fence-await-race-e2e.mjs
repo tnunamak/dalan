@@ -12,6 +12,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 import os from 'node:os';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -46,8 +47,8 @@ function approve(auth,name,replace,resource) {
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace}),grantId,client_id};
+  if(!auth.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}}),grantId,client_id};
 }
 
 async function fixture(t,{native=false}={}) {
@@ -113,7 +114,7 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     auth.upsert('AccessToken',token,{jti:token,kind:'AccessToken',accountId:'owner',clientId:c.client_id,grantId:c.grantId,aud:resource,scope:'dot-bridge.read dot-bridge.work',iat,exp:iat+3600},3600);
     return {...c,token};
   }
-  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(body));});}
+  function admin(route,body) {return new Promise((resolve,reject)=>{const req=http.request({socketPath:socket,path:route,method:'POST',headers:{'content-type':'application/json'}},res=>{let s='';res.on('data',b=>s+=b);res.on('end',()=>resolve(JSON.parse(s)));});req.on('error',reject);req.end(JSON.stringify(withConsumer(route,body)));});}
   async function rpc(c,name,args={}) {
     const r=await fetch(resource,{method:'POST',headers:{authorization:'Bearer '+c.token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}})});
     if(!r.ok)return {error:`HTTP ${r.status}`};
@@ -161,7 +162,11 @@ const finishArgs=(id,claim,native)=>({request_id:id,claim_id:claim.claim_id,outc
 const changer=(f,a,change)=>()=>{if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('held-b',true);};
 function assertRefused({reply,before,after},label) {
   assert.match(String(reply.error),/connection_not_live/,label+': '+JSON.stringify(reply));
-  assert.deepEqual(after,before,label+': the refused call changed state');
+  // The refusal records exactly one credential_revoked fact (834c64c7, v3 line 390: a separately observed fact); nothing else may change.
+  const revoked=after.tables.continuing_events.filter(e=>e.kind==='credential_revoked');
+  assert.equal(revoked.length,1,label+': one credential_revoked fact');
+  assert.equal(revoked[0].reason,'connection_not_live');
+  assert.deepEqual({...after,tables:{...after.tables,continuing_events:after.tables.continuing_events.filter(e=>e.kind!=='credential_revoked')}},before,label+': the refused call changed state');
 }
 
 for(const native of [false,true]) {

@@ -162,7 +162,7 @@ try {
 
   // ---- macOS: one command, then nothing to change on the second run -----------------------------------------------------------------
   const mac = seamsFor('mac', 'darwin');
-  const first = await installService(options(mac), mac.seams);
+  const first = await serviceMain(['install', '--worker', 'muse', '--route', 'work', '--auto-update'], { ...mac.seams, out: () => {} });
   const labels = launchdLabels(path.basename(first.home) && JSON.parse(fs.readFileSync(path.join(defaultPath(first.home, '.config/dot-bridge'), 'service-install.json'), 'utf8')).unit);
   assert.equal(first.started, true); assert.equal(first.already_installed, false);
   assert.match(first.origin, /^https:\/\/fake-\d+\.route\.invalid$/, 'the public address comes from the route, not the command line');
@@ -296,9 +296,11 @@ try {
   }
 
   const linux = seamsFor('linux', 'linux');
+  const linuxStart = systemctlCalls.length;
   const lin = await installService(options(linux), linux.seams);
   assert.equal(lin.started, true); assert.match(lin.origin, /^https:\/\//);
-  assert.ok(systemctlCalls.some(call => call.includes('enable') && call.some(arg => String(arg).endsWith('-update.timer'))), 'the update timer is enabled');
+  assert.equal(lin.auto_update, false);
+  assert.ok(!systemctlCalls.slice(linuxStart).some(call => call.includes('enable') && call.some(arg => String(arg).endsWith('-update.timer'))), 'the fresh install leaves the update timer off');
   assert.equal(readDefaultHome(linux.env), lin.home);
   const again = await installService(options(linux), linux.seams); assert.equal(again.already_installed, true); assert.equal(again.origin, lin.origin);
   const linuxReceipt = JSON.parse(fs.readFileSync(path.join(defaultPath(lin.home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));

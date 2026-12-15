@@ -48,7 +48,7 @@ if(process.argv[2]==='reserve') {
       for(const disconnect of [false,true]) {
         await adapter.reset();
         const job=disconnect?'disconnect':'response',id=adapter.requestId(job),owner=adapter.ownerToken(job);
-        const submitted=await adapter.admin('POST','/submit',{assignment:payload(id),delivery:'none',owner_token:owner});assert(!submitted.error,submitted.error);
+        const submitted=await adapter.admin('POST','/submit',{consumer:'owner-digest',assignment:payload(id),delivery:'none',owner_token:owner});assert(!submitted.error,submitted.error);
         const first=await adapter.mcp('W1','claim',{request_id:id,claimant:'first',acquisition_id:'first'});assert(first.value,first.error);
         const abort=new AbortController();
         const waiting=adapter.admin('GET',`/wait?id=${id}&timeout=3`,undefined,owner,{signal:abort.signal}).catch(error=>({aborted:true,error:error.message}));

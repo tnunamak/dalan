@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { WORKER_QUESTION_GUIDANCE } from '../src/worker-instructions.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
@@ -231,7 +232,7 @@ try {
   const claimed=await tool('claim',{request_id:srvId,claimant:'dot'});
   assert(claimed.guidance.startsWith('If auto-review or Guardian denies'),'claim guidance missing');
   assert(claimed.guidance.includes('credential input field is ordinary UI work')&&claimed.guidance.includes('revealing, copying, changing or transmitting actual secret values'),'credential-input context missing from claim guidance');
-  const questionGuidance='When a choice blocks the job, use list_tools and call_tool_write to ask the owner with ask_question, then use consume_answer when the answer is ready. Wait for the answer before proceeding.';
+  const questionGuidance=WORKER_QUESTION_GUIDANCE;
   assert(claimed.guidance===`${side.guidanceFor('dot')} If free_lanes > 0 and work is queued, claim more now. ${questionGuidance}`,'claim guidance: '+claimed.guidance);
   assert(claimed.guidance.includes('acquisition_id')&&claimed.guidance.includes('saved run state'),'legacy acquisition guidance missing');
   assert(claimed.free_lanes===2&&claimed.queued_after_claim===0,'claim lane fields: '+JSON.stringify({free_lanes:claimed.free_lanes,queued:claimed.queued_after_claim}));

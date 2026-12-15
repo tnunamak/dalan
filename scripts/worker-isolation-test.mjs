@@ -51,9 +51,9 @@ const rid = label => `req_${label}_${randomUUID().slice(0, 8)}`;
 const ISS = 'https://idp.example/realm';
 const profileJson = {
   workers: {
-    dot: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-dot' }], capabilities: ['t3'] },
-    lark: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-lark' }] },
-    grok: { connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-grok' }] }
+    dot: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-dot' }], capabilities: ['t3'] },
+    lark: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-lark' }] },
+    grok: { unmediated_effects: false, connections: [{ issuer: ISS, subject: 'owner', client_id: 'client-grok' }] }
   }
 };
 async function fixture(name) {
@@ -387,7 +387,8 @@ await check('worker usage breaks, probe budget and claim-rate accounting touch o
   assert.equal(tick.probe, true);
   // claim-rate accounting: other workers\' claims are not the worker\'s rate
   const m = [rid('m1'), rid('m2')]; for (const id of m) submit(id, 'lark');
-  for (const id of m) store.claim(id, 'lark', 'owner', 6, null, 'lark');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; lark's older queued b is claimed before m1 and m2.
+  for (const id of [b, ...m]) store.claim(id, 'lark', 'owner', 6, null, 'lark');
   store.claim(a, 'dot', 'owner', 6, null, 'dot');
   assert.equal(store.rollingUsage().claims_last_hour, 1, 'lark claims counted as worker claims');
   store.db.close();
@@ -731,13 +732,17 @@ await check('a caller queue cap counts only its target and background demand lea
     return store.submit(payload,{mode:'none'},null,'owner',false,null,priority,null,payload,cap,worker);
   };
   for(let i=0;i<3;i++) put('lark');
-  assert.ok(put('dot','normal',1).request_id);
+  const normalDot=put('dot','normal',1);
+  assert.ok(normalDot.request_id);
   assert.throws(()=>put('dot','normal',1),/queue is full/);
   for(let i=0;i<12;i++) put('lark','background');
   const queued=put('dot','background');
   assert.equal(store.freeLanes('owner','dot'),6);
-  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the queued normal dot job is class H and is the head, so it is claimed before the background one.
+  assert.ok(store.claim(normalDot.request_id,'dot','owner',6,null,'dot').claim_id);
   assert.equal(store.freeLanes('owner','dot'),5);
+  assert.ok(store.claim(queued.request_id,'dot','owner',6,null,'dot').claim_id);
+  assert.equal(store.freeLanes('owner','dot'),4);
   store.db.close();
 });
 
@@ -809,6 +814,16 @@ async function startServer(name, workers, { allowed = 'owner', rawWorkers = null
   return server;
 }
 const dbRead = (server, sql, ...args) => { const db = new DatabaseSync(server.dbPath, { readOnly: true }); try { return db.prepare(sql).all(...args); } finally { db.close(); } };
+// v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order. Earlier tests leave jobs
+// queued on the shared server; park every other queued job of the same worker in another profile (domain) for one claim,
+// then restore, so the job under test is its domain's head and the queue the later tests see is unchanged.
+const claimParked = async (server, tool, args) => {
+  const write = fn => { const db = new DatabaseSync(server.dbPath); try { db.exec('PRAGMA busy_timeout=5000'); return fn(db); } finally { db.close(); } };
+  const saved = write(db => db.prepare("SELECT request_id,required_capabilities c FROM assignments WHERE status='queued' AND request_id<>?").all(args.request_id));
+  write(db => { const park = db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?'); for (const row of saved) park.run('["w1-fixture-other"]', row.request_id); });
+  try { return await server.tool(tool, 'claim', args); }
+  finally { write(db => { const restore = db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?'); for (const row of saved) restore.run(row.c, row.request_id); }); }
+};
 const readSubscriptionConnection = async (server, id) => { const { SubscriptionCodec } = await import('../src/subscription-storage.mjs'); const codec = new SubscriptionCodec(fs.readFileSync(`${server.dbPath}.secrets/storage.key`)); return JSON.parse(codec.open(dbRead(server, 'SELECT connection FROM subscriptions WHERE id=?', id)[0].connection, `subscriptions:${id}:connection`)); };
 
 const T = { dot: token('client-dot'), lark: token('client-lark'), grok: token('client-grok') };
@@ -1153,7 +1168,7 @@ try {
     const firstNote = server.cli(['note', cursorB, 'visible', 'one', '--json']);
     assert.equal(firstNote.code, 0, firstNote.stderr);
     const acquisition_id='cursor-b-run';
-    const claimed = await server.tool(T.lark, 'claim', { request_id: cursorB, claimant: 'lark', acquisition_id });
+    const claimed = await claimParked(server, T.lark, { request_id: cursorB, claimant: 'lark', acquisition_id });
     const before = await server.tool(T.lark, 'get', { request_id: cursorB });
     const ownerBeforeCmd = server.cli(['get', cursorB, '--json']);
     assert.equal(ownerBeforeCmd.code, 0, ownerBeforeCmd.stderr);
@@ -1343,6 +1358,8 @@ await check('HTTP mixed-scope list, claim and late-finish hints have no phantom 
     const deadlineDb=new DatabaseSync(server.dbPath);
     try {deadlineDb.prepare('UPDATE claims SET last_claim_activity_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(new Date(Date.now()-3600001).toISOString(),new Date(Date.now()-1).toISOString(),r2);} finally {deadlineDb.close();}
     server=await startServer('mixed-scope-hints',null,{reuse:true});assert.notEqual(server.port,null,server.stderr);
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the expired r2 is requeued behind `waiting`, whose capacity_full answer is already asserted, so cancel it and r2 is the head.
+    assert.equal(server.cli(['cancel',waiting]).code,0);
     const refilled=await server.tool(T.dot,'claim',{request_id:r2,claimant:'dot'});assert.equal(refilled.ok,true,refilled.error);assert.equal(refilled.value.free_lanes,0);
     const finished=await server.tool(T.dot,'finish',{request_id:r1,claim_id:first.value.claim_id,outcome:'completed',summary:'late',result:'late'});
     assert.equal(finished.ok,false);assert.match(finished.error,/assignment_cancelled/);
@@ -1650,13 +1667,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1664,7 +1681,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,83);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1682,7 +1699,7 @@ await historicalCheck('migration marks unsupported base subjects unknown and den
   assert.equal(next.rollingUsage().claims_last_hour,0);assert.equal(next.rollingUsage().tool_calls_last_hour,0);next.db.close();
 });
 
-await historicalCheck('v0.2.0 live claim survives upgrade to schema 83',['v0.2.0'], async () => {
+await historicalCheck('v0.2.0 live claim survives upgrade to schema 86',['v0.2.0'], async () => {
   const OldStore = await baseStore('v0.2.0');
   const file = path.join(root, 'upgrade-020-live-claim.db');
   const now = Date.parse('2026-11-01T00:00:00Z');
@@ -1713,7 +1730,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 83',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,83);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,86);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

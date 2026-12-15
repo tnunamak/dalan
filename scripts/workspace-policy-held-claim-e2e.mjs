@@ -98,6 +98,8 @@ try {
   assert.equal(outputFinish.isError,true,'output_paths cannot use the broken-policy fallback');assert.match(outputFinish.content[0].text,/destination_configuration_invalid/);
   assert.equal(stateOf(outputAssignment).report,null,'output-path finish refusal did not persist a report');
   withStore(store=>store.abandon(outputAssignment,{actor:'operator',reason:'fixture released after required-evidence refusal'}));
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the requeued fixture so it is not an older queued job.
+  withStore(store=>store.cancel(outputAssignment,'fixture cleanup after required-evidence refusal'));
 
   // Workspace and check evidence remain intact while policy is unavailable, then are captured after it is restored.
   writeWorkers(true);const evidenceRequest=submit('implementation',[{github_repo:'example-owner/fixture',base_sha:base}]);
@@ -123,6 +125,8 @@ try {
   // Abandoned, cancelled, and expired grants cannot use the plain-finish fallback.
   writeWorkers(false);const abandonedRequest=submit('implementation'),abandonedClaim=await tool('claim',{request_id:abandonedRequest,claimant:'abandoned'});
   withStore(store=>store.abandon(abandonedRequest,{actor:'operator',reason:'fixture claim revocation'}));
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the requeued fixture so it is not an older queued job.
+  withStore(store=>store.cancel(abandonedRequest,'fixture cleanup after claim revocation'));
   fs.writeFileSync(workersFile,'{ invalid json',{mode:0o600});
   const abandonedFinish=await rawTool('finish',{request_id:abandonedRequest,claim_id:abandonedClaim.claim_id,outcome:'completed',summary:'stale claim',result:'must be refused'});
   assert.equal(abandonedFinish.isError,true,'abandoned claim cannot use the broken-policy fallback');assert.match(abandonedFinish.content[0].text,/invalid claim/);assert.equal(stateOf(abandonedRequest).report,null);
@@ -180,6 +184,8 @@ try {
 
   const fresh=submit('implementation');let admissionError;try{await tool('claim',{request_id:fresh,claimant:'fresh'});}catch(error){admissionError=error.message;}
   assert.match(admissionError??'',/destination_configuration_invalid/,'new workspace admission fails closed');assert.equal(activeClaims(fresh),0,'malformed policy must not create a claim');
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the requeued fixture so it is not an older queued job.
+  withStore(store=>store.cancel(fresh,'fixture cleanup after refused admission'));
 
   writeWorkers(true);const hostOff=submit('implementation',[{github_repo:'example-owner/fixture',base_sha:base}]);const offClaim=await tool('claim',{request_id:hostOff,claimant:'host-off'});await stop();launch(false);await waitReady();fs.writeFileSync(workersFile,'{ invalid json',{mode:0o600});
   const offWorkspace=await rawTool('list_files',{request_id:hostOff,claim_id:offClaim.claim_id});

@@ -18,14 +18,16 @@ export function approve(auth,name,worker='dot',replace=false,grantId='grant-'+na
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace}),grantId,client_id};
+  // The fixture plays an owner who approves exactly the facts shown; the plan digest binding itself is tested with the approval route.
+  const plan={expected:'fixture-plan',digestOf:()=>'fixture-plan'};
+  if(!auth.reserve(pairing.code,plan))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan}),grantId,client_id};
 }
 export function fixture(t) {
   const dir=fs.mkdtempSync(path.join(root,'store-')),file=path.join(dir,'bridge.db');
   const auth=new AsStore(path.join(dir,'as.sqlite'));
   let now=Date.now();
-  const profile=workers.parseWorkers({default_execution:'worker',workers:{dot:{destination:declaration,guidance:'resume'},other:{destination:declaration}}},{builtin:true,builtinConnectionIds:w=>auth.liveConnectionIds(w)});
+  const profile=workers.parseWorkers({default_execution:'worker',workers:{dot:{unmediated_effects:false,destination:declaration,guidance:'resume'},other:{unmediated_effects:false,destination:declaration}}},{builtin:true,builtinConnectionIds:w=>auth.liveConnectionIds(w)});
   const options={workers:profile,destinationProfile:()=>profile,now:()=>now,resumeIdleMs:1,connectionIsLive:c=>auth.connectionIsLive(c)};
   let store=new Store(file,options);
   t.after(()=>{store.db.close();auth.close();fs.rmSync(dir,{recursive:true,force:true});});

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +59,8 @@ function verifyReservationContention() {
     const admitted=answer(first);
     assert.equal(admitted.start,'queued','a reservation cannot assert an accepted worker');
     assert.ok(Date.parse(admitted.reserved_until)>now);
+    // v2:128 / v3:125: the hold is its own state, capped at 15 s even when the subscription lasts longer.
+    assert.equal(Date.parse(admitted.reserved_until)-now,15_000,'a reservation lasts at most 15 s');
     assert.equal(answer(waiting).start,'queued');
     assert.equal(answer(other).start,'queued');
     assert.ok(Date.parse(answer(other).reserved_until)>now);
@@ -70,6 +73,9 @@ function verifyReservationContention() {
     assert.throws(()=>claim(waiting,'dot'),/capacity_full/);
     assert.throws(()=>claim(first,'lark'),/assignment not found/);
     assert.equal(claim(other,'lark').request_id,other);
+    // Claiming consumes the hold: the reservation row is gone and the job's history shows reserved, then claimed.
+    assert.equal(store.db.prepare('SELECT count(*) n FROM admission_reservations WHERE request_id=?').get(other).n,0,'claiming consumes the hold');
+    assert.deepEqual(store.db.prepare("SELECT kind FROM continuing_events WHERE request_id=? AND kind IN ('reserved','claimed') ORDER BY seq").all(other).map(row=>row.kind),['reserved','claimed']);
     // A held peer's backlog is neither the primary reservation nor its forecast.
     const peers=['reservation_peer_one','reservation_peer_two'];
     const project=(request,worker)=>{
@@ -97,6 +103,7 @@ function verifyReservationContention() {
       for(const id of peers) store.cancel(id);
       store.clearBreak('lark');
     }
+    now+=5_000; // a replay inside the hold does not extend it
     assert.equal(submit(first,'dot').duplicate,true);
     assert.equal(answer(first).reserved_until,admitted.reserved_until);
     const reopened=new Store(db,options);
@@ -106,8 +113,10 @@ function verifyReservationContention() {
     } finally { reopened.db.close(); }
     now=Date.parse(admitted.reserved_until);
     assert.equal(answer(first).start,'queued');
-    assert.equal(claim(waiting,'dot').request_id,waiting);
-    assert.throws(()=>claim(first,'dot'),/capacity_full/);
+    // The hold has ended, so the lane is an ordinary free lane again: the job first in the fair order takes it,
+    // and the lane is then full for the waiting job.
+    assert.equal(claim(first,'dot').request_id,first);
+    assert.throws(()=>claim(waiting,'dot'),/capacity_full/);
     store.cancel(waiting);
     store.cancel(first);
     store.capacity=3;
@@ -151,16 +160,19 @@ function verifyReservationContention() {
 
 const env={HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_BIND_HOST:'127.0.0.1',
   DALAN_AUTH_MODE:'builtin',DALAN_TEST_OAUTH:'1',DALAN_LEGACY_PROFILE:'1',DALAN_ENABLE_WORKSPACE:'0',DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:secretFile,
-  DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
+  DOT_ACP_WORKER:'dot',DOT_ACP_STATE_DIR:join(home,'sessions'),DOT_ACP_HEARTBEAT_MS:'50'};
 const serverEnv={...env,PATH:process.env.PATH};
 let server,serverExited,adapter;
 try {
   verifyReservationContention();
   execFileSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'init','--worker','dot','--public-url','http://127.0.0.1:4200'],{env,cwd:process.cwd(),stdio:'pipe'});
+  // A job queued for a worker missing from workers.json is cancelled at startup (v3 W6.1), so register lark too.
+  const workersFile=join(home,'.config','dalan','workers.json'),profile=JSON.parse(readFileSync(workersFile,'utf8'));
+  profile.workers.lark={repos:[]};writeFileSync(workersFile,JSON.stringify(profile,null,2));
   await mkdir(data,{recursive:true});
   const store=new Store(dbPath);
   try {
-    for(const id of ['admission_ahead_fixture','admission_censored_fixture','admission_finished_fixture',target]) {
+    for(const id of ['admission_finished_fixture','admission_ahead_fixture','admission_censored_fixture',target]) {
       const work=payload(id);
       store.submit(work,{mode:'none'},'',id===target?token:`fixture-${id}`,false,null,'normal',null,work);
     }

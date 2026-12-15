@@ -1,5 +1,5 @@
 {
-  "description": "Show finished Dalan results from earlier sessions once, at session start.",
+  "description": "Show finished Dalan results from earlier sessions once, at session start, and record that the owner is present when they type.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,17 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/session-start-inbox.mjs\"",
             "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/user-prompt-present.mjs\"",
+            "timeout": 5
           }
         ]
       }

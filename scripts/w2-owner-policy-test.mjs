@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {test} from 'node:test';
+import {PRESENCE_TTL_MS,continuationPolicyGate,currentOwnerPolicy,isQuietAt,migrateW2OwnerPolicy,recordPresence,
+  sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
+
+function store(t) {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2OwnerPolicy(db);
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  return {db,tx};
+}
+const at=iso=>Date.parse(iso);
+const policy=(timeZone,quiet)=>({timeZone,quiet});
+
+test('both folds of a repeated fall-back hour are quiet', () => {
+  const p=policy('America/Chicago',[{start:'01:00',end:'02:00'}]);
+  assert.equal(isQuietAt(p,at('2026-11-01T06:30:00Z')),true,'01:30 CDT');
+  assert.equal(isQuietAt(p,at('2026-11-01T07:30:00Z')),true,'01:30 CST');
+  assert.equal(isQuietAt(p,at('2026-11-01T08:30:00Z')),false,'02:30 CST');
+});
+
+test('a skipped spring-forward interval matches no instant', () => {
+  const p=policy('America/Chicago',[{start:'02:00',end:'03:00'}]);
+  assert.equal(isQuietAt(p,at('2026-03-08T07:59:00Z')),false,'01:59 CST');
+  assert.equal(isQuietAt(p,at('2026-03-08T08:00:00Z')),false,'03:00 CDT');
+});
+
+test('an overnight interval wraps midnight, half-open at its end', () => {
+  const p=policy('Europe/Berlin',[{start:'22:00',end:'07:00'}]);
+  assert.equal(isQuietAt(p,at('2026-12-14T22:30:00Z')),true,'23:30 CET');
+  assert.equal(isQuietAt(p,at('2026-12-15T05:59:00Z')),true,'06:59 CET');
+  assert.equal(isQuietAt(p,at('2026-12-15T06:00:00Z')),false,'07:00 CET');
+  assert.equal(isQuietAt(policy('Europe/Berlin',[]),at('2026-12-14T22:30:00Z')),false,'no intervals: never quiet');
+});
+
+test('sealing refuses invalid zones and intervals and writes nothing', t => {
+  const {db,tx}=store(t);
+  for(const timeZone of ['Mars/Base','EST5EDT ','',undefined,'US/Central'.toLowerCase()])
+    assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone,quiet:[],now:1})).reason,'invalid_time_zone',String(timeZone));
+  const nine=Array.from({length:9},(_,i)=>({start:`0${i}:00`,end:`0${i}:30`}));
+  for(const quiet of [[{start:'03:00',end:'03:00'}],[{start:'24:00',end:'01:00'}],nine,[{start:'01:00'}],'22:00-07:00'])
+    assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet,now:1})).reason,'invalid_quiet_interval');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_owner_policy').get().n,0);
+});
+
+test('generations increase by one and old rows are immutable', t => {
+  const {db,tx}=store(t);
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'America/Chicago',now:1})),{ok:true,generation:1});
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'22:00',end:'07:00'}],now:2})),{ok:true,generation:2});
+  assert.equal(currentOwnerPolicy(db,'o').timeZone,'UTC');
+  assert.equal(db.prepare('SELECT time_zone FROM w2_owner_policy WHERE generation=1').get().time_zone,'America/Chicago');
+});
+
+test('the gate fails closed on missing or corrupted policy', t => {
+  const {db,tx}=store(t);
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:1})).reason,'inbox_only:policy_missing');
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:1}));
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:1})).ok,true);
+  db.prepare("UPDATE w2_owner_policy SET time_zone='Bad/Zone'").run();
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:1})).reason,'inbox_only:policy_invalid');
+  db.prepare("UPDATE w2_owner_policy SET time_zone='UTC', quiet_json='not json'").run();
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:1})).reason,'inbox_only:policy_invalid');
+});
+
+test('quiet hours refuse a start with a typed inbox reason', t => {
+  const {db,tx}=store(t);
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'22:00',end:'07:00'}],now:1}));
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:at('2026-12-14T23:00:00Z')})).reason,'inbox_only:quiet_hours');
+  assert.deepEqual(tx(()=>continuationPolicyGate(db,{owner:'o',now:at('2026-12-14T12:00:00Z')})),{ok:true,policyGeneration:1});
+});
+
+test('presence is scoped to surface and generation and expires at five minutes', t => {
+  const {db,tx}=store(t);
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:true,now:1}));
+  const noon=at('2026-12-14T12:00:00Z');
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon})).reason,'inbox_only:presence_missing');
+  assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'model',now:noon})).reason,'presence_surface_unqualified');
+  assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:7,surface:'user-prompt-hook',now:noon})).reason,'presence_policy_stale');
+  assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'user-prompt-hook',now:noon})).ok,true);
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+PRESENCE_TTL_MS-1})).ok,true);
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+PRESENCE_TTL_MS})).reason,'inbox_only:presence_missing');
+  tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'user-prompt-hook',now:noon}));
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:true,now:2}));
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+1})).reason,'inbox_only:presence_missing','old generation presence');
+});
+
+test('the gate and seal require a transaction', t => {
+  const {db}=store(t);
+  assert.throws(()=>continuationPolicyGate(db,{owner:'o',now:1}),/w2_transaction_required/);
+  assert.throws(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:1}),/w2_transaction_required/);
+});

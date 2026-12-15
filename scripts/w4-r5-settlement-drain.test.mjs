@@ -71,7 +71,9 @@ test('SettlementCapacityMonopolized',t=>{
   assert.deepEqual(turn(i,1,'b',5).removed,['b1','b2']);
   assert.deepEqual(turn(i,2,'a',5).removed,['a3','a4']);
   assert.equal(byId(db,'a1')[0].charge,1);
-  assert.equal(add(i,'a',[row('still-charged',12)]).reason,'tenant-full');
+  // Settled a2-a4 release their charge; repair-held a1 keeps its own (cap 4 = a1 + three new rows).
+  status(add(i,'a',[row('a5',12),row('a6',13),row('a7',14)]),'reserved');
+  assert.equal(add(i,'a',[row('still-charged',15)]).reason,'tenant-full');
   status(add(i,'b',[row('b3',6)]),'reserved');
 });
 
@@ -155,4 +157,13 @@ test('UnenrolledTenantRefusalIsScoped',t=>{
     status(createW4SettlementReference(disabled).configure(config()),'disabled');
     assert.equal(disabled.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'w4r_%'").get().n,0);
   } finally {disabled.close();}
+});
+
+test('SettledRowsReleaseCapacity',t=>{
+  const {index:i}=fixture(t,config({profiles:[profile('a',{cap:2,relationships:[{name:'shared',cap:2}]}),profile('b')]}));
+  status(add(i,'a',[row('first',2),row('second',3)]),'reserved');
+  assert.equal(add(i,'a',[row('third',9)]).reason,'tenant-full');
+  assert.deepEqual(turn(i,0,'a',2).removed,['first']);
+  status(add(i,'a',[row('third',9)]),'reserved');
+  assert.equal(add(i,'a',[row('fourth',9)]).reason,'tenant-full');
 });

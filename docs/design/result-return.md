@@ -42,9 +42,21 @@ This meets D16: at most one notice per finished job, several jobs in one line, n
 
 The likeliest wrong assumption is that a new session can see a job from an earlier one. The receipt is written to the bridge home, not to the session, and `--all` reads every receipt in the home (`bin/dot-worker.mjs#function producerReceipts`). The test `scripts/result-return-e2e.mjs` proves it end to end against a real bridge: it submits under session A, finishes the job, then starts new processes as session B. The new session gets the notice once, a second session start gets none, three concurrent session starts name each job in exactly one notice, a job already read or already listed is not announced, the Claude Code hook script shows the line once, `dalan_inbox` over MCP stdio lists the job unread, `dalan_result` reads it, and after that neither the tool nor the notice lists it.
 
+## Wake on result (built, off by default, not available yet)
+
+Not available yet: `dalan wake on` is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built (v3 W2, Amendment 5). Until then every result waits in the inbox and no session is started.
+
+
+`dalan wake on` turns the resume adapter on for Claude Code. A job submitted from a Claude Code session then carries the route `resume:claude:<session-id>` (`return_to` on `dalan_submit` and `dalan_work_offer` sets or clears it). The session id is `CLAUDE_CODE_SESSION_ID` when the MCP server has it, else the session the `SessionStart` hook recorded for that Claude Code process. When the job finishes, the bridge inspects the session: still running, unknown or not resumable keeps the wake pending; the process has exited and its transcript exists, so it runs `dalan resume-run`, which starts `claude --resume <id> -p <message>` in the recorded folder with the recorded `CLAUDE_CONFIG_DIR`, and prints the delivered receipt only after the transcript shows a new user record carrying the effect id. No receipt in 25 seconds is recorded as uncertain and is never sent again. Only a transcript positively known to have existed and now gone ends the wake; the result stays in the inbox either way.
+
+One wake per result: the resume send and a native `dalan_delegate` follower take one permit per job (a file in the bridge data folder, created exclusively); the loser does nothing. Caps are 2 wakes per chain of jobs, 6 per session and 12 per owner in 24 hours (`caps` in `wake.json`, an uncertain send counts); over a cap the job's delivery says so and the result waits in the inbox. A wake is delivery evidence only: it never marks a result consumed or decided.
+
+Gaps: the permit is a per-job file, not the W2 fence (`createW2EffectFence`), whose qualification and budget inputs a Claude Code host cannot yet supply. The resumed turn runs non-interactively, so a tool that needs approval is denied until the owner allows `dalan_result` and `dalan_inbox` in that project.
+
 ## Not built
 
-- An outside wake for an idle or exited session that is not using `dalan_delegate` (resume adapter, above).
+- A wake for a session that is still open, other than through `dalan_delegate`. The wake below only resumes a session whose process has exited.
+- A wake for clients other than Claude Code. The resume adapter takes one command per harness; only `claude` ships.
 - Notices for open questions. `dalan_inbox` lists them; `--notice` announces finished and cancelled jobs only.
 - The V3 attention caps per chain, binding and owner per 24 hours. One notice per job, batched per session start, is the cap here.
 - Hooks for clients other than Claude Code. The docs show the command to run at session start.

@@ -28,8 +28,11 @@ test('missing profile and omitted repos deny admission and existing queued claim
    const injected=new Store(path.join(data,'bridge.db'));injected.submit(assignment(existing,true),{mode:'none'},null,'fixture-owner');injected.db.close();
    const secret=/BRIDGE_PATH_SECRET=(.+)/.exec(fs.readFileSync(path.join(config,'env'),'utf8'))[1];
    const tool=async(name,args)=>(await(await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})})).json()).result;
-   const submit=job=>new Promise((resolve,reject)=>{const bytes=JSON.stringify({assignment:job,owner_token:'fixture-owner',delivery:'none',execution:'none'});const req=http.request({socketPath:path.join(data,'admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));});req.on('error',reject);req.end(bytes);});
-   const denied=await submit(assignment(rejected,true));assert.equal(denied.status,400);assert.match(denied.body.error,/repository .* is not allowed/);
+   const submit=job=>new Promise((resolve,reject)=>{const bytes=JSON.stringify({assignment:job,owner_token:'fixture-owner',delivery:'none',execution:'none',consumer:'owner-digest'});const req=http.request({socketPath:path.join(data,'admin.sock'),path:'/submit',method:'POST',headers:{'content-type':'application/json'}},res=>{let body='';res.on('data',b=>body+=b);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));});req.on('error',reject);req.end(bytes);});
+   const denied=await submit(assignment(rejected,true));
+   // No workers.json: no standing scope yet, so a plain refusal. A configured worker with no repositories is held for the owner's confirmation (v3 W6.2).
+   if(configured){assert.equal(denied.status,409);assert.equal(denied.body.code,'confirmation_required');}
+   else{assert.equal(denied.status,400);assert.match(denied.body.error,/repository .* is not allowed/);}
    const claim=await tool('claim',{request_id:existing,claimant:'legacy-worker'});assert.equal(claim.isError,true);assert.match(claim.content[0].text,/repository .* is not allowed/);
    const side=new Store(path.join(data,'bridge.db'));try{assert.equal(side.get(existing).status,'queued');assert.equal(side.hasAssignment(rejected),false);assert.equal(side.db.prepare('SELECT count(*) n FROM claims').get().n,0);}finally{side.db.close();}
    assert.equal((await submit(assignment(textId))).status,200);
@@ -49,7 +52,7 @@ function probeHome(t,label) {
 }
 function probeCli(home,args,input) {
   const result=spawnSync(process.execPath,[path.join(root,'bin/dalan.mjs'),...args],{
-    cwd:home,env:{HOME:home,DALAN_HOME:home,PATH:process.env.PATH},
+    cwd:home,env:{HOME:home,DALAN_HOME:home,DALAN_CONSUMER:'owner-digest',PATH:process.env.PATH},
     input,encoding:'utf8',timeout:10000});
   assert.ifError(result.error);
   assert.equal(result.status,1,result.stdout+result.stderr);

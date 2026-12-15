@@ -24,7 +24,7 @@ async function check(id, name, fn) {
 class Bridge {
   constructor(name, workers) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); this.workers = workers; }
   get env() { return { ...process.env, HOME: this.home, DALAN_HOME: '', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', NODE_ENV: 'test' }; }
-  cli(args) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr, json() { return JSON.parse(r.stdout); } }; }
+  cli(args) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr, json() { return JSON.parse(r.stdout); } }; }
   async init() {
     this.port = await reservedPort();
     this.pub = `http://127.0.0.1:${this.port}`;

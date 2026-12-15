@@ -97,6 +97,8 @@ try {
   const upload=(id,bytes)=>protocolArtifactChunk(store,workspace,{requestId:artifactJob,claimId:first.claim_id,subject,worker:'dot',artifactId:id,offset:0,base64:Buffer.from(bytes).toString('base64'),final:true,expected:sha(bytes),expectedSize:Buffer.byteLength(bytes)},context(artifactJob,'upload-'+id,first.epoch));
   upload('art_finish_one01','abc');upload('art_finish_two02','def');
   now+=1001;
+  // The expired native job is held; the old run releases (stop proof) before a successor may claim.
+  store.sweepStaleLeases();store.releaseWorkerClaim(artifactJob,first.claim_id,first.epoch,'stopped',{subject,worker:'dot'});
   const successor=store.claim(artifactJob,'successor',subject,20,null,'dot','next',1000,context(artifactJob,'regrant',first.epoch));
   const selected=store.db.prepare('SELECT * FROM artifacts WHERE request_id=? AND client_artifact_id=?').get(artifactJob,'art_finish_one01');
   assert.equal(selected.origin_claim_id,first.claim_id);assert.equal(selected.origin_epoch,first.epoch);assert.equal(selected.claim_id,successor.claim_id);

@@ -10,6 +10,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { sealServiceRestart } from '../src/service-update-runtime.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mkdirSync(root,{recursive:true});
@@ -31,7 +32,7 @@ async function until(predicate,label) {
 async function stop() { if(server&&!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;} }
 const admin=(route,method='GET',body)=>new Promise((resolve,reject)=>{
   const q=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','x-owner-capability':'synthetic-owner-capability','x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve(JSON.parse(b)));});
-  q.on('error',reject);q.end(method==='GET'?undefined:JSON.stringify(body??{}));
+  q.on('error',reject);q.end(method==='GET'?undefined:JSON.stringify(withConsumer(route,body??{})));
 });
 let call=0,secret;
 async function rpc(name,args={}) {

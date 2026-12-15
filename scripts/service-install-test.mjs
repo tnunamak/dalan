@@ -66,7 +66,10 @@ const privateState = home => {
     const stat = fs.lstatSync(file);
     assert.ok(stat.isFile() && !stat.isSymbolicLink(), `${file} must be a regular file`);
     assert.equal(stat.mode & 0o777, 0o600, `${file} must remain private`);
-    return [name, { mode: stat.mode & 0o777, sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex') }];
+    let bytes = fs.readFileSync(file);
+    // Each install run stamps the receipt with its own operation id (the manifest names the run that wrote it); every other field must stay put.
+    if (name === 'service-install.json') { const receipt = JSON.parse(bytes); delete receipt.operation_id; bytes = JSON.stringify(receipt); }
+    return [name, { mode: stat.mode & 0o777, sha256: createHash('sha256').update(bytes).digest('hex') }];
   }));
 };
 
@@ -121,8 +124,9 @@ try {
   {
     const failedHome = path.join(root, 'autoupdate-setup-failure');
     let attemptedTimer = false;
+    // New installs default to no automatic updates; this case asks for them so the timer is set up and fails.
     await assert.rejects(installService({ home: failedHome, origin: route.origin, port: 8787,
-      target: route.target, lanPort: 8787, workers: ['dot'] }, {
+      target: route.target, lanPort: 8787, workers: ['dot'], autoUpdate: true }, {
       env, platform: 'linux', node: '/usr/bin/node', repo: '/opt/dalan', proxy: '/usr/lib/systemd/systemd-socket-proxyd',
       gozar: makeGozar(), waitForSocket: async () => true,
       spawn(command, args, options) {
@@ -545,7 +549,10 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const retriedState = privateState(retryHome);
   assert.ok(retriedState['resource-url'], 'proof creates the handoff');
   const retriedReceipt = readRetryReceipt();
-  assert.deepEqual(retriedReceipt, { ...failedRouteReceipt, install_phase: 'completed' },
+  // Completion also writes the install manifest (this run's operation id and the managed unit fingerprints).
+  const { managed_entries: managedEntries, manifest_schema: manifestSchema, operation_id: operationId, ...retriedBinding } = retriedReceipt;
+  assert.ok(Array.isArray(managedEntries) && managedEntries.length > 0 && manifestSchema && operationId, 'completion records the install manifest');
+  assert.deepEqual(retriedBinding, { ...failedRouteReceipt, install_phase: 'completed' },
     'a verified retry advances only the milestone, preserving the exact home and plan binding');
   assert.equal(retriedState['service-install.json'].mode, failedRouteState['service-install.json'].mode,
     'the completed service receipt remains private');
@@ -590,6 +597,11 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   const fresh = fs.readFileSync(legacyFile, 'utf8');
   assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
   fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecStartPre=')).join('\n'), { mode: 0o600 });
+  // A 0.6.x receipt predates the install manifest, so it records no unit fingerprints to compare against.
+  {
+    const { managed_entries: _entries, manifest_schema: _schema, operation_id: _operation, ...legacyFields } = JSON.parse(fs.readFileSync(legacyReceipt, 'utf8'));
+    fs.writeFileSync(legacyReceipt, `${JSON.stringify(legacyFields, null, 2)}\n`, { mode: 0o600 });
+  }
   await test('retryable enrollment stays pending when the connector handoff fails', async () => {
     const handoff = path.join(legacyHome, 'resource-url');
     fs.unlinkSync(handoff);

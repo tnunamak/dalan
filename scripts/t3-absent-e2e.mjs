@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+import {withConsumer} from './lib/test-consumer.mjs';
 const fetch=fetchForPublicHost('dot-bridge.example.test');
 // A fresh install works with T3 absent. HOME is new, PATH holds node, git and coreutils but no t3 command, and workers.json
 // (profile mode) names one generic worker w1. The real server, the real dot-worker CLI and an MCP-over-HTTP worker run one
@@ -61,7 +62,7 @@ async function startServer(name, workers, { loaderGuard = false } = {}) {
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=${issuer.replace('/realm', '/jwks')}\nOAUTH_ALLOWED_SUBJECTS=owner\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify(workers), { mode: 0o600 });
-  const env = { HOME: home, PATH: cleanPath, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1', DALAN_ALLOW_PRIVATE_WEBHOOKS: '1', ...(loaderGuard ? { DALAN_TEST_T3_LOADS: t3Loads, DALAN_TEST_T3_GUARD_DISABLED: t3GuardDisabled } : {}), ...(name==='cap'?{DALAN_ENABLE_T3_TOOLS:'1'}:{}) };
+  const env = { DALAN_CONSUMER: 'owner-digest', HOME: home, PATH: cleanPath, NODE_OPTIONS: process.env.NODE_OPTIONS, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1', DALAN_ALLOW_PRIVATE_WEBHOOKS: '1', ...(loaderGuard ? { DALAN_TEST_T3_LOADS: t3Loads, DALAN_TEST_T3_GUARD_DISABLED: t3GuardDisabled } : {}), ...(name==='cap'?{DALAN_ENABLE_T3_TOOLS:'1'}:{}) };
   const args = [...(loaderGuard ? ['--experimental-loader', path.join(repo, 'scripts/test-support/no-t3-loads.mjs')] : []), 'src/server.mjs'];
   const child = spawn(process.execPath, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let port = null, stdout = '', stderr = '', exited = null;
@@ -90,7 +91,7 @@ async function startServer(name, workers, { loaderGuard = false } = {}) {
       response.setEncoding('utf8'); response.on('data', chunk => { text += chunk; });
       response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
     });
-    request.once('error', reject); request.end(JSON.stringify(body));
+    request.once('error', reject); request.end(JSON.stringify(withConsumer(route, body)));
   });
   server.t3Loads = t3Loads;
   server.t3GuardDisabled = t3GuardDisabled;
@@ -226,7 +227,11 @@ try {
     });
 
     await check('dot-worker status stays T3-free and an unknown id reports its missing owner receipt', () => {
-      const withoutCheckout = text => text.replaceAll(repo, '<checkout>');
+      // Status lists every registered delivery route (7b256371) and every requester route with its qualification (dc6f72e6) by name,
+      // including the T3 ones. Those listing lines are the deliberate place it may name T3; every other line must stay T3-free.
+      const withoutCheckout = text => text.replaceAll(repo, '<checkout>')
+        .replace(/^Route \S+: (qualified|compatibility) route, .*$/gm, '<route>')
+        .replace(/^[^\n]+: (un)?qualified\b.*$/gm, '<requester route>');
       assert.match(withoutCheckout(`T3 runtime; ${repo}`), /t3|thread/i, 'checkout masking still detects actual T3 text');
       const status = server.cli(['status']);
       assert.equal(status.code, 0, status.stderr);

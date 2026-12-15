@@ -11,6 +11,7 @@ import http from 'node:http';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {migrateDurableWaiters,createDurableWaiters} from '../src/durable-waiters.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
 const dir=mkdtempSync(join(tmpdir(),'waiter-native-')),file=join(dir,'store.sqlite');
 let now=Date.UTC(2026,0,1),store;
 try {
@@ -58,15 +59,20 @@ try {
   store.owner(job,owner);store.answerQuestion(job,'q1','Fixture A');
   store.transaction(()=>waiters.materialize(answer));
   assert.equal(waiters.inbox(answer).length,1);
-  store.consumeAnswer(job,claim.claim_id,'q1',subject,'dot');
-  const deferred=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+  // The question parked the asking run: release is its stop proof, and the successor run consumes the answer.
+  store.releaseWorkerClaim(job,claim.claim_id,claim.epoch,undefined,{subject,worker:'dot'});
+  const resumed=store.claim(job,'fixture',subject,10,null,'dot','waiter-acquisition-2',10000);
+  store.consumeAnswer(job,resumed.claim_id,'q1',subject,'dot');
+  // The successor's claim already delivered the earlier note, so a fresh note is the unread one.
+  store.owner(job,owner);store.note(job,'Ordinary owner note after the successor started.');
+  const deferred=store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
   assert.equal(deferred.deferred,true,'an unread ordinary note defers completion');
   assert.equal(store.get(job).report,null);
   assert.deepEqual(waiters.inbox(a),[],'a deferred finish creates no terminal delivery');
   store.markNotesSeen(job,subject,'dot');
   const beforeFinish=events();
   assert.throws(()=>store.transaction(()=>{
-    store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+    store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
     waiters.materialize(a);waiters.materialize(b);
     throw Error('rollback-finish-and-inboxes');
   }),/rollback-finish-and-inboxes/);
@@ -74,7 +80,7 @@ try {
   assert.equal(store.get(job).report,null);
   assert.deepEqual(waiters.inbox(a),[]);
   const result=store.transaction(()=>{
-    const done=store.finishOnce(job,claim.claim_id,'completed','fixture','native result',subject,null,'dot');
+    const done=store.finishOnce(job,resumed.claim_id,'completed','fixture','native result',subject,null,'dot');
     assert.equal(waiters.materialize(a).added,1);
     assert.equal(waiters.materialize(b).added,1);
     return done;
@@ -136,7 +142,7 @@ try {
         let body='';res.on('data',chunk=>body+=chunk);
         res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(body)}));
       });req.on('error',reject);req.setTimeout(5000,()=>req.destroy(Error('fixture wait timeout')));
-      req.end(payload?JSON.stringify(payload):undefined);
+      req.end(payload?JSON.stringify(withConsumer(route,payload)):undefined);
     });
     const call=async(name,args)=>{
       const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',
@@ -175,6 +181,7 @@ try {
   let enteredDestination=false, resumeDestination;
   const destination=new Promise(resolve=>{resumeDestination=resolve;});
   const store={
+    verificationSettling:()=>false,
     get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
     holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
@@ -239,6 +246,7 @@ try {
     let status=path==='immediate'?'finished':'claimed',failSummary=true,offerAttention=false;
     const report={status:'finished',report_summary:'original report',outcome:'provider_refusal',report_result:'exact refusal text'};
     const store={
+      verificationSettling:()=>false,
       get:()=>({request_id:'fixture',status,target_worker:'dot',delivery_mode:'none'}),
       recordFetched:()=>calls.push('fetched'),
       recordConsumed:()=>calls.push('consumed'),

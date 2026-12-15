@@ -115,7 +115,7 @@ try {
       const reason={code:'invalid_field',field:'brief',message:'brief must be text',fix:'send brief as a string and submit again'};
       const result=await compile(malformed,{}, {admitExecution:()=>assert.fail('do not admit a malformed brief')});
       assert.equal(result.verdict,'reject');
-      assert.deepEqual(result.reasons,[reason]);
+      assert.deepEqual(result.reasons,[{...reason,acceptable:'yes_after_fix'}]);
       assert.equal(result.bytes.brief,null);
       assert.equal(result.bytes.instructions,null);
       assert.deepEqual(result.bytes.invalid_fields,['brief']);
@@ -217,6 +217,8 @@ try {
   assert.equal(store.get(id).valid_until,caller);
   assert.equal(store.get(id).valid_until_source,'requester');
   const ownerEnded=put();store.cancel(ownerEnded,'owner stopped');assert.deepEqual([store.get(ownerEnded).failure_type,store.get(ownerEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
+  // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the earlier fixture rows above stay queued, so cancel them (this test does not use them again) before claiming newer work.
+  for(const {request_id:left} of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued' AND target_worker='dot'").all()) store.cancel(left,'fixture cleanup');
   const leaseEnded=put(),leaseClaim=claim(leaseEnded);store.abandon(leaseEnded,{actor:'system',reason:'lease_expired'});store.cancel(leaseEnded,'owner stopped later');assert.deepEqual([store.get(leaseEnded).failure_type,store.get(leaseEnded).failure_type_source],['owner_cancelled','bridge_observed_transition']);
   assert.deepEqual(observeTransition({leaseExpired:true}),{type:'lease_expired',source:'bridge_observed_transition'});
   const reportEnded=put(),reportClaim=claim(reportEnded);store.finish(reportEnded,reportClaim.claim_id,'blocked','reason: other, opaque vendor text','');assert.deepEqual([store.get(reportEnded).failure_type,store.get(reportEnded).failure_type_source],['worker_blocked','worker_text_inference']);
@@ -232,6 +234,8 @@ try {
   {
     let clock=Date.parse('2026-10-21T00:00:00Z');
     const hist=new Store(path.join(home,'admission.db'),{now:()=>clock,capacity:50});
+    // These history cases keep every grant live; raise the W1 pool cap K (default 8) to the capacity they use.
+    hist.setPoolCap('dot',50,1,'operator');
     const create=(worker='dot',kind='review',extra={})=>{
       const p=assignment({request_id:`admission_${++seq}`,...extra});
       hist.submit(p,{mode:'none'},'',`owner_${seq}`,false,null,'normal',{task_kind:kind},p,null,worker,null,'host');
@@ -257,9 +261,10 @@ try {
       hist.sweepExpired();
       assert.equal(hist.get(expired).cancelled_reason,'expired');
       hist.cancel(create(),'expired'); // owner reason text is not a system expiry
-      create(); // still-open unclaimed work is not an observation
       // Another worker's claim and another kind are not observations here.
       const lark=create('lark'); clock+=20; hist.lifecycle(lark,'claimed','system','fixture',{claim_id:'claim_lark',epoch:1,worker:'lark'});
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the still-open job sits in its own profile (domain) so it stays unclaimed without blocking later claims.
+      hist.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',create()); // still-open unclaimed work is not an observation
       claimed(30,30,'dot','build');
       const summary=(n,p50_ms,p90_ms)=>({n,p50_ms,p90_ms,insufficient_history:false});
       const cut=()=>hist.admissionEvidence('dot','review');
@@ -327,6 +332,7 @@ try {
       add('rank_same_before'); add('rank_subject'); add('rank_same_after');
       rank.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'rank_older_skipped');
       const order=rank.queuedRows().map(row=>row.request_id);
+      // Release cut 0.9.81 ships the W1 chooser off, so the previous order applies: a skipped mark sends the older row to the back.
       assert.deepEqual(order,['rank_same_before','rank_subject','rank_same_after','rank_older_skipped']);
       for(const createdBefore of [null,iso(at)]) {
         const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
@@ -424,6 +430,8 @@ try {
       return id;
     }
     function finish(id,outcome='completed',message='done',duration=60000,worker='dot') {
+      // This fixture replays history by moving the fake clock back; forget the trusted-time high-water so each claim is judged on its own.
+      record.db.prepare("DELETE FROM bridge_state WHERE key='w1_trusted_time_high_water'").run();
       const g=record.claim(id,'fixture','local-principal',20,null,worker);
       assert.ok(g.claim_id);
       nowTrack+=duration;
@@ -438,7 +446,8 @@ try {
       nowTrack=at-day;
       finish(slow);
       record.cancel(oldCancelled,'owner stopped');
-      add('recent_still_queued');
+      // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; the still-queued row sits in its own profile (domain) so later rows can be claimed while it stays queued.
+      record.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',add('recent_still_queued'));
       nowTrack=at;
       const integrated=add('integrated'); finish(integrated);
       record.lifecycle(integrated,'integrated','owner','fixture applied');
@@ -524,6 +533,9 @@ try {
       nowTrack=cutoff-2;
       const completed=add('fixture_legacy_completed');legacyFinish(completed);
       const wrongEvent=add('fixture_legacy_wrong_event');legacyCancel(wrongEvent);
+      // These seeds stand for jobs sent before every job got an inbox return record (a967a429): they have none.
+      record.db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
+      for(const id of [completed,wrongEvent]) record.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
       const durable=add('fixture_durable_outcome');finish(durable,'completed','done',0);
       const older=add('fixture_legacy_older');legacyFinish(older);
       record.lifecycle(completed,'completed','system','older outcome');
@@ -532,7 +544,7 @@ try {
       nowTrack=latest;
       present(1); // exact boundary uses assignment time; one just outside does not
       record.lifecycle(wrongEvent,'completed','system','unrelated event for cancelled fixture');
-      record.lifecycle(durable,'completed','system','later lifecycle than durable report');
+      record.inTransaction(()=>record.lifecycle(durable,'completed','system','later lifecycle than durable report'));
       present(1); // an unrelated or lower-precedence timestamp cannot admit an outcome
       record.lifecycle(completed,'completed','system','most recent outcome');
       record.lifecycle(wrongEvent,'cancelled','system','matching cancellation event');
@@ -591,7 +603,7 @@ try {
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,83); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,83);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,86); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,86);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');

@@ -10,6 +10,31 @@ const id = value => typeof value === 'string' && value.trim() === value && value
 
 export const HOST_CHECK_EVIDENCE_SCOPE='workspace_observation_not_candidate_verification';
 
+// v3 W5: what a check result proves. An attested exit is a host-observed exit code from the owner's command; a program can
+// exit zero without running any test. Only an independently issued case record is observed_cases. Never round one up to the other.
+// A plan that names no minimum for a check requires only an attested exit (v3 W5-27 is silent; the smallest default).
+export const DEFAULT_MIN_EVIDENCE='attested_exit';
+export const CHECK_EVIDENCE_CLASSES=Object.freeze(['attested_exit','observed_cases','none']);
+export function checkEvidenceClass(check) {
+  if(check?.state!=='passed'&&check?.state!=='failed') return 'none';
+  const cases=check.case_observation;
+  return cases?.issuer==='bridge_finish'&&Number.isSafeInteger(cases.count)&&cases.count>0?'observed_cases':'attested_exit';
+}
+// The weakest evidence among the checks that ran. Nothing ran: none.
+export function verificationEvidenceClass(checks) {
+  const classes=(checks??[]).map(checkEvidenceClass).filter(c=>c!=='none');
+  return !classes.length?'none':classes.includes('attested_exit')?'attested_exit':'observed_cases';
+}
+// Label stored results, including ones written before the label existed, from their own state.
+export function withCheckEvidence(verification) {
+  if(!verification||typeof verification!=='object') return verification;
+  const label=check=>({...check,evidence:checkEvidenceClass(check)});
+  return {...verification,
+    ...(Array.isArray(verification.checks)?{checks:verification.checks.map(label)}:{}),
+    ...(Array.isArray(verification.acceptance)?{acceptance:verification.acceptance.map(label)}:{}),
+    evidence:verificationEvidenceClass([...(verification.checks??[])])};
+}
+
 // Legacy results keep their historical prose. Typed reports keep the raw
 // bridge observation, but only delegated_result.verification can say the
 // candidate passed or failed.
@@ -23,7 +48,8 @@ export function describeHostCheckObservations(checks,delegated) {
   const said=checks.map(c=>`${c.check_id}${c.phase==='install'?' install phase':''} ${word(c)}${c.duration_ms!=null?` in ${(c.duration_ms/1000).toFixed(1)} s`:''} (${labels[c.diff_relation]}${c.claim_relation==='prior_claim'?'; prior claim':''})`);
   const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
   return {
-    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE})):checks,
+    checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE,
+      evidence:check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
     checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
   };
@@ -36,8 +62,8 @@ const checkStates = new Set(['failed', 'not_run', 'passed']);
 // Ordered, closed reasons from bridge-owned observations. Never use worker
 // prose, stdout, historical claims, or a check receipt as proof of E5 here.
 export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
-  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','no_check_for_changed_paths',
-  'check_not_allowlisted','host_busy','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
+  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
+  'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
 const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
 const named = value => typeof value==='string'&&/^[A-Za-z0-9_./-]{1,128}$/.test(value);
@@ -46,10 +72,13 @@ function classifiedBridgeEvent(event) {
   if(event.phase==='install'&&(event.timed_out===1||event.timed_out===true||error==='budget exceeded: wall'))
     return 'dependency_preparation_timed_out';
   if(/^scope_paths_read_isolation_unavailable(?::|$)/.test(error)) return 'scope_paths_read_isolation_unavailable';
+  if(/^credential_isolation_unavailable(?::|$)/.test(error)) return 'credential_isolation_unavailable';
   if(/^(?:no_default_check|no_check_for_changed_paths|check_path_not_covered)(?::|$)/.test(error))
     return 'no_check_for_changed_paths';
   if(/^(?:host_check_not_allowlisted|check_not_allowlisted)(?::|$)/.test(error)) return 'check_not_allowlisted';
   if(event.status==='busy'||/^check_busy(?::|$)/.test(error)) return 'host_busy';
+  // Intake does not wait for a check (v3 W5.3 item 2); one still running at the commit never attaches.
+  if(event.status==='running') return 'check_still_running';
   return null;
 }
 
@@ -95,7 +124,15 @@ function normalizePlan(plan) {
       !Array.from(plan.checks).every(id) || new Set(plan.checks).size !== plan.checks.length) {
     return { reason: 'owner_plan_invalid', plan: null, checks: [] };
   }
-  const reference = { id: plan.id, version: plan.version };
+  const minimums = Object.hasOwn(plan,'min_evidence') ? plan.min_evidence : {};
+  if (!minimums || typeof minimums !== 'object' || Array.isArray(minimums) ||
+      Object.entries(minimums).some(([key,value]) =>
+        !plan.checks.includes(key) || !['attested_exit','observed_cases'].includes(value))) {
+    return { reason: 'owner_plan_invalid', plan: null, checks: [] };
+  }
+  const reference = { id: plan.id, version: plan.version,
+    ...(Object.keys(minimums).length ? {min_evidence:{...minimums}} : {}),
+    ...(Object.hasOwn(plan,'allow_partial') && plan.allow_partial === true ? {allow_partial:true} : {}) };
   return {
     reason: plan.checks.length ? null : 'owner_plan_empty',
     plan: reference,
@@ -136,14 +173,14 @@ function plannedCheck(checkId, observations, missingReason) {
   const row = observations.find(check => check.state === 'failed') ??
     observations.find(check => check.state === 'not_run') ?? observations[0];
   if (!row) {
-    return { check_id: checkId, state: 'not_run', reason: missingReason, check_run_id: null, receipt_ids: [] };
+    return { check_id: checkId, state: 'not_run', reason: missingReason, check_run_id: null, receipt_ids: [], evidence: 'none' };
   }
   const receipts = Array.isArray(row.receiptIds) ? row.receiptIds.filter(id) : [];
   const reason = row.state === 'passed' ? null :
     reasonCode(row.reason) ? row.reason : row.state === 'failed' ? 'bridge_check_failed' : 'bridge_check_not_run';
   return {
     check_id: checkId, state: row.state, reason, check_run_id: row.runId,
-    receipt_ids: [...new Set([row.runId, ...receipts])]
+    receipt_ids: [...new Set([row.runId, ...receipts])], evidence: checkEvidenceClass({ state: row.state, case_observation: row.caseObservation })
   };
 }
 
@@ -153,12 +190,24 @@ function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, br
   const missingReason = hasCandidate !== true ? 'candidate_not_recorded' :
     digest(candidateDigest) ? null : 'candidate_identity_not_recorded';
   const rows = missingReason ? new Map() : recordsForPlan(bridgeChecks, plan, checks, candidateDigest);
-  const observed = checks.map(checkId => plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing'));
+  const observed = checks.map(checkId => {
+    const check = plannedCheck(checkId, rows.get(checkId) ?? [], missingReason ?? 'bridge_check_missing');
+    const minimum = plan.min_evidence?.[checkId] ?? DEFAULT_MIN_EVIDENCE;
+    return check.evidence === 'attested_exit' && minimum === 'observed_cases'
+      ? {...check, evidence_required: minimum, evidence_reason: 'evidence_below_minimum'} : check;
+  });
+  const insufficient = observed.some(check => check.evidence_reason === 'evidence_below_minimum');
+  const coverage = plan.allow_partial === true && !missingReason ? {
+    covered: observed.filter(check => check.state !== 'not_run').map(check => check.check_id),
+    omitted: observed.filter(check => check.state === 'not_run').map(check => check.check_id)
+  } : null;
   const state = observed.some(check => check.state === 'failed') ? 'failed' :
-    observed.every(check => check.state === 'passed') ? 'passed' : 'not_run';
+    !insufficient && observed.every(check => check.state === 'passed') ? 'passed' :
+    coverage?.covered.length && coverage.omitted.length ? 'partial' : 'not_run';
   const reason = state === 'passed' ? null : state === 'failed' ? 'required_check_failed' :
-    missingReason ?? 'required_checks_not_run';
-  return { state, reason, plan, checks: observed, acceptance: [] };
+    state === 'partial' ? 'required_checks_omitted' :
+    insufficient ? 'evidence_below_minimum' : missingReason ?? 'required_checks_not_run';
+  return { state, reason, plan, checks: observed, acceptance: [], ...(coverage ? {coverage} : {}) };
 }
 
 function unappliedResults(values) {

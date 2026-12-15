@@ -80,7 +80,7 @@ adapter.token=subject=>{
 try {
   await adapter.init();await adapter.reset();await adapter.killServer();
   const connection=subject=>[{issuer:`http://127.0.0.1:${adapter.jwksPort}/realms/fake`,subject,client_id:'fixture'}];
-  const profile={workers:{qualified:{adapter:'protocol-v0',connections:connection('W1')},plain:{connections:connection('W2')},unqualified:{adapter:'mcp',connections:connection('W3')}}};
+  const profile={workers:{qualified:{adapter:'protocol-v0',unmediated_effects:false,connections:connection('W1')},plain:{connections:connection('W2')},unqualified:{adapter:'mcp',connections:connection('W3')}}};
   fs.writeFileSync(path.join(adapter.home,'.config/dot-bridge/workers.json'),JSON.stringify(profile),{mode:0o600});
   await adapter.startServer({DALAN_LEGACY_PROFILE:'0'});
   for(const execution of ['none','worker'])for(const worker of ['qualified','plain','unqualified']) {
@@ -98,8 +98,13 @@ try {
       const args={request_id:id,claim_id:grant.claim_id};
       assert((await adapter.mcp('W1','ask_question',{...args,question_id:'Q',text:'Which answer?'})).value);
       assert((await adapter.admin('POST','/answer',{id,question_id:'Q',text:'Answer A'},'qualification-owner')).value);
-      assert.equal((await adapter.mcp('W1','consume_answer',{...args,question_id:'Q'})).value?.answer,'Answer A');
-      assert((await adapter.mcp('W1','finish',{...args,outcome:'completed',summary:'answered',result:'Answer A'})).value);
+      // The question parked the asking run. This catalog has no release; the worker declares no effects outside Dalan, so the fence is the run's stop proof and a successor
+      // claim takes the job and consumes the answer.
+      const next=(await adapter.mcp('W1','claim',{request_id:id,claimant:'qualified-fixture',acquisition_id:'second',lease_ms:60000})).value;
+      assert.equal(next?.parked_answer?.answer,'Answer A');
+      const nextArgs={request_id:id,claim_id:next.claim_id};
+      assert.equal((await adapter.mcp('W1','consume_answer',{...nextArgs,question_id:'Q'})).value?.answer,'Answer A');
+      assert((await adapter.mcp('W1','finish',{...nextArgs,outcome:'completed',summary:'answered',result:'Answer A'})).value);
       assert.equal(adapter.q('SELECT status FROM assignments WHERE request_id=?',id)[0].status,'finished');
     } else {
       assert.match(result.error,/capability_not_available: identified_questions/);
@@ -118,7 +123,7 @@ try {
     assert(submitted.value,JSON.stringify(submitted));
   };
   const downgraded='qualification_adapter_downgrade', changedCatalog='qualification_catalog_downgrade', live='qualification_live_grant';
-  for(const id of [downgraded,changedCatalog,live]) await submitQueued(id);
+  for(const id of [live,downgraded,changedCatalog]) await submitQueued(id); // fair order: the claimed job is first
   const claim = request_id => adapter.mcp('W1','claim',{request_id,claimant:'qualified-fixture',acquisition_id:'qualified-claim'});
   const original=await claim(live);
   assert(original.value,JSON.stringify(original));
@@ -194,13 +199,18 @@ const {setTimeout:delay}=require('node:timers/promises');
   });
   assert((await call('ask_question',{text:'Which label?'})).value);
   assert((await adapter.admin('POST','/answer',{id,question_id:args.question_id,text:'Label A'},'registry-owner')).value);
+  // The question parked the asking run; a successor claim consumes the answer (the fence is the old run's stop proof).
+  const reclaimed=await adapter.mcp('W1','claim',{request_id:id,claimant:'registry-qualified-fixture',acquisition_id:'registry-acquisition-2'});
+  const next=reclaimed.value;
+  assert.equal(next?.parked_answer?.answer,'Label A',JSON.stringify(reclaimed));
+  args.claim_id=next.claim_id;
   const consumed=await call('consume_answer');
   assert.equal(consumed.value?.answer,'Label A',consumed.error);
   const answered=adapter.q('SELECT answered_at,consumed_at FROM job_questions WHERE request_id=? AND question_id=?',id,args.question_id);
   assert.equal(answered.length,1);
   assert(answered[0].answered_at&&answered[0].consumed_at&&answered[0].answered_at<=answered[0].consumed_at);
   assert.deepEqual((await call('consume_answer')).value,consumed.value,'exact retry reuses the original keyed answer');
-  assert((await adapter.mcp('W1','finish',{request_id:id,claim_id:grant.claim_id,outcome:'completed',summary:'answered',result:'Label A'})).value);
+  assert((await adapter.mcp('W1','finish',{request_id:id,claim_id:next.claim_id,outcome:'completed',summary:'answered',result:'Label A'})).value);
   const unqualified=await adapter.admin('POST','/submit',registryRequest('registry_generic_refused','unqualified'));
   assert.match(unqualified.error,/capability_not_available: identified_questions/);
   const undeclared=await adapter.admin('POST','/submit',registryRequest('registry_plain_refused','plain'));

@@ -1,0 +1,294 @@
+// W2 host receipt (docs/design/target-architecture-v3.md:358,368,373,374). The bridge side of one automatic continuation:
+// the paired installation logs in with its key, the Store accepts the start in one transaction, the installation starts the
+// owner turn, then reports a signed receipt. Every state after `sending` is written here, through the effect ledger's
+// compare-and-set (src/w2-effects.mjs). A `sending` row whose runner has gone is an authoritative "not accepted": acceptance
+// is only ever a Store transaction, so nothing can accept it later.
+import {createHash,randomBytes} from 'node:crypto';
+import fs from 'node:fs';
+import {spawn} from 'node:child_process';
+import {continuationPolicyGate} from './w2-owner-policy.mjs';
+import {authenticateInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
+
+/** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
+export const DELIVERY_ATTEMPTS=3;
+export const DELIVERY_WINDOW_MS=15*60*1000;
+export const RECEIPT_STAGES=Object.freeze(['turn_started','uncertain','preaccept_rejected']);
+
+const NAT=value=>Number.isSafeInteger(value)&&value>=0;
+const DIGEST=/^[0-9a-f]{64}$/;
+const sha=value=>createHash('sha256').update(value).digest('hex');
+const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transaction_required'); };
+
+export function migrateW2HostReceipt(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS w2_host_acceptances(
+      acceptance_seq INTEGER PRIMARY KEY AUTOINCREMENT, effect_key TEXT NOT NULL UNIQUE, installation_id TEXT NOT NULL,
+      incarnation INTEGER NOT NULL, accepted_ms INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS w2_host_receipts(
+      receipt_id TEXT PRIMARY KEY, effect_key TEXT NOT NULL, installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL,
+      kid TEXT NOT NULL, stage TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('receipt','query')),
+      payload_b64 TEXT NOT NULL, signature TEXT NOT NULL, observed_at_ms INTEGER, verified_ms INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS w2_host_receipts_effect ON w2_host_receipts(effect_key);
+    CREATE TABLE IF NOT EXISTS w2_host_attempts(effect_key TEXT NOT NULL, attempt_ms INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS w2_host_attempts_effect ON w2_host_attempts(effect_key,attempt_ms);
+  `);
+}
+
+/** The stop generation of a stopped session: its id and the uuid of its transcript's last record, as one digest. A session
+ *  that someone resumed by hand after the wake was reserved has a different one, so the host accept refuses it. */
+export function readStopGeneration(sessionId,transcriptPath) {
+  let fd, uuid=null;
+  try {
+    fd=fs.openSync(transcriptPath,'r');
+    const size=fs.fstatSync(fd).size, length=Math.min(size,1<<20), buffer=Buffer.alloc(length);
+    fs.readSync(fd,buffer,0,length,size-length);
+    const lines=buffer.toString('utf8').split('\n');
+    for(let i=lines.length-1;i>=0&&!uuid;i--) { try { const v=JSON.parse(lines[i])?.uuid; if(typeof v==='string'&&v) uuid=v; } catch {} }
+  } catch { return null; } finally { if(fd!==undefined) fs.closeSync(fd); }
+  return uuid?sha(`${sessionId}\n${uuid}`):null;
+}
+
+const effectRow=(db,key)=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(key);
+const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id=?').get(id);
+
+/** The atomic host accept (v3:358). Checks, in this transaction: the installation's current credential and incarnation, that
+ *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
+ *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
+ *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit. */
+export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
+  currentStopGeneration,protectedWork=false,now}) {
+  requireTransaction(db);
+  const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
+  if(!row) return {ok:false,stage:'preaccept_rejected',reason:'effect_unknown'};
+  if(row.state!=='sending') return {ok:false,stage:'preaccept_rejected',reason:`effect_${row.state}`};
+  const refuse=reason=>{
+    effects.transition(effectKey,'sending','rejected_before_accept',`preaccept_rejected:${reason}`);
+    return {ok:false,stage:'preaccept_rejected',reason};
+  };
+  const installation=verifyInstallation(db,{installationId,incarnation,credential,now});
+  if(!installation.ok) return refuse(installation.reason);
+  if(row.installation_id!==installationId||row.incarnation!==incarnation) return refuse('installation_mismatch');
+  if(installation.owner!==row.owner_ref) return refuse('installation_owner_mismatch');
+  // v3:374: a same-UID setup may continue ordinary work, visibly unqualified; protected work needs the isolated account.
+  if(protectedWork===true&&!installation.qualified) return refuse('installation_unqualified');
+  if(generation!==row.generation||bodyDigest!==row.body_digest) return refuse('effect_mismatch');
+  const binding=bindingRow(db,row.binding_id);
+  if(!binding||binding.enabled!==1) return refuse('binding_revoked');
+  if(binding.generation!==row.generation) return refuse('binding_changed');
+  if(!NAT(now)||now>=row.expires_ms) return refuse('window_expired');
+  if(sessionId!==row.session_id) return refuse('session_mismatch');
+  if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return refuse('stop_generation_mismatch');
+  if(currentStopGeneration!==row.stop_generation) return refuse('session_moved_on');
+  const policy=continuationPolicyGate(db,{owner:row.owner_ref,now});
+  if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
+  if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
+  const seq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
+    .run(effectKey,installationId,incarnation,now).lastInsertRowid;
+  return {ok:true,stage:'host_accepted',acceptance_seq:Number(seq)};
+}
+
+function decodeSigned({payload_b64:payloadB64,signature,kid}) {
+  if(typeof payloadB64!=='string'||payloadB64.length>8192||typeof signature!=='string'||typeof kid!=='string') return null;
+  const bytes=Buffer.from(payloadB64,'base64url');
+  try { const payload=JSON.parse(bytes.toString('utf8')); return payload&&typeof payload==='object'?{bytes,payload}:null; } catch { return null; }
+}
+
+// Promote the ledger from a verified host stage. Only edges that exist are tried; a stage never moves an effect backwards.
+function applyStage(effects,row,stage,reason) {
+  const key=row.effect_key;
+  if(stage==='turn_started') {
+    if(row.state==='host_accepted') return effects.transition(key,'host_accepted','turn_started','turn_started');
+    if(row.state==='uncertain') return effects.transition(key,'uncertain','turn_started','turn_started:readback');
+    return false;
+  }
+  if(stage==='uncertain'||stage==='host_accepted'||stage==='not_observed')
+    return row.state==='host_accepted'?effects.transition(key,'host_accepted','uncertain',`uncertain:${reason}`):false;
+  return false;
+}
+
+/** Store a signed receipt from the installation and promote the effect. Verified against the current-incarnation key, and
+ *  bound to the exact effect, generation and body: a receipt for anything else is refused and changes nothing. */
+export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=null}) {
+  requireTransaction(db);
+  const decoded=decodeSigned(signed??{});
+  if(!decoded) return {ok:false,reason:'receipt_malformed'};
+  const {bytes,payload}=decoded;
+  if(payload.v!==1||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
+  if(source==='query'&&(typeof queryId!=='string'||payload.query_id!==queryId)) return {ok:false,reason:'query_id_mismatch'};
+  const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
+  if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};
+  const proof=verifyReceiptSignature(db,{installationId:payload.installation_id,incarnation:payload.incarnation,kid:payload.kid,
+    payload:bytes,signature:signed.signature,now});
+  if(!proof.ok) return proof;
+  const row=effectRow(db,payload.effect_key);
+  if(!row) return {ok:false,reason:'effect_unknown'};
+  if(row.installation_id!==payload.installation_id||row.incarnation!==payload.incarnation||row.generation!==payload.generation||
+    row.body_digest!==payload.body_digest) return {ok:false,reason:'receipt_effect_mismatch'};
+  const receiptId=source==='query'?`q_${queryId}`:payload.receipt_id;
+  if(typeof receiptId!=='string'||!/^[A-Za-z0-9_-]{8,64}$/.test(receiptId)) return {ok:false,reason:'receipt_malformed'};
+  const inserted=db.prepare(`INSERT OR IGNORE INTO w2_host_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(receiptId,row.effect_key,
+    payload.installation_id,payload.incarnation,payload.kid,payload.stage,source,signed.payload_b64,signed.signature,
+    NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
+  if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
+  applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
+  return {ok:true,replayed:false,stage:payload.stage,state:effectRow(db,row.effect_key).state};
+}
+
+/** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
+ *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
+export function reconcileAfterRestart(db,effects,{now}) {
+  requireTransaction(db);
+  const sending=db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue'").all();
+  for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
+  return db.prepare("SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue'").all().map(r=>r.effect_key);
+}
+
+/** The owner opened or decided the continued result: a started turn is now used (v3:358 `used`). */
+export function markContinuationUsed(db,effects,{requestId}) {
+  requireTransaction(db);
+  return db.prepare("SELECT effect_key FROM w2_effects WHERE request_id=? AND action_kind='continue' AND state='turn_started'").all(requestId)
+    .filter(r=>effects.transition(r.effect_key,'turn_started','used','used:owner_read')).length;
+}
+
+/** Count one delivery attempt; false when this effect already had 3 in the last 15 minutes. */
+export function takeDeliveryAttempt(db,{effectKey,now}) {
+  requireTransaction(db);
+  const n=db.prepare('SELECT count(*) n FROM w2_host_attempts WHERE effect_key=? AND attempt_ms>?').get(effectKey,now-DELIVERY_WINDOW_MS).n;
+  if(n>=DELIVERY_ATTEMPTS) return false;
+  db.prepare('INSERT INTO w2_host_attempts VALUES(?,?)').run(effectKey,now);
+  return true;
+}
+
+// --- the bridge-side driver: talks JSON lines to the installation runner over its stdio --------------------------------------
+
+/** Where and how the runner runs. Isolated: the root-owned copy under the `dalan-wake` account, which starts the owner turn
+ *  through the root-owned sudo helper. Same-UID: this bridge's own copy, visibly unqualified (v3:374). */
+export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath}) {
+  if(isolation==='isolated-account') return {argv:['sudo','-n','-u','dalan-wake','/opt/dalan-wake/bin/node','/opt/dalan-wake/w2-wake-runner.mjs'],
+    tail:['--state-dir','/var/lib/dalan-wake'],ownerExec:'sudo',env:{}};
+  return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',env:{DALAN_RESUME_RUN_CLI:resumeCli}};
+}
+
+function lines(stream,onLine) {
+  let buffer='';
+  stream.setEncoding('utf8');
+  stream.on('data',chunk=>{
+    buffer+=chunk;
+    if(buffer.length>1<<20) { buffer=''; return; }
+    let i; while((i=buffer.indexOf('\n'))>=0) { const line=buffer.slice(0,i).trim(); buffer=buffer.slice(i+1); if(line) onLine(line); }
+  });
+}
+
+/** Spawn the runner with `args` and answer its messages with `handle(message) -> reply|null`. Resolves with its last `done`
+ *  or `error` message and exit code. A hard timeout kills it; whatever the Store recorded stands. */
+export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=120000}={}) {
+  return new Promise(resolve=>{
+    let child, last=null, settled=false;
+    const finish=code=>{ if(!settled) { settled=true; clearTimeout(timer); resolve({final:last,code}); } };
+    try {
+      child=spawnImpl(command.argv[0],[...command.argv.slice(1),...args,...command.tail],
+        {stdio:['pipe','pipe','ignore'],shell:false,env:{PATH:process.env.PATH,...command.env}});
+    } catch { resolve({final:null,code:null}); return; }
+    const timer=setTimeout(()=>{ try { child.kill('SIGKILL'); } catch {} finish(null); },timeoutMs);
+    child.on('error',()=>finish(null));
+    child.on('close',code=>finish(code));
+    child.stdin.on('error',()=>{});
+    lines(child.stdout,line=>{
+      let message; try { message=JSON.parse(line); } catch { return; }
+      // The last line is the command's result: a `done`/`error`, or a bare signed answer from `query`.
+      if(message?.op==='done'||message?.op==='error'||(message&&!message.op&&message.payload_b64)) { last=message; return; }
+      let reply=null;
+      try { reply=handle(message); } catch { reply={op:'refused',reason:'bridge_error'}; }
+      if(reply&&!child.stdin.destroyed) child.stdin.write(JSON.stringify(reply)+'\n');
+    });
+  });
+}
+
+/** One automatic continuation start, end to end. `claim(credentialContext)` runs inside the Store transaction that also
+ *  verifies the runner's key proof, so the ledger's gates see the fresh credential. It reserves the effect and makes it
+ *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
+ *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
+export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now=Date.now,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  const tx=fn=>store.transaction(fn);
+  const db=store.db;
+  for(;;) {
+    const existing=effectRow(db,expectedKey);
+    if(existing&&existing.state!=='reserved') return outcome(existing);
+    if(!tx(()=>takeDeliveryAttempt(db,{effectKey:expectedKey,now:now()}))) return {state:'held',reason:'inbox_only:delivery_attempts_exhausted'};
+    let nonce=null, credential=null, reserved=false, accepted=false;
+    const {final}=await talk(command,['start','--effect-key',expectedKey,'--generation',String(generation),'--body-digest',bodyDigest,
+      '--session',sessionId,'--stop-generation',stopGeneration,'--prompt',prompt,'--owner-exec',command.ownerExec],message=>{
+      if(message.op==='hello') {
+        if(message.installation_id!==installation.installationId||message.incarnation!==installation.incarnation||
+          message.kid!==installation.kid||message.effect_key!==expectedKey) return {op:'refused',reason:'installation_mismatch'};
+        nonce=randomBytes(32).toString('base64url');
+        return {op:'challenge',nonce};
+      }
+      if(message.op==='auth'&&nonce) {
+        const used=nonce; nonce=null;
+        try {
+          return tx(()=>{
+            const auth=authenticateInstallation(db,{installationId:installation.installationId,incarnation:installation.incarnation,
+              kid:installation.kid,nonce:used,signature:message.signature,now:now()});
+            if(!auth.ok) return {op:'refused',reason:auth.reason};
+            const r=claim({installationId:installation.installationId,incarnation:installation.incarnation,credential:auth.credential,
+              sessionId,stopGeneration});
+            if(r.state!=='sending') return {op:'refused',reason:r.reason??`effect_${r.state}`};
+            // A different key means the ledger and this start disagree on the occurrence: undo the whole claim.
+            if(r.effectKey!==expectedKey) throw Object.assign(new Error('effect_key_mismatch'),{refusal:'effect_key_mismatch'});
+            reserved=true; credential=auth.credential;
+            return {op:'credential',credential:auth.credential};
+          });
+        } catch(error) { return {op:'refused',reason:error.refusal??'bridge_error'}; }
+      }
+      if(message.op==='accept'&&reserved&&!accepted) {
+        if(message.credential!==credential) return {op:'accept_result',ok:false,stage:'preaccept_rejected',reason:'credential_invalid'};
+        accepted=true;
+        const current=currentStopGeneration();
+        return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
+          incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
+          bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
+          protectedWork,now:now()}))};
+      }
+      if(message.op==='receipt') {
+        const r=tx(()=>recordReceipt(db,effects,message,{now:now()}));
+        return {op:'receipt_result',ok:r.ok,...(r.ok?{}:{reason:r.reason})};
+      }
+      if(message.op==='bye') return null;
+      return {op:'refused',reason:'unexpected_message'};
+    });
+    const row=effectRow(db,expectedKey);
+    if(!row) {
+      // The runner never got as far as a reservation (not paired, sudo refused, died). Nothing was accepted; try again.
+      if(final?.stage==='not_observed'||final===null) continue;
+      return {state:'held',reason:`inbox_only:host_${final?.reason??final?.error??'refused'}`};
+    }
+    if(row.state==='sending') {
+      // The runner left without an accept. The Store is the only place acceptance happens, so this is a pre-accept negative.
+      tx(()=>effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
+      return outcome(effectRow(db,expectedKey));
+    }
+    if(row.state==='host_accepted') await readBack({store,effects,command,row,queryId:queryId(),talk,now});
+    return outcome(effectRow(db,expectedKey));
+  }
+}
+
+/** v3:373 query(effect_key, generation, body_digest): ask the installation, read-only, what it observed, and settle a missing
+ *  receipt from its signed answer. No answer, or not_observed after an acceptance, leaves the effect uncertain: never resent. */
+export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now=Date.now}) {
+  const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
+    '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
+  return store.transaction(()=>{
+    const answer=final&&final.payload_b64?recordReceipt(store.db,effects,final,{now:now(),source:'query',queryId}):{ok:false,reason:'no_answer'};
+    if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
+      effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);
+    return answer;
+  });
+}
+
+function outcome(row) {
+  if(row.state==='turn_started'||row.state==='used') return {state:'delivered',effectKey:row.effect_key};
+  if(['host_accepted','uncertain'].includes(row.state)) return {state:'uncertain',reason:row.reason??row.state,effectKey:row.effect_key};
+  return {state:'held',reason:row.reason??row.state,effectKey:row.effect_key};
+}

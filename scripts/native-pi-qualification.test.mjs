@@ -9,6 +9,6 @@ test('Pi native extension: package configuration and original receipt protocol, 
   assert.deepEqual(contract.follow,['subagent_id','prior_request_id','assignment.request_id']);
   const extension=read('pi/dalan.mjs');
   assert.match(extension,/pi\.registerTool\(/);
-  assert.match(extension,/return ctx\.executeTool\(target\(action\), input, \{signal\}\)/);
+  assert.match(extension,/await ctx\.executeTool\(target\(action\), input, \{signal\}\)/);
   assert.match(extension,/mcp__dalan__/);
 });

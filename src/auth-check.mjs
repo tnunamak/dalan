@@ -45,7 +45,11 @@ export async function runAuthCheck({ home, workers, worker, request, operator, f
   let outcome, cleanupFailed = false, registeredClient=null, registrationCleanup=null;
   const approve = async ({ code }) => {
     if(!registeredClient) throw new Error('no self-check registration was recorded');
-    try { await request('/connect/approve', 'POST', { code, worker, replace: false, expected_client_id:registeredClient }, headers()); approved = true; }
+    try {
+      const view = await request('/connect/pending', 'GET', null, headers());
+      const plan = view.pending?.find(item => item.code?.replaceAll('-', '') === code.replaceAll('-', ''))?.plan_digest;
+      await request('/connect/approve', 'POST', { code, worker, replace: false, expected_client_id:registeredClient, plan_digest: plan }, headers()); approved = true;
+    }
     catch (error) { throw new Error(`the owner approval was refused: ${String(error?.message ?? error).split('\n')[0].replaceAll(code, '[code]').slice(0, 120)}`); }
   };
   try { await request('/connect/start', 'POST', { worker }, headers()); }

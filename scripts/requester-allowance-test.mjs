@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// v3 W6.2: a requester without the owner key gets one live text job and three independently initiated ones per ten minutes.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_REQUESTER_ALLOWANCE, assertRequesterAllowance, isTextJob, loadRequesterAllowance, migrateRequesterAllowance, recordRequesterJob } from '../src/requester-allowance.mjs';
+
+const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'requester-allowance-'));
+const file = path.join(dir, 'limits.json');
+const write = (value, mode = 0o600) => { fs.writeFileSync(file, JSON.stringify(value), { mode }); fs.chmodSync(file, mode); };
+try {
+  // The default is the v3 number; the owner approves more, or lifts the cap, in limits.json.
+  assert.deepEqual(DEFAULT_REQUESTER_ALLOWANCE, { maxLive: 1, maxPerWindow: 3, windowMs: 600000 });
+  assert.deepEqual(loadRequesterAllowance(file), DEFAULT_REQUESTER_ALLOWANCE, 'no file: default cap');
+  write({ main_thread_ids: [] }); assert.deepEqual(loadRequesterAllowance(file), DEFAULT_REQUESTER_ALLOWANCE, 'no key: default cap');
+  write({ requester_allowance: 'off' }); assert.equal(loadRequesterAllowance(file), null);
+  write({ requester_allowance: { max_live: 4, max_per_window: 20, window_minutes: 5 } });
+  assert.deepEqual(loadRequesterAllowance(file), { maxLive: 4, maxPerWindow: 20, windowMs: 300000 });
+  write({ requester_allowance: { max_live: 2 } });
+  assert.deepEqual(loadRequesterAllowance(file), { maxLive: 2, maxPerWindow: 3, windowMs: 600000 }, 'partial approval keeps the other defaults');
+  for (const bad of [true, 'ON', 0, [], { max_live: 0 }, { max_live: 1.5 }, { window_minutes: 0 }, { unknown: 1 }, { max_per_window: '3' }]) {
+    write({ requester_allowance: bad }); assert.throws(() => loadRequesterAllowance(file), /invalid requester_allowance/, JSON.stringify(bad));
+  }
+  write({ requester_allowance: 'off' }, 0o644); assert.throws(() => loadRequesterAllowance(file), /mode 0600/);
+
+  // A text job reads no repository.
+  assert.equal(isTextJob({ execution_scope: 'read-only', inputs: [] }), true);
+  assert.equal(isTextJob({ execution_scope: 'read-only', inputs: [{ github_repo: 'acme/project', base_sha: 'a'.repeat(40) }] }), false);
+  assert.equal(isTextJob({ execution_scope: 'implementation', inputs: [] }), false);
+
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT NOT NULL)');
+  migrateRequesterAllowance(db); migrateRequesterAllowance(db);
+  const add = (id, status, at) => { db.prepare('INSERT INTO assignments VALUES(?,?)').run(id, status); recordRequesterJob(db, id, at); };
+  const codeOf = (allowance, now) => { try { assertRequesterAllowance(db, allowance, now); return null; } catch (error) { return error; } };
+  const T = 1_800_000_000_000, A = DEFAULT_REQUESTER_ALLOWANCE;
+
+  assert.equal(codeOf(A, T), null, 'first job is admitted');
+  add('j1', 'queued', T);
+  const live = codeOf(A, T + 1000);
+  assert.equal(live.code, 'requester_live_text_job', 'a second job while one is live is refused');
+  assert.match(live.reasons[0].fix, /requester_allowance in limits\.json/);
+  assert.equal(live.verdict, 'reject');
+  assert.equal(codeOf(null, T + 1000), null, 'the owner lifted the cap');
+  assert.equal(codeOf({ ...A, maxLive: 5 }, T + 1000), null, 'the owner approved more live jobs');
+
+  db.prepare("UPDATE assignments SET status='finished' WHERE request_id='j1'").run();
+  assert.equal(codeOf(A, T + 2000), null, 'finished job frees the live slot');
+  add('j2', 'finished', T + 60_000); add('j3', 'finished', T + 120_000);
+  const rate = codeOf(A, T + 180_000);
+  assert.equal(rate.code, 'requester_rate_limit', 'the fourth job in ten minutes is refused');
+  assert.equal(rate.retry_after_seconds, 420, 'retry once the oldest of the three leaves the window');
+  assert.match(rate.reasons[0].message, /3 independently initiated text jobs per 10 minutes/);
+  assert.equal(codeOf(A, T + 600_001), null, 'the window moves on');
+  assert.equal(codeOf({ ...A, maxPerWindow: 4 }, T + 180_000), null);
+  console.log('requester allowance: ok');
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }

@@ -73,10 +73,11 @@ try {
   // the sweep
   {
     const s=fresh('sweep');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; sw_claimed is submitted first so it is the head when claimed.
+    s.submit(payload('sw_claimed',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_q_expired',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_q_live',iso(now+HOUR)),'thread-x','e','owner');
     s.submit(payload('sw_q_none'),'thread-x','e','owner');
-    s.submit(payload('sw_claimed',iso(now+MIN)),'thread-x','e','owner');
     s.submit(payload('sw_other_expired',iso(now+MIN)),'thread-x','e','owner',false,null,'normal',null,payload('sw_other_expired',iso(now+MIN)),null,'lark');
     const c=s.claim('sw_claimed','dot','local-principal',6);
     assert(s.sweepExpired().length===0,'swept before valid_until');
@@ -156,18 +157,20 @@ try {
   {
     const file=join(home,'v26.db');
     let s=new Store(file,{now:()=>now,limits});
-    s.submit(payload('mg_q',iso(now-MIN+2*MIN)),'thread-x','e','owner');s.submit(payload('mg_c',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_f',iso(now+HOUR)),'thread-x','e','owner');
+    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; jobs are submitted in claim order; mg_q stays queued.
+    s.submit(payload('mg_c',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_f',iso(now+HOUR)),'thread-x','e','owner');s.submit(payload('mg_q',iso(now-MIN+2*MIN)),'thread-x','e','owner');
     const c=s.claim('mg_c','dot','local-principal',6);const f=s.claim('mg_f','dot','local-principal',6);s.finish('mg_f',f.claim_id,'completed','x','y');
     preWorkerFixture(s);
-    s.db.exec('DROP INDEX assignments_expiry; ALTER TABLE assignments DROP COLUMN valid_until; ALTER TABLE assignments DROP COLUMN cancelled_reason; PRAGMA user_version=26;');s.db.close();
+    // A v26 database has no settlement trigger, which reads cancelled_reason.
+    s.db.exec('DROP TRIGGER settlement_terminal; DROP INDEX assignments_expiry; ALTER TABLE assignments DROP COLUMN valid_until; ALTER TABLE assignments DROP COLUMN cancelled_reason; PRAGMA user_version=26;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===83,'migration 27 version');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===86,'migration 27 version');
     const v=id=>s.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(id).valid_until;
     assert(v('mg_q')===iso(now+MIN)&&v('mg_c')===iso(now+HOUR)&&v('mg_f')===null,'backfill: '+JSON.stringify([v('mg_q'),v('mg_c'),v('mg_f')]));
     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id,'claim lost in migration 27');
     s.progress('mg_c',c.claim_id,'still valid','local-principal');
     assert(s.get('mg_q').status==='queued','migration cancelled something');
-    s.db.close();s=new Store(file,{now:()=>now,limits});assert(s.db.prepare('PRAGMA user_version').get().user_version===83,'reopen');s.db.close();
+    s.db.close();s=new Store(file,{now:()=>now,limits});assert(s.db.prepare('PRAGMA user_version').get().user_version===86,'reopen');s.db.close();
     log('migration 27 on a v26 database: columns and index added, open rows backfilled, claims stay valid, nothing cancelled');
   }
 

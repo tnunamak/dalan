@@ -158,7 +158,8 @@ try {
     const url = new URL(req.url, 'http://x'); let body = ''; for await (const c of req) body += c; const parsed = body ? JSON.parse(body) : {};
     fake.calls.push(`${req.method} ${url.pathname}${url.searchParams.get('dry_run') ? '?dry_run' : ''}`);
     const rid = url.searchParams.get('id');
-    if (url.pathname === '/status') return json(res, 200, { paused: false, counts: [] });
+    // One worker in the roster: the ACP adapter now resolves its default worker from /status (ea33eeef).
+    if (url.pathname === '/status') return json(res, 200, { paused: false, counts: [], by_worker: { dot: {} } });
     if (url.pathname === '/submit-preview') return fake.previewUnsupported?json(res,404,{error:'not found'}):json(res, 200, fake.dryRun ?? { dry_run: true, verdict: 'admissible', reasons: [] });
     if (url.pathname === '/submit') {
       const n = ++fake.submitSeen;

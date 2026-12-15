@@ -151,7 +151,7 @@ A schedule or hook in the worker's vendor tool is outside Dalan's supported path
 
 ## Service updates
 
-New installs enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. Installation with `--no-auto-update` disables the timer; `--auto-update` explicitly enables it. Reinstalling preserves the saved choice unless you pass one of those flags. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.
+New installs leave automatic updates off. Pass `--auto-update` to enable a daily update check: a systemd user timer on Linux (daily, up to one hour of random delay) and a launchd agent on macOS (every day at a fixed minute between 03:00 and 03:59 that depends on the home). On Linux, a missed run can run when the user manager next starts. On macOS, a check missed while the Mac is shut down or you are logged out is not caught up at the next login; run `dalan service update --check` yourself or wait for the next scheduled check. The install receipt records the installed version as `approved_release`. Reinstalling preserves the saved update preference unless you pass `--auto-update` or `--no-auto-update`. On Linux, the timer needs your systemd user manager to run; it does not configure login lingering.
 
 ```sh
 dalan service update --check
@@ -201,6 +201,23 @@ In `last_result`, `outcome` is `connector_refresh_required` for a staged release
 **Roll back by hand.** Dalan has no command that returns to an earlier version after a successful update. Only a failed switch rolls back, and it does so by itself. `dalan service update --retry` retries a release that was rolled back; it does not restore an older one. To go back after a bad update, run `dalan service auto-update off` so the timer does not switch again, then follow [upgrade and rollback](operations.md#upgrade-and-rollback): stop the service, restore compatible state, and run the older code. Do not edit `HOME/current` by hand.
 
 The `dalan` command on your PATH normally follows the service's current package, so `dalan --version` prints the version it is using. Run `DALAN_NO_FOLLOW=1 dalan --version` to check the copy installed on your PATH instead.
+
+## Steward schedule
+
+The steward publishes finished patches and repairs Dalan's own failing pull requests. `dalan service steward on` installs a systemd user timer that runs one pass (`dalan steward tick`) every five minutes, with up to 30 seconds of random delay. A missed run happens when the user manager next starts. The steward needs `gh` (signed in with `gh auth login`) and `git` on your PATH when you turn it on; the timer unit records their folders. A reinstall or update of the service writes the units again while the schedule is on. It is Linux only for now; on macOS the command refuses and changes nothing.
+
+```sh
+dalan service steward on
+dalan service steward off
+dalan service status --json
+```
+
+`off` stops the timer and keeps the units and the steward's records. `dalan service uninstall` removes the units. Each pass writes `steward/last-pass.json` in the bridge's data folder. The bridge reads that file, which is how it notices when the passes stop. `dalan status --json` shows `steward: {enabled, last_pass_at, age_seconds, ok, errors}`; nothing is raised while the steward is off.
+
+Two alerts use the same once-per-episode channel as the other bridge alerts (a condition must last 30 minutes before it pages):
+
+- `steward_stale`: the steward is on, but no pass has finished in three periods (15 minutes), or none has ever finished. The timer or the pass is not running. Check `systemctl --user status <unit>-steward.timer` and run `dalan steward status`.
+- `steward_failing`: the last pass finished with an error. The alert names the first one. Run `dalan steward status` for the full list.
 
 ## Remove the service
 

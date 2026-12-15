@@ -8,6 +8,12 @@ const allowedId=/^[A-Za-z0-9_.:-]{1,128}$/;
 const invalid=()=>new RequestMalformedError('A single bounded text message and stable message ID are required.');
 const unsupported=()=>new UnsupportedOperationError('Only text submission, task status, and cancellation are supported.');
 
+// Startup rule for the inbound face, shared by the server and the offline pre-restart check.
+export function assertA2aRequesterConfig({builtin,worker,connection,target,workers}) {
+  if(!builtin||!worker||!connection||!target||worker===target||!workers.workers.has(worker)||!workers.workers.has(target))
+    throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
+}
+
 export function createA2aRequester({db,endpoint,worker,authorize,credential,admin,redact=x=>x}) {
   const uri=new URL(endpoint);
   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
@@ -104,7 +110,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
       if(!existing.submitted){
         const owner=token(existing);
         let admitted;
-        try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,
+        try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,consumer:`subagent:${existing.context_id}`,action:'return the result to the A2A client that sent the task',
           command_key:existing.task_id,worker,execution:'worker',delivery:'none',
           assignment:{schema_version:1,request_id:existing.task_id,brief:text,inputs:[],scope_paths:[],
             execution_scope:'read-only',expected_output:'A text result.'},
