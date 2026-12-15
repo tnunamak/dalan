@@ -4,14 +4,14 @@ const benchmarkWorkers=['dot','muse'];
 // Match the worker profile's identity vocabulary without reading it or inferring an installed worker list.
 const namedWorker=worker=>typeof worker==='string'&&/^[a-z][a-z0-9_-]{0,31}$/.test(worker)&&worker!=='pool'&&worker!=='unknown';
 const emptyWorker=()=>({claimed_ms:0,attributed_closed_attempts:0,attributed_active_attempts:0,
-  unknown_attempt_ends:0,observed_substantive_ms:0,unknown_substantive_starts:0});
+  unknown_attempt_ends:0,observed_substantive_ms:0,unknown_substantive_starts:0,exact_reads:0,use_receipts:0});
 const isProbe=id=>/^release_probe_[a-f0-9]{44}$/.test(id);
 const identity=attemptKey;
 const dayMs=86_400_000;
 const elapsed=(a,b)=>Math.max(0,b-a);
 const clean=Math.round;
 
-export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[]}){
+export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,handoffs=[],reads=[],uses=[]}){
   const start=Date.parse(day+'T00:00:00.000Z');
   if(typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||!Number.isFinite(start)||
     new Date(start).toISOString().slice(0,10)!==day||!Number.isFinite(now)||now<start)throw Error('invalid UTC report day');
@@ -60,6 +60,15 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
     row.claimed_slot_hours=clean(row.claimed_ms/3600)/1000;
     row.observed_substantive_slot_hours=clean(row.observed_substantive_ms/3600)/1000;
   }
+  // A finish alone is neither a read nor a use. Each distinct job counts once per day, for the worker that finished it.
+  for(const [rows,field] of [[reads,'exact_reads'],[uses,'use_receipts']]){
+    const seen=new Set();
+    for(const row of rows){
+      const at=ms(row.at);
+      if(!(at>=start)||!(at<end)||isProbe(row.request_id)||!namedWorker(row.worker)||seen.has(row.request_id))continue;
+      seen.add(row.request_id);rowFor(row.worker)[field]++;
+    }
+  }
   const counts={observed_eligible:0,verified_dalan:0,observed_local:0,unknown_route:0,denominator:null};
   const unique=new Map();
   for(const row of handoffs){
@@ -81,8 +90,15 @@ export function releaseAdoptionReport({day,now=Date.now(),jobs,events,claims,han
   const workers=Object.fromEntries([...benchmarkWorkers,...additional].map(name=>[name,output.get(name)]));
   return {day,coverage:'retained live claim events; caller-waiting owner-bound subset, not all user work; benchmark workers always have rows, other names require observations; not worker configuration or capacity',
     workers,excluded_attempts:excluded,unattributed_attempts:unattributed,
+    reads_and_use_coverage:'exact_reads counts distinct jobs whose named consumer read the exact result that day (a read by anyone else leaves no receipt); use_receipts counts distinct jobs the owner recorded as used that day (integrate with a revision and receipt); a finish alone counts in neither; worker is the one that finished the job',
     handoffs:{...counts,coverage:'supplied eligible observations only; no fleet-wide denominator'}};
 }
+
+// The SQL pre-filter only bounds the scan; the pure report applies the exact day rule again.
+const dayBounds=(day,now)=>{
+  const start=Date.parse(day+'T00:00:00.000Z');
+  return [new Date(start).toISOString(),new Date(Math.min(start+dayMs,now)).toISOString()];
+};
 
 export function collectReleaseAdoption(db,{day,now,handoffs}){
   // No prompt, result, note, token or user text is selected from the database.
@@ -94,5 +110,10 @@ export function collectReleaseAdoption(db,{day,now,handoffs}){
     FROM lifecycle_events WHERE source='live' AND type IN (${WORK_TIMING_TYPES})
     AND at <= ? ORDER BY id`).all(new Date(now).toISOString());
   const claims=db.prepare("SELECT request_id,worker,claim_id,epoch,lease_deadline_at,state FROM claims WHERE state='active'").all();
-  return releaseAdoptionReport({day,now,jobs,events,claims,handoffs});
+  // Both tables are append-only. The worker is the one that finished the job (reports.worker); the day is filtered by the pure report.
+  const reads=db.prepare(`SELECT c.request_id,c.at,r.worker FROM consumption_receipts c JOIN reports r ON r.request_id=c.request_id
+    WHERE c.at >= ? AND c.at < ?`).all(...dayBounds(day,now));
+  const uses=db.prepare(`SELECT u.request_id,u.at,r.worker FROM owner_use_receipts u JOIN reports r ON r.request_id=u.request_id
+    WHERE u.at >= ? AND u.at < ?`).all(...dayBounds(day,now));
+  return releaseAdoptionReport({day,now,jobs,events,claims,handoffs,reads,uses});
 }
