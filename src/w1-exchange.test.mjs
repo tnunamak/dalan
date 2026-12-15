@@ -81,9 +81,10 @@ test('pending-start is clamped to the earlier job, grant and run bound and recor
   assert.equal(clamped.bound_ms,90_000);
   assert.equal(pendingStartBound({...base,runCapMs:start+20_000}).bound_ms,20_000);
   assert.equal(pendingStartBound({...base,jobDeadlineMs:start-1}).bound_ms,0);
-  const policy={...W1_PENDING_START_POLICY,qualified_routes:{[worker]:{pending_start_ms:200_000}}};
-  const fast=pendingStartBound({...base,policy});
+  // R3: a route record's pending_start_ms qualifies the route; it is never above the 90 s ceiling.
+  const fast=pendingStartBound({...base,routePendingStartMs:200_000});
   assert.equal(fast.bound_ms,W1_PENDING_START_POLICY.ceiling_ms);
   assert.equal(fast.policy,'qualified:'+worker);
-  assert.equal(pendingStartBound({...base,policy,leaseDeadlineMs:start+10_000}).bound_ms,10_000);
+  assert.equal(pendingStartBound({...base,routePendingStartMs:45_000}).bound_ms,45_000);
+  assert.equal(pendingStartBound({...base,routePendingStartMs:45_000,leaseDeadlineMs:start+10_000}).bound_ms,10_000);
 });
