@@ -748,5 +748,7 @@
   "node scripts/status-query-plan-test.mjs",
   "node --test scripts/w2-resume-permissions-test.mjs",
   "node --test scripts/w2-resume-fetch-http-test.mjs",
-  "node scripts/continuation-used-test.mjs"
+  "node scripts/continuation-used-test.mjs",
+  "node --test scripts/w5-check-stop-visible-test.mjs",
+  "node scripts/w5-check-stop-workspace-test.mjs"
 ]
