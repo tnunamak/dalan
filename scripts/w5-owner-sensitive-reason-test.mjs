@@ -83,22 +83,39 @@ test('the reason settles the owner leg typed not run, and its fix covers both ca
   assert.match(notRunFix('scope_paths_read_isolation_unavailable').join('\n'), /repository-wide read/, 'a real narrowed scope keeps its advice');
 });
 
-// The clause "or rely on the worker's verified check" is offered only when a worker check completed on the delivered change
-// (v3 Amendment 3 item 4). A patch-only result has no check to rely on.
+// A successful exact-diff check is different from a check that merely stopped running.
 test('the fix names the worker check only when one completed on the delivered change', () => {
   const patch = 'a'.repeat(64);
-  const job = checks => ({ request_id: 'req_x', status: 'finished', assignment: { inputs: [{ github_repo: 'example-owner/fixture' }] },
-    report: { workspace_evidence: { patch_artifact: { sha256: patch }, checks },
+  const job = (checks, liveChecks) => ({ request_id: 'req_x', status: 'finished', assignment: { inputs: [{ github_repo: 'example-owner/fixture' }] },
+    checks: liveChecks, report: { workspace_evidence: { patch_artifact: { sha256: patch }, checks },
       delegated_result: { verification: { state: 'not_run', reason: REASON } } } });
-  const fix = checks => verificationEvidence(job(checks)).reasons.find(entry => entry.reason === REASON).fix.join('\n');
+  const fix = (checks, liveChecks) => verificationEvidence(job(checks, liveChecks)).reasons.find(entry => entry.reason === REASON).fix.join('\n');
   const clause = /or rely on the worker's verified check/;
+  const passed = { check_id: 'verify', status: 'completed', phase: 'check', exit_code: 0, diff_sha256: patch };
   assert.doesNotMatch(fix(undefined), clause, 'patch-only result: no worker check');
   assert.doesNotMatch(fix([]), clause);
   assert.match(fix(undefined), /remove them from the tree, or remove them from your sensitive-paths policy if they aren't secret\./);
-  assert.match(fix([{ check_id: 'verify', status: 'completed', diff_sha256: patch }]), clause, 'a completed check on the delivered change');
-  assert.match(fix([{ check_id: 'verify', status: 'completed', diff_sha256: patch }]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or rely on the worker's verified check\./);
-  assert.doesNotMatch(fix([{ check_id: 'verify', status: 'completed', diff_sha256: 'b'.repeat(64) }]), clause, 'a check on an earlier change');
-  assert.doesNotMatch(fix([{ check_id: 'verify', status: 'failed', diff_sha256: patch }]), clause, 'a failed check');
+  assert.doesNotMatch(fix([{ ...passed, exit_code: 1 }]), clause, 'a completed failing check');
+  assert.doesNotMatch(fix([{ ...passed, phase: 'install' }]), clause, 'installation is not a check');
+  assert.doesNotMatch(fix([{ ...passed, phase: undefined }]), clause, 'a missing phase is not a pass');
+  assert.doesNotMatch(fix([{ ...passed, timed_out: true }]), clause, 'a timed-out check');
+  assert.doesNotMatch(fix([{ ...passed, cancelled: true }]), clause, 'a cancelled check');
+  assert.doesNotMatch(fix([{ ...passed, skipped_segments: 1 }]), clause, 'a partial check');
+  assert.doesNotMatch(fix([{ ...passed, diff_sha256: 'b'.repeat(64) }]), clause, 'a check on an earlier change');
+  assert.doesNotMatch(fix([{ ...passed, status: 'failed' }]), clause, 'a failed check');
+  assert.match(fix([passed]), clause);
+  assert.match(fix([passed]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or rely on the worker's verified check\./);
+
+  const { phase, ...row } = passed;
+  assert.match(fix(undefined, [{ ...row, evidence: JSON.stringify({ phase }) }]), clause, 'a later check with JSON evidence');
+  assert.match(fix(undefined, [{ ...row, evidence: { phase } }]), clause, 'a later check with object evidence');
+  assert.doesNotMatch(fix(undefined, [{ ...row, evidence: { phase, cancelled: true } }]), clause, 'cancelled in the receipt');
+  assert.doesNotMatch(fix(undefined, [{ ...row, evidence: '{' }]), clause, 'malformed evidence');
+});
+
+test('unknown reasons do not expand check-clause placeholders', () => {
+  const unknown = 'future_{worker_check}{worker_check_or}';
+  assert.equal(notRunFix(unknown, { workerChecked: true })[0], 'Dalan did not check it (' + unknown + ').');
 });
 
 test('the owner verification launch uses both decisions', () => {

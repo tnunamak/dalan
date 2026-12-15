@@ -158,15 +158,36 @@ const FIXES = {
 };
 export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
 export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false } = {}) {
-  const fix = FIXES[reason] ?? ['Dalan did not check it (' + reason + ').', publish];
-  return fix.map(line => line.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID')
-    .replaceAll('{worker_check_or}', workerChecked ? ', ' : ', or ')
-    .replaceAll('{worker_check}', workerChecked ? ', or rely on the worker\'s verified check' : ''));
+  const fix = Object.hasOwn(FIXES, reason) ? FIXES[reason] : null;
+  const lines = fix ?? ['Dalan did not check it (' + reason + ').', publish];
+  return lines.map(line => {
+    const filled = fix && reason === 'owner_verification_sensitive_paths_present'
+      ? line.replaceAll('{worker_check_or}', workerChecked ? ', ' : ', or ')
+        .replaceAll('{worker_check}', workerChecked ? ', or rely on the worker\'s verified check' : '')
+      : line;
+    return filled.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID');
+  });
 }
-// A worker check that completed on exactly the delivered change. Only then can an owner rely on it.
+
+function checkEvidence(value) {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+// Only a passing check on the delivered change is something an owner can rely on.
 export const workerCheckedDelivered = job => {
-  const patch = jobPatchSha256(job), checks = job?.report?.workspace_evidence?.checks;
-  return !!patch && Array.isArray(checks) && checks.some(check => check?.status === 'completed' && check.diff_sha256 === patch);
+  const patch = jobPatchSha256(job);
+  if (!patch) return false;
+  const passed = (row, phase, evidence = null) =>
+    row?.status === 'completed' && row.diff_sha256 === patch && phase === 'check' && row.exit_code === 0 &&
+    !row.timed_out && !row.cancelled && !row.skipped_segments &&
+    !evidence?.timed_out && !evidence?.cancelled && !evidence?.skipped_segments;
+  const snapshot = job?.report?.workspace_evidence?.checks;
+  if (Array.isArray(snapshot) && snapshot.some(row => passed(row, row?.phase))) return true;
+  return Array.isArray(job?.checks) && job.checks.some(row => {
+    const evidence = checkEvidence(row?.evidence);
+    return passed(row, evidence?.phase, evidence);
+  });
 };
 
 // The bridge's own verdict, only from the bridge-derived delegated result (issuer bridge_finish).
