@@ -18,7 +18,9 @@ const wantJson = flag('--json');
 const only = opt('--traces')?.split(',');
 const outFile = opt('--out');
 
-const canon = v => Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
+// undefined is encoded explicitly: JSON.stringify drops undefined-valued keys, which would let {a:1, extra:undefined} equal {a:1}.
+const UNDEFINED = '\u0000undefined';
+const canon = v => v === undefined ? UNDEFINED : Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
 const same = (a, b) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 // Diagnostic only (never counts toward PASS): the step differs from the golden only by journal granularity, i.e. revision/seq/id
 // numbering, lease times, and domain events the bridge never journals. Used to separate "concept absent" from semantic differences.
