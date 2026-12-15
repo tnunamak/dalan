@@ -104,15 +104,16 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
+  // The unseen counts and the two counts further down are kept up to a minute (Store.cachedStatusRead), so each line says when it
+  // was counted.
+  const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
-  if(unseenLine) lines.push(unseenLine);
+  if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
   }
-  // Both counts below are kept up to a minute (Store.cachedStatusRead), so each line says when it was counted.
-  const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
   const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
   const use = status?.use_states;

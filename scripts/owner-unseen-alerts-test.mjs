@@ -42,7 +42,7 @@ test('a bridge with no owner thread counts every alert the owner has not seen, a
   assert.equal(unseen.reason,'no_owner_thread');
   assert.ok(unseen.oldest_age_seconds>=3600);
   const text=formatStatusSummary({owner_attention:status(),by_worker:{},counts:[]},{home:'/h'});
-  assert.match(text,/Owner alerts not seen: 1 blocked note, 1 blocked result, 1 question, 1 held, 1 refused note \(oldest \d+h\) - no alert channel set; run `dalan inbox`/);
+  assert.match(text,/Owner alerts not seen: 1 blocked note, 1 blocked result, 1 question, 1 held, 1 refused note \(oldest \d+h\) - no alert channel set; run `dalan inbox` \(counted \d\d:\d\d:\d\d UTC\)$/m,'the line says when the counts were taken');
 });
 
 test('the counts drop once the owner answers, reads or settles each item',()=>{
@@ -66,4 +66,16 @@ test('with an owner thread the counts stay and the reason is not the missing cha
   const withThread=attentionStatus(store.db,'thread-1',true,null);
   assert.equal(withThread.unseen.counts.open_questions,1);
   assert.equal(withThread.unseen.reason,'unread');
+});
+
+test('a blocked note is a line that starts with BLOCKED:, the way the worker tools define it',()=>{
+  const before=counts().blocked_notes;
+  const mid=open('unseen-mid-line');
+  store.progress('unseen-mid-line',mid.claim_id,'Not BLOCKED: just quoting the word',subject,false,'dot');
+  assert.equal(counts().blocked_notes,before,'BLOCKED: in the middle of a line is not a blocked note');
+  const later=open('unseen-later-line');
+  store.progress('unseen-later-line',later.claim_id,'Progress so far.\nBLOCKED: need the fixture key',subject,false,'dot');
+  const lead=open('unseen-leading-blank');
+  store.progress('unseen-leading-blank',lead.claim_id,'  blocked: lower case, after blanks',subject,false,'dot');
+  assert.equal(counts().blocked_notes,before+2,'a later line, or a first line after blanks in any case, starts a blocked note');
 });
