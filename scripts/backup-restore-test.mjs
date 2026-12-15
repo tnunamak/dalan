@@ -8,6 +8,8 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
@@ -58,6 +60,61 @@ const restoreFail = async (home, file, code, ...more) => {
 };
 const stageDirs = data => fs.readdirSync(data).filter(name => name.startsWith('.restore-stage-'));
 const asideFiles = data => fs.readdirSync(data).filter(name => name.startsWith('bridge.db.replaced-') && !/-(wal|shm|journal)$/.test(name));
+
+// A second thread holds an EXCLUSIVE lock on `db` and releases it about 300 ms after `open` starts. Opening runs synchronously on this
+// thread, so the lock can only clear while `open` is blocked if another thread holds it. `open` must wait for it, not fail at once.
+async function whileBrieflyLocked(db, open) {
+  const latch = new SharedArrayBuffer(4);
+  const ready = new Int32Array(latch);
+  const locker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const lock = new DatabaseSync(workerData.db);
+    const ready = new Int32Array(workerData.latch);
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      parentPort.postMessage('locked');
+      Atomics.wait(ready, 0, 0, 5000);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      lock.exec('COMMIT');
+    } finally {
+      lock.close();
+    }
+  `, { eval: true, workerData: { db, latch } });
+  const exited = once(locker, 'exit');
+  // If launch or lock acquisition fails, the message wait reports the original error.
+  void exited.catch(() => {});
+  try {
+    assert.deepEqual(await once(locker, 'message'), ['locked']);
+    Atomics.store(ready, 0, 1);
+    Atomics.notify(ready, 0);
+    open();
+    assert.deepEqual(await exited, [0]);
+  } finally {
+    await locker.terminate();
+  }
+}
+const archiveFile = () => {
+  const { db } = makeHome();
+  const seed = new DatabaseSync(db);
+  seed.exec('PRAGMA journal_mode=DELETE; CREATE TABLE dalan_archive (created_at_ms INTEGER, source_schema INTEGER, note TEXT);');
+  seed.close();
+  return db;
+};
+
+test('Store waits for a short SQLite lock before checking the archive marker', async () => {
+  const db = archiveFile();
+  // The typed verdict proves the initial catalog read waited without involving upgrades or owner configuration.
+  await whileBrieflyLocked(db, () => assert.throws(() => openStore(db), { code: 'archive_not_writable' }));
+});
+
+test('backup waits for a short SQLite lock before checking the archive marker, so a locked archive is still refused', async () => {
+  const db = archiveFile();
+  const out = path.join(path.dirname(db), 'locked-archive.bak');
+  // Without the wait, the marker read fails at once, the archive check is skipped, and backup goes on to its next refusal.
+  await whileBrieflyLocked(db, () => assert.throws(() => backupDatabase(db, { out }), { code: 'archive_not_writable' }));
+  assert.ok(!fs.existsSync(out));
+});
 
 test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, original jobs are back', async () => {
   const { home, data, db } = makeHome();
