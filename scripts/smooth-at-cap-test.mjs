@@ -109,9 +109,10 @@ try {
     assert.deepEqual(s.queuedRows().map(r=>r.request_id),['newer','old'],'dispatch order agrees');
     assert.equal(s.admissionAnswer(W,'read-only','normal').ahead.count,2,'a new job sees both ahead of it');
     const first=s.admissionAnswer(W,'read-only','normal',{excludeIds:['old']}).ahead.count;
-    assert.equal(first,fair?1:0,'the queue position of the requeued job counts the job already waiting');
+    // 5b49394b: the position shown matches the start order, so the job already waiting counts with fair_requeue on or off.
+    assert.equal(first,1,'the queue position of the requeued job counts the job already waiting');
   }
-  pass('fair requeue: an expired job goes behind waiting jobs; off, it keeps the head');
+  pass('requeue: an expired job goes behind waiting jobs, with fair_requeue on or off');
 
   // C. Repeat-expiry stop.
   {
