@@ -20,22 +20,25 @@ export function routeDecision(input) {
     if (!WORKER_ROUTES.includes(route_id) && !(route.pairing ?? []).includes(paired_route)) return no(`${paired_route} is not a pairing of ${route_id}`);
     if (route.serving_release_id !== serving_release_id)
       return no(`record ${route_id} is for serving release ${route.serving_release_id ?? 'none'}, not ${serving_release_id}`);
-    let decision;
+    let decision, workerRefs = [];
     if (WORKER_ROUTES.includes(route_id)) decision = pairingQualified(record, paired_route, opts);
     else {
       decision = qualificationDecision(record, opts);
       // A requester pairing is two-sided: the worker route must also be qualified for this requester (its own receipts, and its activation receipt when it claims one).
       const worker = all.find(r => r.route?.route_id === paired_route);
       if (decision.qualified && !worker) decision = {qualified: false, reasons: [`no route record for ${paired_route}`]};
+      else if (decision.qualified && worker.route.serving_release_id !== serving_release_id)
+        decision = {qualified: false, reasons: [`${paired_route} side is for serving release ${worker.route.serving_release_id ?? 'none'}, not ${serving_release_id}`]};
       else if (decision.qualified) {
         const other = pairingQualified(worker, route_id, opts);
         if (!other.qualified) decision = {qualified: false, reasons: other.reasons.map(x => `${paired_route} side: ${x}`)};
+        else workerRefs = (worker.receipts ?? []).filter(r => r.paired_route === route_id && r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer)).map(ref);
       }
     }
     if (!decision.qualified) return {qualified: false, reasons: decision.reasons, receipt_refs: []};
     const refs = (record.receipts ?? []).filter(r => r.paired_route === paired_route && r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer)).map(ref);
     if (!refs.length) return no('qualified without a live receipt for this pairing');
-    return {qualified: true, reasons: decision.reasons ?? [], receipt_refs: refs};
+    return {qualified: true, reasons: decision.reasons ?? [], receipt_refs: [...refs, ...workerRefs]};
   } catch (error) {
     return no(`route decision unavailable: ${String(error?.message ?? error)}`);
   }

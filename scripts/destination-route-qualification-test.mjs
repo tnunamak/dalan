@@ -13,7 +13,7 @@ import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {registerDestination,routeQualification,routeQualifications} from '../src/destinations/index.mjs';
 import {formatStatusSummary} from '../src/status-summary.mjs';
-import {t3ConsumerReachable} from '../qualification/route-decision.mjs';
+import {t3ConsumerReachable,routeDecision} from '../qualification/route-decision.mjs';
 import {loadRouteRecords} from '../qualification/route-records.mjs';
 import {writeRouteRecords} from '../src/test-support/route-records-fixture.mjs';
 
@@ -65,6 +65,11 @@ test('the t3 route reads qualified only when both pairings are proven on the nam
     const oneSided=loadRouteRecords(new URL(`file://${writeRouteRecords(path.join(dir,'one-sided'),{callers:['cli'],requesters:['t3-child-worker-a','t3-child-worker-b']})}/`));
     assert.equal(t3ConsumerReachable('dot',oneSided,{serving_release_id:RELEASE}),false,'the worker side has no receipts for the t3 caller');
     assert.equal(routeQualification('t3',{records:oneSided,serving_release_id:RELEASE}).qualification,'compatibility');
+    // The worker side must be on the same release as the one asked about.
+    const skewed=both.map(r=>r.route.route_id==='chatgpt-dots'?{...r,route:{...r.route,serving_release_id:'c'.repeat(64)}}:r);
+    assert.equal(t3ConsumerReachable('dot',skewed,{serving_release_id:RELEASE}),false,'the worker side is on another release');
+    const named2=routeDecision({route_id:'t3-child-worker-a',paired_route:'chatgpt-dots',serving_release_id:RELEASE,records:both});
+    assert.ok(named2.receipt_refs.length>5,'receipt refs name the worker-side receipts too');
     assert.equal(t3ConsumerReachable('someone-else',both,{serving_release_id:RELEASE}),false,'a worker no route names has no t3 route');
     assert.equal(t3ConsumerReachable('dot',loadRouteRecords(),{serving_release_id:RELEASE}),false,'committed records qualify nothing');
   } finally { rmSync(dir,{recursive:true,force:true}); }
