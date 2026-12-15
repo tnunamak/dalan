@@ -141,13 +141,15 @@ export function liveReceipts(records, observation, db) {
     // A run for an adapter case belongs to the routes whose adapter declares that case.
     const takers = run.adapter_case == null ? sides : sides.filter(s => (s.record.route.adapter_cases ?? []).some(c => c.capability === run.adapter_case));
     if (!takers.length) throw new Error(`run ${i}: adapter case ${run.adapter_case} is listed by neither route`);
+    const red = run.red_mutation;
+    const redMutation = red == null ? null : {...red, scenario_id: red.scenario_id ?? SCENARIO_T_IDS[run.scenario]};
     for (const {self, partner, record} of takers) {
       const receipt = {
         receipt_id: `${observation.wave_id}/${run.requester}+${run.worker}/${run.scenario}${run.adapter_case == null ? '' : `/${run.adapter_case}`}`, scenario: run.scenario,
         outcome_kind: 'live', outcome: run.outcome, issuer: observation.issuer, issued_on: observation.observed_on,
         evidence_ref: run.evidence_ref, work_id: run.work_id, attempt_id: run.attempt_id ?? null, paired_route: partner,
         wake_enabled: run.wake_enabled === true, activated_run: run.activated_run ?? null,
-        scenario_id: run.scenario_id ?? SCENARIO_T_IDS[run.scenario], red_mutation: run.red_mutation ?? null, adapter_case: run.adapter_case ?? null,
+        scenario_id: run.scenario_id ?? SCENARIO_T_IDS[run.scenario], red_mutation: redMutation, adapter_case: run.adapter_case ?? null,
         store_binding: {method: LIVE_STORE_METHOD, verified_on: today()},
       };
       const problems = receiptProblems(record, receipt, {db, records});
@@ -169,11 +171,12 @@ export function applyMeta(record, observation) {
       if (meta[key] !== undefined) next.pins[key] = meta[key];
     for (const key of ['client_version', 'client_source_pin', 'mcp_revision', 'feature_flags', 'auth_mode', 'adapter_version'])
       if (meta[key] !== undefined) next.route[key] = meta[key];
-    if (meta.activation) {
+    // Observation metadata without activation cannot waive a declared push requirement.
+    if (meta.activation && (meta.activation.claimed === true || !next.route.activation_claimed)) {
       next.route.activation_claimed = meta.activation.claimed === true;
       next.route.activation_mechanism = meta.activation.mechanism ?? null;
       next.route.activation_target = meta.activation.target ?? null;
-      next.activation = meta.activation.claimed ? meta.activation.kind : 'unknown';
+      next.activation = meta.activation.claimed ? meta.activation.kind : (next.activation === 'poll' ? 'poll' : 'unknown');
       if (meta.activation.claimed && !next.route.required_scenarios.includes('activation')) next.route.required_scenarios.push('activation');
     }
   }

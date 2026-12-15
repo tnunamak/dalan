@@ -17,7 +17,7 @@ import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
   adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES,
 } from '../qualification/route-records.mjs';
-import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
+import {ingest as ingestObserved, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
 import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
 
@@ -25,6 +25,12 @@ const root = new URL('..', import.meta.url);
 const ajv = new Ajv({allErrors: true}); addFormats(ajv);
 const validate = ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json', root), 'utf8')));
 const records = loadRouteRecords();
+// Generic packet fixtures omit activation. Production assertions below use the committed declarations.
+const fixtureRecords = structuredClone(records);
+const fixtureDot = fixtureRecords.find(r => r.route.route_id === 'chatgpt-dots');
+Object.assign(fixtureDot.route, {activation_claimed: false, activation_mechanism: null, activation_target: null, required_scenarios: [...PACKET]});
+fixtureDot.activation = 'unknown';
+const ingest = options => ingestObserved({records: fixtureRecords, ...options});
 const workerOf = Object.fromEntries(records.filter(r => r.route.role === 'worker').map(r => [r.route.route_id, r.route.worker_name]));
 const RELEASE = 'a'.repeat(64);
 const payload = id => ({schema_version: 1, request_id: id, brief: 'Synthetic route case', inputs: [], execution_scope: 'read-only', expected_output: 'text'});
@@ -80,6 +86,23 @@ test('committed route records are valid, one per selected route, and unqualified
   // routes add one worker each for a T3 child (the facade is bound to one worker) and both workers for stdio MCP and the CLI.
   assert.equal(pairings(records).length, 8, 'Codex caller runs are reserved (Amendment 10)');
   assert.equal(wavePlan(records)[0].steps.length, PACKET.length);
+});
+
+test('committed Dots requires T14 and committed Muse stays poll-only', () => {
+  const dots = byId(records, 'chatgpt-dots'), muse = byId(records, 'muse-hosted');
+  assert.equal(dots.activation, 'native_endpoint');
+  assert.equal(dots.route.activation_claimed, true);
+  assert.deepEqual(dots.route.required_scenarios, [...PACKET, 'activation']);
+  assert.match(qualificationDecision(dots).reasons.join(), /no live activated-run receipt/);
+  assert.equal(muse.activation, 'poll');
+  assert.equal(muse.route.activation_claimed, false);
+  assert.deepEqual(muse.route.required_scenarios, PACKET);
+  assert.doesNotMatch(qualificationDecision(muse).reasons.join(), /activation mechanism|activated-run receipt/);
+
+  const wave = ingestObserved({observation: observation(), dbFile});
+  assert.equal(byId(wave.records, 'chatgpt-dots').route.activation_claimed, true);
+  assert.equal(wave.decisions.find(d => d.route === 'chatgpt-dots').qualified, false);
+  assert.equal(byId(wave.records, 'muse-hosted').activation, 'poll');
 });
 
 test('a complete live wave bound to the store qualifies every route, and the records validate', () => {
@@ -155,6 +178,7 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   for (const r of live) for (const x of r.receipts) {
     assert.equal(x.scenario_id, SCENARIO_T_IDS[x.scenario]);
     assert(x.red_mutation.description && x.red_mutation.evidence_ref);
+    assert.equal(x.red_mutation.scenario_id, x.scenario_id);
   }
   const edit = (id, fn) => { const r = structuredClone(byId(live, id)); fn(r.receipts[0]); return qualificationDecision(r).reasons.join(); };
   assert.match(edit('muse-hosted', x => { delete x.red_mutation; }), /needs a red mutation/);
@@ -165,6 +189,8 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   assert.match(edit('muse-hosted', x => { delete x.scenario_id; }), /scenario_id must be T1 for submit, not missing/);
   assert.match(edit('muse-hosted', x => { x.scenario_id = 'T5'; }), /scenario_id must be T1 for submit, not T5/);
   assert.match(edit('muse-hosted', x => { x.scenario_id = 'T18'; }), /scenario_id must be T1/);
+  assert.match(edit('muse-hosted', x => { delete x.red_mutation.scenario_id; }), /red mutation scenario_id must match/);
+  assert.match(edit('muse-hosted', x => { x.red_mutation.scenario_id = 'T5'; }), /red mutation scenario_id must match/);
   const dropped = structuredClone(byId(live, 'muse-hosted')); delete dropped.receipts[0].red_mutation;
   assert.equal(validate(dropped), false, 'the schema also requires a red mutation on a live receipt');
   const badId = structuredClone(byId(live, 'muse-hosted')); badId.receipts[0].scenario_id = 'T18';
@@ -185,7 +211,10 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   }
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: {description: 'x', evidence_ref: runs[0].evidence_ref}}]}), dbFile}), /red run must be recorded apart/);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], scenario_id: 'T5'}]}), dbFile}), /scenario_id must be T1 for submit/);
-  assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, runs[0].red_mutation);
+  const stamped = {...runs[0].red_mutation, scenario_id: SCENARIO_T_IDS[runs[0].scenario]};
+  assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, stamped);
+  const wrongRed = {...runs[0], red_mutation: {...stamped, scenario_id: 'T5'}};
+  assert.throws(() => ingest({observation: observation({runs: [wrongRed]}), dbFile}), /red mutation scenario_id must match/);
 });
 
 test('route outcomes include every live receipt and cannot qualify a mixed run', () => {

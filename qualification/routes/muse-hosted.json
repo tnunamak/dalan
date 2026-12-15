@@ -15,7 +15,7 @@
     "worker"
   ],
   "continuity": "unknown",
-  "activation": "unknown",
+  "activation": "poll",
   "capabilities": [
     {
       "name": "private_loopback",
@@ -269,7 +269,7 @@
       "live": "not_run"
     },
     "unresolved_assumptions": [
-      "Poll-only versus activation is undecided (v3 requires a T14 receipt only if the route advertises activation). Until decided this record claims polling and durable recovery only.",
+      "Muse polls for work and recovers it by durable ID. It claims no bridge-push activation: no T14 receipt is required or credited. The route stays unqualified pending its live packet.",
       "Hosted client version and negotiated MCP revision are not recorded."
     ]
   },

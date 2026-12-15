@@ -106,6 +106,7 @@
         "host_schedule",
         "host_event",
         "native_endpoint",
+        "poll",
         "unknown"
       ]
     },
@@ -593,10 +594,15 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
+                  "scenario_id",
                   "description",
                   "evidence_ref"
                 ],
                 "properties": {
+                  "scenario_id": {
+                    "type": "string",
+                    "pattern": "^T([1-9]|1[0-7])$"
+                  },
                   "description": {
                     "type": "string",
                     "minLength": 1
