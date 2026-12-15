@@ -109,7 +109,10 @@ test('a takeover after a lease expiry waits behind older queued work of its doma
   f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-first', 60000);
   f.tick(3600000 + 60000);
   const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
-  // Another credential: the first run's own credential resuming its held run is not a fresh grant (line 193) and keeps it.
+  // The same credential rotating its idle run (the returning poll) is a new epoch too: its lease expired, so its grant
+  // position is used up (lines 191, 193; audit ruling).
+  assert.equal(code(() => f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-again', 60000)), 'allocation_order');
+  // Another credential.
   assert.equal(code(() => f.store.claim('job-1', 'second-run', 'second-principal', 8, null, worker, 'acq-second', 60000)), 'allocation_order',
     'jobs 2..8 queued before the takeover attempt');
   assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='job-1'").get().status, 'claimed', 'a refused takeover changes nothing');

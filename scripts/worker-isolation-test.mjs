@@ -576,9 +576,12 @@ await check('claim admission counts recorded lanes after either profile switch a
     // Retrying a held claim stays idempotent at capacity; a takeover excludes its own target from the count.
     assert.equal(store.claim(ids[0],'dot','owner',2,null,'dot','admission-run').claim_id,claims[0].claim_id);
     now+=hours(2);
-    assert.notEqual(store.claim(ids[0],'replacement','owner',2,null,'dot','replacement-run').claim_id,claims[0].claim_id);
     store.abandon(ids[1],{actor:'owner',reason:'free a recorded lane'});
+    // v3 W1.1 (line 193): a takeover takes a new tail sequence, so the older waiting job is granted first, and the
+    // requeued one is withdrawn so nothing older than the takeover waits.
     assert.ok(store.claim(ids[2],'dot','owner',2).claim_id);
+    store.cancel(ids[1]);
+    assert.notEqual(store.claim(ids[0],'replacement','owner',2,null,'dot','replacement-run').claim_id,claims[0].claim_id);
     assert.equal(store.subscriptionFreeLanes({principal:'owner',worker:'dot'},2,2),0);
     store.db.close();
   }

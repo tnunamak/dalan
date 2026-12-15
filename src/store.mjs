@@ -5689,9 +5689,22 @@ export class Store {
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
     // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
     // Any other credential is not a resume; it meets the ordinary takeover rules below.
+    const w1Route={batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null};
     if(takeover&&old.subject===subject&&this.isIdleClaim(old)&&this.returningPoll.continuesTuple(old,{worker,subject,connectionId})) {
       this.assertClaimGap(id,subject,worker);
-      return this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
+      // v3 W1.1 (lines 191, 193; audit ruling): the idle claim's lease expired, so its grant position is used up. The
+      // rotation is a new epoch: it takes a new tail sequence and passes the ordinary chooser like any takeover. The
+      // chooser runs after the rotation's own refusals (capacity, gap): a rotation is first tried in a savepoint that is
+      // always rolled back, so its refusals come first and leave the old grant as it was; a scan-in-progress answer
+      // then commits only the scan cursor.
+      const rotate=()=>this.rotateIdleClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
+      this.db.exec('SAVEPOINT w1_rotation');
+      try { rotate(); } finally { this.db.exec('ROLLBACK TO w1_rotation; RELEASE w1_rotation'); }
+      const w1Rotation=this.w1TakeoverGateInTransaction(a,worker,w1Route);
+      if(w1Rotation?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Rotation.w1_scan}};
+      const rotated=rotate();
+      this.w1CommitInTransaction(w1Rotation,id);
+      return rotated;
     }
     if(takeover) {
       if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
@@ -5711,7 +5724,6 @@ export class Store {
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
     // refusal above, so a refusal or preview never moves the pointer or consumes a position.
-    const w1Route={batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null};
     const w1Choice=takeover?this.w1TakeoverGateInTransaction(a,worker,w1Route):this.w1GateInTransaction(a,worker,w1Route);
     if(w1Choice?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Choice.w1_scan}};
     if(takeover) {
