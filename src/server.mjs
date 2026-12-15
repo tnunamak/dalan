@@ -189,13 +189,15 @@ catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 // v3 W6.1 and Amendment 4: one owner per home. The built-in authorization server's lock above covers only that mode, so every mode takes
-// this one on the data directory, where the Store lives. The kernel releases it when this process ends, however it ends; the
-// reference below keeps the handle open for the life of the process. A second service on the same home stops here, before it
-// opens the Store or takes over the admin socket.
+// this one on the data directory, where the Store lives. The kernel releases it when this process ends, however it ends. The
+// exit handler below holds the only reference to the lock's database handle: without it the garbage collector closes the handle
+// and drops the lock while the service still runs. A second service on the same home stops here, before it opens the Store or
+// takes over the admin socket.
 const homeOwnerLock=(()=>{
   try { return acquirePrivateLock(path.join(dataDir,'home-owner.sqlite'),`another Dalan service already owns this home (${dataDir}); a home has one owner. Stop that service, or give this one its own home`); }
   catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 })();
+process.on('exit',()=>{try{homeOwnerLock();}catch{}});
 const envPath = path.join(configDir, 'env');
 if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
 fs.chmodSync(envPath, 0o600);

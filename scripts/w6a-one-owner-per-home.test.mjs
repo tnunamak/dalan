@@ -57,10 +57,13 @@ test('(1b) a second service on a home that has an owner is refused when the buil
   const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1',
     DOT_BRIDGE_BIND_HOST: '127.0.0.1', DALAN_CATALOG_PROFILE: 'stable', NODE_ENV: 'test' };
   for (const key of Object.keys(env)) if (key.startsWith('DALAN_HOST_CHECK_UNIT')) delete env[key];
-  const first = await startSecond(env);
+  // The first owner runs full garbage collections every 100 ms, so a lock handle that nothing keeps reachable would be
+  // collected, and its lock dropped, before the second service starts.
+  const first = await startSecond({ ...env, NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --expose-gc --import=data:text/javascript,setInterval(()=>globalThis.gc(),100).unref()`.trim() });
   t.after(async () => { await kill(first.child); fs.rmSync(home, { recursive: true, force: true }); });
   for (let i = 0; i < 600 && !first.listening() && first.child.exitCode === null; i++) await sleep(50);
   assert.ok(first.listening(), `the first service must start: ${first.text()}`);
+  await sleep(1500);
   const data = path.join(home, '.local/share/dot-bridge');
   const socket = adminSocketPath(data);
   const before = fs.statSync(socket).ino;
