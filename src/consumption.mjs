@@ -55,7 +55,7 @@ const consumerKind = name => name === UNNAMED_LEGACY ? 'unnamed-legacy' : name.s
 // Finished results nobody has taken in, per consumer kind, with the oldest result's age. A count only, so a consumer that never
 // reads shows up. `now` is epoch ms.
 const unreceiptedRows = db => db.prepare(`SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a JOIN reports r USING(request_id)
-    WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
+    WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM lifecycle_events j WHERE j.request_id=a.request_id AND j.type='consumed' AND j.reason='deleted')
     AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
     GROUP BY a.consumer`).all();
 const ageSeconds = (now, oldest) => { const age = Math.round((now - Date.parse(oldest)) / 1000); return Number.isFinite(age) ? Math.max(0, age) : 0; };

@@ -2915,7 +2915,9 @@ export class Store {
       const removed=removeJobBytesInTransaction(this.db,id);
       // Taken out of the owner's unread and undecided work: the inbox reads these two records, so it drops the job on its own.
       this.consumeOnce(id,'deleted');
-      this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
+      // A real decision (accepted, applied, rejected) stays the job's decision; only an undecided job is marked stale.
+      if(!this.db.prepare('SELECT 1 FROM decisions WHERE request_id=? LIMIT 1').get(id))
+        this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
       return removed;
     });
     const failed=unlinkTombstonedFiles(this.db,{ids}).failed;

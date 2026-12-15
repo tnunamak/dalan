@@ -60,6 +60,15 @@ test('the counts drop once the owner answers, reads or settles each item',()=>{
   assert.deepEqual(unseenAlerts(store.db,now).counts,{blocked_notes:0,blocked_results:0,open_questions:0,held:0,refused_notes:0});
 });
 
+test('a deleted blocked result is not counted as unseen',()=>{
+  const done=open('unseen-deleted');
+  store.transaction(()=>store.finishOnce('unseen-deleted',done.claim_id,'blocked','reason: other, will be deleted','result',subject,null,'dot'));
+  const before=counts().blocked_results;
+  assert.equal(before>=1,true);
+  store.deleteJob('unseen-deleted',owner);
+  assert.equal(counts().blocked_results,before-1);
+});
+
 test('with an owner thread the counts stay and the reason is not the missing channel',()=>{
   const ask=open('unseen-question-2');
   store.askQuestion('unseen-question-2',ask.claim_id,'q1','Another?',subject,'dot');

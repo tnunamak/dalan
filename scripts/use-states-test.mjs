@@ -148,6 +148,22 @@ try {
   assert.equal(waiting(),waitingBefore-1,'the status unread line no longer counts it');
   pass('a job deleted unread is not counted as fetched, read or unread, and the inbox still drops it');
 
+  // a job read, accepted or applied before it was deleted keeps its real fetched and landed facts; the fake delete event is the only one dropped
+  const rd=finished(), ap=finished();
+  s.consumeOnce(rd,'wait'); s.consumeOnce(ap,'wait');
+  s.decide(ap,'applied',{note:'applied by hand',via:'test'});
+  const beforeDel={rd:states(rd),ap:states(ap)}, countsBefore=useStateCounts(s.db,now);
+  s.deleteJob(rd,'owner'); s.deleteJob(ap,'owner');
+  const countsAfter=useStateCounts(s.db,now);
+  const shownNow=id=>Object.fromEntries(Object.entries(useStates(s.db,{id,status:'finished',report:null,events:s.db.prepare('SELECT type,at,reason FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id)})).map(([k,v])=>[k,v.value]));
+  assert.equal(shownNow(rd).fetched,true,'read then deleted still counts as fetched');
+  assert.equal(shownNow(ap).landed,true,'applied then deleted still counts as landed');
+  assert.equal(shownNow(ap).stale,false,'a real decision is not overwritten by the delete stale mark');
+  assert.equal(beforeDel.ap.landed,true);
+  assert.deepEqual({finished:countsAfter.finished,fetched:countsAfter.fetched,landed:countsAfter.landed,deleted:countsAfter.deleted},
+    {finished:countsBefore.finished,fetched:countsBefore.fetched,landed:countsBefore.landed,deleted:countsBefore.deleted},'real counts survive the delete');
+  pass('a job read or applied and then deleted keeps its real fetched and landed counts');
+
   // the receipt table refuses UPDATE and DELETE
   assert.throws(()=>s.db.prepare('UPDATE owner_use_receipts SET revision=? WHERE request_id=?').run(OTHER,u),/append-only/);
   assert.throws(()=>s.db.prepare('DELETE FROM owner_use_receipts WHERE request_id=?').run(u),/append-only/);
