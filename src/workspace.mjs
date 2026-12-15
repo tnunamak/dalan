@@ -598,26 +598,29 @@ export function writableScope(assignment) {
   const outputs=outputsOf(assignment);return p=>outputs.has(p);
 }
 // The files a patch edits or deletes in place: they exist at the base, since the patch must apply there. New files are not in it.
+// Which paths a patch edits in place, as proof they exist at base (the requester-side apply has no tree). Git's own parse
+// decides, never ours: `git apply --summary` names every file the patch creates, deletes, renames or copies, wherever it
+// sits in the text, and `git apply --numstat` names every file it touches. A rename, a copy, a quoted path or a patch git
+// cannot read proves nothing; a path any part of the patch creates or deletes is never "edited in place".
+let lastEdited={text:null,files:new Set()};
 export function patchEditedFiles(patch) {
-  // Which paths a patch edits in place, as proof they exist at base (the requester-side apply has no tree). Conservative:
-  // any header git could read as two paths (a rename or copy), a quoted path, or text before the first header means no
-  // path in this patch is proven, since a later section can edit what an earlier one created. A path any section creates
-  // or deletes is never "edited in place".
-  const text=String(patch),edited=new Set(),created=new Set();
-  const sections=text.split(/^(?=diff --git )/m);
-  if(sections[0]&&!sections[0].startsWith('diff --git ')&&sections[0].trim()) return new Set();
-  for(const section of sections) {
-    if(!section.startsWith('diff --git ')) continue;
-    const first=section.split('\n',1)[0];
-    const match=/^diff --git a\/([^"\s][^"]*) b\/\1$/.exec(first);
-    if(!match) return new Set();
-    const body=section.search(/^(?:@@ |GIT binary patch)/m);
-    const head=body<0?section:section.slice(0,body),file=match[1],lines=head.split('\n');
-    if(/^(?:new file mode|deleted file mode|--- \/dev\/null|\+\+\+ \/dev\/null|copy (?:from|to) |rename (?:from|to) |similarity index)/m.test(head)) created.add(file);
-    else if(lines.includes(`--- a/${file}`)&&lines.includes(`+++ b/${file}`)) edited.add(file);
+  const text=String(patch);
+  if(lastEdited.text===text) return new Set(lastEdited.files);
+  const run=args=>spawnSync('git',['apply',...args],{input:text,encoding:'utf8',cwd:'/',timeout:10000,maxBuffer:16*1024*1024,env:gitEnv()});
+  const summary=run(['--summary','-']),numstat=run(['--numstat','-z','-']);
+  let files=new Set();
+  if(!summary.error&&summary.status===0&&!numstat.error&&numstat.status===0) {
+    const lines=summary.stdout.split('\n').filter(Boolean);
+    // Only create, delete and mode-change lines are understood; anything else (rename, copy, quoted paths) proves nothing.
+    const known=line=>!line.includes('"')&&/^ (?:(?:create|delete)(?: mode \d+)? |mode change \d+ => \d+ )\S/.test(line);
+    if(lines.every(known)) {
+      const changed=new Set(lines.map(line=>/^ (?:create|delete)(?: mode \d+)? (.+)$/.exec(line)?.[1]).filter(Boolean));
+      const touched=numstat.stdout.split('\0').filter(Boolean).map(record=>record.split('\t').slice(2).join('\t'));
+      files=new Set(touched.filter(file=>file&&!changed.has(file)));
+    }
   }
-  for(const file of created) edited.delete(file);
-  return edited;
+  lastEdited={text,files};
+  return new Set(files);
 }
 // git with a write to its stdin (checkout-index --stdin), never blocking the live server.
 function gitAsyncInput(dir,args,env,input,timeout=60000) { return new Promise(resolve=>{ let err='';const child=spawn('git',['-C',dir,...args],{stdio:['pipe','ignore','pipe'],timeout,env});child.stderr.on('data',b=>{if(err.length<300)err+=b;});child.on('error',e=>resolve({status:null,stderr:e.message}));child.on('close',status=>resolve({status,stderr:err}));child.stdin.on('error',()=>{});child.stdin.end(input); }); }

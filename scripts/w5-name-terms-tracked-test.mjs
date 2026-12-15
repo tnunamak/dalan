@@ -82,6 +82,9 @@ try {
   assert(!writable('notes/token.txt',patchEditedFiles(renamedThenEdited.replace(/rename/g,'copy'))),'copy-then-edit is a creation');
   assert.equal(patchEditedFiles('diff --git "a/notes/tok\\145n.txt" "b/notes/tok\\145n.txt"\nnew file mode 100644\n'+renamedThenEdited.split('\n').slice(4).join('\n')).size,0,'a quoted header proves nothing');
   assert.deepEqual([...patchEditedFiles(edit+madeSession)],['src/session-store.js'],'an edit beside a plain new file still counts');
+  const hiddenCreate='diff --git a/src/plain.js b/src/plain.js\n--- a/src/plain.js\n+++ b/src/plain.js\n@@ -1 +1 @@\n-export const c=3;\n+export const c=4;\n--- /dev/null\n+++ b/notes/token.txt\n@@ -0,0 +1 @@\n+x\n'+
+    'diff --git a/notes/token.txt b/notes/token.txt\n--- a/notes/token.txt\n+++ b/notes/token.txt\n@@ -1 +1 @@\n-x\n+y\n';
+  assert.deepEqual([...patchEditedFiles(hiddenCreate)],['src/plain.js'],'a creation hidden after a finished hunk is still a creation (git decides)');
 
   // An unreadable tree withholds a term-named file rather than exposing it.
   fs.renameSync(path.join(dir,'.git'),path.join(dir,'.git-away'));
