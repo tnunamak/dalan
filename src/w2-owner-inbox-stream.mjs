@@ -61,6 +61,11 @@ export function inboxScopeFor({db,installationId=null}) {
   return row?{installation:row.installation_id,generation:row.incarnation}:{installation:OWNER_INBOX_INSTALLATION,generation:OWNER_INBOX_SCOPE_GENERATION};
 }
 
+const soleActiveInstallation=db=>{
+  const rows=db.prepare("SELECT installation_id FROM w2_installations WHERE owner_ref=? AND state='active' LIMIT 2").all(W2_OWNER);
+  return rows.length===1?rows[0].installation_id:null;
+};
+
 export function ownerInboxStream(store,caller={}) {
   const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
   const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
@@ -90,7 +95,10 @@ export function ownerInboxStream(store,caller={}) {
     },
     // A receipt made under another installation or an earlier generation is refused before it touches any position.
     acknowledge:receipt=>{
-      if((receipt?.installation??OWNER_INBOX_INSTALLATION)!==installation||(receipt?.scope_generation??OWNER_INBOX_SCOPE_GENERATION)!==generation)
+      // An older client sends no installation field. With exactly one installation active, its receipt is that installation's,
+      // at its current generation; with none or several active there is no one to attribute it to, so it keeps the default.
+      const bare=receipt?.installation==null&&soleActiveInstallation(store.db)===installation;
+      if((bare?installation:receipt?.installation??OWNER_INBOX_INSTALLATION)!==installation||(receipt?.scope_generation??(bare?generation:OWNER_INBOX_SCOPE_GENERATION))!==generation)
         throw new Error('w2_inbox_not_authorized');
       return store.inTransaction(()=>positions.acknowledge(scope,receipt));
     },

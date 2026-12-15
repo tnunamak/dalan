@@ -51,6 +51,20 @@ try {
   assert.throws(()=>stream({installationId:b.installationId}).acknowledge(receipt(pa2)),/w2_inbox_not_authorized/);
   assert.equal(JSON.stringify(positions()),before,'both positions are unchanged');
 
+  // An older client sends no installation field. With exactly one installation paired, its receipt is that installation's.
+  const solo=mkdtempSync(join(dir,'solo-')), soloStore=new Store(join(solo,'bridge.db'));
+  soloStore.submit(payload('req_sc_s'),none,'env','owner',false,null,'normal',meta); const cs=soloStore.claim('req_sc_s','dot'); soloStore.finish('req_sc_s',cs.claim_id,'completed','done','done');
+  const only=soloStore.transaction(()=>pairInstallation(soloStore.db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:1000}));
+  const bare=page=>({position:page.position,through:page.through,limit:page.limit,witness:page.witness});
+  const sp=ownerInboxStream(soloStore,{}).read();
+  assert.equal(sp.installation,only.installationId); assert.ok(sp.events.length>0);
+  ownerInboxStream(soloStore,{}).acknowledge(bare(sp));
+  assert.equal(ownerInboxStream(soloStore,{}).read().events.length,0,'a receipt with no installation field advances the sole installation');
+  // It does not widen what is refused: a named other installation, a stale generation, and ambiguity with two installations.
+  assert.throws(()=>ownerInboxStream(soloStore,{}).acknowledge({...bare(sp),installation:'not-this-one'}),/w2_inbox_not_authorized/);
+  assert.throws(()=>ownerInboxStream(soloStore,{}).acknowledge({...bare(sp),scope_generation:only.incarnation+1}),/w2_inbox_not_authorized/);
+  assert.throws(()=>stream({installationId:b.installationId}).acknowledge(bare(stream({installationId:b.installationId}).read())),/w2_inbox_not_authorized/,'two installations active: a bare receipt is attributed to no one');
+
   // After a scope-generation bump the old page's receipt is refused; the new generation starts a fresh position.
   const old=stream({installationId:a.installationId}).read();
   const again=pair('claude',2000); assert.equal(again.incarnation,2);
