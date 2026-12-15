@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
 import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
@@ -87,6 +89,20 @@ try {
   assert.equal(expiring(f.id), 0, 'no expiry notice for a deleted result');
   assert.equal(expiring(kept.id), 1, 'the sweep still warns for a kept result');
 
+  // W2a-61 review 3: the CLI and its JSON carry the typed `deleted` code.
+  const receipts = path.join(defaultPath(h.home, '.local/share/dot-bridge'), 'receipts');
+  fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(ownerReceiptFile(receipts, f.id), JSON.stringify({ request_id: f.id, token: f.owner, body: 'x', delivery: 'none' }) + '\n');
+  const cli = args => new Promise(resolve => {
+    const child = spawn(process.execPath, [new URL('../bin/dot-worker.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, HOME: h.home, DALAN_LEGACY_PROFILE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = ''; child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b);
+    child.on('close', code => resolve({ code, out, err }));
+  });
+  const viaCli = await cli(['get', f.id, '--json']);
+  assert.notEqual(viaCli.code, 0, viaCli.out + viaCli.err);
+  const shown = JSON.parse((viaCli.err.trim() || viaCli.out.trim()).split('\n').filter(l => l.startsWith('{')).at(-1));
+  assert.equal(shown.code, 'deleted', JSON.stringify(shown));
+  assert.equal(shown.http_status, 410);
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');
 } finally { await h.close(); }
