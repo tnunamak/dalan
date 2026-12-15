@@ -935,6 +935,14 @@ export function assertWorkspacePins(mirror,input,readGit=git) {
     if(actual!==pin) throw coded('workspace_pin_unavailable',`${role} SHA missing from local mirror; prepare the exact assignment pin on its authorized bridge repository mirror`);
   }
 }
+// What stopped a host check from being a test result, or null when its check phase ran and its exit is the result.
+// A check phase that exits with the owner's declared no_tests_exit_code selected no tests: not run, never a failed test.
+export function hostCheckBlocker(hosted,check,spec) {
+  if(hosted.error) return redactSecrets(hosted.error).text;
+  if(!hosted.stop.verified) return 'host_stop_unverified';
+  if(check&&Number.isInteger(spec?.no_tests_exit_code)&&check.exit?.code===spec.no_tests_exit_code&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'no_tests_selected';
+  return null;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1906,7 +1914,7 @@ export class Workspace {
       const installInput=install?firstSnap:null;
       const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
       const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
-      const blocker=hosted.error?redactSecrets(hosted.error).text:(!hosted.stop.verified?'host_stop_unverified':null);
+      const blocker=hostCheckBlocker(hosted,check,spec);
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
       const receipt={...(check||build||install),exit:hosted.exit,timedOut:hosted.timedOut,cancelled:hosted.cancelled};

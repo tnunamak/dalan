@@ -39,6 +39,10 @@ The sandbox points each package manager at `/cache`, so whatever setup installs 
 | `BUNDLE_PATH` | `/cache/bundle` |
 | `NUGET_PACKAGES`, `DOTNET_CLI_HOME` | `/cache/nuget`, `/cache/dotnet` |
 
+## A check that selects no tests
+
+A check that picks its tests at run time, for example only the test files a change touched, can find none. Declare `"no_tests_exit_code": N` (1 to 124) on the check and make the command exit with N in that case: Dalan then reports the run as not run with reason `no_tests_selected` and keeps its output, instead of a failed test. Dalan never infers this from output; without the declaration, any non-zero exit is a failure.
+
 ## Toolchains
 
 The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command installed there. For any other command that a check or setup names (`uv`, `cargo`, `mvn`), the bridge searches `DALAN_TOOL_PATH` and then its own `PATH`. It then makes that command visible, read-only:
