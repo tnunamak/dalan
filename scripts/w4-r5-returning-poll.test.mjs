@@ -64,6 +64,8 @@ test('RenewedBindingMissesBlockedRow', t => {
   const listing = f.poll(b);
   assert.deepEqual(listing.filter(x => x.resume), [], 'the renewed credential is not offered the old tuple');
   assert.deepEqual(listing.map(x => x.request_id), ['queued'], 'ordinary queued work is still offered to the current credential');
+  // A takeover waits its turn behind older queued work (v3 W1.1 line 193, 9aa93d06), so the current credential starts 'queued' first.
+  f.claim('queued', b, 'acq-queued');
   // Its claim is never a resume of the old run: at most the ordinary takeover of a stopped run, with a new epoch.
   const taken = f.claim('held', b, 'acq-b');
   assert.notEqual(taken.resumed, true);
