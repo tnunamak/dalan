@@ -182,7 +182,7 @@ test('red check: without the ended-run condition a run the records still show wo
 test('a grant revoked after the run started still holds the epoch, and only the observed stop frees it', async t => {
   const f = await fixture(t);
   assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1, 'the tool edge marked the epoch before the dispatch');
-  f.store.db.prepare("DELETE FROM tool_grants WHERE worker='@dot'").run();
+  f.store.db.prepare('DELETE FROM tool_grants WHERE worker=?').run('@' + worker);
   assert.deepEqual(f.store.outsideEffectTools(f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId)), [], 'no live grant remains');
   f.expire();
   assert.match(f.hold().fence_refused, /^exposed_unproven: call_tool_write at \S+ \(run_fixture\)$/);
