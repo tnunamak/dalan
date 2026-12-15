@@ -3935,7 +3935,9 @@ export class Store {
     const row=this.db.prepare('SELECT effect_exposed_at,effect_exposed_basis FROM claims WHERE request_id=? AND claim_id=?').get(c.request_id,c.claim_id);
     if(!row?.effect_exposed_at) return null;
     let basis; try { basis=JSON.parse(row.effect_exposed_basis); } catch { basis=null; }
-    return {at:row.effect_exposed_at,basis:{edge:basis?.edge??'unknown',tools:Array.isArray(basis?.tools)?basis.tools:[]}};
+    // kinds: tool name -> the handler kind it had when it was marked (W1-22 review P2-4); absent in a mark from before kinds were recorded.
+    const kinds=basis?.kinds&&typeof basis.kinds==='object'&&!Array.isArray(basis.kinds)?Object.fromEntries(Object.entries(basis.kinds).filter(([,kind])=>typeof kind==='string')):{};
+    return {at:row.effect_exposed_at,basis:{edge:basis?.edge??'unknown',tools:Array.isArray(basis?.tools)?basis.tools:[],kinds}};
   }
   // Written inside the claim transaction, before the reply that carries the grant: exposed_at marks every grant (the job and its
   // scope leave; Amendment 1 item 3). A new epoch resets the effect-capable mark: the claim reply itself carries no tool, so
@@ -3947,20 +3949,38 @@ export class Store {
   }
   // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
   // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
+  // The handler kind of a registered tool now, or null when it is not registered or its handler has no kind.
+  registeredToolKind(name) {
+    const row=this.db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name);
+    let kind=null; try { kind=JSON.parse(row?.handler??'null')?.kind; } catch {}
+    return typeof kind==='string'?kind:null;
+  }
   markWorkerExposure(worker,edge) {
+    // The mark keeps each tool's handler kind as it was when marked, in the same JSON as the tool names (no schema change), so a
+    // marked command tool the owner later removes can still be recognised as one by the host stop observer. A name seen with two
+    // different kinds is recorded as 'mixed', which no observer accepts. A tool whose kind cannot be read records none (unknown).
+    const merge=(had,tools)=>{
+      const kinds={...(had?.basis.kinds??{})}; let changed=false;
+      for(const name of tools) {
+        const live=this.registeredToolKind(name); if(live===null) continue;
+        if(kinds[name]===undefined) { kinds[name]=live; changed=true; }
+        else if(kinds[name]!==live&&kinds[name]!=='mixed') { kinds[name]='mixed'; changed=true; }
+      }
+      return {kinds,changed};
+    };
     // Read first, so a worker with nothing to mark (the usual case) never takes the write lock on a tool call.
     const pending=()=>this.db.prepare("SELECT * FROM claims WHERE worker=? AND state='active'").all(worker).flatMap(claim=>{
       const tools=this.outsideEffectTools(claim);
       if(!tools.length) return [];
-      const had=this.exposureMark(claim),union=[...new Set([...(had?.basis.tools??[]),...tools])].sort();
-      return had&&union.length===had.basis.tools.length?[]:[{claim,had,union}];
+      const had=this.exposureMark(claim),union=[...new Set([...(had?.basis.tools??[]),...tools])].sort(),{kinds,changed}=merge(had,tools);
+      return had&&union.length===had.basis.tools.length&&!changed?[]:[{claim,had,union,kinds}];
     });
     if(!pending().length) return 0;
     return this.transaction(()=>{
       const rows=pending(),at=this.stamp();
-      for(const {claim,had,union} of rows)
+      for(const {claim,had,union,kinds} of rows)
         this.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
-          .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union}),claim.request_id,claim.claim_id);
+          .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union,kinds}),claim.request_id,claim.claim_id);
       return rows.length;
     });
   }
