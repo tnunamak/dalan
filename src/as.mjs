@@ -46,7 +46,11 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false }, owner) {
+function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+  // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
+  // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
+  // keep working until their recorded expiry; they are neither extended nor refreshed.
+  const assertClock = what => { const v = clockState(); if (v.status !== 'verified') throw Object.assign(new Error(refusalText('clock_unverified', `The bridge cannot bound the current time (${v.reason ?? v.status}), so it ${what}. Tokens already issued keep working until they expire.`)), { code: 'clock_unverified', reason: v.reason ?? null }); };
   // New consent and discovery offer the T3 scope family only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
@@ -105,6 +109,9 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       long: { httpOnly: true, sameSite: 'lax', secure },
       short: { httpOnly: true, sameSite: 'lax', secure },
     },
+    // Every token and code is ours and every client is public ('none' only; no request objects, no client assertions), so no
+    // client-supplied timestamp is judged here: tolerance 0 means a token we issued is dead at its recorded exp, not 15 s later.
+    clockTolerance: 0,
     clients: [],
     // Public web clients only: PKCE replaces a client secret. No other client authentication method exists.
     clientAuthMethods: ['none'],
@@ -186,7 +193,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
           if (source.consumed && !retry) {
             // A concurrent holder of the same connection may present the one token that was rotated away moments ago. Inside the
             // window, answer with a fresh access token and the current head, without rotating. Anything else the provider revokes.
-            const reuse = source.clientId === clientId && source.exp * 1000 > Date.now() ? store.reuseHead(source.grantId, tokenValue, REUSE_WINDOW_MS) : undefined;
+            const reuse = source.clientId === clientId && source.exp * 1000 > now() ? store.reuseHead(source.grantId, tokenValue, REUSE_WINDOW_MS) : undefined;
             if (reuse && store.refreshValid(source.grantId, clientId, reuse.head)) {
               ctx.dalanReuseHead = reuse.head;
               ctx.oidc.params.refresh_token = reuse.head;
@@ -207,7 +214,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
             if (!retry && error instanceof errors.InvalidTarget) store.commitFailedRefresh(exchange);
             throw error;
           }
-          if (source.exp * 1000 <= Date.now()) throw new errors.InvalidGrant('refresh token expired');
+          if (source.exp * 1000 <= now()) throw new errors.InvalidGrant('refresh token expired');
           if (retry) {
             if (!store.refreshReceipt(tokenValue)) return await handler(ctx);
             if (!store.refreshValid(source.grantId, clientId, receipt.value.response.refresh_token) ||
@@ -242,6 +249,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       return;
     }
     if (route === '/token' && ctx.method === 'POST') {
+      try { assertClock('issues no new access or refresh token'); } catch (error) { ctx.status = 503; ctx.body = { error: 'temporarily_unavailable', error_description: error.message, reason: 'clock_unverified' }; return; }
       await next();
       // Names and shapes only, never a value of a secret: what a client sent and what it was given back.
       // Names come from fixed lists: a caller chooses the text of grant_type and the names of its parameters, so neither is logged as sent.
@@ -496,6 +504,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
       // An owner action: attempts left over from earlier windows are dropped. A window that is already open keeps its attempts.
       if (!store.window()) store.purgeUnapproved();
+      assertClock('opens no pairing window');
       const window = store.openWindow(worker, minutes);
       return { worker, window_open: true, expires_at: new Date(window.expires_at).toISOString(), minutes };
     },
@@ -531,6 +540,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       };
       const original = repeated(pairing);
       if (original) return original;
+      assertClock('approves no pairing');
       if (pairing.state !== 'pending') throw new Error(`pairing code is ${pairing.state === 'approving' ? 'being approved' : 'already used'}`);
       if (pairing.expires_at <= now()) throw new Error('pairing code expired');
       if (worker !== pairing.worker) throw new Error(`pairing code belongs to worker ${pairing.worker}, not ${JSON.stringify(untrusted(worker, 64))}`);
