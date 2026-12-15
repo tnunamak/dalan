@@ -259,7 +259,9 @@ const server = http.createServer((req, res) => {
   // The publication record the CLI reserves with before it sends anything: this stand-in always answers positively.
   if (url.pathname.startsWith('/publication/') && req.method === 'POST') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b || '{}'); res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
+    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } }
+      // peek reads an earlier publication of the job: this stand-in holds none.
+      : url.pathname === '/publication/peek' ? { ok: true, op: null } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
   }); return; }
   res.statusCode = 404; res.end('{"error":"nope"}');
 });
