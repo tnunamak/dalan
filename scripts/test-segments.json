@@ -747,5 +747,6 @@
   "node scripts/status-read-cache-test.mjs",
   "node scripts/status-query-plan-test.mjs",
   "node --test scripts/w2-resume-permissions-test.mjs",
-  "node --test scripts/w2-resume-fetch-http-test.mjs"
+  "node --test scripts/w2-resume-fetch-http-test.mjs",
+  "node scripts/continuation-used-test.mjs"
 ]

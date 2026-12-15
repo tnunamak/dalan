@@ -60,7 +60,7 @@ import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {assertSameConsumer,shownDecision} from './consumer.mjs';
-import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
+import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
@@ -7386,6 +7386,9 @@ export class Store {
     this.lifecycle(id,'integrated','fix-loop',reason);
     const at=priorUse(this.db,id).at;
     writeOwnerUse(this.db,id,{...given,actor:'fix-loop',at});
+    // v3:476 "result fetched / decision used": a woken turn's continuation becomes used from this owner use receipt, the same
+    // fact use_states.used counts. A read (get, wait, a consumer's receipt) or a workspace fetch never marks it used.
+    markContinuationUsed(this.db,this.w2Effects,{requestId:id});
     return {request_id:id,integrated_at:at,duplicate:false,revision:given.revision,receipt:given.receipt};
   }); }
   releaseWaiterDelivery(id, reason='waiter disconnected') { return this.transaction(()=>{
