@@ -152,7 +152,7 @@ try {
   const rd=finished(), ap=finished();
   s.consumeOnce(rd,'wait'); s.consumeOnce(ap,'wait');
   s.decide(ap,'applied',{note:'applied by hand',via:'test'});
-  const beforeDel={rd:states(rd),ap:states(ap)}, countsBefore=useStateCounts(s.db,now);
+  const beforeDel={rd:states(rd),ap:states(ap)}, countsBefore=useStateCounts(s.db,now), waitingBeforeDel=waiting();
   s.deleteJob(rd,'owner'); s.deleteJob(ap,'owner');
   const countsAfter=useStateCounts(s.db,now);
   const shownNow=id=>Object.fromEntries(Object.entries(useStates(s.db,{id,status:'finished',report:null,events:s.db.prepare('SELECT type,at,reason FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id)})).map(([k,v])=>[k,v.value]));
@@ -162,6 +162,7 @@ try {
   assert.equal(beforeDel.ap.landed,true);
   assert.deepEqual({finished:countsAfter.finished,fetched:countsAfter.fetched,landed:countsAfter.landed,deleted:countsAfter.deleted},
     {finished:countsBefore.finished,fetched:countsBefore.fetched,landed:countsBefore.landed,deleted:countsBefore.deleted},'real counts survive the delete');
+  assert.equal(waiting(),waitingBeforeDel-2,'a deleted job can never be receipted, so it no longer waits for its reader');
   pass('a job read or applied and then deleted keeps its real fetched and landed counts');
 
   // the receipt table refuses UPDATE and DELETE
