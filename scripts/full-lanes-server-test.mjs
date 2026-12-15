@@ -39,6 +39,12 @@ try {
   // W1-03: this route is recorded as starting eight jobs from one poll (an unrecorded route starts one).
   assert.equal((await admin('/pool',{op:'set_width',pool:'dot',width:8,evidence:'fixture: eight jobs start from one poll',generation:0},
     {'x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()})).status,200);
+  // W1-42: the owner's read (dalan pool show -> GET /pool) carries the seat accounting, with nothing unaccounted.
+  const poolShow=await new Promise((resolve,reject)=>{const q=http.request({socketPath:path.join(home,'.local/share/dalan/admin.sock'),path:'/pool',method:'GET',
+    headers:{'x-operator-key':fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim()}},r=>{let b='';r.on('data',x=>b+=x);r.on('end',()=>resolve({status:r.statusCode,body:JSON.parse(b)}));});q.on('error',reject);q.end();});
+  assert.equal(poolShow.status,200);
+  assert.deepEqual(poolShow.body.pools.find(p=>p.pool==='dot').charge_accounting.unaccounted,[]);
+  assert.equal(poolShow.body.pools.find(p=>p.pool==='dot').charge_accounting.counts.unaccounted,0);
   const submit=id=>admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)});
   assert.equal((await submit('req_collision')).status,200);
   // Independent acquisitions see the same ready work before either claims.

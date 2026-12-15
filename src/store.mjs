@@ -3982,22 +3982,34 @@ export class Store {
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
-  // W1-42 (v3 W1.4 completeness claim): every claim row is in exactly one state. unmarked: no exposed_at (a row written before the
-  // mark existed; none may appear after it). actively_counted: a live lease. exposed_fenced: lapsed or held, not releasable, so it
-  // keeps its seat. safely_released: freed by a recorded basis (the fence, an observed stop, the owner's retirement).
-  // released_by_holder: the worker returned its own seat (worker-reported, never proof). unaccounted: none of these, which the
-  // claim says cannot occur. Read-only; it releases nothing.
-  chargeAccounting() {
-    const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],released_by_holder:[],unaccounted:[]};
+  // W1-42 (v3 W1.4 completeness claim): every claim row is in exactly one state, read together with its job's status (a finished
+  // job leaves its claim row 'active', so the row alone says nothing). Read in this order:
+  //   unmarked: no exposed_at (a row from before the mark existed; none may appear after it; there is no backfill).
+  //   exposed_fenced: an open stop_unproved hold, or an expired lease whose epoch the fence cannot release. The seat stays charged,
+  //     whatever the job's status (poolCharges counts every open hold), so a cancelled job with a hold is here.
+  //   actively_counted: the job is claimed and the lease is live.
+  //   safely_released: a recorded basis freed it (the fence, an observed stop, the owner's retirement).
+  //   job_finished: the job ended normally; the seat is not charged and the claim row is not rewritten.
+  //   released_by_holder: the worker returned its own seat (worker-reported, never proof).
+  //   owner_abandoned: the owner abandoned a live claim and no hold or release basis was recorded. The seat is freed with no stop
+  //     proof on record, so it is named here for the owner to see, never filed as unaccounted.
+  //   unaccounted: none of these, which the claim says cannot occur. Read-only; it releases nothing. worker narrows it to one pool.
+  chargeAccounting(worker=null) {
+    const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],job_finished:[],released_by_holder:[],owner_abandoned:[],unaccounted:[]};
     const BASES=new Set(['epoch_fenced_no_outside_effect','stop_proved','owner_released']);
-    for(const c of this.db.prepare('SELECT * FROM claims').all()) {
-      const hold=this.db.prepare('SELECT resolution,resolved_at FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get(c.request_id,c.claim_id);
+    const rows=this.db.prepare(`SELECT c.*,a.status job_status,h.resolution hold_resolution,h.resolved_at hold_resolved_at,h.request_id hold_id
+      FROM claims c JOIN assignments a USING(request_id) LEFT JOIN stop_unproved_holds h ON h.request_id=c.request_id AND h.claim_id=c.claim_id
+      WHERE ?1 IS NULL OR c.worker=?1 ORDER BY c.request_id`).all(worker);
+    for(const c of rows) {
+      const hold=c.hold_id!==null, open=hold&&!c.hold_resolved_at;
       let bucket;
       if(!c.exposed_at) bucket='unmarked';
-      else if(c.state==='active') bucket=!this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
-      else if(hold&&!hold.resolved_at) bucket='exposed_fenced';
-      else if(BASES.has(hold?.resolution)) bucket='safely_released';
-      else if(hold?.resolution==='worker_released'||hold?.resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) bucket='released_by_holder';
+      else if(open) bucket='exposed_fenced';
+      else if(c.state==='active'&&c.job_status==='claimed') bucket=!this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
+      else if(BASES.has(c.hold_resolution)) bucket='safely_released';
+      else if(c.job_status==='finished') bucket='job_finished';
+      else if(c.hold_resolution==='worker_released'||c.hold_resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) bucket='released_by_holder';
+      else if(!hold&&c.state==='abandoned') bucket='owner_abandoned';
       else bucket='unaccounted';
       buckets[bucket].push(`${c.request_id}@${c.epoch}`);
     }
