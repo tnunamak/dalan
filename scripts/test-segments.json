@@ -776,5 +776,7 @@
   "node scripts/w2-route-qualification-test.mjs",
   "node --test scripts/w2-cost-window-test.mjs",
   "node --test scripts/w2-start-read-test.mjs",
-  "node --test scripts/w2-native-exclusive-test.mjs"
+  "node --test scripts/w2-native-exclusive-test.mjs",
+  "node --test scripts/w2b-clarify-authority-test.mjs",
+  "node scripts/w2b-clarify-authority-e2e.mjs"
 ]

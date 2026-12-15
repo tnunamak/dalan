@@ -639,7 +639,7 @@ const handlers = {
     // The CLI treats leading dashes as options and argv cannot carry NUL.
     if (args.text.startsWith('-') || args.text.includes('\u0000')) throw fail('answer text must not start with a dash or contain NUL');
     if (args.question_id.startsWith('-') || args.question_id.includes('\u0000')) throw fail('question_id must not start with a dash or contain NUL');
-    const run = await runCli(['answer', args.id, args.question_id, args.text]);
+    const run = await runCli(['answer', args.id, args.question_id, args.text], { env: { ...process.env, DALAN_ANSWERED_BY: 'model' } });
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     return value !== undefined ? asResult({ value }) : asResult(cliError(run, 'answer', args.id));
   },
@@ -1054,8 +1054,13 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
+        // v3 W2.3: this tool is a model's route, so it says so and names exact authority (request, question, epoch, answer digest).
+        // The bridge answers only when the owner has opted in and budget remains; otherwise the question stays parked for the owner.
+        const listed=await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder);
+        const epoch=listed?.questions?.find?.(q=>q?.question_id===args.question_id)?.epoch;
         mutationSent=true;
-        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text},holder)});
+        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text,answered_by:'model',
+          authority:{request_id:work,question_id:args.question_id,epoch,answer_digest:createHash('sha256').update(args.text).digest('hex')}},holder)});
       }
       if(name==='dalan_work_use') {
         mutationSent=true;
