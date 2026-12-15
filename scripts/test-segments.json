@@ -749,6 +749,7 @@
   "node --test scripts/w6a-worker-removal-fences-claims.test.mjs",
   "node --test scripts/w6a-report-only-binding.test.mjs",
   "node --test scripts/w6a-one-owner-per-home.test.mjs",
+  "node --test scripts/w6a-owner-lock-update-safety.test.mjs",
   "node --test scripts/w6a-requester-end-real-bridge.test.mjs",
   "node --test scripts/w6a-pairing-clock.test.mjs",
   "node --test scripts/w6a-install-no-external.test.mjs",
