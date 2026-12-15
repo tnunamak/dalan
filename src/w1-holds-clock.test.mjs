@@ -77,7 +77,9 @@ test('an unknown-provenance hold suppresses exchange only, and status lists hold
 function armed(t) {
   const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
   const c={wall:start,mono:1_000_000};
-  const store=new Store(path.join(root,'store.db'),{wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:'boot-1',capacity:8,
+  // The trusted clock starts at the fixture time, not the real date: job deadlines are start+24h, so a real clock past
+  // 2026-12-15T00:00Z would make them overdue and refuse every grant for a reason this test is not about.
+  const store=new Store(path.join(root,'store.db'),{now:()=>start,wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:'boot-1',capacity:8,
     settlement:{intervalMs:0,horizonMs:24*60*MIN,maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000,clockUncertaintyMs:2_000}});
   t.after(()=>{store.db.close();rmSync(root,{recursive:true,force:true});});
   const submit=id=>store.submit({schema_version:1,request_id:id,brief:'Clock fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner');
