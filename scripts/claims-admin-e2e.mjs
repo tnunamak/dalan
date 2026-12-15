@@ -76,6 +76,7 @@ try {
   assert.equal(touched.lease_ms,beforePassive.lease_ms);
   assert.ok(Date.parse(touched.last_claim_activity_at)>Date.parse(beforePassive.last_claim_activity_at),'worker get did not record activity');
   assert.equal(liveGet.claim_lease.renewed,false);
+  assert.match(liveGet.claim_lease.guidance,new RegExp(`^get does not renew this claim; it ends at ${liveGet.claim_lease.lease_expires_at}\\. While you work, send progress`));
   assert.equal(touched.lease_deadline_at,beforePassive.lease_deadline_at,'worker get must not extend the exact lease');
 
   backdate(id,30*60000);

@@ -4897,10 +4897,12 @@ export class Store {
     if(!c||this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='claimed') return {claim_lease:{mode:'not_current',renewed:false,
       guidance:'This claim is not a current live grant. Stop using it; do not borrow another claim ID from get.'}};
     this.assertMutationConnection(id,c,connectionId);
-    const explicit=this.isProtocolJob(id);
+    const explicit=this.isProtocolJob(id),expires=this.leaseExpiresAt(c);
+    // A read is no evidence the run is working (a detached keepalive once renewed stopped runs), so say it plainly.
     return {claim_lease:{mode:explicit?'explicit_renewal':'current',renewed:!explicit&&renewed===true,
-      epoch:c.epoch,lease_expires_at:this.leaseExpiresAt(c),
-      guidance:explicit?'Protocol jobs require renew_claim before this deadline; get does not renew them.':'Send progress with this claim while working and stop if it expires.'}};
+      epoch:c.epoch,lease_expires_at:expires,
+      guidance:explicit?'Protocol jobs require renew_claim before this deadline; get does not renew them.':
+        `get does not renew this claim; it ends at ${expires}. While you work, send progress with this claim before then (a short note is enough), and stop if it expires.`}};
   }
   heartbeatForHeldClaim(id,claimId,worker) {
     if(this.workerHeartbeatMs(worker)===null||!claimId) return {};
