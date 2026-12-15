@@ -144,3 +144,30 @@ test('W2a-55: the return projection carries exactly its allowed fields, with no 
   assert.doesNotMatch(text,/private-user|secret-dir|report\.md/,'no local artifact path');
   assert.ok(!text.includes(tokenLike)&&!/sk-live|log line|result with/.test(text),'no report body, log or credential');
 });
+
+// W2a-51: artifact chunks are at most 256 KiB (v3-all.md line 474).
+test('W2a-51: a report larger than one chunk is served in pieces of at most 256 KiB that join back to the exact bytes',async()=>{
+  const {serveW2ReportProjection,W2_REPORT_CHUNK_BYTES}=await import('../src/w2-owner-inbox.mjs');
+  assert.equal(W2_REPORT_CHUNK_BYTES,256*1024);
+  const bytes=Buffer.alloc(2*W2_REPORT_CHUNK_BYTES+1234,'a');
+  const sha256=createHash('sha256').update(bytes).digest('hex');
+  const store={readW2Report:()=>bytes};
+  const serve=offset=>{
+    const sent={};
+    serveW2ReportProjection({store,method:'GET',owner:'owner',
+      parameters:new URLSearchParams({id:'art_w2a51_report',w2_job:'w2a51-job-x',w2_receipt:'r51',w2_size:String(bytes.length),w2_sha256:sha256,w2_offset:String(offset)}),
+      res:{writeHead:(code,headers)=>{sent.code=code;sent.headers=headers;},end:body=>{sent.body=body;}}});
+    return sent;
+  };
+  const parts=[];
+  for(let offset=0;offset<bytes.length;offset+=W2_REPORT_CHUNK_BYTES) {
+    const sent=serve(offset);
+    assert.equal(sent.code,200);
+    assert.ok(sent.body.length<=W2_REPORT_CHUNK_BYTES,`chunk at ${offset} is ${sent.body.length} bytes`);
+    assert.equal(sent.headers['content-length'],sent.body.length);
+    parts.push(sent.body);
+  }
+  assert.deepEqual(parts.map(p=>p.length),[262144,262144,1234]);
+  assert.ok(Buffer.concat(parts).equals(bytes));
+  assert.throws(()=>serve(1000),/invalid W2 report projection/,'an offset inside a chunk is refused');
+});
