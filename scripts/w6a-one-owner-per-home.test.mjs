@@ -19,13 +19,13 @@ import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import { Bridge, repo } from './w6a-bridge-fixture.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { until } from './w6a-until.mjs';
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const scratch = () => fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-owner-'));
 const digestOf = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const digests = dir => Object.fromEntries(fs.readdirSync(dir).sort().map(name => [name, path.join(dir, name)])
   .filter(([, file]) => fs.statSync(file).isFile() && !/-wal$|-shm$/.test(file)).map(([name, file]) => [name, digestOf(file)]));
-async function exited(child, ms) { for (let i = 0; i < ms / 50 && child.exitCode === null; i++) await sleep(50); return child.exitCode; }
+const exited = (child, ms) => until(() => child.exitCode !== null || child.signalCode !== null, [[child, 'exit']], ms).then(() => child.exitCode);
 // A second server process with the same environment as a running bridge.
 async function startSecond(env) {
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -57,13 +57,14 @@ test('(1b) a second service on a home that has an owner is refused when the buil
   const env = { ...process.env, HOME: home, DALAN_LEGACY_PROFILE: '1', DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: '', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1',
     DOT_BRIDGE_BIND_HOST: '127.0.0.1', DALAN_CATALOG_PROFILE: 'stable', NODE_ENV: 'test' };
   for (const key of Object.keys(env)) if (key.startsWith('DALAN_HOST_CHECK_UNIT')) delete env[key];
-  // The first owner runs full garbage collections every 100 ms, so a lock handle that nothing keeps reachable would be
-  // collected, and its lock dropped, before the second service starts.
-  const first = await startSecond({ ...env, NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --expose-gc --import=data:text/javascript,setInterval(()=>globalThis.gc(),100).unref()`.trim() });
+  // The first owner runs a full garbage collection every 100 ms and says so after the tenth, so a lock handle that nothing
+  // keeps reachable has been collected, and its lock dropped, before the second service starts.
+  const first = await startSecond({ ...env, NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --expose-gc --import=data:text/javascript,globalThis.w6aGc=0;setInterval(()=>{globalThis.gc();if(++globalThis.w6aGc===10)process.stderr.write('w6a-ten-collections-done')},100).unref()`.trim() });
   t.after(async () => { await kill(first.child); fs.rmSync(home, { recursive: true, force: true }); });
-  for (let i = 0; i < 600 && !first.listening() && first.child.exitCode === null; i++) await sleep(50);
+  await until(() => first.listening() || first.child.exitCode !== null, [[first.child.stdout, 'data'], [first.child, 'exit']], 30000);
   assert.ok(first.listening(), `the first service must start: ${first.text()}`);
-  await sleep(1500);
+  await until(() => /w6a-ten-collections-done/.test(first.text()) || first.child.exitCode !== null, [[first.child.stderr, 'data'], [first.child, 'exit']], 20000);
+  assert.match(first.text(), /w6a-ten-collections-done/, 'the first owner ran its garbage collections');
   const data = path.join(home, '.local/share/dot-bridge');
   const socket = adminSocketPath(data);
   const before = fs.statSync(socket).ino;
