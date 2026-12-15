@@ -65,6 +65,66 @@ export function admissionConsumer(sent, version, legacyOpen = false) {
   throw consumerRequiredError();
 }
 
+// Reachability (release 0.9.83): a job is admitted only when its named consumer can actually take the result in.
+// One entry per consumer kind, so a later ruling is a one-line change here plus the matching branch below.
+export const READER_REACHABILITY = Object.freeze({
+  'owner-digest': 'always', // reads through get/wait, which records a consumption receipt
+  steward: 'steward-schedule-on',
+  t3: 't3-route-qualified',
+  session: 'resume-route-to-same-session-or-caller-waiting',
+  subagent: 'continuing-subagent-offer-with-matching-id',
+  [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
+});
+export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
+const WAIT_FIX = 'wait for the result yourself: pass --wait (or dalan_wait) so this caller takes it in';
+const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
+export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
+  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}`),
+  { code: CONSUMER_UNREACHABLE, fix: [...(specificFix ? [specificFix] : []), WAIT_FIX, OWNER_DIGEST_FIX] });
+
+// The delivery a submit records, as one route string ('none', 't3:THREAD', 'resume:HARNESS:ID'), from either the
+// wire string or the parsed delivery the server stores.
+const recordedDelivery = delivery => typeof delivery === 'string' ? delivery
+  : delivery?.mode === 'resume' ? `resume:${delivery.address ?? `${delivery.harness}:${delivery.sessionId}`}`
+  : delivery?.mode === 't3' ? `t3:${delivery.threadId}`
+  : delivery?.mode ?? 'none';
+
+// Refuse a newly admitted consumer with no way to receive or read the result. The caller supplies what only it
+// knows: the recorded delivery, whether the caller waits, the continuing-subagent id on the offer, whether the
+// steward schedule is on for this bridge, and whether the T3 route is qualified on this bridge. A null consumer
+// (a retry that omits it and keeps the admitted one) is not re-checked.
+export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false } = {}) {
+  if (consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
+  if (consumer === 'steward') {
+    if (READER_REACHABILITY.steward === 'steward-schedule-on' && !stewardEnabled)
+      throw consumerUnreachableError(consumer, 'the steward schedule is off for this bridge, so no steward pass will read it',
+        'turn the steward schedule on for this bridge (dalan steward on), then submit again');
+    return consumer;
+  }
+  if (consumer.startsWith('t3:')) {
+    if (READER_REACHABILITY.t3 === 't3-route-qualified' && !t3RouteQualified)
+      throw consumerUnreachableError(consumer, 'the T3 route is not qualified on this bridge, so the result cannot be delivered to that thread',
+        'use a qualified T3 route on this bridge, or deliver to a thread this bridge can reach');
+    return consumer;
+  }
+  if (consumer.startsWith('session:')) {
+    const [, harness, ...rest] = consumer.split(':');
+    const route = `resume:${harness}:${rest.join(':')}`;
+    if (callerWaiting !== true && recordedDelivery(delivery) !== route)
+      throw consumerUnreachableError(consumer, `this submit records no return route to that session (delivery is ${recordedDelivery(delivery)}, not ${route}) and the caller is not waiting`,
+        `record a return route to that same session (delivery ${route}), if that session can be resumed`);
+    return consumer;
+  }
+  if (consumer.startsWith('subagent:')) {
+    const handle = consumer.slice('subagent:'.length);
+    if (subagentId !== handle)
+      throw consumerUnreachableError(consumer, 'it is not the continuing subagent on this offer, so nothing will recover or wait for the result under that handle',
+        'submit it as that subagent\'s continuing work offer, with its matching subagent_id');
+    return consumer;
+  }
+  return consumer;
+}
+
 
 // What the named consumer will do with the result, in plain text (v3 line 264: admit a concrete requested task with a consumer
 // and action). The length is a default chosen where v3 is silent: one or two sentences, never a brief.

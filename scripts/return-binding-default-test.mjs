@@ -218,7 +218,7 @@ test('the bridge records the binding, answers where the result waits, and never 
     assert.deepEqual(b.body.return_binding, { route: null, reason: 'no_calling_session', result_waits: { inbox: true, consumer: 'owner-digest' } });
 
     const opted = job();
-    const c = await bridge.call('/submit', 'POST', body(opted));
+    const c = await bridge.call('/submit', 'POST', body(opted, { caller_waiting: true }));
     assert.equal(c.status, 200, JSON.stringify(c.body));
     assert.equal(c.body.return_binding.route, null);
     assert.equal(c.body.return_binding.reason, 'caller_opted_out', 'a none that names no reason is the caller\'s own choice');

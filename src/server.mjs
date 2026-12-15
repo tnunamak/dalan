@@ -55,7 +55,7 @@ import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES,
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
-import { stewardStatus } from './steward-health.mjs';
+import { stewardHealth, stewardStatus } from './steward-health.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -117,7 +117,7 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
@@ -134,6 +134,12 @@ export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
+// New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY).
+// Steward state is stewardHealth(), the same source /status and the alerts use; T3 state is the routeQualifications()
+// value /status shows, qualified only when its qualification is 'qualified'.
+const assertReachable=(consumer,body,delivery)=>consumer==null?consumer:assertConsumerReachable(consumer,{delivery,callerWaiting:body?.caller_waiting===true,
+  subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
+  t3RouteQualified:routeQualifications().some(route=>route.name==='t3'&&route.qualification==='qualified')});
 const configDir = defaultPath(home,'.config/dot-bridge');
 const dataDir = defaultPath(home,'.local/share/dot-bridge');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
@@ -1854,6 +1860,7 @@ async function submitPolicy(body,req,dryRun) {
   const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
   if(execution==='host')throw new Error('routing v1 supports execution none or worker only');
   const delivery=parseDelivery(body.delivery??'none'),destination=await destinations.for(delivery);
+  if(!old)assertReachable(consumer,body,delivery);
   if(body.allow_main===true)adminOperator(req);
   destination.admit(delivery,{allowMain:body.allow_main===true});
   if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available()))throw new Error('delivery t3 needs T3 Code on the bridge host');
@@ -2827,7 +2834,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
     if(url.pathname==='/submit'&&body.after!==undefined) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
-      admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
+      const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
+      if(!(typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id)))
+        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       const reply=submitAfter(store,body);
@@ -2890,6 +2899,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
+      if(!retry)assertReachable(consumer,body,delivery);
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
@@ -3826,7 +3836,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
-    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
