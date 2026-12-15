@@ -10,7 +10,7 @@ import { Store, loadRedeliveryLimits } from './store.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 const home=scratchDir('dalan-w1-retire-');
 const MIN=60000,HOUR=3600000;
-const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000};
+const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,providerPhysicalCeiling:{['dot']:8}};
 const payload=id=>({schema_version:1,request_id:id,brief:`retire ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only'});
 let n=0;
 function grantTool(s,name) {
@@ -20,15 +20,15 @@ function grantTool(s,name) {
 }
 // opaque: the hold's only fence refusal is one the bridge cannot clear by revoking a grant (as for a native protocol job),
 // so the charge is a candidate for retirement. outside: the worker holds a live write tool the bridge cannot observe, so the old epoch is unfenced.
-function fixture({opaque=true,outside=false,limits=base}={}) {
+function fixture({opaque=true,outside=false,limits=base,horizonMs=null,capacity=3}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:3,limits});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity,limits,...(horizonMs?{settlement:{intervalMs:0,horizonMs}}:{})});
   if(opaque) s.fenceRefusal=()=>'native_protocol_job';
   if(outside) grantTool(s,'fixture_publish');
   s.startedMs=clock.now-HOUR;
   return {s,clock};
 }
-const claim=(s,id,acq)=>s.claim(id,'dot','local-principal',3,null,'dot',acq);
+const claim=(s,id,acq,cap=3)=>s.claim(id,'dot','local-principal',cap,null,'dot',acq);
 function held(s,clock,id) {
   s.submit(payload(id),{mode:'none'},'','owner');
   const c=claim(s,id,`acq-${id}`);
@@ -205,4 +205,145 @@ test('one limits.json setting, held_run_retirement, turns retirement on for a wo
   held(off.s,off.clock,'b'); off.clock.now+=HOUR;
   assert.equal(off.s.retirementPolicy('dot').enabled,false);
   assert.equal(typed(()=>off.s.abandon('b',{actor:'operator'})),'disabled');
+});
+
+// ---- audit ruling 12-15 / v3 W1.2: a named terminal unknown, the R1 and R4 conditions, the rolling allowance, the pending bound ----
+const T0=Date.parse('2026-12-14T00:00:00.000Z');
+const envelope=(s,id)=>({...s.db.prepare("SELECT state,outcome FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id)});
+const job=(s,id)=>({...s.db.prepare('SELECT status,cancelled_reason FROM assignments WHERE request_id=?').get(id)});
+// Runs fn with the W1 go-live switch on or off, restoring it after.
+function mode(on,fn) {
+  const before=process.env.DALAN_W1_LIVE;
+  if(on) process.env.DALAN_W1_LIVE='1'; else delete process.env.DALAN_W1_LIVE;
+  try { return fn(); } finally { if(before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=before; }
+}
+// A held job past its W4 deadline: ended as execution_unknown, the hold open, the lane charged.
+function unknown(extra={}) {
+  const f=fixture({horizonMs:3*HOUR,...extra});
+  held(f.s,f.clock,'a'); enable(f.s);
+  f.clock.now=T0+3*HOUR+MIN;
+  assert.deepEqual(f.s.settlement.drain().ended,['a']);
+  assert.deepEqual(job(f.s,'a'),{status:'cancelled',cancelled_reason:'execution_unknown'});
+  return f;
+}
+
+test('W1-23/24: a job ended as execution_unknown is retired without reissue; the lane frees, the receipt stays', ()=>{
+  const {s,clock}=unknown();
+  assert.equal(lane(s),2,'the lane is charged after the deadline');
+  clock.now+=31*MIN;
+  const requeues=()=>s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='a' AND type IN ('queued','abandoned')").get().n;
+  const before=requeues();
+  const out=s.retire(review(s,'a').review_id,{actor:'operator',generation:1});
+  assert.equal(out.review.state,'retired_risk_accepted');
+  assert.equal(out.review.audit.stop,'unknown');
+  assert.equal(lane(s),3,'exactly the one lane frees');
+  assert.deepEqual(job(s,'a'),{status:'cancelled',cancelled_reason:'execution_unknown'},'the job stays ended; it is never reissued');
+  assert.deepEqual(envelope(s,'a'),{state:'settled',outcome:'execution_unknown'},'the receipt is unchanged');
+  assert.equal(hold(s,'a').resolution,'owner_released');
+  assert.equal(requeues(),before,'nothing requeues it');
+  assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='a' AND type='revoke_grant' AND reason LIKE 'retired_risk_accepted%'").get().n,1,'one notice intent');
+  assert.throws(()=>claim(s,'a','acq-again'),/cancelled|terminal/);
+  const again=s.retire(review(s,'a').review_id,{actor:'operator',generation:1});
+  assert.equal(again.replay,true); assert.equal(lane(s),3,'a replay releases nothing more');
+});
+
+test('W1-25: cooling counts from the terminal settlement as well as from the hold', ()=>{
+  const {s,clock}=unknown();
+  clock.now+=10*MIN;
+  assert.equal(typed(()=>s.retire(review(s,'a').review_id,{actor:'operator',generation:1})),'cooling');
+  assert.equal(hold(s,'a').resolved_at,null); assert.equal(lane(s),2);
+  clock.now+=21*MIN;
+  assert.equal(s.retire(review(s,'a').review_id,{actor:'operator',generation:1}).review.state,'retired_risk_accepted');
+});
+
+test('W1-25: terminal settlement journals the debt review in its own transaction, with the 24 h cutoff and 30 min cooling', ()=>{
+  const f=fixture({horizonMs:3*HOUR});
+  const {s,clock}=f;
+  enable(s,{max_pending:1});
+  held(s,clock,'a'); held(s,clock,'b');
+  assert.equal(review(s,'b'),undefined,'the hold of b found the pool full: no review yet');
+  s.db.prepare("UPDATE w1_debt_reviews SET state='retained',reason='test',decided_at=?,decided_by='system' WHERE request_id='a'").run(s.stamp()); // room frees
+  clock.now=T0+5*HOUR;
+  assert.deepEqual(s.settlement.drain().ended.sort(),['a','b']);
+  const r=review(s,'b');
+  assert.ok(r,'the settlement of b opened its review');
+  assert.equal(r.state,'open');
+  assert.equal(Date.parse(r.cutoff_at)-Date.parse(r.opened_at),24*HOUR);
+  assert.equal(Date.parse(r.cooling_until)-Date.parse(hold(s,'b').held_at),30*MIN);
+  assert.equal(s.db.prepare("SELECT count(*) n FROM w1_debt_reviews WHERE request_id='b'").get().n,1,'exactly one');
+});
+
+test('W1-26/32 (audit ruling R4): with the switch on, no recorded provider ceiling makes retirement ineligible; a recorded one admits it', ()=>{
+  const none={...base}; delete none.providerPhysicalCeiling;
+  const off=fixture({limits:none}); held(off.s,off.clock,'a'); enable(off.s); off.clock.now+=HOUR;
+  mode(false,()=>assert.equal(off.s.retire(review(off.s,'a').review_id,{actor:'operator',generation:1}).review.state,'retired_risk_accepted','switch off: as today, no ceiling needed'));
+  const f=fixture({limits:none}); held(f.s,f.clock,'a'); enable(f.s); f.clock.now+=HOUR;
+  mode(true,()=>{
+    assert.equal(typed(()=>f.s.retire(review(f.s,'a').review_id,{actor:'operator',generation:1})),'physical_ceiling_unproven');
+    assert.equal(hold(f.s,'a').resolved_at,null);
+    assert.equal(review(f.s,'a').disposition,'physical_ceiling_unproven','journaled on the review');
+  });
+  // A ceiling that leaves no room for one more possibly running execution refuses; one with room admits it.
+  const tight=fixture({limits:{...base,providerPhysicalCeiling:{['dot']:1}}}); held(tight.s,tight.clock,'a'); enable(tight.s); tight.clock.now+=HOUR;
+  mode(true,()=>assert.equal(typed(()=>tight.s.retire(review(tight.s,'a').review_id,{actor:'operator',generation:1})),'physical_ceiling_exceeded'));
+  // The retired charge may still run, and the seat it freed takes new work: the next retirement then has no headroom.
+  const room=fixture({limits:{...base,providerPhysicalCeiling:{['dot']:3}}}); enable(room.s,{allowance_per_24h:5});
+  held(room.s,room.clock,'a'); held(room.s,room.clock,'b'); room.clock.now+=HOUR;
+  mode(true,()=>{
+    assert.equal(room.s.retire(review(room.s,'a').review_id,{actor:'operator',generation:1}).review.state,'retired_risk_accepted');
+    claim(room.s,'a','acq-a2');
+    assert.equal(typed(()=>room.s.retire(review(room.s,'b').review_id,{actor:'operator',generation:1})),'physical_ceiling_exceeded');
+  });
+});
+
+test('W1-26: the cutoff records the real blocker, never a caller flag', ()=>{
+  const none={...base}; delete none.providerPhysicalCeiling;
+  const {s,clock}=fixture({limits:none}); held(s,clock,'a'); enable(s);
+  clock.now=Date.parse(review(s,'a').cutoff_at);
+  mode(true,()=>s.sweepDebtReviews());
+  assert.equal(review(s,'a').reason,'physical_ceiling_unproven'); assert.equal(hold(s,'a').resolved_at,null); assert.equal(lane(s),2);
+});
+
+test('W1-27 (audit ruling R1): with two enrolled tenants retirement is refused as tenant_partitions_unbuilt; with one the owner holds both roles', ()=>{
+  const {s,clock}=fixture(); held(s,clock,'a'); enable(s); clock.now+=HOUR;
+  s.pools(); // records the default pool and its one tenant
+  const id=review(s,'a').review_id;
+  s.withPoolWitness(()=>s.db.prepare("INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES('dot','second',NULL,1)").run());
+  mode(true,()=>{
+    assert.equal(typed(()=>s.retire(id,{actor:'operator',generation:1})),'tenant_partitions_unbuilt');
+    assert.equal(hold(s,'a').resolved_at,null);
+  });
+  mode(false,()=>assert.equal(s.retire(id,{actor:'operator',generation:1}).review.audit.roles,'single owner holds both roles; not independent approval'));
+  const one=fixture(); held(one.s,one.clock,'a'); enable(one.s); one.clock.now+=HOUR;
+  mode(true,()=>assert.match(one.s.retire(review(one.s,'a').review_id,{actor:'operator',generation:1}).review.audit.roles,/not independent approval/));
+});
+
+test('W1-28: the allowance is per rolling 24 hours: it refills 24 h after the decision, and an expired window retires nothing itself', ()=>{
+  const {s,clock}=fixture(); enable(s,{review_ms:7*24*HOUR}); held(s,clock,'a'); held(s,clock,'b'); clock.now+=HOUR;
+  s.retire(review(s,'a').review_id,{actor:'operator',generation:1});
+  assert.equal(typed(()=>s.retire(review(s,'b').review_id,{actor:'operator',generation:1})),'allowance_exhausted');
+  const decided=Date.parse(s.db.prepare("SELECT decided_at FROM w1_debt_reviews WHERE request_id='a'").get().decided_at);
+  clock.now=decided+24*HOUR-MIN;
+  assert.equal(typed(()=>s.retire(review(s,'b').review_id,{actor:'operator',generation:1})),'allowance_exhausted','still inside the window');
+  assert.equal(hold(s,'b').resolved_at,null,'the window never retires anything by itself');
+  clock.now=decided+24*HOUR+MIN;
+  assert.equal(s.retire(review(s,'b').review_id,{actor:'operator',generation:1}).review.state,'retired_risk_accepted','a new window, a new allowance');
+});
+
+test('W1-31: due decisions are taken in order of original cutoff, then stable sequence', ()=>{
+  const {s,clock}=fixture({limits:{...base,laneCapacity:8},capacity:8});
+  held(s,clock,'a'); enable(s,{review_ms:2*HOUR}); held(s,clock,'b'); held(s,clock,'c');
+  const idOf=rid=>s.db.prepare('SELECT request_id FROM w1_debt_reviews WHERE review_id=?').get(rid).request_id;
+  clock.now+=30*HOUR;
+  assert.deepEqual(s.sweepDebtReviews().retained.map(idOf),['b','c','a'],'the earlier original cutoff first, though a was journaled first');
+  // Reviews with one cutoff come out in the order they were journaled, not in random review-id order.
+  const tie=fixture({limits:{...base,laneCapacity:8},capacity:8});
+  const ids=[...'abcdefgh'];
+  for(const id of ids) { tie.s.submit(payload(id),{mode:'none'},'','owner'); claim(tie.s,id,`acq-${id}`,8); }
+  tie.clock.now+=HOUR+MIN;
+  assert.equal(tie.s.sweepStaleLeases().held.length,8);
+  const journaled=tie.s.db.prepare('SELECT request_id FROM w1_debt_reviews ORDER BY rowid').all().map(r=>r.request_id);
+  assert.equal(new Set(tie.s.db.prepare('SELECT cutoff_at FROM w1_debt_reviews').all().map(r=>r.cutoff_at)).size,1,'one cutoff');
+  tie.clock.now+=25*HOUR;
+  assert.deepEqual(tie.s.sweepDebtReviews().retained.map(rid=>tie.s.db.prepare('SELECT request_id FROM w1_debt_reviews WHERE review_id=?').get(rid).request_id),journaled);
 });
