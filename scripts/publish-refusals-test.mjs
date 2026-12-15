@@ -57,6 +57,9 @@ try {
   const diffOf = change => { change(); git(work, 'add', '-A'); const d = git(work, 'diff', '--cached', '--binary') + '\n'; git(work, 'reset', '-q', '--hard', base); return Buffer.from(d); };
   const regular = diffOf(() => fs.writeFileSync(path.join(work, 'a.txt'), 'one\nTWO\n'));
   const symlink = diffOf(() => fs.symlinkSync('a.txt', path.join(work, 'link.txt')));
+  // W3-21: a delta that declares attributes (filter, textconv, eol) changes how Git reads the very bytes Dalan scanned.
+  const attributes = diffOf(() => fs.writeFileSync(path.join(work, '.gitattributes'), '*.txt filter=evil diff=evil eol=crlf\n'));
+  const nestedAttributes = diffOf(() => { fs.mkdirSync(path.join(work, 'sub')); fs.writeFileSync(path.join(work, 'sub', '.gitattributes'), 'a.txt eol=crlf\n'); });
   const gitlink = Buffer.from(`diff --git a/sub b/sub\nnew file mode 160000\nindex 0000000..${base}\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit ${base}\n`);
   // The change and its exact reversal: applied in order, the tree equals the base.
   const reverse = Buffer.from(regular.toString().replace('-two\n+TWO', '-TWO\n+two').replace(/index ([0-9a-f]+)\.\.([0-9a-f]+)/, 'index $2..$1'));
@@ -127,6 +130,9 @@ try {
   // W3-26: a symlink or a submodule commit (gitlink) stays a patch, with the missing capability named.
   await thrown(makeRow('refuse_symlink_1', symlink), symlink, 'unsupported_entry:symlink', /cannot publish a symlink entry/);
   await thrown(makeRow('refuse_gitlink_1', gitlink), gitlink, 'unsupported_entry:gitlink', /cannot publish a gitlink entry/);
+  // W3-21: a .gitattributes change (any directory) stays a patch, named unsupported_entry:attributes, with nothing written.
+  await thrown(makeRow('refuse_attributes_1', attributes, { scope: ['.gitattributes'] }), attributes, 'unsupported_entry:attributes', /cannot publish an attributes entry/);
+  await thrown(makeRow('refuse_attributes_2', nestedAttributes, { scope: ['sub'] }), nestedAttributes, 'unsupported_entry:attributes', /cannot publish an attributes entry/);
   // W3-05: a SHA-256 repository and a forge other than GitHub are named shortfalls.
   await thrown(makeRow('refuse_sha256_1', regular, { base_sha: 'a'.repeat(64) }), regular, 'unsupported_object_format', /SHA-256/);
   git(work, 'remote', 'set-url', 'origin', 'https://gitlab.com/example-owner/example-repo.git');

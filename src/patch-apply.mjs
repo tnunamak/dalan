@@ -441,7 +441,7 @@ function sshAliasIsGithub(alias) {
 // exact raw entry evidence; this is a mode boundary, not a content/history scan.
 function verifyPreparedEntries(changed, files) {
   const refuse=(capability)=>capability
-    ? refusedBeforeWrite(publicationError('content_unqualified','materialize cannot publish a '+capability+' entry; Dalan publishes regular files only, so the patch stays a patch'),'unsupported_entry:'+capability)
+    ? refusedBeforeWrite(publicationError('content_unqualified','materialize cannot publish '+(capability==='attributes'?'an':'a')+' '+capability+' entry; Dalan publishes regular files only, so the patch stays a patch'),'unsupported_entry:'+capability)
     : publicationError('content_unqualified','materialize needs complete regular-file tree evidence');
   const kind=mode=>mode==='160000'?'gitlink':mode==='120000'?'symlink':mode==='000000'||mode==='100644'||mode==='100755'?null:'mode';
   if(changed.error || changed.status!==0 || !Buffer.isBuffer(changed.stdout)) throw refuse();
@@ -458,6 +458,9 @@ function verifyPreparedEntries(changed, files) {
     const name=records[i+1];
     if(!entry || entry[0]!==records[i] || !name || seen.has(name)) throw refuse();
     const [,before,after,oldObject,newObject,status]=entry;
+    // W3-21: a .gitattributes entry (added, changed or removed, in any directory) can make Git filter, convert or textconv the bytes
+    // that were scanned, so such a delta is never published.
+    if(name.split('/').pop()==='.gitattributes') throw refuse('attributes');
     const oldRegular=regular(before) && oldObject!==zero;
     const newRegular=regular(after) && newObject!==zero;
     const verified=status==='A' ? before==='000000' && oldObject===zero && newRegular
@@ -735,7 +738,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     if(!prBase) {
       // A repository with no such branch yet has nothing that can have moved.
       let listed;
-      try { listed=gitCmd(dir,['ls-remote','--heads',remote,'refs/heads/'+targetBase],'read the target branch',undefined,true); }
+      try { listed=gitCmd(prepRepo,['ls-remote','--heads',remote,'refs/heads/'+targetBase],'read the target branch',undefined,true); }
       catch(error) { if(error.publicationCode) throw error; throw unavailable(`the ${targetBase} branch of ${ghRepo} could not be read`); }
       // The branch is still at the job's base: nothing moved, and nothing more to read.
       observe=listed.length>0 && listed.split(/\s+/)[0]!==baseSha;
@@ -745,18 +748,18 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
       const privateRef=`refs/dalan/materialize-base/${process.pid}-${randomBytes(6).toString('hex')}`;
       let verdict, failure;
       try {
-        try { gitCmd(dir,['fetch','--no-tags','--no-write-fetch-head',remote,`+refs/heads/${targetBase}:${privateRef}`],'fetch the target branch',undefined,true); }
+        try { gitCmd(prepRepo,['fetch','--no-tags','--no-write-fetch-head',remote,`+refs/heads/${targetBase}:${privateRef}`],'fetch the target branch',undefined,true); }
         catch(error) { if(error.publicationCode) throw error; throw unavailable(`the ${targetBase} branch of ${ghRepo} could not be fetched`); }
-        targetTip=prepGit(dir,['rev-parse','--verify',privateRef+'^{commit}'],'read the target branch tip');
-        verdict=budget.git(dir,['merge-base','--is-ancestor',baseSha,privateRef],undefined,privateEnv).status;
+        targetTip=prepGit(prepRepo,['rev-parse','--verify',privateRef+'^{commit}'],'read the target branch tip');
+        verdict=budget.git(prepRepo,['merge-base','--is-ancestor',baseSha,privateRef],undefined,privateEnv).status;
         if(verdict===0 && targetTip!==baseSha) {
-          const behind=Number(prepGit(dir,['rev-list','--count',baseSha+'..'+targetTip],'count commits behind the target branch'));
+          const behind=Number(prepGit(prepRepo,['rev-list','--count',baseSha+'..'+targetTip],'count commits behind the target branch'));
           moved={original_base:baseSha,observed_tip:targetTip,commits_behind:Number.isSafeInteger(behind)?behind:0,branch:targetBase};
         }
       } catch(error) { failure=error; }
       // Removed with the same hardened git as every other step here (no hooks, no fsmonitor, no inherited GIT_DIR). A ref that stays is
       // reported, not hidden.
-      try { prepGit(dir,['update-ref','-d',privateRef],'remove the private base ref',true); }
+      try { prepGit(prepRepo,['update-ref','-d',privateRef],'remove the private base ref',true); }
       catch(error) { warnings.push(`the private ref ${privateRef} could not be removed (${String(error.message).slice(0,150)}); delete it with git update-ref -d`); }
       if(failure) { if(warnings.length) failure.warnings=warnings; throw failure; }
       const withWarnings=error=>{ if(warnings.length) error.warnings=warnings; return error; };
@@ -769,6 +772,18 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
   }
   return moved;
   };
+  // W3-21: all preparation git (target reads, the private index, the commit, the push) runs in a private bare repository in the temp
+  // folder. It borrows the checkout's objects through objects/info/alternates (and a copy of its shallow file) and nothing else, so the
+  // checkout's .git/config, info/attributes and hooks are never read and its refs are never written.
+  const prepRepo = path.join(temp,'prep.git');
+  {
+    prepGit(temp,['init','--quiet','--bare',prepRepo],'create private preparation repository');
+    const place=name=>prepGit(dir,['rev-parse','--path-format=absolute','--git-path',name],'locate checkout '+name);
+    fs.mkdirSync(path.join(prepRepo,'objects','info'),{recursive:true});
+    fs.writeFileSync(path.join(prepRepo,'objects','info','alternates'),place('objects')+'\n');
+    const shallow=place('shallow');
+    if(fs.existsSync(shallow)) fs.copyFileSync(shallow,path.join(prepRepo,'shallow'));
+  }
   // A named base needs its commit and its branch before anything is built, as before; the default branch is read once the commit is made.
   let moved = prBase ? observeTarget() : undefined;
   const worktree = path.join(temp,'checkout');
@@ -786,7 +801,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     // Build the one commit this publication pushes: the sealed patch applied as written in a private index on the job's own base,
     // checked and committed. A moved base never changes this commit.
     const prepare=parentSha=>{
-    prepGit(dir,['worktree','add','--detach','--no-checkout',worktree,parentSha],'create no-checkout detached worktree');
+    prepGit(prepRepo,['worktree','add','--detach','--no-checkout',worktree,parentSha],'create no-checkout detached worktree');
     prepGit(worktree,['read-tree',parentSha],'seed private index from the parent commit');
     const applyArgs=['-c','apply.ignoreWhitespace=no','apply','--cached','--whitespace=nowarn'];
     for(const phase of [['--check'],[]]) {
@@ -1009,11 +1024,11 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
     });
     throw error;
   } finally {
-    try { prepGit(dir,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
+    try { prepGit(prepRepo,['worktree','remove','--force',worktree],'remove temporary worktree',true); }
     catch {
       // A failed add or remove may leave a registration without a worktree directory.
       try {
-        const records=prepGit(dir,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
+        const records=prepGit(prepRepo,['worktree','list','--porcelain','-z'],'check temporary worktree registration',true);
         if(records.split('\0').includes('worktree '+worktree)) rememberCleanup();
       } catch { rememberCleanup(); }
     }

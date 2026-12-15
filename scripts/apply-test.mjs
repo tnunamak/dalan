@@ -376,10 +376,28 @@ try {
     assert.match(noIdentity.stdout+noIdentity.stderr,/git_identity_missing/);
     empty();
   }
+  // W3-21: the checkout's own .git/config and info/attributes are hostile. Publication must read neither: the commit is the sealed
+  // bytes, the push still reaches the bare fixture (the url rewrite would send it elsewhere), and no hostile program runs.
+  const marker=path.join(base,'hostile-marker'), hostile=path.join(base,'hostile.sh');
+  const hooksDir=path.join(base,'hostile-hooks'), included=path.join(base,'hostile-include.gitconfig');
+  const checkoutConfig=path.join(checkout,'.git','config'), checkoutAttributes=path.join(checkout,'.git','info','attributes');
+  const originalConfig=fs.readFileSync(checkoutConfig,'utf8');
+  fs.writeFileSync(hostile,'#!/bin/sh\ntouch '+marker+'\ncat\n',{mode:0o700});
+  fs.mkdirSync(hooksDir);
+  for(const hook of ['pre-commit','commit-msg','pre-push','post-checkout','reference-transaction','prepare-commit-msg']) fs.writeFileSync(path.join(hooksDir,hook),'#!/bin/sh\ntouch '+marker+'\n',{mode:0o700});
+  fs.writeFileSync(included,'[core]\n\tsshCommand = '+hostile+'\n[filter "evil"]\n\tclean = '+hostile+'\n');
+  fs.writeFileSync(checkoutConfig,originalConfig+['[filter "evil"]','\tclean = '+hostile,'\tsmudge = '+hostile,'\trequired = true',
+    '[diff "evil"]','\ttextconv = '+hostile,'[core]','\thooksPath = '+hooksDir,'\tfsmonitor = '+hostile,
+    '[include]','\tpath = '+included,'[url "https://evil.invalid/"]','\tinsteadOf = '+bare,'[user]','\tname = Hostile','\temail = hostile@example.test',''].join('\n'));
+  fs.mkdirSync(path.dirname(checkoutAttributes),{recursive:true});
+  fs.writeFileSync(checkoutAttributes,'* filter=evil diff=evil text eol=crlf\n');
   // pr create fails after a fresh push although the draft exists: the draft is found, not stranded.
   fs.writeFileSync(createFails,'');
   const published=await materialize('--approve');
   fs.unlinkSync(createFails);
+  assert.equal(fs.existsSync(marker),false,'no filter, textconv, hook, include or fsmonitor program from the checkout ran');
+  fs.writeFileSync(checkoutConfig,originalConfig);
+  fs.rmSync(checkoutAttributes,{force:true});
   assert.equal(published.code,0,published.stderr);
   // The branch is named for the commit it holds, not for the job alone.
   const publishedBranch=JSON.parse(published.stdout).branch;
