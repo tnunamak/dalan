@@ -210,7 +210,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 }
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
-import { w1RetirementSchema, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+import { w1RetirementSchema, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
@@ -474,6 +474,12 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error('invalid start_bound_ms');
   // v3 W1.2 explicit retirement of a held run: off by default. A worker set to true here has retirement on for its pool,
   // false keeps it off; either value overrides `dalan retire policy set --enabled` for that pool. Restart after editing.
+  // Audit ruling R4: the provider's physical ceiling for a worker's pool, recorded by the owner. Without one, retirement is ineligible
+  // (behind the W1 switch). Restart after editing.
+  const providerPhysicalCeiling=value.provider_physical_ceiling??{};
+  if(value.provider_physical_ceiling===null||typeof providerPhysicalCeiling!=='object'||Array.isArray(providerPhysicalCeiling)||
+    Object.entries(providerPhysicalCeiling).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(n)||n<1||n>1000))
+    throw new Error('invalid provider_physical_ceiling');
   const heldRunRetirement=value.held_run_retirement??{};
   if(value.held_run_retirement===null||typeof heldRunRetirement!=='object'||Array.isArray(heldRunRetirement)||
     Object.entries(heldRunRetirement).some(([worker,flag])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof flag!=='boolean'))
@@ -486,7 +492,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(settlementCapacity!==undefined&&(!Number.isSafeInteger(settlementCapacity)||settlementCapacity<1||settlementCapacity>100000)) throw new Error('invalid settlement_capacity');
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -6251,6 +6257,8 @@ export class Store {
         'The job has ended and will not run again. Its lane stays charged until stop proof is recorded; output it sends later is kept as late evidence.',
         this.stamp(),held.worker);
       this.cancelInTransaction(id,'execution_unknown','system');
+      // v3 W1.2: the terminal settlement journals the W1 debt review, in this same transaction.
+      journalTerminalSettlementInTransaction(this,this.stopUnprovedHold(id,held.claim_id));
     }};
   }
   workerOccupiedClaims(worker,exceptId=null,stops=this.chargesWithoutStopProof(worker)) {

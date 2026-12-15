@@ -37,10 +37,10 @@ export const W1_PROTECTED_WRITES=[
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
 // Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,
-// held_run_retirement, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
+// held_run_retirement, provider_physical_ceiling, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
 // once, so there is no Store transition to witness. W1 v3-silent: a restart with a larger worker_max_claims raises the
 // default K without a generation row; K itself (w1_pools) is witnessed.
-export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','requester_allowance'];
+export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','provider_physical_ceiling','requester_allowance'];
 
 // Registered by the Store on its own connection before any migration or write.
 export function registerStoreWitness(db,{stamp}) {

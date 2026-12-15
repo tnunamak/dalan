@@ -12,7 +12,7 @@ import { W1_PROTECTED_WRITES } from './w1-store-witness.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 const home=scratchDir('dalan-w1-witness-');
 const MIN=60000,HOUR=3600000;
-const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,maxDispatchPerHour:30};
+const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,maxDispatchPerHour:30,providerPhysicalCeiling:{['dot']:8}};
 const payload=id=>({schema_version:1,request_id:id,brief:`witness ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only'});
 let n=0;
 // opaque: the hold's fence refusal is one the bridge cannot clear (as for a native protocol job), so expiry holds the claim.
