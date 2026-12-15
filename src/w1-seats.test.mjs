@@ -215,3 +215,26 @@ test('protocol jobs are granted in their own FIFO order, apart from ordinary wor
   assert.equal(code(() => f.store.claim('job-2', 'run', subject, 8, null, worker, 'acq-j2', 3600000)), 'allocation_order', 'ordinary FIFO is unchanged');
   assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-j1', 3600000)), 'granted');
 });
+
+// W1-03 (v3 W1.1: "no fresh valid reservation means no grant"; Amendment 6 default: the authenticated poll's acquisition_id plus its
+// declared available is the v1 reservation). The Store enforces it at the grant: the live connection of the poll (assertLiveConnection),
+// the poll's slot in its batch plan, the route width, and, when the bridge issued a lane reservation for one request, that request first.
+// A reservation that has lapsed (admissionReservation returns null) reserves nothing: the ordinary order applies.
+test('a live admission reservation keeps its request first; a lapsed one reserves nothing', t => {
+  const f = fixture(t);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  let reserved = 'job-3';
+  f.store.admissionReservation = name => name === worker && reserved ? { request_id: reserved } : null;
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000)), 'allocation_order', 'the oldest job yields to the request the lane was reserved for');
+  assert.equal(code(() => f.store.claim('job-3', 'run', subject, 8, null, worker, 'acq-3', 3600000)), 'granted', 'the reserved request is granted');
+  reserved = null; // the reservation lapsed
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000)), 'granted', 'with no reservation the ordinary order applies');
+});
+
+test('a poll whose connection is not live gets no grant (the reservation is bound to the live connection)', async t => {
+  const f = fixture(t);
+  f.store.connectionIsLive = () => false; // the connection that made the poll is gone
+  const refusalOf = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  assert.equal(refusalOf(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000, null, 'conn-gone')), 'connection_not_live');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims").get().n, 0);
+});
