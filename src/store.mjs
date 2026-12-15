@@ -670,8 +670,9 @@ export class Store {
     try {
       // v3 W1.3: the connection-local witness the protected-write triggers call (src/w1-store-witness.mjs).
       registerStoreWitness(this.db,{stamp:()=>this.stamp()});
-      if(isArchive(this.db)) throw archiveRefusal();
+      // Wait for a concurrent first open's schema write before reading sqlite_master, as every later read does.
       this.db.exec('PRAGMA busy_timeout=30000');
+      if(isArchive(this.db)) throw archiveRefusal();
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
       // An upgrade of an existing database keeps a consistent pre-upgrade copy first, encrypted to the owner's storage key; a new or in-memory one has nothing to keep.
