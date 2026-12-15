@@ -149,7 +149,9 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   const mcp = await import('../src/mcp-stdio.mjs');
   t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
   const dataDir = path.join(home, '.local/share/dot-bridge');
-  wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: fresh('offer-claude') });
+  // The session record belongs to the requester's parent, as the SessionStart hook writes it for the Claude Code process;
+  // the lookup starts at the parent, so a record for this process itself is found only when a real Claude runs the suite.
+  wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: fresh('offer-claude') });
   assert.equal(wake.wakeEnabled(path.join(home, '.config/dot-bridge'), 'claude'), false, 'wake is off here');
   const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
   const store = new Store(':memory:'); t.after(() => store.db.close());
