@@ -75,7 +75,7 @@ import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeRe
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
-import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkJobBytes} from './job-delete.mjs';
+import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkTombstonedFiles} from './job-delete.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
@@ -2897,7 +2897,7 @@ export class Store {
     if(!['finished','cancelled'].includes(row.status))
       throw Object.assign(new Error(`job ${id} is ${row.status}; cancel it first, then delete it`),{code:'delete_not_terminal'});
     const at=this.stamp();
-    const paths=this.transaction(()=>{
+    const ids=this.transaction(()=>{
       this.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(id,at,row.status);
       const removed=removeJobBytesInTransaction(this.db,id);
       // Taken out of the owner's unread and undecided work: the inbox reads these two records, so it drops the job on its own.
@@ -2905,9 +2905,11 @@ export class Store {
       this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
       return removed;
     });
-    const failed=unlinkJobBytes(paths);
+    const failed=unlinkTombstonedFiles(this.db,{ids}).failed;
     return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
   }
+  // Retry the unlink of tombstoned files a crash left behind. Only files inside `root` (the artifact directory) are removed.
+  retryDeletedFileUnlinks(root) { return unlinkTombstonedFiles(this.db,{root}); }
   protocolListingLive(id) {
     const protocol=this.getProtocol(id);
     return !protocol||protocol.retain_until_ms>this.nowMs()&&!!this.db.prepare('SELECT 1 FROM job_retention_policy WHERE job=?').get(id)&&!this.db.prepare('SELECT 1 FROM job_retention_tombstones WHERE job=?').get(id);
