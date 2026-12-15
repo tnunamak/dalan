@@ -30,7 +30,7 @@ function fixture(t, limits = {}) {
     return { granted: claims.filter(c => c.claim_id).length, slots: acquisition_receipt?.slots ?? [] };
   };
   const refusal = fn => { try { fn(); } catch (error) { return JSON.parse(error.message).error; } return null; };
-  return { store, batch, refusal };
+  return { store, batch, refusal, tick: ms => { now += ms; } };
 }
 
 test('a route with no record gets exactly one seat per poll, and the advice width is one', async t => {
@@ -100,4 +100,19 @@ test('the admission estimate counts the jobs the chooser serves first', t => {
   assert.equal(ahead({ priority: 'background' }), 3);
   // A queued job counts only the jobs before it in service order.
   assert.equal(ahead({ excludeIds: ['job-3'] }), 2);
+});
+
+// Chooser gap, v3 W1.1 (line 193): a takeover after a releasable lease expiry is a new attempt that takes a new tail sequence and passes
+// the ordinary chooser; it never jumps older queued work of its domain.
+test('a takeover after a lease expiry waits behind older queued work of its domain', t => {
+  const f = fixture(t);
+  f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-first', 60000);
+  f.tick(3600000 + 60000);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  // Another credential: the first run's own credential resuming its held run is not a fresh grant (line 193) and keeps it.
+  assert.equal(code(() => f.store.claim('job-1', 'second-run', 'second-principal', 8, null, worker, 'acq-second', 60000)), 'allocation_order',
+    'jobs 2..8 queued before the takeover attempt');
+  assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='job-1'").get().status, 'claimed', 'a refused takeover changes nothing');
+  assert.equal(f.store.db.prepare("SELECT service_sequence FROM assignments WHERE request_id='job-1'").get().service_sequence, 1);
+  assert.equal(code(() => f.store.claim('job-2', 'second-run', subject, 8, null, worker, 'acq-2', 60000)), 'granted');
 });

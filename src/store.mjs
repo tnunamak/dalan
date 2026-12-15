@@ -5396,6 +5396,22 @@ export class Store {
     if(head?.request_id!==a.request_id)throw allocationOrderError(a.request_id);
     return {domain:domain.key,index,service_sequence:a.service_sequence};
   }
+  // v3 W1.1 (line 193): a takeover after a releasable expiry is a new authorized attempt. It "takes a new service sequence
+  // and passes the ordinary chooser", so it never jumps older queued work of its domain. The gate runs on the job as if it
+  // were requeued, inside a savepoint that is always rolled back; a granted takeover then consumes one new tail sequence.
+  w1TakeoverGateInTransaction(a,worker,route) {
+    if(!this.db.isTransaction)protocolError('transaction_required');
+    let choice;
+    this.db.exec('SAVEPOINT w1_takeover');
+    try {
+      this.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(a.request_id);
+      choice=this.w1GateInTransaction(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(a.request_id),worker,route);
+    } finally { this.db.exec('ROLLBACK TO w1_takeover; RELEASE w1_takeover'); }
+    if(!choice?.domain)return choice;
+    const tail=this.db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1 RETURNING last').get().last;
+    this.db.prepare('UPDATE assignments SET service_sequence=? WHERE request_id=?').run(tail,a.request_id);
+    return {...choice,service_sequence:tail};
+  }
   // On a committed grant at ring position j, store (j + 1) mod 4 in the same transaction.
   w1CommitInTransaction(choice,id) {
     if(!choice?.domain)return;
@@ -5679,7 +5695,8 @@ export class Store {
     if(preflight) this.clearPrClaimMismatch(id,preflight);
     // v3 W1.1: a fresh grant of queued work passes the one transactional chooser, after every
     // refusal above, so a refusal or preview never moves the pointer or consumes a position.
-    const w1Choice=this.w1GateInTransaction(a,worker,{batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null});
+    const w1Route={batch:batchMode==='queued',handoff:handoffStartMs!==null,memo:batchMode==='queued'?this.w1BatchMemos.get(acquisitionId)??null:null};
+    const w1Choice=takeover?this.w1TakeoverGateInTransaction(a,worker,w1Route):this.w1GateInTransaction(a,worker,w1Route);
     if(w1Choice?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Choice.w1_scan}};
     if(takeover) {
       const capped=this.workerRunCapEnded(old),unstarted=this.handoffAwaitingStart(old),silent=!this.deadlineExpired(old);
