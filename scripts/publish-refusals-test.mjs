@@ -104,6 +104,9 @@ try {
   // W3-13: a result the worker did not complete is never published, on the standing path or with the owner's --approve.
   await returned(makeRow('refuse_blocked_1', regular, { outcome: 'blocked' }), regular, 'report_not_completed');
   await returned(makeRow('refuse_blocked_2', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { standingOnly: true });
+  // W3-13: a completed report that arrived late, or that the bridge marks non-authoritative, is not published either.
+  { const late = makeRow('refuse_late_1', regular); late.report.late = true; await returned(late, regular, 'report_not_completed');
+    const notAuthoritative = makeRow('refuse_late_2', regular); notAuthoritative.report.result_authority = false; await returned(notAuthoritative, regular, 'report_not_completed'); }
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
   await returned(makeRow('refuse_blocked_3', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { approve: true });
   // The preview of a per_pr job names the missing owner check before the owner approves, not after.
