@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // Test-first contract; no remote/model APIs. See the HTTP companion for transport boundaries.
+// Release cut 0.9.81 ships the W1 claim order off; this test checks the W1 requeue order, so it turns W1 on (read per call).
+process.env.DALAN_W1_LIVE = '1';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
