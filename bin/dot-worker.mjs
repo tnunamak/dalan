@@ -1385,8 +1385,8 @@ async function main() {
       const count=(value,name)=>{ if(!/^\d+$/.test(value??'')) throw new Error(`${name} must be a whole number`); return Number(value); };
       if(sub==='show'&&!rest.length) {
         result=await request('/pool','GET',null,headers);
-        const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w]));
-        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}`:'')(widths.get(p.pool))}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
+        const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w])),starts=new Map((result.route_pending_starts??[]).map(w=>[w.worker,w]));
+        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}\n  pending-start: ${(s=>s?.qualified?`${s.pending_start_ms} ms (owner record: ${s.evidence})`:'unqualified (the bridge-wide start bound applies)')(starts.get(p.pool))}`:'')(widths.get(p.pool))}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
       } else if(sub==='set-cap') { const g=generation(); if(rest.length!==2) throw new Error('usage: dalan pool set-cap WORKER K|live --generation N'); result=await request('/pool','POST',{op:'set_cap',pool:rest[0],cap_k:rest[1]==='live'?null:count(rest[1],'K'),generation:g},headers); }
       else if(sub==='set-width') {
         // W1-03: how many jobs one poll of this worker's route may start. "default" removes the record (width 1).
@@ -1394,8 +1394,14 @@ async function main() {
         if(rest.length!==2) throw new Error('usage: dalan pool set-width WORKER N|default --evidence "why" --generation N');
         result=await request('/pool','POST',{op:'set_width',pool:rest[0],width:rest[1]==='default'?null:count(rest[1],'width'),evidence,generation:g},headers);
       }
+      else if(sub==='set-start') {
+        // W1-17: the route's pending-start bound in milliseconds (at most 90000). "default" returns the route to the bridge-wide start bound.
+        const g=generation(), i=rest.indexOf('--evidence'); const evidence=i<0?undefined:rest[i+1]; if(i>=0) rest.splice(i,2);
+        if(rest.length!==2) throw new Error('usage: dalan pool set-start WORKER MS|default --evidence "why" --generation N');
+        result=await request('/pool','POST',{op:'set_pending_start',pool:rest[0],pending_start_ms:rest[1]==='default'?null:count(rest[1],'MS'),evidence,generation:g},headers);
+      }
       else if(sub==='enroll-tenant') { const g=generation(), i=rest.indexOf('--cap'); const cap=i<0?null:count(rest[i+1],'--cap'); if(i>=0) rest.splice(i,2); if(rest.length!==2) throw new Error('usage: dalan pool enroll-tenant WORKER TENANT [--cap C] --generation N'); result=await request('/pool','POST',{op:'enroll_tenant',pool:rest[0],tenant:rest[1],cap_c:cap,generation:g},headers); }
-      else throw new Error('pool takes show, set-cap WORKER K|live, set-width WORKER N|default --evidence TEXT or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
+      else throw new Error('pool takes show, set-cap WORKER K|live, set-width WORKER N|default --evidence TEXT, set-start WORKER MS|default --evidence TEXT or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
       break;
     }
     case 'settlement': {

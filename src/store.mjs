@@ -216,7 +216,7 @@ import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, 
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
-import { migrateW1RouteWidths, routeWidth, routeWidthsView, setRouteWidth } from './w1-route-width.mjs';
+import { migrateW1RouteWidths, routePendingStartMs, routePendingStartsView, routeWidth, routeWidthsView, setRoutePendingStart, setRouteWidth } from './w1-route-width.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
@@ -6212,6 +6212,8 @@ export class Store {
   }
   routeWidths() { return routeWidthsView(this); }
   setRouteWidth(worker,width,options) { return setRouteWidth(this,worker,width,options); }
+  routePendingStarts() { return routePendingStartsView(this); }
+  setRoutePendingStart(worker,ms,options) { return setRoutePendingStart(this,worker,ms,options); }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
   assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live())return; assertPoolCapacity(this,id,worker,subject,capacity); }
@@ -7607,7 +7609,9 @@ export class Store {
     // W1: the start bound is a per-route policy clamped to the earlier job, grant-lease and run-cap bound.
     const held=this.db.prepare('SELECT lease_deadline_at,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(a.request_id,claimId);
     const ms=value=>value?Date.parse(value):null,atMs=Date.parse(at);
+    // R3 (audit ruling 12-15): a route-width record's pending_start_ms qualifies the route; with the go-live switch off the record is ignored.
     const {bound_ms,policy}=pendingStartBound({worker,legacyBoundMs:this.limits.startBoundMs??defaultRedeliveryLimits.startBoundMs,atMs,
+      routePendingStartMs:w1Live()?routePendingStartMs(this,worker):null,
       jobDeadlineMs:ms(this.db.prepare('SELECT valid_until FROM assignments WHERE request_id=?').get(a.request_id)?.valid_until),
       leaseDeadlineMs:ms(held?.lease_deadline_at),runCapMs:ms(held?.run_cap_deadline_at)});
     this.deadlines.claim({requestId:a.request_id,claimId,worker,at,bound:bound_ms,policy,

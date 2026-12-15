@@ -3697,7 +3697,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
-    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths()}); }
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths(),route_pending_starts:store.routePendingStarts()}); }
     if(url.pathname==='/pool'&&req.method==='POST') {
       adminOperator(req);
       const pool=str(body.pool,'pool',128), generation=body.generation;
@@ -3707,9 +3707,15 @@ const adminServer=http.createServer(async(req,res)=>{
         log({kind:'route_width_configured',pool,width:width.width,source:width.source,generation:width.generation});
         return json(res,200,width);
       }
+      // W1-17 (audit ruling 12-15 R3): the route's pending-start bound, a field of the same route record. ms null returns it to unqualified.
+      if(body.op==='set_pending_start') {
+        const route=store.setRoutePendingStart(pool,body.pending_start_ms??null,{evidence:body.evidence,expectedGeneration:generation,actor:'operator'});
+        log({kind:'route_pending_start_configured',pool,qualified:route.qualified,pending_start_ms:route.pending_start_ms??null,generation:route.generation});
+        return json(res,200,route);
+      }
       const result=body.op==='set_cap'?store.setPoolCap(pool,body.cap_k??null,generation,'operator'):
         body.op==='enroll_tenant'?store.enrollTenant(pool,str(body.tenant,'tenant',128),body.cap_c??null,generation,'operator'):null;
-      if(!result) throw new Error('pool op must be set_cap, enroll_tenant or set_width');
+      if(!result) throw new Error('pool op must be set_cap, enroll_tenant, set_width or set_pending_start');
       log({kind:'pool_configured',op:body.op,pool,generation:result.generation});
       return json(res,200,result);
     }
