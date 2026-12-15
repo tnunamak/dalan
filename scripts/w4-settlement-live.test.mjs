@@ -190,6 +190,19 @@ test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
   store.db.close();
 });
 
+test('AttestUnableReplayAfterReconcileIsNoLongerANonResolution', () => {
+  const { store } = repairHeldBridge();
+  const attested = store.settlement.attestUnable('held', 'operator');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  store.settlement.reconcile('held', 'operator');
+  const replay = store.settlement.attestUnable('held', 'operator');
+  assert.equal(replay.at, attested.at, 'the replay returns the same attestation receipt');
+  assert.deepEqual([replay.state, replay.administrative_non_resolution], ['settled', false],
+    'once reconciled, a replayed attestation does not report the row as unresolved');
+  assert.equal(store.settlement.view('held').administrative_non_resolution, false);
+  store.db.close();
+});
+
 test('IsolatedRowAndAttestationSurviveRestart', () => {
   const { store, file } = repairHeldBridge();
   store.settlement.attestUnable('held', 'operator');

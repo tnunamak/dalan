@@ -61,8 +61,6 @@ CREATE TABLE IF NOT EXISTS settlement_faults(
   repair_class TEXT NOT NULL CHECK(repair_class IN ('job_record_unreadable','disposition_refused','kind_unsupported')),
   at TEXT NOT NULL, alerted_at TEXT
 );
--- A due row whose end met a transient refusal waits here, still open and charged, until its next attempt. The drain
--- retries it with doubling backoff and isolates it only after retryLimit attempts, so one blip never costs a lane.
 -- One repair receipt per fault and action: the operator reconciled the exact original, or attested that the tenant
 -- remains unable to admit. The unique pair is the dedup: an exact replay returns the same receipt, never a second.
 CREATE TABLE IF NOT EXISTS settlement_repair_receipts(
@@ -70,6 +68,8 @@ CREATE TABLE IF NOT EXISTS settlement_repair_receipts(
   request_id TEXT NOT NULL, operator TEXT NOT NULL, at TEXT NOT NULL, disposition TEXT,
   UNIQUE(seq, action)
 );
+-- A due row whose end met a transient refusal waits here, still open and charged, until its next attempt. The drain
+-- retries it with doubling backoff and isolates it only after retryLimit attempts, so one blip never costs a lane.
 CREATE TABLE IF NOT EXISTS settlement_retries(
   seq INTEGER PRIMARY KEY, attempts INTEGER NOT NULL CHECK(attempts>=1), next_ms INTEGER NOT NULL, last_error TEXT
 );
@@ -561,7 +561,8 @@ export function createSettlement(store, options = {}) {
       return store.transaction(() => {
         const existing = row(requestId);
         const replay = existing ? receiptFor(existing.seq, 'attest-unable') : null;
-        if (replay) return { ...replay, state: existing.state, outcome: existing.outcome };
+        // A replay after a later reconcile reports the row as it is now: no longer an open non-resolution.
+        if (replay) return { ...replay, administrative_non_resolution: existing.state === 'isolated', state: existing.state, outcome: existing.outcome };
         const { e } = heldEnvelope(requestId);
         db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,'attest-unable',?,?,?,NULL)")
           .run(e.seq, requestId, String(by ?? 'operator'), store.stamp());
