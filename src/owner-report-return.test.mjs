@@ -79,17 +79,17 @@ test('owner MCP recovery keeps the stored receipt and exact inert text in both s
 });
 
 test('a resume prompt names only the owner recovery tool and exact arguments',async()=>{
-  const {promptFor}=await import('./destinations/resume.mjs');
+  const {promptFor,RESUME_RESULT_KIND}=await import('./destinations/resume.mjs');
   assert.equal(typeof promptFor,'function');
   const request_id='fixture_plain_wake', id='evt_fixture';
   const result={request_id,status:'finished',report:{outcome:'completed',summary:'ordinary result'}};
   const pending={request_id,status:'claimed'};
   const question={id,request_id,kind:'blocker',body:JSON.stringify({note:'inert question'})};
-  const notification={id,request_id,kind:'t3'};
+  const notification={id,request_id,kind:RESUME_RESULT_KIND};
   for(const message of [promptFor(notification,result),promptFor(question,pending)]) {
     assert.match(message,/Call dalan_work_recover/);
     assert.ok(message.endsWith(JSON.stringify({request_id})+'.'));
-    assert.doesNotMatch(message,/dalan get|subagent_id/);
+    assert.doesNotMatch(message,/dalan get|subagent_id|consumer/);
   }
   const subagent_id='sg_'+'R'.repeat(26);
   assert.ok(promptFor(notification,result,subagent_id).endsWith(JSON.stringify({request_id,subagent_id})+'.'));
@@ -101,7 +101,7 @@ test('plain recovery uses the saved owner receipt and records receipt for the ex
   const reader='session:claude:fixture-session';
   const inert={schema_version:1,request_id:id,brief:'Inert result',inputs:[],expected_output:'One result',execution_scope:'read-only'};
   try {
-    store.submit(inert,{mode:'none'},null,owner,false);
+    store.submit(inert,'none',null,owner,false,null,'normal',null,undefined,null,'dot',null,'none',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,reader);
     const claim=store.claim(id,'fixture','fixture-subject',20);
     const done=store.finish(id,claim.claim_id,'completed','Result','saved prose','fixture-subject',null,'dot');
     let calls=0;
@@ -125,10 +125,15 @@ test('plain recovery uses the saved owner receipt and records receipt for the ex
     const result=await invoke(route(owner),{request_id:id,consumer:reader});
     assert.equal(result.result?.structuredContent?.report?.receipt_id,done.receipt_id,JSON.stringify(result));
     assert.equal(result.result.structuredContent.report.result,'saved prose');
-    assert.ok(store.consumptionFor(id),'recover records consumption');
+    assert.deepEqual(store.consumptionFor(id).map(r=>r.consumer),[reader],'exactly one receipt, for the stored consumer');
     const denied=await invoke(route('some-other-owner'),{request_id:id,consumer:reader});
     assert.doesNotMatch(JSON.stringify(denied),/saved prose/);
     const before=calls;
+    const lacksReceipt=await invoke(createRequesterWorkRoute({credential:()=>{throw new Error('no handle');},savedOwnerCredential:()=>null,
+      call:async()=>{calls++;return {};}}),{request_id:id});
+    assert.match(JSON.stringify(lacksReceipt),/owner_access_unavailable/);
+    const afterNoHandle=await invoke(route(owner),{request_id:id,after:3});
+    assert.match(JSON.stringify(afterNoHandle),/after requires subagent_id/);
     const noId=await invoke(route(owner),{});
     assert.match(JSON.stringify(noId),/give subagent_id or request_id/);
     const invalid=await invoke(route(owner),{request_id:id,offer_fingerprint:'a'.repeat(64)});

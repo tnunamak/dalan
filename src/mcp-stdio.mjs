@@ -245,7 +245,7 @@ const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
-    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},[],true),
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest). The read counts as taken in for this reader.'}},[],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
