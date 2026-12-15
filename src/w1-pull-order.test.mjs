@@ -12,10 +12,11 @@ import { Worker } from 'node:worker_threads';
 import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { routingPolicy } from './pull-queue.mjs';
+import { UNNAMED_LEGACY } from './consumer.mjs';
 
 const start = Date.parse('2026-12-15T00:00:00Z');
 const owner = 'owner-capability-w1-pull';
-const options = priority => ({ delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority, meta: null });
+const options = (priority, consumer) => ({ delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority, meta: null, ...(consumer ? { consumer } : {}) });
 const profile = () => parseWorkers({ workers: { alpha: { unmediated_effects: false }, beta: { unmediated_effects: false } }, default_execution: 'worker' }, { builtin: true });
 const admit = () => {};
 
@@ -28,10 +29,10 @@ function fixture(t, more = {}) {
   const workers = profile();
   const store = new Store(file, { workers, destinationProfile: () => workers, now: () => now, capacity: 10, ...more });
   t.after(() => { if (store.db.isOpen) store.db.close(); rmSync(root, { recursive: true, force: true }); });
-  const order = (id, priority = 'normal', allowed = ['alpha', 'beta']) => {
+  const order = (id, priority = 'normal', allowed = ['alpha', 'beta'], consumer) => {
     const payload = { schema_version: 1, request_id: id, brief: `Pull order ${id}`, inputs: [], expected_output: 'One report.', execution_scope: 'read-only' };
     const routing = routingPolicy({ version: 1, allowed_workers: allowed, deadline_at: new Date(now + 3600000).toISOString() }, payload);
-    return store.pullQueue.submit(payload, payload, options(priority), routing, {}, owner);
+    return store.pullQueue.submit(payload, payload, options(priority, consumer), routing, {}, owner);
   };
   const job = id => store.submit({ schema_version: 1, request_id: id, brief: `Ordinary ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' },
     { mode: 'none' }, null, 'owner', false, null, 'normal', null, undefined, null, 'alpha', 'worker');
@@ -170,4 +171,24 @@ test('two workers acquiring one order at the same moment: exactly one grant', as
     assert.deepEqual(pointers.map(p => p.domain), [reopened.w1PullDomain(winners[0].worker, 'worker')], 'only the winner\'s pull domain advanced');
     assert.equal(pointers[0].generation, 1);
   } finally { reopened.db.close(); }
+});
+
+// Review 1215 P1-1: an order admitted before the contract-v1 cutover with no consumer can never be granted after it (the child insert
+// meets legacy_admission_closed), so it must not be the pull domain's head and must not be listed first.
+test('after the legacy cutover, an unnamed-legacy order does not hold back a named order', t => {
+  withW1(t, true);
+  const f = fixture(t, { release: '0.9.83' });
+  f.order('req_order_legacy', 'normal', ['alpha', 'beta'], UNNAMED_LEGACY);
+  f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
+  assert.notEqual(f.listed()[0], 'req_order_legacy', 'the ungrantable legacy order is not listed as the head');
+  assert.ok(f.acquire('req_order_named').claim_id, 'the named order is granted');
+  assert.equal(f.refusal(() => f.acquire('req_order_legacy')).error, 'legacy_admission_closed');
+});
+test('before the legacy cutover, an unnamed-legacy order keeps its place', t => {
+  withW1(t, true);
+  const f = fixture(t, { release: '0.9.82' });
+  f.order('req_order_legacy', 'normal', ['alpha', 'beta'], UNNAMED_LEGACY);
+  f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
+  assert.equal(f.refusal(() => f.acquire('req_order_named')).head_request_id, 'req_order_legacy');
+  assert.ok(f.acquire('req_order_legacy').claim_id);
 });

@@ -25,7 +25,11 @@ must hold more or fewer live jobs before turning W1 on.
 
 The release branches (rc/0.9.81-e and later) and v3-all gate W1 behind `DALAN_W1_LIVE` (`w1Live()` in src/w1-chooser.mjs):
 with it off, the chooser, the pool cap K, the pool advice and the route-width cap (`Store.reservationWidth` in claimBatch
-and the list_pending advice) are off. Turn it on and write the route widths in the same step, so no poll runs with W1 on
+and the list_pending advice) are off. The switch does not cover the contract-v1 legacy cutover (Amendment 6 W1-19,
+`W1_LEGACY_ADMISSION_CUTOVER_RELEASE` 0.9.83 in src/w1-chooser.mjs): it follows the release. From 0.9.83, with the switch on or
+off, a contract-v1 submit with no consumer is refused, and a queued job or pull order admitted that way gets no fresh grant
+(`legacy_admission_closed`). Such orders are not chosen as a pull domain's head, so they never hold back named orders.
+Turn it on and write the route widths in the same step, so no poll runs with W1 on
 and the widths unset: with W1 on, a worker with no route-width record runs at width 1, so do steps 0 to 3 right after the
 restart into the new build. Run the dalan commands from `/home/tnunamak/.local/share/dalan-one` (a script
 file under ~/.tmp sets HOME there).

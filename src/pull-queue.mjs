@@ -1,5 +1,5 @@
 import {createHash, timingSafeEqual, randomBytes,createCipheriv,createDecipheriv} from 'node:crypto';
-import {scanInProgressError,w1Live,w1ServiceOrder} from './w1-chooser.mjs';
+import {scanInProgressError,w1Live,w1ServiceOrder,w1IsLegacyRow,w1LegacyAdmissionClosed} from './w1-chooser.mjs';
 
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
@@ -170,10 +170,12 @@ export class PullQueue {
   // The same rules get() applies before it offers an order: queued, deadline not passed, routed to this worker, admitted. Plus the one
   // lasting refusal acquire() would meet: an order stored before the verification gate ran carries no accepted requirements, so the
   // child's insert checks them against today's owner plan. An order that plan refuses can never be granted, so it is not a head that
-  // holds younger orders back.
+  // holds younger orders back. Likewise an order admitted with no consumer (unnamed-legacy) once the contract-v1 cutover has passed:
+  // its child would meet legacy_admission_closed, so it is skipped exactly as Store.w1Selection skips a legacy ordinary row.
   w1OrderSelectable(candidate,worker,admit) {
     const row=candidate.order;
     return row.state==='queued'&&Date.parse(JSON.parse(row.routing).deadline_at)>this.store.nowMs()&&this.eligible(row,worker,admit)&&
+      !(w1LegacyAdmissionClosed(this.store.w1Release)&&w1IsLegacyRow({consumer:JSON.parse(row.options).consumer??null}))&&
       this.requirementsGrantable(row);
   }
   requirementsGrantable(row) {
