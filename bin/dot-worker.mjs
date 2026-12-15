@@ -252,7 +252,7 @@ function bridgeNotRunning(error) {
   }
   return Object.assign(error,details);
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false, signal=null) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const context=adminRequestContext(route,method,payload);
@@ -295,6 +295,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
       else req.setTimeout(timeoutMs,expire);
     }
+    if(signal) { const gone=()=>req.destroy(Object.assign(new Error('admin request abandoned'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})); if(signal.aborted) gone(); else signal.addEventListener('abort',gone,{once:true}); }
     req.on('error',transportFailure); req.end(bytes);
   });
 }
@@ -530,7 +531,7 @@ function nativeInboxReceipts(producer) {
   }
   return [...owned.values()];
 }
-const peekInboxPage=(items,timeoutMs)=>request('/owner-states','POST',{items},{},timeoutMs,true);
+const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items},{},timeoutMs,true,signal);
 
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
@@ -681,7 +682,7 @@ async function inboxNotice() {
     const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     if(!owned.size) return {notice:null,items:[]};
-    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
@@ -1246,7 +1247,7 @@ async function main() {
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
-        const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500});
+        const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500,hardCapMs:500});
         if(!recovery.legacy) {
           const available=buildInbox(recovery.states,'native').counts.finished_unread;
           result={...result,native_results_available:available,
