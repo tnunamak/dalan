@@ -153,6 +153,27 @@ function priorWorkReference(store,work,grant) {
   };
 }
 
+// v2 section 14 continuity label, derived from recorded facts only (no stored state). 'checkpoint_replay': a checkpoint saved in
+// an earlier epoch was handed to this epoch. 'fresh': otherwise, including a follow-up, whose predecessor result is not a
+// checkpoint. 'native_resume' needs host proof that the original conversation resumed; no host gives it, so it is not in the
+// emit set and emitContinuity refuses it. continuityLabel takes no proof argument, so no caller can ask for it.
+export const CONTINUITY_LABELS=Object.freeze(['checkpoint_replay','fresh']);
+export function emitContinuity(label) {
+  if(label==='native_resume')fail('native_resume_unproven');
+  if(!CONTINUITY_LABELS.includes(label))fail('invalid_continuity');
+  return label;
+}
+export function continuityLabel({checkpointEpoch=null,epoch=null}={}) {
+  return emitContinuity(Number.isInteger(checkpointEpoch)&&Number.isInteger(epoch)&&checkpointEpoch<epoch?'checkpoint_replay':'fresh');
+}
+const earlierCheckpointEpoch=(db,work,worker,epoch)=>
+  db.prepare('SELECT MAX(epoch) AS epoch FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch<?').get(work,worker,epoch).epoch;
+// The requester's view of the request's current (or last) epoch. Each request is judged on its own checkpoints only.
+export function workContinuity(store,work) {
+  const claim=store.db.prepare('SELECT worker,epoch FROM claims WHERE request_id=?').get(work);
+  return claim?continuityLabel({checkpointEpoch:earlierCheckpointEpoch(store.db,work,claim.worker,claim.epoch),epoch:claim.epoch}):continuityLabel();
+}
+
 export function projectWorkRecovery(store,work,grant=null) {
   const {db}=store;
   const status=db.prepare('SELECT status FROM assignments WHERE request_id=?').get(work)?.status;
@@ -171,6 +192,7 @@ export function projectWorkRecovery(store,work,grant=null) {
   const predecessor=grant?priorWorkReference(store,work,grant):undefined;
   return {kind:'open_work',claim_epoch:grant?.epoch??null,...(predecessor?{predecessor}:{}),
     prior_runtime_stop:'not_observed_by_bridge_lease',
+    continuity:grant?continuityLabel({checkpointEpoch:earlierCheckpointEpoch(db,work,grant.worker,grant.epoch),epoch:grant.epoch}):continuityLabel(),
     checkpoint:latest?{summary:latest.summary,accepted_at:latest.accepted_at,epoch:latest.epoch,sequence:latest.seq,
       evidence:'worker_report_accepted',artifacts}:null,
     runtime_state:'not_resumed',
