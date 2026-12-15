@@ -119,6 +119,24 @@ test('a session started without CLAUDE_CONFIG_DIR is recorded under its own HOME
   const [call]=calls(); assert.equal(call.config_env,null); assert.equal(call.home,callerHome); assert.equal(call.config,path.join(callerHome,'.claude'));
 });
 
+// The installation runner (src/w2-wake-runner.mjs runOwner) starts `dalan resume-run` with only PATH, the CLI path and the
+// bridge home, then reads the last line of its output that parses as JSON. A pretty-printed result has no such line, so a
+// wake the session received was recorded as not delivered.
+test('resume-run, started as the installation runner starts it, answers on one line the runner can read',async()=>{
+  const id='5c1e9a07-3b2d-4f68-9e41-a0d7c3b58f12';
+  const s=await session(id,[{transcript:id},{hook:id}]);
+  await s.end();
+  const cli=path.join(repo,'bin/dalan.mjs');
+  const child=spawn(process.execPath,[cli,'resume-run','claude',id,'eff_runner','continue'],{stdio:['ignore','pipe','inherit'],
+    env:{PATH:process.env.PATH,DALAN_RESUME_RUN_CLI:cli,DALAN_HOME:home,DALAN_NO_FOLLOW:'1',DALAN_RESUME_RUN_TIMEOUT_MS:'1500'}});
+  let out=''; child.stdout.on('data',chunk=>{ out+=chunk; });
+  const [code]=await once(child,'close');
+  assert.equal(code,0,out);
+  let parsed=null;
+  for(const line of out.trim().split('\n').reverse()) { try { parsed=JSON.parse(line); break; } catch {} }
+  assert.equal(parsed?.state,'delivered',`the runner could not read: ${out}`);
+});
+
 test('a session started with CLAUDE_CONFIG_DIR is resumed with it, and a stale caller home never wins',async()=>{
   const id='8d2b6e41-0c3f-4a7e-b5d9-71e0c4f2a8b3';
   const s=await session(id,[{transcript:id},{hook:id}],{DALAN_CALLER_HOME:path.join(root,'stale-home')});

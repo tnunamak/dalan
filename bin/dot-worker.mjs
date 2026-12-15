@@ -723,7 +723,7 @@ async function waitDrained() {
   }
 }
 async function main() {
-  let result, waitOutput=false, plainOutput=false, earlyId=false;
+  let result, waitOutput=false, plainOutput=false, earlyId=false, oneLine=false;
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
   switch (command) {
@@ -1516,6 +1516,8 @@ async function main() {
     case 'resume-run': {
       const {resumeRun}=await import('../src/wake-cli.mjs');
       result=await resumeRun(args.filter(a=>a!=='--json'),{dataDir:root});
+      // The installation runner reads the last output line that parses as JSON, so the answer must be one line.
+      oneLine=true;
       break;
     }
     case 'steward': {
@@ -1909,7 +1911,7 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
-  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
+  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
