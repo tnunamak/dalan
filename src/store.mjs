@@ -4,7 +4,7 @@ import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispat
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
-import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
+import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
@@ -253,6 +253,10 @@ class FacadeFinishCutoff extends Error {
 // Thrown inside the finish transaction so the evidence just captured is rolled back before the turn-back is recorded.
 class SealedPatchTurnBack extends Error {
   constructor() { super('sealed patch finished blocked'); }
+}
+// Thrown for the same reason: the capture rolls back, then the decision is turned back into a question.
+class DecisionQuestionTurnBack extends Error {
+  constructor() { super('needs_decision finished blocked while a question could be asked'); }
 }
 function validateSubmitKey(key) {
   if(key!==null&&(typeof key!=='string'||key.length<1||key.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
@@ -4830,6 +4834,17 @@ export class Store {
     const {ids}=this.clarificationChain(id);
     return {limit:CLARIFICATION_LIMIT,used:ids.length,remaining:Math.max(0,CLARIFICATION_LIMIT-ids.length)};
   }
+  /** True when a question asked by this worker on this job parks it (v3 W2.3). Pull-queue work, protocol jobs and in-claim relay workers keep the question in their claim. */
+  questionParksJob(id,worker) { return !this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker); }
+  /** True when this worker can still ask a clarification on this job and nothing is already open. Any failure of the budget probe means it cannot. */
+  decisionCanBeAsked(id,worker) {
+    if(!this.questionParksJob(id,worker)) return false;
+    if(openPark(this.db,id)) return false;
+    if(this.db.prepare(`SELECT 1 FROM job_questions q LEFT JOIN continuing_question_declines d USING (request_id,question_id)
+      WHERE q.request_id=? AND q.answered_at IS NULL AND d.question_id IS NULL LIMIT 1`).get(id)) return false;
+    try { this.assertOrdinaryQuestionBudget(id,`decision-probe-${id}`); } catch { return false; }
+    return true;
+  }
   assertOrdinaryQuestionBudget(id,questionId) {
     const {ids}=this.clarificationChain(id);
     if(!ids.includes(questionId)&&ids.length>=CLARIFICATION_LIMIT)
@@ -5064,6 +5079,12 @@ export class Store {
     const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
     this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_patch_${claim.claim_id}`,id,this.stamp(),SEALED_PATCH_TURN_BACK);
     return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'sealed_patch_is_completed',guidance:SEALED_PATCH_TURN_BACK};
+  }
+  // Once per claim, a needs_decision ending is turned back into a question. The note records the turn-back.
+  turnBackDecision(id,claimId,subject,worker,connectionId) {
+    const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
+    this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_decision_${claim.claim_id}`,id,this.stamp(),DECISION_QUESTION_TURN_BACK);
+    return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'decision_needs_question',guidance:DECISION_QUESTION_TURN_BACK};
   }
   claimGapRemainingMs(id,subject,worker,active) {
     const gap=this.workerClaimGapMs(worker);
@@ -6543,7 +6564,7 @@ export class Store {
     }
     // v3 W2.3: an ordinary job parks its question and ends this run's grant (after the progress and lifecycle rows below).
     // A relay worker (the outbound A2A adapter) keeps the remote task's question in its claim, as a protocol job does.
-    const parks=!!question&&!this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker);
+    const parks=!!question&&this.questionParksJob(id,worker);
     const unread=parks?openPark(this.db,id):null;
     if(unread?.state==='input_ready') throw answerNotConsumedRefusal(id,unread);
     const protocol=this.isProtocolJob(id),handoff=claim.acquisition_id?.startsWith(HANDOFF_ACQUISITION_PREFIX)===true;
@@ -6607,6 +6628,7 @@ export class Store {
       done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
     } catch(error) {
       for(const cleanup of rollback)cleanup();
+      if(error instanceof DecisionQuestionTurnBack) return this.transaction(()=>this.turnBackDecision(id,claimId,subject,worker,connectionId));
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
       if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
         const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
@@ -6758,6 +6780,9 @@ export class Store {
       evidence.local_attachment=this.localAttachmentResults.finish({work:id,claim_id:claim.claim_id,epoch:claim.epoch,
         recipient:this.localAttachmentResults.recipientFor({work:id,claim_id:claim.claim_id,epoch:claim.epoch})},envelope);
     }
+    // Once per claim, a decision only the owner can make is a question, not a blocked ending. It comes before the patch check so a patch plus a decision is asked about.
+    if(outcome==='blocked'&&blockedReportReason(summary)==='needs_decision'&&this.decisionCanBeAsked(id,worker)&&
+      !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_decision_${claim.claim_id}`)) throw new DecisionQuestionTurnBack();
     // Once per claim, a patch finished as blocked for a caveat is turned back to be filed as completed.
     if(sealedPatchBlockedFinish(a.execution_scope,outcome,blockedReportReason(summary),evidence)&&
       !this.db.prepare('SELECT 1 FROM owner_notes WHERE id=?').get(`note_bridge_patch_${claim.claim_id}`)) throw new SealedPatchTurnBack();

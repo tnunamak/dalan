@@ -406,7 +406,7 @@ try {
   // 14b. A sealed patch finished blocked for a caveat is turned back once; the completed finish then stores the patch.
   const sp=submit('host'),spClaim=await claimJob(sp);
   await call('apply_patch',{request_id:sp,claim_id:spClaim,patch:patch('caveat.txt')});
-  const turned=await call('finish',{request_id:sp,claim_id:spClaim,outcome:'blocked',summary:'reason: needs_decision, the typecheck did not run here',result:'Patch sealed; typecheck not run.'});
+  const turned=await call('finish',{request_id:sp,claim_id:spClaim,outcome:'blocked',summary:'reason: tests_not_runnable, the typecheck did not run here',result:'Patch sealed; typecheck not run.'});
   assert.equal(turned.deferred,true,JSON.stringify(turned));
   assert.equal(turned.reason,'sealed_patch_is_completed');
   assert.equal(rows('SELECT 1 FROM reports WHERE request_id=?',sp).length,0);

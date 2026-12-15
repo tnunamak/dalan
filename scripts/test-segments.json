@@ -821,5 +821,6 @@
   "node --test scripts/as-strict-expiry.test.mjs",
   "node --test scripts/w6b-pairing-clock-recovers.test.mjs",
   "node --test scripts/w3-frozen-job-record-test.mjs",
-  "node --test scripts/w3-publication-binding-test.mjs"
+  "node --test scripts/w3-publication-binding-test.mjs",
+  "node --test src/decision-question-turn-back.test.mjs"
 ]

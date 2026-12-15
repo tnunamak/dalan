@@ -50,6 +50,7 @@ export function hasSealedWorkspacePatch(evidence) {
 // A blocked finish that names one of these reasons describes a gap around a delivered patch, not a missing patch.
 const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other']);
 export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
+export const DECISION_QUESTION_TURN_BACK='Finish not stored: a choice only the owner can make is a question, not a blocked ending. Ask it with ask_question (purpose clarification; if ask_question is not in your tool list, use list_tools and call_tool_write). Asking parks this job and keeps your work; release the claim and pick other work. Finish blocked with needs_decision only if ask_question refuses with question_limit_reached.';
 export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
   return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);
 }
