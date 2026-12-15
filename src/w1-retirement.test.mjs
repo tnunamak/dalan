@@ -140,6 +140,20 @@ test('a live write tool grant leaves the old epoch unfenced', ()=>{
   assert.equal(hold(s,'a').resolved_at,null);
 });
 
+// Review P2-3 (W1-20/22): after the disclosure mark, revoking a grant no longer frees the lane by itself. The owner guidance names
+// the two real exits, in the words of the held_stop_unproved notice (src/alerts.mjs).
+test('the guidance for a live tool grant names the real exits: the host shows the run stopped, or the owner retires the charge',()=>{
+  const {s,clock}=fixture({opaque:false,outside:true});
+  held(s,clock,'a'); enable(s); clock.now+=HOUR;
+  let message='';
+  try { s.abandon('a',{actor:'operator'}); } catch(error) { message=JSON.parse(error.message).message; }
+  assert.match(message,/host shows the run stopped/);
+  assert.match(message,/dalan retire/);
+  assert.match(message,/off by default/);
+  assert.doesNotMatch(message,/the bridge then releases the lane/,'the stale promise that revoking frees the lane');
+  assert.doesNotMatch(message,/needs no retirement/);
+});
+
 test('the run releasing or coming back is unchanged, and closes the review', ()=>{
   const {s,clock}=fixture();
   const c=held(s,clock,'a'), d=held(s,clock,'b');
