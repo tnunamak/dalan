@@ -20,6 +20,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import {AsStore} from '../src/as-store.mjs';
 import {fullSnapshot,fileSnapshot} from '../src/test-support/full-snapshot.mjs';
+import {notRunFix} from '../src/forge-verification.mjs';
 
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -202,6 +203,9 @@ test('a held native implementation job past its deadline cannot continue but its
   // A short fixed grant runs out on its own; the server's own sweep then holds it.
   const claim=await f.rpc(a,'claim',{...f.claimArgs(id),lease_ms:3000});assert.ok(claim.claim_id,JSON.stringify(claim));
   assert.equal((await f.rpc(a,'list_files',{request_id:id,claim_id:claim.claim_id})).error,undefined);
+  const patch='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+late work\n';
+  const applied=await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch});
+  assert.equal(applied.error,undefined,JSON.stringify(applied));
   const held=()=>f.row('SELECT resolved_at,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
   for(let i=0;i<600&&!held();i++)await delay(25);
   assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
@@ -214,6 +218,22 @@ test('a held native implementation job past its deadline cannot continue but its
   assert.equal(f.row('SELECT claim_id FROM reports WHERE request_id=?',id).claim_id,claim.claim_id);
   assert.ok(held().resolved_at,'the finish ends the hold');
   assert.equal(f.row('SELECT count(*) n FROM check_runs WHERE request_id=?',id).n,0,'no check runs for an ended grant');
+  // Nothing the run made is discarded: the report and its change, as a sealed patch artifact bound to the ended epoch.
+  const report=f.row('SELECT summary,workspace_evidence FROM reports WHERE request_id=?',id);
+  assert.equal(report.summary,'held finish');
+  const kept=JSON.parse(report.workspace_evidence).patch_artifact;
+  const artifact=f.row('SELECT kind,sealed,origin_claim_id,origin_epoch,sha256 FROM artifacts WHERE id=?',kept.artifact_id);
+  assert.deepEqual({...artifact},{kind:'patch',sealed:1,origin_claim_id:claim.claim_id,origin_epoch:claim.epoch,sha256:kept.sha256});
+  // The requester is told plainly that the work came after the deadline, so nothing was applied or checked.
+  const result=JSON.parse(f.row('SELECT fields FROM delegated_results WHERE request_id=?',id).fields);
+  assert.equal(result.result_outcome,'completed');
+  assert.deepEqual([result.verification.state,result.verification.reason],['not_run','grant_ended_before_finish']);
+  assert.match(notRunFix(result.verification.reason,{id})[0],/arrived after the job's deadline.*kept the report and its change as a sealed patch, but applied and checked nothing/);
+  // The owner sees the same in the hold and the progress notes.
+  assert.match(f.row('SELECT resolved_by FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id).resolved_by,/^late_finish: worker:/);
+  const notes=JSON.parse(f.row("SELECT json_group_array(note) notes FROM progress WHERE request_id=?",id).notes);
+  assert.ok(notes.includes("[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked"),JSON.stringify(notes));
+  assert.ok(!notes.some(n=>/holds this job again/.test(n)),JSON.stringify(notes));
 });
 
 // A workspace tool awaits makeRoom (here a held one stands in for a statfs under disk pressure) before its fence.

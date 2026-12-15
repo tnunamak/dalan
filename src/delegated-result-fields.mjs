@@ -61,8 +61,9 @@ const checkStates = new Set(['failed', 'not_run', 'passed']);
 
 // Ordered, closed reasons from bridge-owned observations. Never use worker
 // prose, stdout, historical claims, or a check receipt as proof of E5 here.
+// grant_ended_before_finish comes first: a result that arrived after its job's deadline had nothing applied or checked.
 export const VERIFICATION_NOT_RUN_REASONS = Object.freeze([
-  'dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
+  'grant_ended_before_finish','dependency_preparation_timed_out','scope_paths_read_isolation_unavailable','credential_isolation_unavailable','no_check_for_changed_paths',
   'check_not_allowlisted','host_busy','check_still_running','host_execution_not_used','worker_started_check_only','owner_plan_not_recorded'
 ]);
 const earliest = observed => VERIFICATION_NOT_RUN_REASONS.find(reason=>observed.has(reason)) ?? 'owner_plan_not_recorded';
@@ -83,7 +84,7 @@ function classifiedBridgeEvent(event) {
 }
 
 /** Additive diagnostics for a newly stored unverified result, never a new plan. */
-export function explainUnrunVerification(verification,{execution,checks=[],skipped=[],workerCheck=false}={}) {
+export function explainUnrunVerification(verification,{execution,checks=[],skipped=[],workerCheck=false,lateFinish=false}={}) {
   if(verification.state!=='not_run'||verification.reason!=='owner_plan_not_recorded') return verification;
   const all=new Set(),counted=new Map();
   const observe=(checkId,reason)=>{
@@ -103,6 +104,7 @@ export function explainUnrunVerification(verification,{execution,checks=[],skipp
     const match=/^check_id=([A-Za-z0-9_./-]{1,128});([\s\S]*)$/.exec(value);
     observe(match?.[1],classifiedBridgeEvent({error:match?.[2]??value}));
   }
+  if(lateFinish) all.add('grant_ended_before_finish');
   if(execution==='none'||execution==='worker') all.add('host_execution_not_used');
   if(workerCheck&&!finishedCheck) all.add('worker_started_check_only');
   const reason=earliest(all);
