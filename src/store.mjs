@@ -135,6 +135,23 @@ function scopePathsOrNull(paths) {
 }
 
 export const SUPPORTED_SCHEMA_VERSION = 88;
+// A job is decided by a decision row or by the legacy accept / reject events (Store.latestDecision reads the same three).
+const INBOX_DECIDED_EXISTS="EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id) OR EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=a.request_id AND (l.type='accepted' OR l.type='consumed' AND l.reason LIKE 'rejected%'))";
+// The owner's notice of the finished result was delivered.
+const INBOX_NOTICED_EXISTS="EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=a.request_id AND n.kind='t3' AND n.state='delivered')";
+// hidden_older for finished jobs, as set arithmetic over indexed lookups. An inbox item exists when the job is not decided, or is
+// neither consumed nor noticed. So the items older than the window are (every finished job reported before it) less (those that
+// are decided and also consumed or noticed). Neither set is walked job by job: the first is the reports older than the window
+// (an index-only count) less the few that belong to a job that is not finished (a foreign key means every report has a job); the
+// second is walked from the decided jobs, so its cost follows them. Both take the window start as their one bound value.
+export const OWNER_INBOX_FINISHED_OLDER_SQL="SELECT (SELECT count(*) FROM reports WHERE created_at<?1)-(SELECT count(*) FROM assignments a CROSS JOIN reports r ON r.request_id=a.request_id WHERE (a.status<'finished' OR a.status>'finished') AND r.created_at<?1) n";
+export const OWNER_INBOX_FINISHED_OLDER_SETTLED_SQL=`SELECT count(*) n FROM (
+  SELECT request_id FROM decisions UNION SELECT request_id FROM lifecycle_events WHERE type='accepted'
+  UNION SELECT request_id FROM lifecycle_events WHERE type='consumed' AND reason LIKE 'rejected%') dd
+  CROSS JOIN assignments a ON a.request_id=dd.request_id CROSS JOIN reports r ON r.request_id=a.request_id
+  WHERE a.status='finished' AND r.created_at<?
+  AND (dd.request_id IN (SELECT request_id FROM lifecycle_events WHERE type='consumed')
+    OR ${INBOX_NOTICED_EXISTS})`;
 const ADMISSION_RESERVATION_MS = 15_000;
 const monotonicMs=()=>Number(process.hrtime.bigint())/1e6;
 function systemBootId() {
@@ -7258,39 +7275,47 @@ export class Store {
   // one. A superset is fine where classification (inboxItem) decides afterwards; hidden_older is exact for the categories SQL
   // can state, and is built here from the same conditions inboxItem uses. Read-only; records and acknowledges nothing.
   //   cutoff: ms since the epoch or null (no window). after: the last request_id of the previous page. limit: at most 500.
+  // The cursor is stateless: every part of the query starts after `after` on an index and stops after limit+1 rows, so a page
+  // costs about its own size however many pages came before it.
   ownerInboxCandidates({cutoff=null,after='',limit=500}={}) {
     limit=Math.min(500,Math.max(1,Number.isSafeInteger(limit)?limit:500));
     const at=cutoff===null?null:new Date(cutoff).toISOString();
+    after=after??'';
     // finished: an item exists when (not consumed and not (notice delivered and decided)) or (consumed and not decided).
     const consumed="EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=a.request_id AND l.type='consumed')";
-    const decided="(EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id) OR EXISTS(SELECT 1 FROM lifecycle_events l WHERE l.request_id=a.request_id AND (l.type='accepted' OR l.type='consumed' AND l.reason LIKE 'rejected%')))";
-    const noticed="EXISTS(SELECT 1 FROM notifications n WHERE n.request_id=a.request_id AND n.kind='t3' AND n.state='delivered')";
+    const decided=`(${INBOX_DECIDED_EXISTS})`;
+    const noticed=INBOX_NOTICED_EXISTS;
     const finishedItem=`(NOT ${consumed} AND NOT (${noticed} AND ${decided}) OR ${consumed} AND NOT ${decided})`;
     const cancelledItem="(a.owner_read_at IS NULL AND (SELECT l.actor FROM lifecycle_events l WHERE l.request_id=a.request_id AND l.type='cancelled' ORDER BY l.rowid DESC LIMIT 1) IS NOT 'owner')";
-    // In a window, walk reports by created_at (indexed) and look each job up by key; with no window, every finished job counts.
-    const finishedFrom=at===null?"FROM reports r JOIN assignments a ON a.request_id=r.request_id WHERE a.status='finished'"
+    // In a window, walk reports by created_at (indexed) and look each job up by key. With no window every finished job counts:
+    // walk assignments in request_id order (the primary key; +status keeps the planner off the status index) so the cursor and
+    // the LIMIT both stop the walk early.
+    const finishedFrom=at===null?"FROM assignments a CROSS JOIN reports r ON r.request_id=a.request_id WHERE +a.status='finished'"
       :"FROM reports r INDEXED BY reports_created CROSS JOIN assignments a ON a.request_id=r.request_id WHERE a.status='finished'";
     const cancelledFrom="FROM assignments a WHERE a.status='cancelled'";
     const win=(column,op)=>at===null?'':` AND ${column} ${op} ?`;
     const bind=at===null?[]:[at];
+    // Each part returns at most limit+1 ids after the cursor, in request_id order.
+    const part=(sql,args,key='a.request_id')=>({sql:`SELECT request_id FROM (${sql} AND ${key}>? ORDER BY ${key} LIMIT ?)`,args:[...args,after,limit+1]});
     const parts=[
-      {sql:`SELECT a.request_id ${finishedFrom} AND ${finishedItem}${win('r.created_at','>=')}`,args:bind},
-      {sql:`SELECT a.request_id ${cancelledFrom} AND ${cancelledItem}${win('a.cancelled_at','>=')}`,args:bind},
-      {sql:"SELECT a.request_id FROM assignments a WHERE a.status NOT IN ('finished','cancelled') AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE '%BLOCKED:%' OR p.note LIKE '%QUESTION:%'))",args:[]},
-      {sql:"SELECT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')",args:[]},
-      {sql:"SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND owner_read_at IS NULL AND state IN ('queued','cancelled')",args:[]},
+      part(`SELECT a.request_id ${finishedFrom} AND ${finishedItem}${win('r.created_at','>=')}`,bind),
+      part(`SELECT a.request_id ${cancelledFrom} AND ${cancelledItem}${win('a.cancelled_at','>=')}`,bind),
+      part("SELECT a.request_id FROM assignments a WHERE a.status NOT IN ('finished','cancelled') AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE '%BLOCKED:%' OR p.note LIKE '%QUESTION:%'))",[]),
+      part("SELECT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')",[],'request_id'),
+      part("SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND owner_read_at IS NULL AND state IN ('queued','cancelled')",[],'request_id'),
     ];
-    const rows=this.db.prepare(`SELECT request_id FROM (${parts.map(x=>x.sql).join(' UNION ')}) WHERE request_id>? ORDER BY request_id LIMIT ?`)
-      .all(...parts.flatMap(x=>x.args),after??'',limit+1);
+    const rows=this.db.prepare(`SELECT request_id FROM (${parts.map(x=>x.sql).join(' UNION ')}) ORDER BY request_id LIMIT ?`)
+      .all(...parts.flatMap(x=>x.args),limit+1);
     const ids=rows.slice(0,limit).map(r=>r.request_id);
     return {ids,next:rows.length>limit?ids.at(-1):null,
-      hidden_older:after?null:this.ownerInboxHiddenOlder(at,cutoff,{finishedItem,cancelledItem,finishedFrom,cancelledFrom})};
+      hidden_older:after?null:this.ownerInboxHiddenOlder(at,cutoff,{cancelledItem,cancelledFrom})};
   }
   // What buildInbox counts as hidden_older for the same cutoff: every non-question item older than the window.
-  ownerInboxHiddenOlder(at,cutoff,{finishedItem,cancelledItem,finishedFrom,cancelledFrom}) {
+  ownerInboxHiddenOlder(at,cutoff,{cancelledItem,cancelledFrom}) {
     if(at===null) return 0;
-    const count=sql=>this.db.prepare(`SELECT count(*) n ${sql}`).get(at).n;
-    let hidden=count(`${finishedFrom} AND ${finishedItem} AND r.created_at < ?`)+count(`${cancelledFrom} AND ${cancelledItem} AND a.cancelled_at < ?`);
+    // Finished: set arithmetic over indexed lookups (see OWNER_INBOX_FINISHED_OLDER_SQL), not a per-job walk.
+    let hidden=this.db.prepare(OWNER_INBOX_FINISHED_OLDER_SQL).get(at).n-this.db.prepare(OWNER_INBOX_FINISHED_OLDER_SETTLED_SQL).get(at).n;
+    hidden+=this.db.prepare(`SELECT count(*) n ${cancelledFrom} AND ${cancelledItem} AND a.cancelled_at < ?`).get(at).n;
     // Held wakes with no other item and policy-queue cancellations are few; classify them as the inbox does.
     const few=this.db.prepare("SELECT request_id FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet') UNION SELECT request_id FROM policy_work_orders WHERE child_request_id IS NULL AND owner_read_at IS NULL AND state IN ('queued','cancelled')").all();
     for(const {request_id} of few) {
