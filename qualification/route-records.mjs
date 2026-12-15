@@ -119,6 +119,8 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
       out.push(`${tag}: ${receipt.outcome_kind} receipt needs a red mutation with a description and the evidence_ref of its red run`);
     else if (red.evidence_ref === receipt.evidence_ref)
       out.push(`${tag}: the red run must be recorded apart from the passing run (same evidence_ref)`);
+    if (red != null && (!T_ID.test(red.scenario_id ?? '') || red.scenario_id !== receipt.scenario_id))
+      out.push(`${tag}: red mutation scenario_id must match receipt scenario_id ${receipt.scenario_id ?? 'missing'}`);
   }
   if (receipt.scenario !== 'submit' && receipt.attempt_id == null) out.push(`${tag}: ${receipt.scenario} needs an attempt id`);
   const stamp = receipt.store_binding;
@@ -194,6 +196,7 @@ export function qualificationDecision(record, opts = {}) {
   for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
   for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
   if (route.activation_claimed) {
+    if (record.activation === 'poll') reasons.push('a poll-only route cannot claim activation');
     const submits = new Set(packetLive.filter(r => r.scenario === 'submit').map(r => r.work_id));
     const activated = packetLive.filter(r => r.scenario === 'activation' && r.wake_enabled === true && r.activated_run);
     if (!activated.length) reasons.push('activation is claimed with no live activated-run receipt (polling or fixture evidence gives no activation credit)');
@@ -203,7 +206,7 @@ export function qualificationDecision(record, opts = {}) {
       if (a.target !== route.activation_target) reasons.push(`${route.route_id}/${r.receipt_id}: activated target "${a.target}" differs from "${route.activation_target}"`);
       if (a.attempt_id !== r.attempt_id) reasons.push(`${route.route_id}/${r.receipt_id}: activated run attempt differs from the receipt attempt`);
     }
-  } else if (record.activation !== 'unknown' && record.activation !== 'manual') {
+  } else if (!['unknown', 'manual', 'poll'].includes(record.activation)) {
     reasons.push('record names an activation mechanism but does not claim activation');
   }
   return {qualified: reasons.length === 0, reasons};
