@@ -111,6 +111,11 @@ test('the fix names the worker check only when one completed on the delivered ch
   assert.match(fix(undefined, [{ ...row, evidence: { phase } }]), clause, 'a later check with object evidence');
   assert.doesNotMatch(fix(undefined, [{ ...row, evidence: { phase, cancelled: true } }]), clause, 'cancelled in the receipt');
   assert.doesNotMatch(fix(undefined, [{ ...row, evidence: '{' }]), clause, 'malformed evidence');
+  assert.doesNotMatch(fix([passed, { ...passed, exit_code: 1 }]), clause, 'a later failure of the same check');
+  assert.doesNotMatch(fix([passed], [{ ...row, exit_code: 1, evidence: { phase } }]), clause, 'a later run failed after the report');
+  assert.match(fix([{ ...passed, exit_code: 1 }, passed]), clause, 'a later pass of the same check');
+  assert.match(fix([passed, { ...passed, check_id: 'lint', exit_code: 1 }]), clause, 'another check failing does not undo this pass');
+  assert.doesNotMatch(fix([{ ...passed, evidence: { cancelled: true } }]), clause, 'cancelled in a snapshot receipt');
 });
 
 test('unknown reasons do not expand check-clause placeholders', () => {

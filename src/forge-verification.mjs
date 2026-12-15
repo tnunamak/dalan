@@ -174,20 +174,22 @@ function checkEvidence(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-// Only a passing check on the delivered change is something an owner can rely on.
+// Only a passing check on the delivered change is something an owner can rely on. The latest run of each check
+// on that change decides: a pass followed by a failure of the same check is not something to rely on.
 export const workerCheckedDelivered = job => {
   const patch = jobPatchSha256(job);
   if (!patch) return false;
-  const passed = (row, phase, evidence = null) =>
-    row?.status === 'completed' && row.diff_sha256 === patch && phase === 'check' && row.exit_code === 0 &&
-    !row.timed_out && !row.cancelled && !row.skipped_segments &&
-    !evidence?.timed_out && !evidence?.cancelled && !evidence?.skipped_segments;
-  const snapshot = job?.report?.workspace_evidence?.checks;
-  if (Array.isArray(snapshot) && snapshot.some(row => passed(row, row?.phase))) return true;
-  return Array.isArray(job?.checks) && job.checks.some(row => {
+  const passed = row => {
     const evidence = checkEvidence(row?.evidence);
-    return passed(row, evidence?.phase, evidence);
-  });
+    const phase = row?.phase ?? evidence?.phase;
+    return row?.status === 'completed' && phase === 'check' && row.exit_code === 0 &&
+      !row.timed_out && !row.cancelled && !row.skipped_segments &&
+      !evidence?.timed_out && !evidence?.cancelled && !evidence?.skipped_segments;
+  };
+  const rows = [job?.report?.workspace_evidence?.checks, job?.checks].flatMap(list => Array.isArray(list) ? list : []);
+  const latest = new Map();
+  for (const row of rows) if (row?.diff_sha256 === patch) latest.set(row.check_id ?? '', passed(row));
+  return [...latest.values()].some(Boolean);
 };
 
 // The bridge's own verdict, only from the bridge-derived delegated result (issuer bridge_finish).
