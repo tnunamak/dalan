@@ -17,7 +17,7 @@ const T0=Date.UTC(2026,11,15,3,0,0);
 const SESSION='11111111-2222-4333-8444-555555555555';
 const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 
-// Tests that drive the start path pass the release switch on in their scratch store; production passes nothing (off).
+// Tests pass the release switch explicitly: true (default here), false for the refusal, null for the shipped default (now on).
 // The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
 function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
@@ -75,8 +75,8 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   return {db,wake,runner,w,deliver,transcript,store,dir,finished,qualify};
 }
 
-test('with no switch argument (the shipped default), wake on works once policy and installation are in place', async t => {
-  const {wake}=bridge(t,{},{autoContinuationEnabled:null});
+test('with no switch argument (the shipped default), wake on works once policy, installation and a qualified route are in place', async t => {
+  const {wake}=bridge(t,{},{autoContinuationEnabled:null,primeQualification:true});
   assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   assert.equal(wake.on().ok,true);
@@ -84,7 +84,7 @@ test('with no switch argument (the shipped default), wake on works once policy a
 });
 
 test('a fresh owner has wake off until wake on is called', async t => {
-  const {wake,db}=bridge(t,{},{autoContinuationEnabled:null});
+  const {wake,db}=bridge(t,{},{autoContinuationEnabled:null,primeQualification:true});
   assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0,'no enabled binding');
   assert.equal(wake.live().ok,false,'not live before wake on');
   assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
@@ -138,7 +138,7 @@ test('with switch on, an unqualified configured route cannot start; a drifted re
 });
 
 test('switch off is still first with a matching route certificate', async t => {
-  const {wake,deliver,qualify}=bridge(t,{},{autoContinuationEnabled:null});
+  const {wake,deliver,qualify}=bridge(t,{},{autoContinuationEnabled:false});
   wake.policy({timeZone:'UTC'});
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   qualify();

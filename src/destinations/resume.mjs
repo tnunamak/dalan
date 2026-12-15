@@ -264,7 +264,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         const loadBytes=reference=>{
           if(reference!==wake.reference) throw new Error('reference mismatch');
           if(readWakeBytes) return readWakeBytes(item,store.get(item.request_id));
-          const text=promptFor(item,store.get(item.request_id));
+          const text=recoverPrompt(item,store.get(item.request_id));
           if(text===null) throw new Error('reference missing');
           return Buffer.from(text);
         };
