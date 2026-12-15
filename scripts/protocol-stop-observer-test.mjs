@@ -13,7 +13,11 @@ const create=()=>createProtocolStopObserver(store,{
   authorize:({authority:a})=>a===authority?'observer-1':null,
   resolveEvidence:async(b,label)=>evidence.get(label)??null
 });
+// v3 W1.1 (line 191): protocol jobs are granted in their own FIFO, so a job this test left queued would hold the next
+// exact-ID claim back. Each new job starts with no older queued job: the earlier ones have served their checks.
+const clearQueued=()=>store.transaction(()=>{for(const {request_id} of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all())store.cancelInTransaction(request_id,'fixture: checks done');});
 function job(id,retention=100000) {
+  clearQueued();
   const p={schema_version:1,request_id:id,brief:'Inert observation fixture',inputs:[],
     execution_scope:'read-only',expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+retention}};

@@ -11,7 +11,11 @@ let now=100000;
 const store=new Store(path.join(dir,'state.db'),{now:()=>now});
 // Native protocol jobs are held (not requeued) on expiry; the sweep reports them on .held.
 const swept=()=>{const r=store.sweepStaleLeases();return [...r,...r.held];};
+// v3 W1.1 (line 191): protocol jobs are granted in their own FIFO, so a job this test left queued would hold the next
+// exact-ID claim back. Each new job starts with no older queued job: the earlier ones have served their checks.
+const clearQueued=()=>store.transaction(()=>{for(const {request_id} of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all())store.cancelInTransaction(request_id,'fixture: checks done');});
 function make(id) {
+  clearQueued();
   store.submit({schema_version:1,request_id:id,brief:'scheduler boundary',inputs:[],expected_output:'one',execution_scope:'read-only',
     protocol:{profile:'job-v0',source:'git:BASE',scope:'read:fixture',policy:'P0',destination:'owner-inbox',retain_until_ms:1000000}},
     {mode:'none'},null,'owner');
