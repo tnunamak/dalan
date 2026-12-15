@@ -1247,7 +1247,7 @@ async function main() {
         if(!positionalRequestId(id)||args.filter(arg=>arg!=='--json').length!==2)
           throw new Error('usage: dalan status --request ID [--json]');
         const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,getReadHeaders(id));
-        result={request_id:row.request_id,status:row.status,timing:row.timing??null};
+        result={request_id:row.request_id,status:row.status,timing:row.timing??null,...(row.worker_published?.length?{worker_published:row.worker_published}:{})};
         break;
       }
       result = await request('/status');

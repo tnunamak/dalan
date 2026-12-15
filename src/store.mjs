@@ -9,7 +9,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
-import {workerPushDecision} from './worker-self-push.mjs';
+import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -1634,6 +1634,10 @@ export class Store {
       // guidance let the worker push. alerted_at: when the owner was told its lane stayed held past the cooling floor.
       this.db.exec(`CREATE TABLE IF NOT EXISTS worker_push_jobs(request_id TEXT PRIMARY KEY, asked_by TEXT NOT NULL CHECK(asked_by IN ('owner','requester')),
         asked_at TEXT NOT NULL, guided_at TEXT, guided_worker TEXT, guided_branch TEXT, alerted_at TEXT);`);
+      // v3 Amendment 12 item 2: what a worker says it published (a branch or a pull request) under its own access. Its own table:
+      // nothing here is read by the publication ledger, route qualification or any W3 row, and Dalan never merges these.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_published(request_id TEXT NOT NULL, claim_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('branch','pull_request')), ref TEXT, url TEXT, reported_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,seq));`);
       // W1-20 (v3 W1.2): the disclosure mark, written in the claim transaction before any reply carries the grant.
       // exposed_at: every grant is exposed_unproven from its grant transaction (Amendment 1 item 3). effect_exposed_at/basis: the
       // refinement that holds a lapsed epoch: effect-capable authority (a write or command tool) was disclosed at that edge.
@@ -4598,7 +4602,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -4611,6 +4615,22 @@ export class Store {
       runs.forEach((run,seq)=>this.db.prepare('INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at,kind) VALUES(?,?,?,?,?,?,?,?)').run(id,claimId,seq,run.command,run.exit_code,run.output_tail,at,run.kind??null));
       if(run_limit!==null) this.db.prepare('INSERT INTO worker_run_limits(request_id,claim_id,limit_text,created_at) VALUES(?,?,?,?)').run(id,claimId,run_limit,at);
     });
+  }
+  // v3 Amendment 12: store what the worker reported it published, in the same transaction as its report.
+  insertWorkerPublished(id,claimId,entries) {
+    const at=this.stamp();
+    entries.forEach((entry,seq)=>this.db.prepare('INSERT INTO worker_published(request_id,claim_id,seq,kind,ref,url,reported_at) VALUES(?,?,?,?,?,?,?)').run(id,claimId,seq,entry.kind,entry.ref,entry.url,at));
+  }
+  // Always the worker's statement: never W3-verified, never counted, never merged.
+  workerPublishedFor(id) {
+    const claim=this.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(id)?.claim_id;
+    const rows=claim?this.db.prepare('SELECT kind,ref,url,reported_at FROM worker_published WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim):[];
+    return {worker_published:rows.map(row=>({...row,source:'worker_reported',label:WORKER_PUBLISHED_LABEL,w3_verified:false,counts_toward_w3:false}))};
+  }
+  // The ask and whether the guidance let the worker push; the owner's view only.
+  workerPushView(id) {
+    const row=this.workerPushAsk(id);
+    return row?{worker_push:{asked_by:row.asked_by,guidance_let_worker_push:row.guided_at!==null,...(row.guided_branch?{branch:row.guided_branch}:{})}}:{};
   }
   // Every row is the worker's statement. The final report's claim picks which run receipts count.
   workerRunsFor(id) {
@@ -7000,6 +7020,9 @@ export class Store {
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
+    // v3 Amendment 12: a branch or pull request the worker reports. A ref in the reserved publisher namespace refuses the finish
+    // before anything is stored, so the worker reports again without it. Only an implementation job can report one.
+    const workerPublished=a.execution_scope==='implementation'?parseWorkerPublished(result):[];
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
@@ -7066,6 +7089,7 @@ export class Store {
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
+    this.insertWorkerPublished(id,claimId,workerPublished);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);

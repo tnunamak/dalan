@@ -802,7 +802,7 @@ function withoutOwnerEvidence(response) {
 }
 // What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
 // output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
-const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','artifacts','checks','pr_preflights'];
+const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
 function withheldFromOtherConnection(response,withheld) {
   if(!withheld) return response;
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
@@ -817,7 +817,7 @@ function publicWorkerGet(response) {
   if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
-  const {assignment,publication_authority,...rest}=response;
+  const {assignment,publication_authority,worker_push,...rest}=response;
   const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
   const redacted=omitWorkerCapabilityKeys(projected);
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;

@@ -56,3 +56,30 @@ export function workerPushDecision({worker,assignment,setting,ask,allowed,author
   const branch=workerPushBranch(worker,assignment.request_id);
   return branch?{branch,repo:repos[0]}:null;
 }
+
+// What a worker reports it published, read from the top of its report: one line per item, `Branch: <name>` or
+// `PR: <url>`. Dalan records each as worker_published: the worker's own statement, outside W3's guarantees. A ref in the
+// reserved publisher namespace is refused, so the worker must report again without it.
+export const WORKER_PUBLISHED_LABEL='worker_published: the worker pushed this under its own access; it is not a W3-verified publication, is not in the publication ledger, does not count toward route qualification, and Dalan never merges it';
+const PR_URL=/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/pull\/[1-9]\d{0,9}$/;
+export function parseWorkerPublished(result) {
+  if(typeof result!=='string') return [];
+  const out=[];
+  for(const line of result.split(/\r?\n/)) {
+    const match=/^(Branch|PR): (\S.*)$/.exec(line);
+    if(!match) break; // only the leading lines are a report of published work
+    const value=match[2].trim();
+    if(out.length>=8) throw refuse('worker_published_invalid','report at most 8 published items');
+    if(match[1]==='PR') {
+      if(!PR_URL.test(value)) throw refuse('worker_published_invalid','a PR line must be a github.com pull request URL');
+      out.push({kind:'pull_request',ref:null,url:value});
+    } else {
+      if(value.length>300||/[\s\u0000-\u001f\u007f]/.test(value)) throw refuse('worker_published_invalid','a Branch line must be one branch name');
+      const full=value.startsWith('refs/')?value:`refs/heads/${value}`;
+      if(`${full}/`.startsWith(RESERVED_PUBLISHER_NAMESPACE)||full==='refs/heads/dalan/v1')
+        throw refuse('worker_published_reserved_ref','a worker may not report a ref in the reserved publisher namespace (refs/heads/dalan/v1/); report the branch it actually used');
+      out.push({kind:'branch',ref:value,url:null});
+    }
+  }
+  return out;
+}

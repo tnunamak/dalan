@@ -170,6 +170,7 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 // repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
 import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
+import {formatGetSummary} from './get-summary.mjs';
 import {setWorkerSelfPush} from './workers.mjs';
 
 test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
@@ -271,6 +272,41 @@ test('A12-2 every job that is not eligible is told to return the sealed patch an
   assert.equal(pushes(restricted.guidance()),false,'a restricted job is patch only whoever asked');
   const readonly=implementationGuidance('Observe.',{execution_scope:'read-only',inputs:[]},{workerPush:{branch:'worker/helper/x'}});
   assert.equal(pushes(readonly),false);
+});
+
+test('A12-3 what a worker reports it pushed is recorded as worker_published, never verified, never in the ledger, and a reserved ref is refused',t=>{
+  const {store,id}=pushFixture(t,{ask:'owner',grant:null});
+  const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-a12');
+  const finish=result=>store.finish(id,claim.claim_id,'completed','Patch sealed.',result,'local-principal',null,'helper');
+  // A branch in the publisher namespace is refused, whatever its spelling, and the finish stores nothing.
+  for(const ref of ['dalan/v1/'+id,'refs/heads/dalan/v1/'+id,'dalan/v1/deep/er','refs/heads/dalan/v1']) {
+    assert.throws(()=>finish(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
+  }
+  assert.throws(()=>finish('PR: not-a-url\nx'),{code:'worker_published_invalid'});
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,0,'a refused finish stores no report');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM worker_published').get().n,0);
+  const url='https://github.com/owner/example/pull/12',branch=`worker/helper/${id}`;
+  finish(`PR: ${url}\nBranch: ${branch}\nPatch sealed.`);
+  const view=store.get(id);
+  assert.deepEqual(view.worker_published.map(({kind,ref,url})=>({kind,ref,url})),[{kind:'pull_request',ref:null,url},{kind:'branch',ref:branch,url:null}]);
+  for(const item of view.worker_published) {
+    assert.equal(item.source,'worker_reported');assert.equal(item.w3_verified,false);assert.equal(item.counts_toward_w3,false);
+    assert.match(item.label,/^worker_published: .*not a W3-verified publication.*never merges it$/);
+  }
+  assert.deepEqual(view.worker_push,{asked_by:'owner',guidance_let_worker_push:true,branch},'the owner view shows the ask and that the claim carried push guidance');
+  assert.match(formatGetSummary(view,{id,cli:'dalan'}),/worker_published \(worker_reported, not a W3-verified publication, never merged by Dalan\): PR https:\/\/github\.com\/owner\/example\/pull\/12/);
+  // It never enters the publication ledger and nothing that qualifies a route reads it.
+  assert.equal(store.db.prepare('SELECT count(*) n FROM publication_operations').get().n,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM publication_observations').get().n,0);
+  for(const file of ['publication-operations.mjs','patch-apply.mjs','publication-prepare.mjs','publish-plan.mjs','publication-operations-client.mjs'])
+    assert.doesNotMatch(fs.readFileSync(new URL('./'+file,import.meta.url),'utf8'),/worker_published/,`${file} must not read worker_published`);
+  // A read-only report that opens with such lines is not a publication claim.
+  const readOnly=new Store(':memory:');
+  t.after(()=>readOnly.db.close());
+  readOnly.submit({schema_version:1,request_id:'a12_readonly_01',brief:'Look.',inputs:[],expected_output:'notes',execution_scope:'read-only'},{mode:'none'},null,'owner',false);
+  const roClaim=readOnly.claim('a12_readonly_01','dot','local-principal',2,null,'dot','acq-ro');
+  readOnly.finish('a12_readonly_01',roClaim.claim_id,'completed','Notes.',`PR: ${url}\nNotes.`,'local-principal',null,'dot');
+  assert.deepEqual(readOnly.get('a12_readonly_01').worker_published,[]);
 });
 
 function reportFinishFixture(t,id) {
