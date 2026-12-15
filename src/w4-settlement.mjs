@@ -215,8 +215,9 @@ export function createSettlement(store, options = {}) {
   function settleNormally(e, ended) {
     const settle = outcome => {
       if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
-      const done = db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state IN ('open','isolated')").run(outcome, store.stamp(), e.seq);
-      if (done.changes !== 1) throw new Error(`disposition refused: envelope ${e.seq} is not open or isolated`);
+      // 'isolated' is reachable only through the operator's reconcile; the drain selects open rows only. A kind's own
+      // handler may already have settled its row through a trigger, so zero changed rows is not an error here.
+      db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state IN ('open','isolated')").run(outcome, store.stamp(), e.seq);
     };
     if (e.kind !== 'job') {
       const handler = kindHandlers.get(e.kind);
@@ -550,6 +551,8 @@ export function createSettlement(store, options = {}) {
           throw typed('settlement_repair_unreadable', `Job ${requestId} still cannot be settled (${String(error?.message ?? error).slice(0, 200)}), so it stays held for repair and keeps its charge.`);
         }
         const after = row(requestId);
+        if (after?.state !== 'settled')
+          throw typed('settlement_repair_unreadable', `Job ${requestId} did not settle under its normal disposition, so it stays held for repair and keeps its charge.`);
         db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,'reconcile',?,?,?,?)")
           .run(e.seq, requestId, String(by ?? 'operator'), store.stamp(), after.outcome);
         return { ...receiptFor(e.seq, 'reconcile'), state: after.state, outcome: after.outcome, ended };
