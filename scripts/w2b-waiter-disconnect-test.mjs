@@ -19,7 +19,8 @@ const clean=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(CLA
 const env={...clean,HOME:home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',NODE_ENV:'test'};
 const socketPath=join(home,'.local/share/dalan/admin.sock');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-async function until(check,label,ms=5000) { for(const end=Date.now()+ms;Date.now()<end;) { if(await check()) return; await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
+// Wait on the state itself. A check that throws (the socket is not accepting yet) means not ready; only the deadline fails.
+async function until(check,label,ms=30000) { for(const end=Date.now()+ms;Date.now()<end;) { try { if(await check()) return; } catch {} await sleep(25); } throw new Error(`timed out waiting for ${label}`); }
 const call=(path,headers={})=>new Promise((resolveCall,reject)=>{
   const req=http.get({socketPath,path,headers},res=>{let out='';res.on('data',b=>out+=b);res.on('end',()=>resolveCall({status:res.statusCode,body:out}));});
   req.on('error',reject);
@@ -36,7 +37,7 @@ process.on('exit',()=>{try{service.kill('SIGKILL');}catch{}});
 
 test('a disconnected waiter is released, nothing is written to its dead socket, and the job is not cancelled',async()=>{
   try {
-    await until(()=>port&&existsSync(socketPath),'service');
+    await until(async()=>port&&existsSync(socketPath)&&(await call('/status')).status===200,'service ready (status answers)');
     const requestId=`req_${randomUUID()}`;
     const submitted=await run([process.execPath,'bin/dalan.mjs','submit','--consumer','owner-digest','--stdin','--json'],JSON.stringify({schema_version:1,request_id:requestId,brief:'waiter disconnect',inputs:[],expected_output:'one',execution_scope:'read-only'}));
     assert.equal(submitted.code,0,submitted.stderr);
