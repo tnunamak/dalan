@@ -7,7 +7,7 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, replaceTree } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, replaceTree, LIVE_PROBE_TIMEOUT_MS } from '../src/service-update.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
@@ -360,7 +360,10 @@ try {
     } });
     await assert.rejects(updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 80 }), /candidate admin unavailable/);
     assert.ok(candidateHealthAttempts <= 3, `candidate health retried ${candidateHealthAttempts} times`);
-    assert.ok(timeouts.length > 0 && timeouts.every(timeout => timeout > 0 && timeout <= 1000));
+    // The two checks of the running service before the switch wait LIVE_PROBE_TIMEOUT_MS; each health-check attempt after it waits at most 1 s.
+    assert.deepEqual(timeouts.slice(0, 2), [LIVE_PROBE_TIMEOUT_MS, LIVE_PROBE_TIMEOUT_MS]);
+    const health = timeouts.slice(2);
+    assert.ok(health.length > 0 && health.every(timeout => timeout > 0 && timeout <= 1000));
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
   }
   {

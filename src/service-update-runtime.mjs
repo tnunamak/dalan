@@ -18,6 +18,8 @@ const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const TIMEOUT = 30_000;
 const fail = message => { throw new Error(message); };
+// A request or probe that ran out of time; callers tell a slow service from a broken one by this code.
+const timedOut = message => Object.assign(new Error(message), { code: 'ETIMEDOUT' });
 const MAX_TARBALL_BYTES = 200 * 1024 * 1024;
 
 function splitSystemdWords(value) {
@@ -145,9 +147,9 @@ function requestJson(url, { timeout = TIMEOUT, socketPath, headers = {}, allowHt
         try { finish(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { finish(reject, new Error('invalid JSON response')); }
       });
     });
-    req.on('timeout', () => req.destroy(new Error('request timed out')));
+    req.on('timeout', () => req.destroy(timedOut('request timed out')));
     req.on('error', error => finish(reject, error));
-    absoluteTimer = setTimeout(() => req.destroy(new Error('request timed out')), timeout);
+    absoluteTimer = setTimeout(() => req.destroy(timedOut('request timed out')), timeout);
     req.end();
   });
 }
@@ -253,12 +255,12 @@ export async function probeService(home, _receipt, options = {}) {
     // the updater stops it, switches the package and starts it again. Its catalogs are unknown, so none are compared.
     if (error.statusCode !== 404 || !_receipt?.port) throw error;
     const left = deadline - performance.now();
-    if (left <= 0) fail('service probe timed out');
+    if (left <= 0) throw timedOut('service probe timed out');
     await checkLoopback(_receipt.port, left);
     return { legacy: true, version: expected.expectedVersion, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
   }
   const remaining = deadline - performance.now();
-  if (remaining <= 0) fail('service probe timed out');
+  if (remaining <= 0) throw timedOut('service probe timed out');
   await checkLoopback(value.port, remaining);
   return value;
 }

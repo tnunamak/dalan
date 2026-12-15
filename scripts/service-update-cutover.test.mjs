@@ -200,6 +200,37 @@ test('switchHealthWindow adds the factor times a valid measured migration only',
   for (const rehearsal of [undefined, null, {}, { migration_ms: -1 }, { migration_ms: 1.5 }, { migration_ms: '57000' }]) assert.equal(switchHealthWindow(30_000, rehearsal), 30_000, JSON.stringify(rehearsal));
 });
 
+// A busy running service is given time to answer, and a service that still does not answer is named, not counted as a failed release.
+test('the pre-update probes wait LIVE_PROBE_TIMEOUT_MS for the running service', async t => {
+  const { LIVE_PROBE_TIMEOUT_MS } = await import('../src/service-update.mjs');
+  const f = fixture(t), timeouts = [];
+  let restarted = false;
+  f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') restarted = true; };
+  f.seams.probeService = async (_home, _receipt, options = {}) => {
+    if (!restarted) timeouts.push(options.timeout);
+    return { version: restarted ? '1.0.1' : '1.0.0', catalogs: f.catalogs, enable_workspace: false };
+  };
+  assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+  assert.ok(LIVE_PROBE_TIMEOUT_MS >= 120_000, 'longer than a loaded bridge took to answer');
+  assert.deepEqual(timeouts, [LIVE_PROBE_TIMEOUT_MS, LIVE_PROBE_TIMEOUT_MS], 'both probes of the running service use the long deadline');
+});
+test('a running service that does not answer in time stops the update as live_service_unresponsive, with nothing stopped and the release not marked failed', async t => {
+  const f = fixture(t);
+  f.seams.probeService = async () => { throw Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT' }); };
+  await assert.rejects(updateService({ home: f.home }, f.seams), /too busy to update safely/);
+  const result = f.result();
+  assert.equal(result.outcome, 'live_service_unresponsive');
+  assert.match(result.message, /was not stopped or changed/);
+  assert.deepEqual(f.calls, [], 'the service was never stopped or restarted');
+  assert.equal(fs.existsSync(path.join(f.home, 'update-failed.json')), false, 'the release is not recorded as failed, so the next run tries it again');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  // Any other probe error keeps the plain failure.
+  const g = fixture(t);
+  g.seams.probeService = async () => { throw new Error('service operator key is invalid'); };
+  await assert.rejects(updateService({ home: g.home }, g.seams), /operator key is invalid/);
+  assert.equal(g.result().outcome, 'failed');
+});
+
 // --- offline migration rehearsal ---
 import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';

@@ -474,6 +474,22 @@ function recordResult(file, result, startedAtMs) {
     return false;
   }
 }
+// A pre-update probe of the running service waits this long. A loaded bridge took 80 to 89 s to answer /service-check
+// while every /status call ran full-history counts; the old 30 s refused the update meant to fix it. v3 names no figure.
+// Budget under the daily timer's 20 min limit, every step at its cap: release check and install 120 s, these two probes
+// 360 s, candidate 30 s, rehearsal 150 s, drain 320 s, stop, reload and restart 90 s, about 1070 s plus the snapshot copy.
+// So the limit can only fall in the health check after the restart, where the journal lets the next run recover.
+export const LIVE_PROBE_TIMEOUT_MS = 180_000;
+// Typed outcomes of an update that stopped before touching the service. They do not mark the release as failed.
+const NOT_STARTED = new Set(['live_service_unresponsive']);
+async function probeLive(probe, home, receipt) {
+  try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
+  catch (error) {
+    if (error?.code !== 'ETIMEDOUT') throw error;
+    const detail = `the running service did not answer its update check within ${LIVE_PROBE_TIMEOUT_MS / 1000} s, so it is too busy to update safely. The service was not stopped or changed. Run the update again when it is less busy; dalan doctor shows whether it answers.`;
+    throw Object.assign(new Error(detail), { updateOutcome: 'live_service_unresponsive', detail });
+  }
+}
 const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
@@ -485,8 +501,8 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
   return null;
 }
 function failedUpdate(error, phase) {
-  const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -574,7 +590,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
     phase = 'verify_candidate';
-    const base = await probe(home, receipt), legacy = base.legacy === true;
+    const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
@@ -588,7 +604,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     // A catalog difference requires explicit consent; exact parity may proceed without it.
     const digestBeforeRecheck = configurationDigest(home, receipt);
-    const liveAgain = await probe(home, receipt);
+    const liveAgain = await probeLive(probe, home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
     // The candidate migrates a private copy of the live database before anything is switched.
@@ -728,6 +744,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
+  'live_service_unresponsive',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
