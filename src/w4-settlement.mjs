@@ -227,7 +227,12 @@ export function createSettlement(store, options = {}) {
       if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
       // 'isolated' is reachable only through the operator's reconcile; the drain selects open rows only. A kind's own
       // handler may already have settled its row through a trigger, so zero changed rows is not an error here.
-      db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state IN ('open','isolated')").run(outcome, store.stamp(), e.seq);
+      const { changes } = db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state IN ('open','isolated')").run(outcome, store.stamp(), e.seq);
+      if (changes === 0) {
+        // Nothing to change is an end only when the row is already settled with an outcome; anything else is not settled.
+        const now = db.prepare('SELECT state,outcome FROM settlement_envelopes WHERE seq=?').get(e.seq);
+        if (now?.state !== 'settled' || now.outcome == null) throw new Error(`disposition refused: envelope ${e.seq} is not settled with an outcome`);
+      }
     };
     if (e.kind !== 'job') {
       const handler = kindHandlers.get(e.kind);
@@ -313,6 +318,18 @@ export function createSettlement(store, options = {}) {
     .map(r => ({ action: r.action, request_id: r.request_id, operator: r.operator, at: r.at, disposition: r.disposition, ...(r.proof ? { proof: r.proof } : {}),
       administrative_non_resolution: r.action === 'attest-unable' }));
   const receiptFor = (seq, action) => repairReceipts(seq).find(r => r.action === action) ?? null;
+  // One receipt per fault and action. A concurrent writer's receipt that wins the unique pair is returned as the replay.
+  function recordReceipt(seq, action, requestId, by, disposition, proof) {
+    try {
+      db.prepare('INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition,proof) VALUES(?,?,?,?,?,?,?)')
+        .run(seq, action, requestId, String(by ?? 'operator'), store.stamp(), disposition, proof);
+    } catch (error) {
+      const won = (error?.errcode & 0xff) === 19 ? receiptFor(seq, action) : null;
+      if (!won) throw error;
+      return { receipt: won, replay: true };
+    }
+    return { receipt: receiptFor(seq, action), replay: false };
+  }
   // The one repair-held job envelope for a request, or a typed refusal. A settled envelope with a reconcile receipt
   // is an exact replay, handled by the caller before this check.
   function heldEnvelope(requestId) {
@@ -565,11 +582,11 @@ export function createSettlement(store, options = {}) {
           throw typed('settlement_repair_unreadable', `Job ${requestId} still cannot be settled (${String(error?.message ?? error).slice(0, 200)}), so it stays held for repair and keeps its charge.`);
         }
         const after = row(requestId);
-        if (after?.state !== 'settled')
+        if (after?.state !== 'settled' || after.outcome == null)
           throw typed('settlement_repair_unreadable', `Job ${requestId} did not settle under its normal disposition, so it stays held for repair and keeps its charge.`);
-        db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition,proof) VALUES(?,'reconcile',?,?,?,?,?)")
-          .run(e.seq, requestId, String(by ?? 'operator'), store.stamp(), after.outcome, proof);
-        return { ...receiptFor(e.seq, 'reconcile'), state: after.state, outcome: after.outcome, ended };
+        const recorded = recordReceipt(e.seq, 'reconcile', requestId, by, after.outcome, proof);
+        if (recorded.replay) return { ...recorded.receipt, state: after.state, outcome: after.outcome };
+        return { ...recorded.receipt, state: after.state, outcome: after.outcome, ended };
       });
     },
     // The operator attests that the tenant remains unable to admit: one receipt on the fault, shown as administrative
@@ -581,10 +598,9 @@ export function createSettlement(store, options = {}) {
         // A replay after a later reconcile reports the row as it is now: no longer an open non-resolution.
         if (replay) return { ...replay, administrative_non_resolution: existing.state === 'isolated', state: existing.state, outcome: existing.outcome };
         const { e } = heldEnvelope(requestId);
-        db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,'attest-unable',?,?,?,NULL)")
-          .run(e.seq, requestId, String(by ?? 'operator'), store.stamp());
+        const recorded = recordReceipt(e.seq, 'attest-unable', requestId, by, null, null);
         const after = row(requestId);
-        return { ...receiptFor(e.seq, 'attest-unable'), state: after.state, outcome: after.outcome };
+        return { ...recorded.receipt, state: after.state, outcome: after.outcome };
       });
     },
     pendingIncidentNotices: () => clock.pendingNotices(),

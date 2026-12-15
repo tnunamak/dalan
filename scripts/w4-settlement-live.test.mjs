@@ -219,6 +219,62 @@ test('EnvelopeFromBeforeThePayloadDigestStillDrainsAndReconcilesUnderTheScopeRul
   store.db.close();
 });
 
+test('ReconcileRaceLoserGetsTheExistingReceiptAsAReplay', () => {
+  // A second operator's receipt lands between this call's replay check and its insert. The loser re-reads and
+  // returns that receipt; it never surfaces a raw constraint error.
+  for (const action of ['reconcile', 'attestUnable']) {
+    const { store, original } = repairHeldBridge();
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    const name = action === 'reconcile' ? 'reconcile' : 'attest-unable';
+    const real = store.db.prepare.bind(store.db);
+    let raced = false;
+    store.db.prepare = sql => {
+      if (!raced && /^\s*INSERT INTO settlement_repair_receipts/.test(sql)) {
+        raced = true;
+        real(`INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,?,?,?,?,NULL)`)
+          .run(envelope(store, 'held').seq, name, 'held', 'rival', '2026-12-15T00:00:00.000Z');
+      }
+      return real(sql);
+    };
+    const result = store.settlement[action]('held', 'operator');
+    assert.equal(raced, true);
+    assert.equal(result.operator, 'rival', `${action}: the loser returns the winner's receipt`);
+    assert.equal(receipts(store, 'held').filter(r => r.action === name).length, 1);
+    store.db.close();
+  }
+});
+
+test('ASettleThatChangesNothingMustLeaveARowSettledWithAnOutcome', () => {
+  // A kind's own trigger may settle its row first (zero changed rows is normal then), but a row that is not settled,
+  // or settled with no outcome, is a fault, not an end.
+  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 6 });
+  const at = ms => store.nowMs() + ms;
+  store.settlement.registerKind('effect_reconcile', e => {
+    store.db.prepare(`UPDATE settlement_envelopes SET state='settled'${e.obligation_id === 'bad' ? '' : ",outcome='expired'"} WHERE seq=?`).run(e.seq);
+    return { outcome: 'expired' };
+  });
+  for (const id of ['bad', 'good']) store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'effect_reconcile', obligationId: id, dueMs: at(5 * MIN) }));
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  const kindRow = id => ({ ...store.db.prepare("SELECT state,outcome FROM settlement_envelopes WHERE kind='effect_reconcile' AND obligation_id=?").get(id) });
+  assert.deepEqual(kindRow('good'), { state: 'settled', outcome: 'expired' }, 'a trigger-settled row with an outcome still ends');
+  assert.deepEqual(kindRow('bad'), { state: 'isolated', outcome: 'settlement_fault' }, 'settled with no outcome is isolated, not ended');
+  store.db.close();
+});
+
+test('ReconcileRefusesARowThatSettledWithNoOutcome', () => {
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  store.settlement.onJobDeadline(e => {
+    store.db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=NULL WHERE seq=?").run(e.seq);
+    return { outcome: 'expired', end() {} };
+  });
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_unreadable');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0);
+  store.db.close();
+});
+
 test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
   const { store } = repairHeldBridge();
   const receipt = store.settlement.attestUnable('held', 'operator');
