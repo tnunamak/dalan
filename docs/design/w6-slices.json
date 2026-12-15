@@ -1,0 +1,9 @@
+{
+  "rule": "Amendment 7 item 4: building or enabling a deferred slice is refused until its implementer is named and its mutant tests exist in scripts/. scripts/w6-slice-gate.test.mjs fails the build when a src/ or bin/ file imports a fixture module of a slice whose record lacks both.",
+  "slices": [
+    { "slice": "tenant-enrollment", "modules": ["src/w6-enrollment.mjs"], "implementer": null, "mutants": [] },
+    { "slice": "direct-intent", "modules": ["src/w6-direct-intent.mjs", "src/w6-requester-composer.mjs"], "implementer": null, "mutants": [] },
+    { "slice": "origin-proof", "modules": ["src/w6-origin-proof.mjs"], "implementer": null, "mutants": [] },
+    { "slice": "cutover-journal", "modules": ["src/w6-cutover-journal.mjs"], "implementer": null, "mutants": [] }
+  ]
+}
