@@ -819,5 +819,7 @@
   "node --test scripts/w6b-no-reroute-sleeping-default.test.mjs",
   "node --test scripts/w6b-revoked-requester-read.test.mjs",
   "node --test scripts/as-strict-expiry.test.mjs",
-  "node --test scripts/w6b-pairing-clock-recovers.test.mjs"
+  "node --test scripts/w6b-pairing-clock-recovers.test.mjs",
+  "node --test scripts/w3-frozen-job-record-test.mjs",
+  "node --test scripts/w3-publication-binding-test.mjs"
 ]
