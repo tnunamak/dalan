@@ -3,7 +3,6 @@
 // stopped Claude Code session once, through the paired installation, under the effect ledger's caps and the owner's quiet hours.
 // Anything that is not proven live leaves the result in the inbox.
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
 import {W2_OWNER,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed,W2_HOST_RECEIPT_PROTOCOL_VERSION}
   from './w2-host-receipt.mjs';
@@ -11,7 +10,7 @@ import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuati
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,pairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
-import {decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute} from './w2-route-qualification.mjs';
+import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -25,16 +24,19 @@ export const WAKE_ROUTE_RECORDS=Object.freeze({
   'dot':Object.freeze({route_id:'t3-child-worker-a',paired_route:'chatgpt-dots'}),
   'muse':Object.freeze({route_id:'t3-child-worker-b',paired_route:'muse-hosted'}),
 });
-const packageVersion=(()=>{ try { return JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version; } catch { return null; } })();
-/** v3-silent default (named): the serving release id is sha256("dalan@<package version>"), the same 64-hex form the route records
- *  hold in `serving_release_id`. A record's author sets that field to the digest of the release being proven. With no readable
- *  version this is 'unknown', which never qualifies. */
-export const servingReleaseIdOf=version=>typeof version==='string'&&version?sha(`dalan@${version}`):'unknown';
+/** Which routes are a requester's own session wake and which are caller-by-worker routes (T3 child or worker). The owner's two
+ *  switches and a per-session `resume:<harness>:<id>` route are session bindings: they take the host-receipt gate and never a route
+ *  record. Every other route is a caller-by-worker route and needs its route-record decision (ruling 12-15). */
+export const isSessionBinding=route=>route===MASTER_ROUTE||route===CLARIFY_ROUTE||(typeof route==='string'&&/^resume:[a-z0-9_-]+:.+/.test(route));
+/** The host values a session certificate records: the host-receipt protocol and the paired installation. No installation reads 'unknown'. */
+export const sessionFingerprint=inst=>({release:inst?`host-receipt:${inst.installationId}:${inst.incarnation}`:'unknown',
+  protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`,
+  permission:inst?`installation:${inst.installationId}:${inst.incarnation}:active:${inst.isolation}`:'unknown'});
+/** The worker route fingerprint. `servingReleaseId` is the bridge's worker release id, `metadata.release_id` of
+ *  createWorkerInstructionRelease (src/worker-release-instructions.mjs), passed in as is and never recomputed here. */
 export const productionRouteFingerprint=servingReleaseId=>inst=>({release:servingReleaseId,
   protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`,
   permission:inst?`installation:${inst.installationId}:${inst.incarnation}:active:${inst.isolation}`:'unknown'});
-/** The release this process serves, in the route records' form. */
-export const SERVING_RELEASE_ID=servingReleaseIdOf(packageVersion);
 // Must equal the ledger's key derivation (src/w2-effects.mjs); reserve() refuses the start if it ever differs.
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
@@ -44,10 +46,15 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
 // `resumeConfigs()` lists the Claude Code configs the session records name; `checkResumeTools` reads their settings files.
 export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,resumeCli,stateDir,talk=talkToRunner,
   bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED,
-  resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings,routeDecide,servingReleaseId=SERVING_RELEASE_ID,
-  // The production observer: the serving release (the version /status reports, in the route records' digest form), the host receipt
-  // protocol, and the paired installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
-  observeRouteFingerprint=productionRouteFingerprint(servingReleaseId)}) {
+  resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings,routeDecide,servingReleaseId=null,observeSessionFingerprint=sessionFingerprint,
+  // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
+  // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
+  observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(releaseId())(inst,route)}) {
+  // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
+  function releaseId() {
+    try { const value=typeof servingReleaseId==='function'?servingReleaseId():servingReleaseId; return typeof value==='string'&&value?value:'unknown'; }
+    catch { return 'unknown'; }
+  }
   const switchOn=autoContinuationEnabled===true;
   const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
   migrateW2RouteQualification(db);
@@ -57,24 +64,31 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     // The current runner attests its pairing and turn, not its harness version or permission mode.
     // Do not manufacture a fingerprint or substitute wall time for the Store's one authority clock.
     let now, fingerprint;
-    try { now=store.settlement?.readClock?.(); fingerprint=inst?observeRouteFingerprint(inst,route):null; }
+    const session=isSessionBinding(route);
+    try { now=store.settlement?.readClock?.(); fingerprint=inst?(session?observeSessionFingerprint:observeRouteFingerprint)(inst,route):null; }
     catch { now=null; fingerprint=null; }
+    const clockFields=()=>({current_time_source:now?.status==='verified'?'settlement.clock':'wall_clock_unverified',
+      clock_state:now?.status??'unavailable',...(now?.reason?{clock_reason:now.reason}:{})});
+    if(session) {
+      const input={route,installation:inst,fingerprint,now};
+      if(!describe) return qualifySessionRoute(db,input);
+      qualifySessionRoute(db,input);
+      const status=describeRouteQualification(db,{...input,paired_route:SESSION_PAIRED_ROUTE});
+      return {...status,...(status.meaning?{meaning:SESSION_CERT_MEANING}:{}),...clockFields()};
+    }
     const one=name=>{
       const record=Object.hasOwn(WAKE_ROUTE_RECORDS,name)?WAKE_ROUTE_RECORDS[name]:null;
       if(!record) return {ok:false,reason:'route_unqualified',detail:'no_route_record'};
       // One certificate per wake route and worker: the pairing is the record's, so a worker never borrows another's.
-      const input={route:`${route}@${name}`,installation:inst,paired_route:record.paired_route,serving_release_id:servingReleaseId,fingerprint,now};
+      const input={route:`${route}@${name}`,installation:inst,paired_route:record.paired_route,serving_release_id:releaseId(),fingerprint,now};
       if(!describe) return qualifyRoute(db,{...input,decide:routeDecide});
       const status=describeRouteQualification(db,input);
-      return status.ok?status:{...status,decision:(({qualified,reasons})=>({qualified,reasons}))(decideRoute({route_id:record.route_id,paired_route:record.paired_route,serving_release_id:servingReleaseId},routeDecide))};
+      return status.ok?status:{...status,decision:(({qualified,reasons})=>({qualified,reasons}))(decideRoute({route_id:record.route_id,paired_route:record.paired_route,serving_release_id:releaseId()},routeDecide))};
     };
     const names=worker===null?Object.keys(WAKE_ROUTE_RECORDS):[worker];
     const results=names.map(one);
     const result=results.find(r=>r.ok)??results[0];
-    return describe?{...result,
-      current_time_source:now?.status==='verified'?'settlement.clock':'wall_clock_unverified',
-      clock_state:now?.status??'unavailable',
-      ...(now?.reason?{clock_reason:now.reason}:{})}:result;
+    return describe?{...result,...clockFields()}:result;
   };
   const targetWorkerOf=requestId=>{ try { return db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(requestId)?.target_worker??null; } catch { return null; } };
   const binding=route=>db.prepare("SELECT * FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,route);
@@ -210,7 +224,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const tools=checkResumeTools({configDir:rec.config_dir,home:rec.home,configExplicit:rec.config_explicit!==false,cwd:rec.cwd});
     if(!tools.ok) return {state:'held',reason:`inbox_only:${tools.reason}`};
     const qualificationRoute=kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE;
-    const requiredRoutes=new Set([MASTER_ROUTE,qualificationRoute]);
+    // The owner's switches and this session's binding are session routes (host receipt); any other route is a worker route (route record).
+    const requiredRoutes=new Set([MASTER_ROUTE,qualificationRoute,route]);
     const jobWorker=targetWorkerOf(requestId)??'';
     for(const checked of requiredRoutes) {
       const qualified=qualification(checked,l.installation,false,jobWorker);
