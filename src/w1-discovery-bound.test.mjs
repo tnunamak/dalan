@@ -10,10 +10,11 @@ import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { W1_DISCOVERY_N_SOURCE, w1DiscoveryQualification } from './w1-chooser.mjs';
 // The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
+// Every test restores the value the file was started with, so a test that sets the switch twice cannot leave it changed.
+const AMBIENT_W1 = process.env.DALAN_W1_LIVE;
 function withW1(t, on) {
-  const before = process.env.DALAN_W1_LIVE;
   if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
-  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+  t.after(() => { if (AMBIENT_W1 === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = AMBIENT_W1; });
 }
 
 const start = Date.parse('2026-12-15T00:00:00Z');
@@ -94,6 +95,11 @@ test('W1-12: with the go-live switch off the discovery report is unqualified (w1
   const on = domain(f.store).discovery;
   assert.deepEqual({ qualified: on.qualified, state: on.state, n: on.n }, { qualified: true, state: 'discovery_qualified', n: 3 });
   assert.equal(w1DiscoveryQualification({ capacity: 3, live: false }).qualified, false);
+});
+
+// Review 5 P2-1: the test above sets the switch twice; the file's ambient value must be back after it.
+test('the switch is restored to the value the file started with after a test that set it twice', () => {
+  assert.equal(process.env.DALAN_W1_LIVE, AMBIENT_W1);
 });
 
 // Review 3 P2-2: work-order admission (PullQueue.submit) reserves no settlement envelope and `queued` counts assignments only, so a

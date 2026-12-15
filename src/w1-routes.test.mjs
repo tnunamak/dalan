@@ -19,10 +19,11 @@ const start = Date.parse('2026-12-15T00:00:00Z');
 const subject = 'local-principal', worker = 'dot';
 // The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
 // An off test is off whatever the process was started with, and an on test is on.
+// Every test restores the value the file was started with, so a test that sets the switch twice cannot leave it changed.
+const AMBIENT_W1 = process.env.DALAN_W1_LIVE;
 function withW1(t, on) {
-  const before = process.env.DALAN_W1_LIVE;
   if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
-  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+  t.after(() => { if (AMBIENT_W1 === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = AMBIENT_W1; });
 }
 const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error ?? error.message; } catch { return error.message; } } };
 const base = path.join(os.homedir(), '.tmp');

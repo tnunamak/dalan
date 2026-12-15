@@ -12,10 +12,11 @@ import { W1_UNQUALIFIED_RESERVATION_WIDTH, w1Domain } from './w1-chooser.mjs';
 import { createHash } from 'node:crypto';
 import { pollGeneration } from './w4-returning-poll.mjs';
 // The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
+// Every test restores the value the file was started with, so a test that sets the switch twice cannot leave it changed.
+const AMBIENT_W1 = process.env.DALAN_W1_LIVE;
 function withW1(t, on) {
-  const before = process.env.DALAN_W1_LIVE;
   if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
-  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+  t.after(() => { if (AMBIENT_W1 === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = AMBIENT_W1; });
 }
 
 const subject = 'local-principal', worker = 'dot';
