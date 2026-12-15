@@ -588,10 +588,11 @@
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-http-test.mjs": 5.9,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-test.mjs": 1.9,
   "timeout --kill-after=5s 90s nice -n 10 node --test scripts/prepared-dependencies-host-test.mjs": 1.7,
-  "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs": 40,
+  "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs": 60,
   "node scripts/status-query-plan-test.mjs": 6,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 src/w1-legacy-closed-status.test.mjs": 2.0,
   "timeout --kill-after=5s 120s node scripts/patch-join-test.mjs": 3,
   "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs": 4,
-  "node scripts/status-guard-test.mjs": 3
+  "node scripts/status-guard-test.mjs": 3,
+  "timeout --kill-after=5s 90s node scripts/status-idle-test.mjs": 30
 }

@@ -1616,6 +1616,8 @@ export class Store {
         reason TEXT NOT NULL, fence_refused TEXT, held_at TEXT NOT NULL, resolved_at TEXT,
         resolution TEXT CHECK(resolution IN ('worker_released','holder_returned','owner_released','epoch_fenced_no_outside_effect','stop_proved')),
         resolved_by TEXT, successor_claim_id TEXT, residual TEXT, PRIMARY KEY(request_id,claim_id));`);
+      // The stop observer asks for the open holds twice a second; the partial index holds only those few rows, however many resolved ones the table keeps.
+      this.db.exec('CREATE INDEX IF NOT EXISTS stop_unproved_holds_open ON stop_unproved_holds(held_at) WHERE resolved_at IS NULL');
       // residual: what a release on the fence cannot rule out (worker_unmediated_effects_possible). Added after the table.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='residual'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN residual TEXT');
       // alerted_at: when the owner notice for this hold episode was delivered (src/alerts.mjs held_stop_unproved). Cleared on reopen.

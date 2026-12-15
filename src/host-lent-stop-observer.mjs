@@ -53,10 +53,12 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     return runs.every(run => ended(run) && (!run.unit || (readings.has(run.unit) && unitStopped(readings.get(run.unit)))));
   };
 
-  // One pass over the open holds. Returns the request ids it resolved.
+  // One pass over the open holds. The CROSS JOIN fixes the order: the open holds come first (a partial index), then each one's job by key.
+  // Without it the planner walks every cancelled job (9,000 live, 8.5 KB rows) twice a second to find the few that are held.
+  // Returns the request ids it resolved.
   async function sweep() {
     const resolved = [];
-    const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h JOIN assignments a USING(request_id)
+    const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND ${heldJob} ORDER BY h.held_at LIMIT 50`).all();
     for (const first of holds) {
       try {
