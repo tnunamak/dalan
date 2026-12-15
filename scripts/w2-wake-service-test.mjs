@@ -315,6 +315,23 @@ test('W2a-50: a credential minted with the old key during the overlap dies with 
   assert.equal(mint(T2+MIN,first).ok,false,'and the old key');
 });
 
+// W2a-50 (audit rule: the old key never works past rotation + 15 min): a credential from before the kid column has no kid.
+test('W2a-50: a credential with no recorded key dies with the key that was current when it was issued', async t => {
+  const {wake,db,w,store}=bridge(t);
+  const MIN=60_000;
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const id=w.installation.installationId, inc=w.installation.incarnation, issued=w.clock.now;
+  w.clock.now+=1000;
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const T=w.clock.now;
+  db.prepare('INSERT INTO w2_installation_credentials(credential_hash,installation_id,incarnation,issued_at_ms,expires_at_ms,revoked_at_ms,kid) VALUES(?,?,?,?,?,NULL,NULL)')
+    .run(createHash('sha256').update('pre-migration').digest('hex'),id,inc,issued,T+60*MIN);
+  const verify=at=>store.inTransaction(()=>verifyInstallation(db,{installationId:id,incarnation:inc,credential:'pre-migration',now:at}));
+  assert.equal(verify(T+14*MIN).ok,true,'inside the overlap it still works');
+  assert.equal(verify(T+16*MIN).reason,'receipt_key_retired','at rotation + 16 min it is refused');
+});
+
 // v3:434: a continuation only through an explicitly enabled binding. `wake off` disables this session's binding; `wake on` later
 // enables the owner's switch. A job the session submitted before that `wake on` stays in the inbox and does not re-enable the
 // binding; only a job submitted after it derives the binding again.

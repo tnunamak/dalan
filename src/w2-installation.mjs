@@ -124,7 +124,10 @@ export function verifyInstallation(db,{installationId,incarnation,credential,now
   if(cred.revoked_at_ms!==null) return {ok:false,reason:'credential_invalid'};
   if(!NAT(now)||now>=cred.expires_at_ms) return {ok:false,reason:'credential_expired'};
   // Whatever its own expiry, a credential minted with a key that has retired is refused.
-  if(cred.kid!==null&&db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=? AND retired_at_ms IS NOT NULL AND retired_at_ms<=?').get(installationId,cred.kid,now))
+  // A credential from before the kid column has none: the key that proved it is the newest one valid when it was issued.
+  const kid=cred.kid??db.prepare('SELECT kid FROM w2_installation_keys WHERE installation_id=? AND incarnation=? AND valid_from_ms<=? ORDER BY valid_from_ms DESC LIMIT 1')
+    .get(installationId,cred.incarnation,cred.issued_at_ms)?.kid??null;
+  if(kid!==null&&db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=? AND retired_at_ms IS NOT NULL AND retired_at_ms<=?').get(installationId,kid,now))
     return {ok:false,reason:'receipt_key_retired'};
   return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
     qualified:row.isolation===ISOLATION.isolated};
