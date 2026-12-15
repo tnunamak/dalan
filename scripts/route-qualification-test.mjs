@@ -15,7 +15,7 @@ import {Store, loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
-  adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES,
+  adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES, pairingQualified,
 } from '../qualification/route-records.mjs';
 import {ingest as ingestObserved, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes, settle} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
@@ -319,10 +319,10 @@ test('every host behavior claimed by an old parity row cites a route record or s
 });
 
 test('a missing exact serving release leaves a route unqualified', () => {
-  const out = ingest({observation: observation({serving_release_id: 'unknown'}), dbFile});
-  for (const r of out.records) {
-    assert.notEqual(r.qualification.state, 'passed_for_declared_scope');
-    assert.match(qualificationDecision(r).reasons.join(), /no exact serving release id/);
+  // Ingest refuses a label at the door (see the observation checks below); a record that still lacks a digest stays unqualified.
+  for (const r of qualifiedRecords().filter(r => r.route.route_id !== 'codex-lane')) {
+    const bare = structuredClone(r); bare.route.serving_release_id = 'unknown';
+    assert.match(qualificationDecision(bare).reasons.join(), /no exact serving release id/);
   }
 });
 
@@ -477,7 +477,14 @@ test('worker names are pinned, and one job cannot stand in for several scenarios
   assert.match(qualificationDecision(relabelled).reasons.join(), /worker_name must be muse/);
   const clar = Object.fromEntries(runs.filter(r => r.scenario === 'clarification').map(r => [`${r.requester}+${r.worker}`, r]));
   const oneJob = observation({runs: runs.map(r => ({...r, work_id: clar[`${r.requester}+${r.worker}`].work_id, attempt_id: clar[`${r.requester}+${r.worker}`].attempt_id}))});
-  for (const r of ingest({observation: oneJob, dbFile}).records.filter(r => r.route.route_id !== 'codex-lane')) assert.match(qualificationDecision(r).reasons.join(), /cited for more than one scenario/);
+  // Ingest refuses the file before it writes a record (F4); the whole-route decision still catches a record built by hand.
+  assert.throws(() => ingest({observation: oneJob, dbFile}), /cited for more than one scenario/);
+  for (const r of qualifiedRecords().filter(r => r.route.route_id !== 'codex-lane')) {
+    const reused = structuredClone(r);
+    const [a, b] = ['submit', 'recover'].map(s => reused.receipts.find(x => x.scenario === s && x.paired_route === r.receipts[0].paired_route));
+    b.work_id = a.work_id;
+    assert.match(qualificationDecision(reused).reasons.join(), /cited for more than one scenario/);
+  }
   const lonely = runs.find(r => r.scenario === 'submit');
   assert.throws(() => ingest({observation: observation({runs: [{...lonely, scenario: 'clarification'}]}), dbFile}), /no answered question/);
   const dup = liveReceipts(records, observation(), new DatabaseSync(dbFile, {readOnly: true})).get('claude-code-terminal');
@@ -632,3 +639,73 @@ test('the release gate passes on this repository\'s current notes and fails on a
 
 
 test.after(() => fs.rmSync(scratch, {recursive: true, force: true}));
+
+// ---- wave readiness fixes (F1, F2a, F3, F4, F6) ------------------------------------------------------------------------
+test('pairingQualified and qualificationDecision agree on a wave with an activation receipt', () => {
+  const wave = ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns()]}), dbFile});
+  const workers = wave.records.filter(r => r.route.role === 'worker');
+  assert.equal(workers.length, 2);
+  for (const r of workers) {
+    assert(r.receipts.some(x => x.scenario === 'activation'), `${r.route.route_id} holds an activation receipt`);
+    for (const partner of r.route.pairing) assert.deepEqual(pairingQualified(r, partner), {qualified: true, reasons: []}, `${r.route.route_id}+${partner}: ${pairingQualified(r, partner).reasons}`);
+    assert.equal(qualificationDecision(r).qualified, true, qualificationDecision(r).reasons.join());
+  }
+  // The one-job rule still holds for packet scenarios.
+  const dots = structuredClone(byId(wave.records, 'chatgpt-dots'));
+  const [a, b] = ['submit', 'recover'].map(s => dots.receipts.find(x => x.scenario === s && x.paired_route === 'claude-code-terminal'));
+  b.work_id = a.work_id;
+  assert.equal(pairingQualified(dots, 'claude-code-terminal').qualified, false);
+  assert.equal(qualificationDecision(dots).qualified, false);
+});
+
+test('ingest refuses a serving release that is not a 64-hex digest, and takes a per-route map', () => {
+  for (const bad of ['0.9.84', 'unknown', 'A'.repeat(64), 'a'.repeat(63)])
+    assert.throws(() => ingest({observation: observation({serving_release_id: bad}), dbFile}), /serving_release_id must be a 64-hex digest/, bad);
+  assert.throws(() => ingest({observation: observation({serving_release_ids: {'muse-hosted': '0.9.84'}}), dbFile}), /serving_release_ids\.muse-hosted must be a 64-hex digest/);
+  assert.throws(() => ingest({observation: observation({serving_release_ids: {'no-such-route': 'b'.repeat(64)}}), dbFile}), /serving_release_ids names unknown route no-such-route/);
+  const out = ingest({observation: observation({serving_release_ids: {'muse-hosted': 'b'.repeat(64)}}), dbFile});
+  assert.equal(byId(out.records, 'muse-hosted').route.serving_release_id, 'b'.repeat(64));
+  assert.equal(byId(out.records, 'chatgpt-dots').route.serving_release_id, RELEASE, 'the single id stays the default');
+  assert.equal(byId(out.records, 'claude-code-terminal').route.serving_release_id, RELEASE);
+});
+
+test('the README counts and example observation match the code, and the example is accepted by ingest', () => {
+  const readme = fs.readFileSync(new URL('qualification/README.md', root), 'utf8');
+  const planned = pairings(records).length;
+  assert.equal(planned, 8);
+  assert.equal(planned * PACKET.length, 40);
+  assert.match(readme, /8 pairings x 5 scenarios = 40 runs/);
+  assert.doesNotMatch(readme, /four requester\/worker pairings|the wave is ten pairings|make ten runs|ten pairings/);
+  const text = readme.match(/### Observation file for `--ingest`[\s\S]*?```json\n([\s\S]*?)\n```/)[1];
+  const example = JSON.parse(text.replaceAll('<64 hex>', 'd'.repeat(64)).replaceAll('<40 hex>', 'e'.repeat(40)));
+  // The placeholders for the bridge ids stand for real rows: bind each example run to a job the scratch bridge holds.
+  const real = id => runs.find(r => r.requester === id.requester && r.worker === id.worker && r.scenario === id.scenario);
+  example.runs = example.runs.map(r => ({...r, work_id: real(r).work_id, attempt_id: real(r).attempt_id}));
+  assert(example.runs.length > 0);
+  const out = ingest({observation: example, dbFile});
+  assert.equal(byId(out.records, 'claude-code-terminal').receipts.length, example.runs.length);
+  assert.equal(byId(out.records, 'muse-hosted').route.serving_release_id, example.serving_release_ids['muse-hosted']);
+  assert.match(readme, /serving_release_ids/);
+  assert.match(readme, /worker_release/);
+});
+
+test('one job cannot back two packet scenarios in an observation, and ingest says which', () => {
+  const [submit, recover] = ['submit', 'recover'].map(s => runs.find(r => r.scenario === s && r.requester === 'claude-code-terminal' && r.worker === 'muse-hosted'));
+  const reused = {...recover, work_id: submit.work_id, attempt_id: submit.attempt_id};
+  assert.throws(() => ingest({observation: observation({runs: [submit, reused]}), dbFile}), err =>
+    /cited for more than one scenario/.test(err.message) && err.message.includes(submit.work_id) && /submit/.test(err.message) && /recover/.test(err.message));
+  // The same work in the activation run is the required shape, not a conflict.
+  assert.doesNotThrow(() => ingest({observation: observation({routes: claimed(), runs: [...runs, ...activationRuns()]}), dbFile}));
+  // The same scenario, cited twice (an adapter case borrowing the submit job), is no conflict either.
+  assert.doesNotThrow(() => ingest({observation: observation({runs: [submit, {...submit, adapter_case: null}]}), dbFile}));
+});
+
+test('ingest refuses a run whose requester and worker are not one of the planned pairings', () => {
+  const base = runs.find(r => r.scenario === 'submit' && r.requester === 'claude-code-terminal' && r.worker === 'muse-hosted');
+  const refuses = (run, pattern) => assert.throws(() => ingest({observation: observation({runs: [run]}), dbFile}), pattern);
+  refuses({...base, requester: 'codex-lane'}, /not a planned pairing: codex-lane \+ muse-hosted/);
+  refuses({...base, requester: 'muse-hosted', worker: 'claude-code-terminal'}, /not a planned pairing: muse-hosted \+ claude-code-terminal/);
+  refuses({...base, requester: 't3-child-worker-a'}, /not a planned pairing: t3-child-worker-a \+ muse-hosted/);
+  refuses({...base, requester: 'cli', worker: 'mcp-stdio'}, /not a planned pairing: cli \+ mcp-stdio/);
+  for (const {requester, worker} of pairings(records)) assert(runs.some(r => r.requester === requester && r.worker === worker));
+});

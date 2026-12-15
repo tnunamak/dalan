@@ -52,7 +52,7 @@ export const SCENARIOS = [...PACKET, 'activation'];
 export const SCENARIO_T_IDS = {submit: 'T1', end_turn: 'T5', recover: 'T9', clarification: 'T7', restart_recovery: 'T9', activation: 'T14'};
 const T_ID = /^T([1-9]|1[0-7])$/;
 export const LIVE_STORE_METHOD = 'bridge_db_readonly';
-const DIGEST = /^[a-f0-9]{64}$/;
+export const DIGEST = /^[a-f0-9]{64}$/;
 
 export function loadRouteRecords(dir = new URL('./routes/', import.meta.url)) {
   return fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort()
@@ -253,7 +253,8 @@ export function pairingQualified(record, partnerRoute, opts = {}) {
   const live = receipts.filter(r => r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer));
   for (const scenario of PACKET) if (!live.some(r => r.scenario === scenario)) reasons.push(`no live receipt for ${scenario} paired with ${partnerRoute}`);
   const scenariosByWork = new Map();
-  for (const r of live) (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
+  // The activation run is the submitted work woken again, so it shares the submit job (as in qualificationDecision).
+  for (const r of live) if (r.scenario !== 'activation') (scenariosByWork.get(r.work_id) ?? scenariosByWork.set(r.work_id, new Set()).get(r.work_id)).add(r.scenario);
   for (const [work, set] of scenariosByWork) if (set.size > 1) reasons.push(`work ${work} is cited for more than one scenario (${[...set].join(', ')})`);
   return {qualified: reasons.length === 0, reasons};
 }
