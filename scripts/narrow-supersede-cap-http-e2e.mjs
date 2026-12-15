@@ -35,12 +35,13 @@ try {
   assert.match(loser.body.error,/supersede_target_not_queued/);
   assert.equal(queued(),1);
   h.inspect(s=>assert.equal(s.get(R.id).status,'cancelled'));
-  // Waiting callers bypass backlog in preview and atomic admission, but cap one another.
+  // Waiting callers bypass the backlog cap in preview and atomic admission, but cap one another.
   const waiting=h.fixture(),over=h.fixture();
   const waitingBody={delivery:'none',owner_token:waiting.owner,assignment:waiting.assignment,max_queued:1,caller_waiting:true};
   const waitingPreview=await h.admin('/submit-preview',waitingBody);
   assert.equal(waitingPreview.body.verdict,'admissible',JSON.stringify(waitingPreview.body));
-  assert.equal(waitingPreview.body.admission.ahead.count,0);
+  // v3 W1-10 (Amendment 1): caller_waiting orders no job, so the one queued job is ahead of the waiting caller (5b49394b).
+  assert.equal(waitingPreview.body.admission.ahead.count,1);
   assert.equal((await submit(waiting,{caller_waiting:true,refuse_defer:true})).status,200);
   h.inspect(s=>assert.equal(s.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(waiting.id).caller_waiting,1));
   const waitingFull=await submit(over,{caller_waiting:true,refuse_defer:true});
