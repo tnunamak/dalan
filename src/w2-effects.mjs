@@ -1,7 +1,7 @@
 // W2 effect ledger: the one Store action ledger for automatic continuation and owner alerts (docs/design/target-architecture-v3.md:347).
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
 import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kinds.mjs';
@@ -57,6 +57,7 @@ const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transac
 
 export function migrateW2Effects(db) {
   upgradeEffectsTable(db);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS w2_bindings(
       binding_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('continue','attention')), route TEXT NOT NULL,
@@ -85,6 +86,7 @@ export function migrateW2Effects(db) {
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_update BEFORE UPDATE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_delete BEFORE DELETE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
   `);
+  if(!db.prepare("SELECT name FROM pragma_table_info('w2_effects')").all().some(c=>c.name==='fence_token')) db.exec('ALTER TABLE w2_effects ADD COLUMN fence_token TEXT');
 }
 
 /** Longest link walk we trust. A chain that does not end inside it is not given a root: the caller gets the job's own id,
@@ -261,7 +263,9 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     return null;
   }
 
-  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null}) {
+  /** `fenced` (v3:404 "reject heartbeat-only takeover"): the first reserve of the occurrence gets a fence token, returned once as
+   *  `fence` and never to a replay. markSending then needs that token (and the binding generation it was reserved under). */
+  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
       typeof eventId!=='string'||!NAME.test(eventId)||!['continue','attention'].includes(kind)||typeof route!=='string'||
@@ -312,12 +316,13 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
     const write=(state,reason)=>{
       const key=effectKeyOf(owner,requestId,revision,eventId,kind,binding.generation);
+      const fence=fenced&&state==='reserved'?randomBytes(16).toString('hex'):null;
       db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,
-        installation_id,incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        installation_id,incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms,fence_token)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(key,owner,requestId,revision,eventId,kind,binding.binding_id,binding.generation,bodyDigest,rootRef,caller,installationId,incarnation,
-          sessionId,stopGeneration,cost,state,reason,ready??now,expires,now,now);
-      return view(row(key),false);
+          sessionId,stopGeneration,cost,state,reason,ready??now,expires,now,now,fence);
+      return {...view(row(key),false),...(fence?{fence}:{})};
     };
     if(kind==='continue') {
       // 3. finite cost: unknown or unbounded cost is inbox only.
@@ -337,9 +342,16 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
   }
 
   /** Why this effect may not start an attempt now, or null. Attempts are counted per occurrence across revisions. */
-  function sendRefusal(effectKey,now=clock()) {
+  function sendRefusal(effectKey,now=clock(),{fence}={}) {
     const current=row(effectKey);
     if(!current||current.state!=='reserved') return 'not_reserved';
+    if(current.fence_token) {
+      // v3:404: only the holder of the fence starts, and only under the binding generation it was reserved under.
+      if(typeof fence!=='string') return 'fence_required';
+      if(fence!==current.fence_token) return 'fence_mismatch';
+      const bound=db.prepare('SELECT enabled,generation FROM w2_bindings WHERE binding_id=?').get(current.binding_id);
+      if(!bound||bound.enabled!==1||bound.generation!==current.generation) return 'epoch_fenced';
+    }
     if(now>=current.expires_ms) return 'window_expired';
     if(attemptsOf(current)>=MAX_DELIVERY_ATTEMPTS) return 'retry_attempts_exhausted';
     if(current.next_attempt_ms!==null&&now<current.next_attempt_ms) return 'retry_backoff';
@@ -348,8 +360,8 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
 
   /** reserved -> sending, durable before the first invocation, with the attempt recorded first (a crash between the two over-counts,
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
-  function markSending(effectKey) {
-    const now=clock(), refusal=sendRefusal(effectKey,now);
+  function markSending(effectKey,{fence}={}) {
+    const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
     }
