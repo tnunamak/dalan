@@ -117,7 +117,7 @@
     ]
   },
   "limits": [
-    "Observed, not qualified: the CS-51 Claude Code caller run (v3:337, steps 1-5) passed on Dalan 0.9.79 against Muse only. It is not a receipt: it does not cover the Dots pairing, end turn, a real clarification or restart and recovery, and it names no exact serving release. The route stays unqualified until the packet wave records live receipts.",
+    "Observed, not qualified: the CS-51 Claude Code caller run (v3:337, steps 1-5) passed on Dalan 0.9.79 against a single worker only. It is not a receipt: it does not cover any other worker pairing, end turn, a real clarification or restart and recovery, and it names no exact serving release. The route stays unqualified until the packet wave records live receipts.",
     "Unqualified. No live receipt exists for this route; fixture runs prove the receipt writer, not the route."
   ],
   "cancellation": {

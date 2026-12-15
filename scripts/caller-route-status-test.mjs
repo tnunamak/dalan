@@ -33,6 +33,18 @@ try {
 assert.equal(callerRoutes(path.join(os.tmpdir(), 'no-such-route-dir-cs')), 'unavailable');
 assert.deepEqual(callerRouteLines('unavailable'), ['Caller routes: unavailable']);
 
+// An owner with no hosted worker sees no hosted-worker name; configuring one adds only that worker's routes.
+const HOSTED_NAME = /\b(?:dots?|muse|chatgpt)\b|hosted (?:worker|connector)|Meta MCP/i;
+for (const workers of [[], ['assistant'], ['assistant', 'reviewer']]) {
+  const list = callerRoutes(undefined, { workers });
+  assert.doesNotMatch(JSON.stringify(list), HOSTED_NAME, `workers ${workers.join(',') || 'none'}`);
+  assert.doesNotMatch(callerRouteLines(list).join('\n'), HOSTED_NAME);
+  assert(list.some(r => r.route_id === 'cli') && list.some(r => r.route_id === 'codex-lane'), 'other routes stay listed');
+}
+const ids = workers => callerRoutes(undefined, { workers }).map(r => r.route_id);
+assert.deepEqual(ids(['muse']).filter(id => /muse|t3-child|chatgpt/.test(id)).sort(), ['muse-hosted', 't3-child-worker-b']);
+assert.deepEqual(ids(['dot', 'muse']).length, shipped.length, 'both hosted workers configured lists every shipped route');
+
 const text = formatStatusSummary({ by_worker: {}, caller_routes: shipped }, { home: '/h' });
 assert.match(text, /Codex lane requester: unqualified — Unqualified/);
 assert.doesNotMatch(formatStatusSummary({ by_worker: {} }, { home: '/h' }), /Caller routes|unqualified/);

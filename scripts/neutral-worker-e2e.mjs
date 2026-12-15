@@ -148,6 +148,9 @@ try {
   for (const [label, text] of [['wait', JSON.stringify(waited)], ['get', JSON.stringify(got)], ['status', status], ['submit', JSON.stringify(submitted)]]) {
     assert.doesNotMatch(text, /:"dot"|"dot"[,\]]/, `${label} output names the legacy worker`);
   }
+  // A profile with no hosted worker sees no hosted-worker name anywhere in `dalan status --json` (route list and caller routes).
+  assert.doesNotMatch(status, /\b(?:dots?|muse|chatgpt)\b|hosted (?:worker|connector)|Meta MCP/i, 'status names a hosted worker the owner did not configure');
+  assert.ok(JSON.parse(status).caller_routes.some(r => r.route_id === 'cli'), 'the caller routes are still listed');
   console.log('PASS neutral worker: a profile whose only worker is "assistant" submits, claims, finishes, waits and gets with no legacy worker name');
 
   await startProfile('reviewer');

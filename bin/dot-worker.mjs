@@ -1243,7 +1243,7 @@ async function main() {
         break;
       }
       result = await request('/status');
-      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(),wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
+      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:Object.keys(result.by_worker??{})}),wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {

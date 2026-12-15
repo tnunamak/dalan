@@ -51,6 +51,12 @@ export const T3_PAIRINGS = Object.freeze({
   'muse': Object.freeze({route_id: 't3-child-worker-b', paired_route: 'muse-hosted'}),
 });
 
+/** Route ids that exist only for a hosted worker the owner has not configured: its worker route and its T3 child route. */
+export const unconfiguredHostedRoutes = workers => {
+  const configured = new Set(Array.isArray(workers) ? workers : []);
+  return new Set(Object.entries(T3_PAIRINGS).filter(([worker]) => !configured.has(worker)).flatMap(([, p]) => [p.route_id, p.paired_route]));
+};
+
 /**
  * {route_id, decision} for one worker's T3 pairing: 'qualified', 'unqualified' or 'none' (no route record names the worker).
  * Qualified only when the caller says which serving release and bridge database to trust (evidence); without that context
