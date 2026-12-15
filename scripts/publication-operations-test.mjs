@@ -471,6 +471,52 @@ test('W3-44 an uncertain stage ends once as indeterminate, and late evidence is 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('W3-44 an unresolved intent becomes indeterminate at its bound with no caller touching the ledger, and the late notice goes only to a destination that still holds its rights', async () => {
+  const root = tmp('w3-44b-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    admitJob(store, 'ledger_sweep_1');
+    const opId = uncertain(store, 'ledger_sweep_1');
+    // Nobody calls show, peek, reserve or observe: only the bridge's own periodic sweep runs, on the Store clock.
+    clock.t += PUBLICATION_RECONCILE_MS - 1000;
+    assert.equal(store.sweepPublications(), 0, 'not yet at the bound');
+    assert.equal(store.db.prepare('SELECT terminal FROM publication_operations WHERE op_id=?').get(opId).terminal, null);
+    clock.t += 1000;
+    assert.equal(store.sweepPublications(), 1);
+    const row = store.db.prepare('SELECT terminal,terminal_detail FROM publication_operations WHERE op_id=?').get(opId);
+    assert.equal(row.terminal, 'publication_indeterminate');
+    assert.deepEqual(JSON.parse(row.terminal_detail), { stage: 'branch', target: store.db.prepare('SELECT branch_ref FROM publication_operations WHERE op_id=?').get(opId).branch_ref, prior_effect: 'none', fence: 'retained' });
+    assert.equal(store.sweepPublications(), 0, 'ends once');
+    // An unsettled claim with no one calling lapses to uncertain by the same sweep, then ends at the bound.
+    admitJob(store, 'ledger_sweep_2');
+    const open = reserveBranch(store, 'ledger_sweep_2');
+    clock.t += PUBLICATION_CLAIM_MS + 1; store.sweepPublications();
+    assert.equal(store.db.prepare('SELECT stage FROM publication_operations WHERE op_id=?').get(open.op.op_id).stage, 'dispatch_uncertain');
+    clock.t += PUBLICATION_RECONCILE_MS; store.sweepPublications();
+    assert.equal(store.db.prepare('SELECT terminal FROM publication_operations WHERE op_id=?').get(open.op.op_id).terminal, 'publication_indeterminate');
+
+    // The later readback notice goes to the original W2 destination while it holds its rights, as a typed event a poll-only reader replays.
+    const events = id => continuingPage(store.db, id, { limit: 100 }).events.filter(e => e.kind === 'publication_evidence');
+    const ok = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(ok.op.observations.at(-1).notice, 'enqueued');
+    const replay = continuingPage(store.db, 'ledger_sweep_1', { after: 0, limit: 1 });
+    const first = continuingPage(store.db, 'ledger_sweep_1', { after: 0, limit: 100 }).events.filter(e => e.kind === 'publication_evidence');
+    assert.equal(first.length, 1); assert.equal(first[0].operation, opId); assert.ok(replay.next_cursor >= 0);
+
+    // The destination's rights lapsed (its retention ended): the notice is recorded undeliverable and sent nowhere.
+    admitJob(store, 'ledger_sweep_3');
+    store.db.prepare("INSERT INTO w2_return_terminal(request_id,receipt_id,outcome,occurred_ms) VALUES(?,?,?,?)").run('ledger_sweep_3', null, 'completed', clock.t - 31 * 86400000);
+    const lapsed = uncertain(store, 'ledger_sweep_3');
+    clock.t += PUBLICATION_RECONCILE_MS + 1; store.sweepPublications();
+    const before = store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n;
+    const none = store.publication.observe({ op_id: lapsed, kind: 'branch_head', head: sha(2) });
+    assert.equal(none.op.observations.at(-1).notice, 'undeliverable');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before, 'no event anywhere');
+    assert.equal(events('ledger_sweep_3').length, 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('W3-45 the owner settles an uncertain stage with three commands, each with its refusals', async () => {
   const root = tmp('w3-45-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {

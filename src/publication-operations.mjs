@@ -75,8 +75,12 @@ export function createPublicationOperations({ db, clock, transaction }) {
   // The linked-evidence notice (v3:495): one idempotent typed event in the requester's feed when the job has a W2 return binding.
   // It names no new terminal and wakes nobody. A job with no binding records that the notice had no destination.
   function noticeFor(op, revision, stage) {
-    const binding = db.prepare('SELECT 1 FROM w2_return_binding WHERE request_id=?').get(op.request_id);
+    const binding = db.prepare('SELECT b.seconds,a.relationship_id,r.ended_at FROM w2_return_binding b JOIN assignments a USING(request_id) LEFT JOIN relationships r ON r.relationship_id=a.relationship_id WHERE b.request_id=?').get(op.request_id);
     if (!binding) return 'no_destination';
+    // Only the original W2 destination, and only while it holds its rights: its relationship has not ended and its kept-until time has not passed.
+    // Otherwise the evidence is kept and recorded as undeliverable; it is never sent to another destination.
+    const terminal = db.prepare('SELECT occurred_ms FROM w2_return_terminal WHERE request_id=?').get(op.request_id);
+    if (binding.ended_at || (terminal && clock() >= terminal.occurred_ms + binding.seconds * 1000)) return 'undeliverable';
     // One notice per stage of evidence: the same fact read back again appends an observation and no second notice.
     if (db.prepare("SELECT 1 FROM publication_observations WHERE op_id=? AND stage=? AND notice='enqueued'").get(op.op_id, stage)) return 'already_noticed';
     const reason = 'op:' + op.op_id + ':r' + revision;
@@ -143,6 +147,15 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The stored operation for the caller that must check an old fact against it (who the publisher was when the branch was sent).
     peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
+    // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
+    // Returns how many operations ended as publication_indeterminate in this pass.
+    sweepDue: () => transaction(() => {
+      const now = clock(), due = db.prepare(`SELECT op_id FROM publication_operations WHERE terminal IS NULL AND
+        ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR (stage='dispatch_uncertain' AND reconcile_deadline_ms<=?)) LIMIT 200`).all(now, now);
+      let ended = 0;
+      for (const { op_id } of due) if (sweep(get(op_id)).terminal === 'publication_indeterminate') ended++;
+      return ended;
+    }),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),
 

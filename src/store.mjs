@@ -782,6 +782,8 @@ export class Store {
   }
   /** v3:475: retire expired reserved effects; unknown outcomes only get their expiry noted. Called from the bridge maintenance tick. */
   sweepW2Effects() { return this.w2Effects.retireExpired(); }
+  // W3-44: the bridge's own periodic sweep ends an unresolved publication at its bound, by the Store clock, with no caller.
+  sweepPublications() { return this.publication.sweepDue(); }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
   transaction(fn) {
