@@ -10,6 +10,8 @@ import {createHash} from 'node:crypto';
 import {materialize} from '../src/patch-apply.mjs';
 import {publicationRouteDecision, publicationRouteQualified, stateProblems, PUBLICATION_ROUTE_FILE} from '../qualification/publication-routes.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publication-route-gate-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -49,7 +51,7 @@ before(() => {
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
-  fs.writeFileSync(grantFile, JSON.stringify({mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
+  fs.writeFileSync(grantFile, JSON.stringify({policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
   installFixturePublisher(grantFile);
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));
@@ -58,11 +60,11 @@ const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').s
 const pushes = () => calls(/^\["git".*"push"/).length, ghCalls = () => calls(/^\["gh"/).length, drafts = () => calls(/^\["gh","pr","create"/).length;
 const publish = (file, { publication = 'draft', ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
-  const row = {request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
-      workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}};
-  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ...extra});
+      workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
+  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ledger: testLedger(), ...extra});
 };
 
 test('a record with no receipts refuses publication with route_unqualified and makes no git push or gh call', async () => {
@@ -73,6 +75,14 @@ test('a record with no receipts refuses publication with route_unqualified and m
   assert.equal(result.published, false); assert.equal(result.reason, 'route_unqualified'); assert.equal(result.decision.push, false);
   assert.equal(pushes(), pushesBefore, 'no push'); assert.equal(ghCalls(), ghBefore, 'no gh call');
   assert.equal(sh(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '', 'nothing on the remote');
+});
+
+test('W3-02 an unqualified route refuses a branch-only publication too, with zero writes', async () => {
+  const pushesBefore = pushes(), ghBefore = ghCalls();
+  const result = await publish(recordFile('none-branch', route([], 'not_run')), {publication: 'branch'});
+  assert.equal(result.published, false); assert.equal(result.reason, 'route_unqualified'); assert.equal(result.refusal, 'route_unqualified');
+  assert.equal(result.patch_available, true);
+  assert.equal(pushes(), pushesBefore, 'no push'); assert.equal(ghCalls(), ghBefore, 'no gh call');
 });
 
 test('an amendment receipt qualifies and fences the route, and a draft opens', async () => {
@@ -110,4 +120,42 @@ test('the shipped record passes stateProblems and decides qualified_fenced', () 
   assert.equal(record.state, 'qualified_fenced');
   assert.deepEqual(publicationRouteDecision(record), {qualified: true, fenced: true, reasons: []});
   assert.equal(publicationRouteQualified('example-owner/example-repo').fenced, true);
+});
+
+// W3-03 / W3.3 "Authorization at every effect": the route record is read again at the dispatch cut, not only at the start.
+const flipDuring = async (name, flipOnCall, change) => {
+  const amendment2 = {...amendment, receipt_id: 'a2'};
+  const file = recordFile(name, route([amendment], 'qualified_fenced'));
+  let calls = 0;
+  const flip = {
+    unqualified: () => fs.writeFileSync(file, JSON.stringify(route([], 'not_run'))),
+    receipt: () => fs.writeFileSync(file, JSON.stringify(route([amendment2], 'qualified_fenced'))),
+  }[change];
+  const id = 'route_flip_' + (++n);
+  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+    assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+      workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
+  const p0 = pushes(), d0 = drafts();
+  const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, fetchBase: true, routeRecordFile: file, ledger: testLedger(),
+    recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}).then(() => null, e => e);
+  return {error, pushes: pushes() - p0, drafts: drafts() - d0};
+};
+
+test('W3-03 a route that stops being qualified between the start and the push refuses with zero pushes and zero drafts', async () => {
+  const r = await flipDuring('flip-push', 1, 'unqualified');
+  assert.ok(r.error, 'refused'); assert.equal(r.error.refusal, 'route_unqualified'); assert.match(r.error.message, /route_unqualified/);
+  assert.equal(r.pushes, 0, 'no push'); assert.equal(r.drafts, 0, 'no draft');
+});
+
+test('W3-03 a route receipt that changes between the start and the push refuses with zero pushes', async () => {
+  const r = await flipDuring('flip-receipt', 1, 'receipt');
+  assert.ok(r.error, 'refused'); assert.match(r.error.message, /route_unqualified/);
+  assert.equal(r.pushes, 0); assert.equal(r.drafts, 0);
+});
+
+test('W3-03 a route that stops being qualified between the branch push and the draft opens no draft', async () => {
+  const r = await flipDuring('flip-draft', 2, 'unqualified');
+  assert.ok(r.error, 'refused'); assert.match(r.error.message, /route_unqualified/);
+  assert.equal(r.pushes, 1, 'the branch was pushed before the flip'); assert.equal(r.drafts, 0, 'no draft');
 });

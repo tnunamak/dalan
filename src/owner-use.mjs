@@ -44,7 +44,11 @@ export function writeOwnerUse(db, id, { revision, receipt, actor, at }) {
 // The block `dalan get --json` shows. Every state is {value, ...evidence}; evidence names the row it came from.
 export function useStates(db, { id, status, report, events }) {
   const first = type => events.find(e => e.type === type) ?? null;
-  const consumed = first('consumed');
+  // A job the owner deleted unread was never read: the 'deleted' consumed event only keeps it out of the inbox.
+  // Only the 'deleted' consumed event is fake; a read, accept or apply before the delete is a real consumption and still counts.
+  const deleted = !!db.prepare('SELECT 1 FROM job_deletions WHERE request_id=?').get(id);
+  const realConsumed = events.find(e => e.type === 'consumed' && e.reason !== 'deleted') ?? null;
+  const consumed = realConsumed;
   const finished = status === 'finished';
   const stale = db.prepare("SELECT at,note,via FROM decisions WHERE request_id=? AND decision='stale' ORDER BY id DESC LIMIT 1").get(id);
   const workspaceFetchedAt = db.prepare('SELECT fetched_at FROM workspaces WHERE request_id=?').get(id)?.fetched_at ?? null;
@@ -55,7 +59,7 @@ export function useStates(db, { id, status, report, events }) {
   const use = priorUse(db, id);
   return {
     stale: { value: !!stale, ...(stale ? { evidence: { decision: 'stale', at: stale.at, via: stale.via, note: stale.note } } : {}) },
-    unread: { value: finished && !consumed, ...(finished && !consumed ? { evidence: { finished_at: report?.created_at ?? null, consumed_event: null } } : {}) },
+    unread: { value: finished && !consumed && !deleted, ...(finished && !consumed && !deleted ? { evidence: { finished_at: report?.created_at ?? null, consumed_event: null } } : {}) },
     fetched: { value: !!consumed || workspaceFetchedAt !== null,
       ...(consumed || workspaceFetchedAt ? { evidence: { consumed_event: consumed ? { at: consumed.at, via: consumed.reason } : null, workspace_fetched_at: workspaceFetchedAt } } : {}) },
     verified: { value: verified, ...(verified ? { evidence: {
@@ -95,6 +99,10 @@ export function useStateCounts(db, now, days = USE_COUNT_WINDOW_DAYS) {
       coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')
         AND NOT EXISTS(SELECT 1 FROM owner_use_receipts u WHERE u.request_id=a.request_id AND u.revision IS NOT NULL)),0) used_revision_unknown
     FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
-    WHERE a.status='finished' AND r.created_at>=?`).get(since);
-  return { window_days: days, since, ...row };
+    WHERE a.status='finished' AND r.created_at>=?
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')`).get(since);
+  // Deleted unread is its own figure: not read, not fetched, not waiting.
+  const deleted = db.prepare(`SELECT count(*) n FROM job_deletions j WHERE j.deleted_at>=?
+    AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=j.request_id AND e.type='consumed' AND e.reason='deleted')`).get(since).n;
+  return { window_days: days, since, ...row, deleted };
 }

@@ -140,10 +140,12 @@ const FIXES = {
   dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
   dependency_preparation_failed: ['The owner host could not prepare the check\'s dependencies (its setup command or a tool failed); this is not a test failure. Read the setup output with dalan get {id}, fix the setup entry for {repo} in checks.json, then resubmit.', publish],
   scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
-  owner_verification_sensitive_paths_present: ['Owner verification can\'t run while the repository tracks files marked sensitive; remove them from the tree, remove them from your sensitive-paths policy if they aren\'t secret, or rely on the worker\'s verified check.', publish],
+  // {worker_check} names the worker's check only when one ran on the delivered change (v3 Amendment 3 item 4).
+  owner_verification_sensitive_paths_present: ['Owner verification can\'t run while the repository tracks files marked sensitive; remove them from the tree{worker_check_or}remove them from your sensitive-paths policy if they aren\'t secret{worker_check}.', publish],
   credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
+  inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
   host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
   check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
@@ -156,10 +158,40 @@ const FIXES = {
   no_change_to_check: ['Nothing to check: the job made no change. If you expected one, read the report with dalan get {id}.'],
 };
 export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
-export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO' } = {}) {
-  const fix = FIXES[reason] ?? ['Dalan did not check it (' + reason + ').', publish];
-  return fix.map(line => line.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID'));
+export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false } = {}) {
+  const fix = Object.hasOwn(FIXES, reason) ? FIXES[reason] : null;
+  const lines = fix ?? ['Dalan did not check it (' + reason + ').', publish];
+  return lines.map(line => {
+    const filled = fix && reason === 'owner_verification_sensitive_paths_present'
+      ? line.replaceAll('{worker_check_or}', workerChecked ? ', ' : ', or ')
+        .replaceAll('{worker_check}', workerChecked ? ', or rely on the worker\'s verified check' : '')
+      : line;
+    return filled.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID');
+  });
 }
+
+function checkEvidence(value) {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+// Only a passing check on the delivered change is something an owner can rely on. The latest run of each check
+// on that change decides: a pass followed by a failure of the same check is not something to rely on.
+export const workerCheckedDelivered = job => {
+  const patch = jobPatchSha256(job);
+  if (!patch) return false;
+  const passed = row => {
+    const evidence = checkEvidence(row?.evidence);
+    const phase = row?.phase ?? evidence?.phase;
+    return row?.status === 'completed' && phase === 'check' && row.exit_code === 0 &&
+      !row.timed_out && !row.cancelled && !row.skipped_segments &&
+      !evidence?.timed_out && !evidence?.cancelled && !evidence?.skipped_segments;
+  };
+  const rows = [job?.report?.workspace_evidence?.checks, job?.checks].flatMap(list => Array.isArray(list) ? list : []);
+  const latest = new Map();
+  for (const row of rows) if (row?.diff_sha256 === patch) latest.set(row.check_id ?? '', passed(row));
+  return [...latest.values()].some(Boolean);
+};
 
 // The bridge's own verdict, only from the bridge-derived delegated result (issuer bridge_finish).
 function bridgeEntry(verification) {
@@ -196,7 +228,7 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
     if (forge?.reason) reasons.push(forge.reason);
   }
   return { label: 'not_run', state: 'not_run', by: null,
-    reasons: [...new Set(reasons.filter(Boolean))].map(reason => ({ reason, ...(forge?.reason === reason ? pickForge(forge) : {}), fix: notRunFix(reason, { id, repo }) })),
+    reasons: [...new Set(reasons.filter(Boolean))].map(reason => ({ reason, ...(forge?.reason === reason ? pickForge(forge) : {}), fix: notRunFix(reason, { id, repo, workerChecked: workerCheckedDelivered(job) }) })),
     evidence };
 }
 

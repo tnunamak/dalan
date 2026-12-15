@@ -135,6 +135,20 @@ try {
   assert(!box.items.some(i=>i.request_id===foreign.request_id),'another producer leaked into the inbox');
   box=await inbox('--producer',other); assert.deepEqual(ids(box,'finished_unread'),[foreign.request_id]);
   box=await inbox('--all'); assert.deepEqual(ids(box,'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
+  // The start-of-session window: the bridge names the requests that changed since a time, newest first, behind the operator key.
+  { const key=(await readFile(join(home,'.config','dot-bridge','operator.key'),'utf8')).trim();
+    const recent=since=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox/recent?since='+since,method:'GET',headers:{'x-operator-key':key}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end();});
+    const inWindow=await recent(Date.now()-3600000); assert.equal(inWindow.status,200);
+    for(const id of [a.request_id,b.request_id,foreign.request_id]) assert.ok(inWindow.body.ids.includes(id),'a result finished in the window is named');
+    assert.deepEqual((await recent(Date.now()+3600000)).body,{ids:[],more:false},'nothing changed after a future time');
+    // The owner stream route pages and acknowledges per installation: an unpaired installation, and a receipt for another one, are refused.
+    const stream=(method,path,body)=>new Promise((resolve,reject)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path,method,headers:{'x-operator-key':key,'content-type':'application/json','content-length':Buffer.byteLength(bytes)}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(bytes);});
+    const pageReply=await stream('GET','/owner-inbox'); assert.equal(pageReply.status,200);
+    assert.equal(pageReply.body.page.installation,'bridge-local'); assert.equal(pageReply.body.page.scope_generation,1);
+    assert.ok((await stream('GET','/owner-inbox?installation=not-paired')).status>=400,'an installation that is not paired has no stream');
+    const {position,through,limit,witness}=pageReply.body.page;
+    const crossed=await stream('POST','/owner-inbox/ack',{receipt:{position,through,limit,witness,installation:'someone-else',scope_generation:1}});
+    assert.ok(crossed.status>=400&&/w2_inbox_not_authorized/.test(JSON.stringify(crossed.body)),'a receipt made under another installation is refused'); }
   const freshShell=await cli('inbox','--json'); assert.equal(freshShell.code,0,freshShell.stderr); assert.deepEqual(ids(json(freshShell),'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
   const human=await cli('inbox','--producer',producer); assert.match(human.stdout,/finished_unread {2}req_/); assert.match(human.stdout,/2 items: 2 finished_unread, 0 question, 0 undecided, 0 cancelled_unread, 0 held_wake/);
   const jobStatus = await cli('status','--request',a.request_id,'--json');

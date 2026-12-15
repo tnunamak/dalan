@@ -1,3 +1,4 @@
+import { assertSingleTenant, enrolledTenants, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
 // W1 pool cap K and its witnessed configuration (target-architecture-v3 W1.1, W1.3, Amendment 1).
 // Store.claim() and the policy work-order grant call (read only, in the grant transaction) assertPoolCapacity before a new charge;
 // the owner CLI (`dalan pool show|set-cap|enroll-tenant`) reaches the configuration writes through the admin socket.
@@ -64,6 +65,10 @@ export function migrateW1Pools(db,witness) {
 function poolCharges(store,pool) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
+  // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
+  // 'unknown'. It is still a held seat, so it counts against the pool its job targets, with the same lease rule as a live claim.
+  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND a.target_worker=?").all(pool))
+    if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of store.chargesWithoutStopProof(pool))
     if(!charged.has(request_id)) charged.set(request_id,subjectOf.get(request_id)?.subject??null);
@@ -109,6 +114,8 @@ export function recordDefaultPools(store) {
 // Free charges in a pool, read only. Keeps worker lane advice (Store.freeLanes) within K.
 // With one tenant enrolled, K is the only cap (Amendment 1): a recorded C_t partitions nothing.
 export function poolRoom(store,pool) {
+  // Audit ruling 12-15 R1: with two or more enrolled tenants no fresh seat is granted, so the advice offers none.
+  if(tenantPartitionsUnbuilt(store))return 0;
   return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size);
 }
 
@@ -121,6 +128,8 @@ export function assertPoolCapacity(store,id,pool,subject,capacity) {
   if(status!=='queued'&&status!=='claimed') return;
   const charged=poolCharges(store,pool);
   if(charged.has(id)) return;
+  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Held work returned above.
+  assertSingleTenant(store,{pool,request_id:id});
   const state=readPool(store,pool), total=charged.size;
   if(total<state.cap_k) return;
   // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them
@@ -194,7 +203,7 @@ export function poolStatus(store,pool) {
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
-    profile:state.profile,enrolled_tenants:state.enrolled_tenants,updated_by:state.updated_by,updated_at:state.updated_at,
+    profile:state.profile,enrolled_tenants:enrolledTenants(store).length||state.enrolled_tenants,tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
     charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 
@@ -202,5 +211,8 @@ export function poolsView(store) {
   const names=new Set([...store.workers.workers.keys(),...store.db.prepare('SELECT pool FROM w1_pools').all().map(r=>r.pool)]);
   const audit=store.db.prepare('SELECT seq,pool,kind,generation,actor,at,previous,next FROM w1_pool_audit ORDER BY seq DESC LIMIT 20').all()
     .map(r=>({...r,previous:r.previous===null?null:JSON.parse(r.previous),next:JSON.parse(r.next)}));
-  return {pools:[...names].sort().map(pool=>poolStatus(store,pool)),audit};
+  // W1-42: the owner's check that every seat is accounted for. Counts for every state; the names only of what is a violation
+  // (unmarked, unaccounted), so a long history does not flood the view.
+  const accounting=pool=>{ const a=store.chargeAccounting(pool); return {counts:Object.fromEntries(Object.entries(a).map(([k,v])=>[k,v.length])),unmarked:a.unmarked,unaccounted:a.unaccounted}; };
+  return {pools:[...names].sort().map(pool=>({...poolStatus(store,pool),charge_accounting:accounting(pool)})),audit};
 }

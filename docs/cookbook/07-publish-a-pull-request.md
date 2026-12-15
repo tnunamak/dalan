@@ -36,7 +36,7 @@ Each failure names its fix:
 - `gh_not_signed_in`: run `gh auth login`.
 - `no_push_remote`: the clone has no single GitHub push URL for the job's repository. The message lists the remotes it found and gives the command, for example `git -C /path/to/clone remote set-url --push origin git@github.com:OWNER/REPO.git`. An ssh host alias such as `git@work-gh:OWNER/REPO.git` is accepted when `ssh -G work-gh` resolves to github.com.
 - `forge_unsupported`: the remote is on another host. Dalan publishes to GitHub only; run `dalan apply REQUEST_ID --dir /path/to/clone` and push the change yourself.
-- `git_identity_missing`: run `git -C /path/to/clone config user.name "Your Name"` and `git -C /path/to/clone config user.email you@example.com`.
+- `git_identity_missing`: `publisher.json` holds no usable commit identity. The commit is authored as the publisher login, not as your clone's git user; fix `principal` or the optional `commit_email` in `publisher.json`.
 
 A failed `git` or `gh` step also carries the last part of its own error text, with secrets removed.
 

@@ -245,9 +245,11 @@ export class PullQueue {
     });
     return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. Capacity limits claims, not this backlog.'};
   }
+  contended(id,run) { return w1Live()?this.store.w1Contended(id,run):run(); }
   acquire(id,{worker,subject,connectionId,claimant,acquisitionId,leaseMs,capacity,preflight,admit}) {
     if(typeof acquisitionId!=='string'||!(/^[A-Za-z0-9_-]{1,128}$/).test(acquisitionId)) throw new Error('policy work requires a fresh acquisition_id');
-    const acquired=this.store.transaction(()=>{
+    // W1-13: a lost write race is the typed allocation_contended (nothing charged, the order keeps its place), as on the claim route.
+    const acquired=this.contended(id,()=>this.store.transaction(()=>{
       const row=this.row(id);
       if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) throw new Error('assignment not found');
       if(row.child_request_id) {
@@ -291,7 +293,7 @@ export class PullQueue {
       const receipt={...claimed,lease_expires_at:this.store.leaseExpiresAt(held),work_order_id:row.work_order_id,child_request_id:id};
       this.db.prepare("UPDATE policy_work_orders SET state='acquired',child_request_id=?,receipt=?,worker=?,subject=?,connection_id=?,acquisition_id=? WHERE request_id=?").run(id,JSON.stringify(receipt),worker,subject,connectionId??null,acquisitionId,id);
       return receipt;
-    });
+    }));
     if(acquired?.w1_scan_in_progress) throw scanInProgressError(id,acquired.w1_scan_in_progress);
     return acquired;
   }

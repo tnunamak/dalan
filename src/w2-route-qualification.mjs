@@ -1,0 +1,179 @@
+import {routeDecision} from '../qualification/route-decision.mjs';
+// W2.6 records evidence about a route, not authority to start a requester.
+// The caller must still apply the release, policy and effect fences.
+import {createHash,randomUUID} from 'node:crypto';
+
+export const ROUTE_CERT_MAX_MS=30*24*60*60*1000;
+const fields=['release','protocol','permission'];
+const text=value=>typeof value==='string'&&value.length>0&&value.length<=512&&value.trim()===value;
+const observed=value=>text(value)&&value!=='unknown';
+const ms=value=>Number.isSafeInteger(value)&&value>=0;
+const verifiedTime=now=>now?.status==='verified'&&ms(now.L)&&ms(now.U)&&now.L<=now.U;
+const pairing=installation=>text(installation?.installationId)&&Number.isSafeInteger(installation.incarnation)&&installation.incarnation>0;
+const refuse=detail=>({ok:false,reason:'route_unqualified',detail});
+const normalize=fingerprint=>Object.fromEntries(fields.map(field=>[field,fingerprint?.[field]??'unknown']));
+const readJson=(value,encoding='utf8')=>{
+  try { return JSON.parse(Buffer.from(value,encoding).toString('utf8')); } catch { return null; }
+};
+const firstDrift=(expected,actual)=>fields.find(field=>
+  !observed(expected?.[field])||!observed(actual?.[field])||expected[field]!==actual[field]);
+
+export function migrateW2RouteQualification(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS w2_route_certificates(
+      certificate_id TEXT PRIMARY KEY, route TEXT NOT NULL, installation_id TEXT NOT NULL,
+      incarnation INTEGER NOT NULL, fingerprint_json TEXT NOT NULL, evidence_receipt_id TEXT NOT NULL,
+      certified_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, time_source TEXT NOT NULL,
+      superseded_by TEXT, CHECK(expires_at_ms>certified_at_ms));
+    CREATE UNIQUE INDEX IF NOT EXISTS w2_route_certificate_current
+      ON w2_route_certificates(route,installation_id,incarnation) WHERE superseded_by IS NULL;
+  `);
+  addPairedRoute(db);
+}
+
+const current=(db,route,installation)=>db.prepare(`
+  SELECT * FROM w2_route_certificates
+  WHERE route=? AND installation_id=? AND incarnation=? AND superseded_by IS NULL
+`).get(route,installation.installationId,installation.incarnation);
+const view=row=>{
+  const {fingerprint_json,...metadata}=row;
+  return {...metadata,fingerprint:readJson(fingerprint_json)};
+};
+
+function write(db,work) {
+  if(db.isTransaction) return work();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value=work();
+    db.exec('COMMIT');
+    return value;
+  } catch(error) {
+    if(db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+/** What a certificate says, and no more (v3 "Route records and live proof"): the T3 child route is proven for this worker on this
+ *  release by passing live receipts. It does not say a wake was observed. */
+export const ROUTE_CERT_MEANING='this T3 child route is proven for this worker on this release by its route record; no wake was observed';
+
+/** What a session certificate says: the host receipt of this paired installation, at the host values recorded when it was issued. */
+export const SESSION_CERT_MEANING='this session binding is certified by its paired installation\'s host receipt at the recorded host version; no route record is involved';
+export const SESSION_PAIRED_ROUTE='host-receipt';
+
+// The route-record decision belongs to the route records owner (qualification/route-decision.mjs). It never throws; with no
+// receipts for the exact route and release it answers unqualified, so a route can only become qualified by its records.
+const loadedDecision=routeDecision;
+export const DECISION_UNAVAILABLE=Object.freeze({qualified:false,reasons:['route_decision_unavailable'],receipt_refs:[]});
+/** The decision for one route and pairing on one serving release. Never throws. */
+export function decideRoute(input,decide=loadedDecision) {
+  if(typeof decide!=='function') return DECISION_UNAVAILABLE;
+  try { const result=decide(input); return result&&typeof result==='object'?result:DECISION_UNAVAILABLE; } catch { return DECISION_UNAVAILABLE; }
+}
+const refsDigest=refs=>createHash('sha256').update(JSON.stringify(refs.map(r=>[r.receipt_id,r.scenario,r.work_id,r.attempt_id,r.evidence_ref]).sort())).digest('hex');
+const validRefs=refs=>Array.isArray(refs)&&refs.length>0&&refs.every(r=>r&&typeof r==='object'&&text(r.receipt_id)&&text(r.scenario)&&text(r.work_id)&&text(r.attempt_id)&&text(r.evidence_ref));
+const releasePart=release=>typeof release==='string'?release.split('/')[0]:'';
+
+const addPairedRoute=db=>{
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('w2_route_certificates') WHERE name='paired_route'").get())
+    db.exec("ALTER TABLE w2_route_certificates ADD COLUMN paired_route TEXT NOT NULL DEFAULT ''");
+};
+
+/** A certificate is issued only from a passing route-record decision for this exact route, pairing and serving release. */
+export function certifyRoute(db,{route,installation,paired_route,serving_release_id,fingerprint,decision,now,timeSource,expiresAtMs}={}) {
+  if(!verifiedTime(now)||timeSource!=='settlement.clock') return refuse('time_unknown');
+  if(!pairing(installation)) return refuse('other_pairing');
+  if(!text(route)||!text(paired_route)) return refuse('no_certificate');
+  if(decision?.qualified!==true||!validRefs(decision.receipt_refs)) return refuse('no_certificate');
+  const missing=fields.find(field=>!observed(fingerprint?.[field]));
+  if(missing) return refuse(missing+'_drift');
+  if(!observed(serving_release_id)||serving_release_id!==releasePart(fingerprint.release)) return refuse('release_drift');
+  if(expiresAtMs!==undefined&&!ms(expiresAtMs)) return refuse('time_unknown');
+  migrateW2RouteQualification(db);
+  return write(db,()=>{
+    const expiry=Math.min(expiresAtMs??Number.MAX_SAFE_INTEGER,now.L+ROUTE_CERT_MAX_MS);
+    if(!ms(expiry)||now.U>=expiry) return refuse('expired');
+    const evidence='decision:'+refsDigest(decision.receipt_refs);
+    const prior=current(db,route,installation);
+    if(prior&&prior.evidence_receipt_id===evidence&&prior.paired_route===paired_route&&prior.expires_at_ms>now.U&&!firstDrift(normalize(fingerprint),readJson(prior.fingerprint_json)))
+      return routeQualification(db,{route,installation,paired_route,fingerprint,now});
+    if(prior&&prior.certified_at_ms>now.L) return refuse('time_unknown');
+    const id=randomUUID();
+    if(prior) db.prepare('UPDATE w2_route_certificates SET superseded_by=? WHERE certificate_id=?').run(id,prior.certificate_id);
+    db.prepare('INSERT INTO w2_route_certificates(certificate_id,route,installation_id,incarnation,fingerprint_json,evidence_receipt_id,certified_at_ms,expires_at_ms,time_source,superseded_by,paired_route) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)')
+      .run(id,route,installation.installationId,installation.incarnation,JSON.stringify(normalize(fingerprint)),evidence,now.L,expiry,timeSource,paired_route);
+    return {ok:true,certificate:view(current(db,route,installation))};
+  });
+}
+
+/** A valid unexpired matching certificate answers at once. Otherwise one decision is read and a certificate is issued only if it passes. */
+export function qualifyRoute(db,{route,installation,paired_route,serving_release_id,fingerprint,now,timeSource='settlement.clock',decide}={}) {
+  const first=routeQualification(db,{route,installation,paired_route,fingerprint,now});
+  if(first.ok||!text(paired_route)||!pairing(installation)||!verifiedTime(now)) return first;
+  const decision=decideRoute({route_id:route,paired_route,serving_release_id},decide);
+  if(decision.qualified!==true) return {...refuse(first.detail==='no_certificate'?'no_certificate':first.detail),decision:{qualified:false,reasons:decision.reasons??[]}};
+  // A decision cannot see the harness permission, the protocol or the clock: it only passes again on the same receipts. Those receipts
+  // were seen under the fingerprint and time the certificate holds, so they cannot re-issue it after a drift or after 30 days. A
+  // new certificate needs new evidence (a different receipt set), such as the receipts of the next release.
+  const prior=current(db,route,installation);
+  if(prior&&prior.evidence_receipt_id==='decision:'+refsDigest(decision.receipt_refs||[])) return first;
+  const certified=certifyRoute(db,{route,installation,paired_route,serving_release_id,fingerprint,decision,now,timeSource});
+  return certified.ok?routeQualification(db,{route,installation,paired_route,fingerprint,now}):certified;
+}
+
+/** A requester's own session wake (ruling 12-15): no route record, no routeDecision. The certificate comes from the binding's host
+ *  receipt: the paired installation (id, incarnation) and the host values observed now (`fingerprint`, from the host-receipt protocol
+ *  and the installation). It is issued once for an installation incarnation; a later change of any host value voids it with the
+ *  same `<field>_drift` reason as any route (v3:413), and drift is never re-certified, even after expiry. */
+export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeSource='settlement.clock'}={}) {
+  const input={route,installation,paired_route:SESSION_PAIRED_ROUTE,fingerprint,now};
+  const first=routeQualification(db,input);
+  if(first.ok||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
+  const missing=fields.find(field=>!observed(fingerprint?.[field]));
+  if(missing) return refuse(missing+'_drift');
+  return write(db,()=>{
+    const prior=current(db,route,installation);
+    if(prior) {
+      if(prior.paired_route!==SESSION_PAIRED_ROUTE||prior.expires_at_ms>now.U) return first;
+      const drift=firstDrift(normalize(fingerprint),readJson(prior.fingerprint_json));
+      if(drift) return refuse(drift+'_drift');
+      if(prior.certified_at_ms>now.L) return refuse('time_unknown');
+    }
+    const id=randomUUID(), expiry=now.L+ROUTE_CERT_MAX_MS;
+    if(prior) db.prepare('UPDATE w2_route_certificates SET superseded_by=? WHERE certificate_id=?').run(id,prior.certificate_id);
+    db.prepare('INSERT INTO w2_route_certificates(certificate_id,route,installation_id,incarnation,fingerprint_json,evidence_receipt_id,certified_at_ms,expires_at_ms,time_source,superseded_by,paired_route) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)')
+      .run(id,route,installation.installationId,installation.incarnation,JSON.stringify(normalize(fingerprint)),
+        `host-receipt:${installation.installationId}:${installation.incarnation}`,now.L,expiry,timeSource,SESSION_PAIRED_ROUTE);
+    return routeQualification(db,input);
+  });
+}
+
+export function routeQualification(db,{route,installation,paired_route,fingerprint,now}={}) {
+  if(!verifiedTime(now)) return refuse('time_unknown');
+  if(!pairing(installation)) return refuse('other_pairing');
+  if(!text(route)) return refuse('no_certificate');
+  migrateW2RouteQualification(db);
+  const row=current(db,route,installation);
+  if(!row) {
+    const other=db.prepare('SELECT 1 FROM w2_route_certificates WHERE route=? LIMIT 1').get(route);
+    return refuse(other?'other_pairing':'no_certificate');
+  }
+  if(row.paired_route!==paired_route) return refuse('other_pairing');
+  if(now.L<row.certified_at_ms) return refuse('time_unknown');
+  if(now.U>=row.expires_at_ms) return refuse('expired');
+  const drift=firstDrift(normalize(fingerprint),readJson(row.fingerprint_json));
+  if(drift) return refuse(drift+'_drift');
+  return {ok:true,certificate:view(row)};
+}
+
+export function describeRouteQualification(db,input={}) {
+  const status=routeQualification(db,input);
+  if(!text(input.route)||!pairing(input.installation)) return status;
+  migrateW2RouteQualification(db);
+  const row=current(db,input.route,input.installation);
+  if(!row) return status;
+  const candidate=normalize(input.fingerprint), prior=readJson(row.fingerprint_json);
+  const changed=fields.some(field=>candidate[field]!==prior?.[field]);
+  return {...status,time_source:row.time_source,meaning:ROUTE_CERT_MEANING,
+    ...(changed?{successor:{label:'successor, uncertified',fingerprint:candidate}}:{})};
+}

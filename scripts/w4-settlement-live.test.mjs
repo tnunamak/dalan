@@ -5,9 +5,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { cliError } from '../src/mcp-stdio.mjs';
 
 const MIN = 60_000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-live-'));
@@ -122,6 +124,205 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   assert.equal(envelope(store, 'after-3'), undefined);
   assert.deepEqual([store.settlement.status().open, store.settlement.status().isolated], [2, 1]);
   store.db.close();
+});
+
+
+// A bridge whose capacity is full only because one row is held for repair (the RepairHeldCapacity fixture, reused).
+function repairHeldBridge() {
+  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = opened;
+  submit(store, 'held'); submit(store, 'gone');
+  const original = store.db.prepare("SELECT payload FROM assignments WHERE request_id='held'").get().payload;
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  submit(store, 'after-1'); submit(store, 'after-2');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity');
+  return { ...opened, original };
+}
+const receipts = (s, id) => s.db.prepare('SELECT action,operator,at,disposition FROM settlement_repair_receipts WHERE request_id=? ORDER BY rowid').all(id);
+
+test('ReconcileRepairsTheExactOriginalAndReleasesItsChargeOnce', () => {
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  const receipt = store.settlement.reconcile('held', 'operator');
+  assert.deepEqual([receipt.action, receipt.operator, receipt.disposition, receipt.state, receipt.outcome],
+    ['reconcile', 'operator', 'capacity_timeout', 'settled', 'capacity_timeout'],
+    'the drain normal disposition for a queued job past its due time, not a new outcome');
+  assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status, 'cancelled',
+    'no re-dispatch: the job is ended, never requeued');
+  assert.equal(receipts(store, 'held').length, 1, 'exactly one repair receipt on the fault');
+  const replay = store.settlement.reconcile('held', 'operator');
+  assert.equal(replay.at, receipt.at, 'an exact replay returns the same receipt');
+  assert.equal(receipts(store, 'held').length, 1, 'a second reconcile adds no second receipt');
+  assert.equal(submit(store, 'after-3').status, 'queued', 'the released charge admits the next submit');
+  assert.equal(store.settlement.view('held').repair_receipts.length, 1, 'readback shows the receipt');
+  store.db.close();
+});
+
+test('ReconcileWhileStillUnreadableRefusesAndKeepsTheCharge', () => {
+  const { store } = repairHeldBridge();
+  const unreadable = refusal(() => store.settlement.reconcile('held', 'operator'));
+  assert.equal(unreadable?.code, 'settlement_repair_unreadable');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0, 'a refused reconcile links no receipt');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge is kept');
+  // A record that decodes but is not the exact original under its scope is refused the same way.
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('someone-else')), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  assert.equal(receipts(store, 'held').length, 0);
+  store.db.close();
+});
+
+test('ReconcileRefusesAStubThatOnlyCarriesTheRequestId', () => {
+  // v3 W4.1: the operator reconciles the exact original. A decodable stub with the right id is not the original.
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify({ request_id: 'held' }), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0, 'a refused reconcile links no receipt');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge is kept');
+  // Equal in meaning but not in bytes is still not the original.
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(JSON.parse(original), null, 1), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  assert.equal(store.settlement.reconcile('held', 'operator').state, 'settled', 'the exact original reconciles');
+  assert.equal(envelope(store, 'held').payload_digest, createHash('sha256').update(original).digest('hex'));
+  store.db.close();
+});
+
+test('EnvelopeFromBeforeThePayloadDigestStillDrainsAndReconcilesUnderTheScopeRule', () => {
+  // An envelope written before payload_digest existed has none: it drains as before, and reconcile falls back to the
+  // scope check and says so in the receipt.
+  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = opened;
+  const oldRow = id => {
+    store.db.prepare('UPDATE settlement_envelopes SET payload_digest=NULL WHERE request_id=?').run(id);
+    const e = envelope(store, id);
+    const integrity = createHash('sha256').update(JSON.stringify([e.version, e.kind, e.obligation_id, e.request_id ?? null, e.tenant,
+      e.owner_hash, e.relationship, e.generation, e.due_ms, e.incarnation])).digest('hex');
+    store.db.prepare('UPDATE settlement_envelopes SET integrity=? WHERE request_id=?').run(integrity, id);
+  };
+  submit(store, 'held'); submit(store, 'gone');
+  oldRow('held'); oldRow('gone');
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(envelope(store, 'gone').state, 'settled', 'a pre-digest envelope drains normally');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  const receipt = store.settlement.reconcile('held', 'operator');
+  assert.deepEqual([receipt.state, receipt.disposition], ['settled', 'capacity_timeout']);
+  assert.equal(receipt.proof, 'scope', 'the receipt records that no payload digest was available');
+  store.db.close();
+});
+
+test('ReconcileRaceLoserGetsTheExistingReceiptAsAReplay', () => {
+  // A second operator's receipt lands between this call's replay check and its insert. The loser re-reads and
+  // returns that receipt; it never surfaces a raw constraint error.
+  for (const action of ['reconcile', 'attestUnable']) {
+    const { store, original } = repairHeldBridge();
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    const name = action === 'reconcile' ? 'reconcile' : 'attest-unable';
+    const real = store.db.prepare.bind(store.db);
+    let raced = false;
+    store.db.prepare = sql => {
+      if (!raced && /^\s*INSERT INTO settlement_repair_receipts/.test(sql)) {
+        raced = true;
+        real(`INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,?,?,?,?,NULL)`)
+          .run(envelope(store, 'held').seq, name, 'held', 'rival', '2026-12-15T00:00:00.000Z');
+      }
+      return real(sql);
+    };
+    const result = store.settlement[action]('held', 'operator');
+    assert.equal(raced, true);
+    assert.equal(result.operator, 'rival', `${action}: the loser returns the winner's receipt`);
+    assert.equal(receipts(store, 'held').filter(r => r.action === name).length, 1);
+    store.db.close();
+  }
+});
+
+test('ASettleThatChangesNothingMustLeaveARowSettledWithAnOutcome', () => {
+  // A kind's own trigger may settle its row first (zero changed rows is normal then), but a row that is not settled,
+  // or settled with no outcome, is a fault, not an end.
+  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 6 });
+  const at = ms => store.nowMs() + ms;
+  store.settlement.registerKind('effect_reconcile', e => {
+    store.db.prepare(`UPDATE settlement_envelopes SET state='settled'${e.obligation_id === 'bad' ? '' : ",outcome='expired'"} WHERE seq=?`).run(e.seq);
+    return { outcome: 'expired' };
+  });
+  for (const id of ['bad', 'good']) store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'effect_reconcile', obligationId: id, dueMs: at(5 * MIN) }));
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  const kindRow = id => ({ ...store.db.prepare("SELECT state,outcome FROM settlement_envelopes WHERE kind='effect_reconcile' AND obligation_id=?").get(id) });
+  assert.deepEqual(kindRow('good'), { state: 'settled', outcome: 'expired' }, 'a trigger-settled row with an outcome still ends');
+  assert.deepEqual(kindRow('bad'), { state: 'isolated', outcome: 'settlement_fault' }, 'settled with no outcome is isolated, not ended');
+  store.db.close();
+});
+
+test('ReconcileRefusesARowThatSettledWithNoOutcome', () => {
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  store.settlement.onJobDeadline(e => {
+    store.db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=NULL WHERE seq=?").run(e.seq);
+    return { outcome: 'expired', end() {} };
+  });
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_unreadable');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0);
+  store.db.close();
+});
+
+test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
+  const { store } = repairHeldBridge();
+  const receipt = store.settlement.attestUnable('held', 'operator');
+  assert.deepEqual([receipt.action, receipt.disposition, receipt.state, receipt.outcome, receipt.administrative_non_resolution],
+    ['attest-unable', null, 'isolated', 'settlement_fault', true]);
+  assert.equal(receipts(store, 'held').length, 1);
+  assert.equal(store.settlement.attestUnable('held', 'operator').at, receipt.at, 'an exact replay returns the same receipt');
+  assert.equal(receipts(store, 'held').length, 1, 'a second attestation adds no second receipt');
+  const view = store.settlement.view('held');
+  assert.equal(view.administrative_non_resolution, true, 'readback shows administrative non-resolution');
+  assert.notEqual(view.outcome, 'completed');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity',
+    'attest-unable releases no capacity: the next submit is still refused for repair-held capacity');
+  store.db.close();
+});
+
+test('AttestUnableReplayAfterReconcileIsNoLongerANonResolution', () => {
+  const { store, original } = repairHeldBridge();
+  const attested = store.settlement.attestUnable('held', 'operator');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  store.settlement.reconcile('held', 'operator');
+  const replay = store.settlement.attestUnable('held', 'operator');
+  assert.equal(replay.at, attested.at, 'the replay returns the same attestation receipt');
+  assert.deepEqual([replay.state, replay.administrative_non_resolution], ['settled', false],
+    'once reconciled, a replayed attestation does not report the row as unresolved');
+  assert.equal(store.settlement.view('held').administrative_non_resolution, false);
+  store.db.close();
+});
+
+test('IsolatedRowAndAttestationSurviveRestart', () => {
+  const { store, file } = repairHeldBridge();
+  store.settlement.attestUnable('held', 'operator');
+  store.db.close();
+  const { store: again } = open({ capacity: 3, horizonMs: 10 * MIN }, file);
+  assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
+    'persistently unrecoverable cases stay visibly fault-isolated on restart');
+  assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
+  assert.equal(receipts(again, 'held').length, 1);
+  assert.equal(refusal(() => submit(again, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge survives restart');
+  again.db.close();
+});
+
+test('RequesterMcpCarriesTheTypedCapacityRefusalFields', () => {
+  // dalan_submit runs the CLI and surfaces its error body; the typed fields must survive that carry unchanged.
+  const body = { code: 'settlement_capacity_full', subreason: 'repair_held_capacity', error: 'settlement_capacity_full: held' };
+  const result = cliError({ code: 1, stdout: '', stderr: JSON.stringify(body) }, 'submit', 'after-3');
+  assert.equal(result.isError, true);
+  assert.deepEqual([result.value.code, result.value.subreason], ['settlement_capacity_full', 'repair_held_capacity']);
 });
 
 test('IsolatedJobCannotBeClaimed', () => {

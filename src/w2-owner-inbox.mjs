@@ -28,6 +28,7 @@ function validArtifact(a) {
 const withMode=(w,fields)=>exact(w,fields)||exact(w,[...fields,'mode'])&&W2_RETURN_MODES.includes(w.mode);
 function validRecovery(w) {
   if(w?.state==='not_requested')return exact(w,['state']);
+  if(w?.state==='deleted')return exact(w,['state','deleted_at'])&&iso(w.deleted_at);
   if(!validHorizon(w?.horizon))return false;
   if(w.state==='pending'||w.state==='verification_pending')return withMode(w,['state','horizon']);
   if(w.state==='gap')return withMode(w,['state','reason','horizon'])&&
@@ -182,4 +183,30 @@ export async function readW2ReportViaOwner(request,requestArchive,requestId,owne
   const bytes=Buffer.concat(parts);
   if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256)throw refused();
   return bytes;
+}
+
+/** Most request ids one recent-results answer names (v3 sets no number; the start-of-session inbox needs a bound). */
+export const RECENT_INBOX_ID_LIMIT=1000;
+const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
+/**
+ * The requests whose inbox state may have changed since `sinceMs`: finished, cancelled, or got a progress note in the window,
+ * plus every open request with a blocker note (a question has no age limit) and every held wake. A start-of-session inbox
+ * reads these instead of every receipt on the host (v3 R7: "The safe default is inbox only"). Newest first, bounded.
+ * `more` says older ones exist beyond the bound.
+ */
+export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
+  if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
+  const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
+  const rows=db.prepare(`SELECT request_id,max(at) at FROM (
+      SELECT request_id,created_at at FROM reports WHERE created_at>=?1
+      UNION ALL SELECT request_id,cancelled_at FROM assignments WHERE cancelled_at>=?1
+      UNION ALL SELECT request_id,created_at FROM progress WHERE created_at>=?1
+      UNION ALL SELECT a.request_id,a.created_at FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
+        AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
+        AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
+      UNION ALL SELECT request_id,created_at FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      ${hasPolicy?'UNION ALL SELECT request_id,created_at FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
+    ) GROUP BY request_id ORDER BY at DESC LIMIT ?4`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1);
+  return {ids:rows.slice(0,cap).map(r=>r.request_id),more:rows.length>cap};
 }

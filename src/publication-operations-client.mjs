@@ -2,7 +2,9 @@
 // request function; the ledger itself lives in the bridge's Store, so every call here is one request, never a shared database handle.
 export function publicationLedgerOver(post) {
   return {
-    reserve: ({ request_id, stage, repo, fields }, options) => post('/publication/reserve', { id: request_id, stage, repo, fields }, options),
+    reserve: ({ request_id, stage, repo, fields, binding, link }, options) => post('/publication/reserve', { id: request_id, stage, repo, fields, ...(binding ? { binding } : {}), ...(link ? { link } : {}) }, options),
+    peek: (payload, options) => post('/publication/peek', payload, options),
+    check: (payload, options) => post('/publication/check', payload, options),
     settle: (payload, options) => post('/publication/settle', payload, options),
     observe: (payload, options) => post('/publication/observe', payload, options),
     complete: (payload, options) => post('/publication/complete', payload, options),

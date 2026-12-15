@@ -74,27 +74,42 @@ export function buildInbox(states,scope,{cutoff=null}={}) {
 }
 
 
-// Keep passive reads bounded without changing wait/mark-read behavior. The
-// caller supplies the non-consuming route, not a fallback to a result fetch.
-export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3}={}) {
+// A passive inbox read must not hide a finished result because the bridge is slow. Before any page has answered, pages may
+// run up to the hard cap. Once one page has answered, the rest get budgetMs more (or less, if the hard cap comes first).
+// Pages still pending then count as failed and are aborted, so no open request keeps the process from printing and exiting.
+//
+// The hard cap is under the 10 s kill of the SessionStart hook that runs `dalan inbox --notice`. That process also spends
+// time before this read: node start-up and imports (about 0.3 s, over 1 s on a loaded host) and one /owner-inbox/recent call
+// (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). The notice path therefore passes
+// originMs 0, so the cap counts from process start and the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
+export const INBOX_READ_HARD_CAP_MS = 6000;
+export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3,hardCapMs=INBOX_READ_HARD_CAP_MS,originMs}={}) {
   const pages=[];
   for(let i=0;i===0||i<receipts.length;i+=500) pages.push(receipts.slice(i,i+500));
-  const deadline=performance.now()+budgetMs, results=new Array(pages.length);
+  // originMs is on the performance.now() clock; 0 is the start of this process.
+  let deadline=(originMs??performance.now())+hardCapMs, firstAnswered=false, closed=false, timer, settle;
+  const results=new Array(pages.length), abort=new AbortController(), ended=new Promise(resolve=>{settle=resolve;});
+  const arm=()=>{ clearTimeout(timer); timer=setTimeout(settle,Math.max(0,deadline-performance.now())); };
+  arm();
   let cursor=0;
-  await Promise.all(Array.from({length:Math.min(concurrency,pages.length)},async()=>{
-    while(cursor<pages.length) {
+  Promise.all(Array.from({length:Math.min(concurrency,pages.length)},async()=>{
+    while(!closed&&cursor<pages.length) {
       const time=Math.floor(deadline-performance.now());
       if(time<=0) return;
       const index=cursor++, page=pages[index];
       try {
-        const result=await readPage(page.map(x=>({id:x.id,capability:x.token})),time);
+        const result=await readPage(page.map(x=>({id:x.id,capability:x.token})),time,abort.signal);
         if(!Array.isArray(result?.states)) throw new Error('invalid inbox page');
         const owned=new Set(page.map(x=>x.id)), states=[];
         for(const state of result.states) if(owned.delete(state?.request_id)) states.push(state);
+        if(closed) return;
         results[index]={states,missing:owned.size};
-      } catch(error) { results[index]={error}; }
+        if(!firstAnswered) { firstAnswered=true; deadline=Math.min(deadline,performance.now()+budgetMs); arm(); }
+      } catch(error) { if(!closed) results[index]={error}; }
     }
-  }));
+  })).then(settle);
+  await ended;
+  closed=true; clearTimeout(timer); abort.abort();
   const states=[], failed=[];
   let unresolved=0, resolvedPages=0;
   for(const [index,page] of pages.entries()) {
@@ -110,8 +125,9 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
   const partial = failed.length ? {partial_read:{failed_pages:failed,unresolved_receipts:unresolved}} : {};
   if (resolvedPages > 0) return {states,...partial};
   if (pages.every((_, index) => results[index]?.error?.http_status === 404)) return {legacy:true,states:[]};
-  const error = results.find(part => part?.error && part.error.http_status !== 404)?.error;
-  return {states,...partial,...(error ? {error} : {})};
+  const error = results.find(part => part?.error && part.error.http_status !== 404)?.error
+    ?? Object.assign(new Error(`inbox read timed out: no page answered within ${hardCapMs} ms`),{code:'ETIMEDOUT'});
+  return {states,...partial,error};
 }
 
 export function formatInbox(inbox) {
@@ -121,6 +137,8 @@ export function formatInbox(inbox) {
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
   const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${h.reason}  (finished; waiting for its owner check to settle, then it shows here)`));
   gaps.push(...waiting);
+  // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
+  gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';

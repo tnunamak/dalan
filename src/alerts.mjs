@@ -7,6 +7,7 @@ import os from 'node:os';
 import { loadRedeliveryLimits } from './store.mjs';
 import { stewardHealth } from './steward-health.mjs';
 import { redactSinkText, registerSecret } from './redaction.mjs';
+import { runPickupDigests } from './pickup-digest.mjs';
 
 function config() {
   const file=readEnv('DALAN_ALERTS_FILE')||defaultPath(os.homedir(),'.config/dot-bridge/alerts.env');
@@ -186,7 +187,6 @@ async function dispatchDeadlineAlerts(store,status,send) {
       });
   }
 }
-// The 180 s / 360 s pickup notices recorded by the due scan. One page per episode and stage; a retry reuses the key.
 // A job the steward ended because its owner checks are absent or failed. The pass lists it once, so it pages at once (no 30-minute
 // episode), one page per job for good: the alert_episodes row for steward_refused:<job> remembers that it was sent.
 async function stewardRefusedAlerts(store,steward,send) {
@@ -199,13 +199,8 @@ async function stewardRefusedAlerts(store,steward,send) {
     if(published)store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
   }
 }
-async function pickupNoticeAlerts(store,send) {
-  for(const episode of store.deadlines.evidence.unsent()) {
-    const published=await send('Dalan attention',`pickup_stall ${episode.stage}: request ${episode.request_id} has been eligible for pickup without a grant: ${episode.reason}. Inspect with dalan status --json.`,
-      `alert:pickup:${episode.pickup_id}:${episode.episode}:${episode.stage}`);
-    if(published)store.deadlines.evidence.markSent(episode,store.stamp());
-  }
-}
+// One spaced digest page per (worker, stage), naming every waiting job; src/pickup-digest.mjs owns spacing, keys and marking.
+function pickupNoticeAlerts(store,sendResult,log) { return runPickupDigests(store,sendResult,log); }
 // One episode per worker: eligible queued work and no verified live subscription.
 // A poll or a valid lease does not count as push, so only the subscription count decides.
 // Held, blocked, scheduled-later and break-held work is not eligible and never raises it.
@@ -238,11 +233,28 @@ async function checkAlertsNow(store,log,ownerAttention) {
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
   store.sweepDispatchDeadlines();
+  // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
+  const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
+    ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
+    :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
+  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',reason:String(error?.message??error)}); }
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
   if(faults.length) {
     const message=`settlement_fault: ${faults.length} job(s) could not be ended cleanly and are held for repair: ${faults.map(f=>`${f.request_id??`${f.kind} ${f.obligation_id}`} (${f.repair_class}, ${f.incident_id})`).join(', ')}. Other jobs are not affected.`;
     if(await send('Dalan attention',message,`alert:settlement_fault:${faults[0].incident_id}`)) store.settlement.markFaultsAlerted(faults.map(f=>f.incident_id));
+  }
+  // W1-20 (v3 W1.2): a job held because its stop is unproved keeps a lane charged; tell the owner once per hold episode.
+  // Ids and reasons only (no job content). The mark is set only when the notice was delivered.
+  // The key names the episode (held_at is reset on every reopen), so an owner channel that replays a delivered key never
+  // swallows the notice of a later episode of the same claim. A cancel reason ('cancelled: <the requester's words>') is shown
+  // as 'cancelled' only; the bridge's own expiry evidence (tool counts, last error) is kept.
+  for(const h of store.unalertedStopUnprovedHolds()) {
+    const reason=String(h.reason??'');
+    const why=[reason.startsWith('cancelled:')?'cancelled':reason,h.fence_refused].filter(Boolean).join(': ');
+    const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
+    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
+    else store.deferStopUnprovedHoldAlert(h);
   }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
@@ -261,7 +273,6 @@ async function checkAlertsNow(store,log,ownerAttention) {
   store.db.prepare("UPDATE OR IGNORE alert_episodes SET condition='skipped_by_worker' WHERE condition='skipped_by_dot'").run();
   const status=store.status({limits}),lead=Number(settings.ALERT_LEAD_MS||21600000);
   await dispatchDeadlineAlerts(store,status,send);
-  await pickupNoticeAlerts(store,send);
   const live=status, classes=live.queue_classes, queued=status.counts.find(x=>x.status==='queued')?.count||0;
   const slots=`${live.claimed_outer_count} of ${live.max_claimed_outer_assignments} slots claimed`;
   const expiresAt=status.subscription.expires_at?Date.parse(status.subscription.expires_at):null;

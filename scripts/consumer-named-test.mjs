@@ -157,7 +157,7 @@ test('every internal submit path names a consumer', () => {
   const has = (file, pattern, why) => assert.match(read(file), pattern, `${file}: ${why}`);
   has('bin/dot-worker.mjs', /\.\.\.\(consumer\?\{consumer\}:\{\}\)/, 'the CLI submit body carries the consumer it derived');
   has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun&&admissionConsumer\(undefined,body\.schema_version,!w1LegacyAdmissionClosed\(\)\)===UNNAMED_LEGACY\)/, 'the CLI applies the bridge admission rule to a job with no consumer');
-  has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle\)/, 'continuing work offers, follow-ups and corrections');
+  has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle,delivery\)/, 'continuing work offers, follow-ups and corrections');
   has('src/mcp-stdio.mjs', /flags\.push\('--consumer'/, 'dalan_submit, dalan_forecast and dalan_correct pass an explicit consumer to the CLI');
   has('bin/dot-acp-agent.mjs', /body\.consumer=`subagent:/, 'the editor (ACP) agent');
   has('src/a2a-requester.mjs', /consumer:`subagent:\$\{existing\.context_id\}`/, 'the A2A requester');
@@ -359,7 +359,7 @@ test('the bridge refuses a current-version submit with no consumer, and an older
     assert.equal(await count(), 0);
 
     const named = job(undefined, 2);
-    const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1', action: 'read and answer the owner\'s question' }));
+    const ok = await bridge.call('/submit', 'POST', submitBody(named, { consumer: 'session:claude:s1', caller_waiting: true, action: 'read and answer the owner\'s question' }));
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     // The running release decides the older contract: admitted as unnamed-legacy before the cutover, refused from it.
     const closed = w1LegacyAdmissionClosed(DALAN_VERSION);
@@ -406,14 +406,14 @@ test('an older client with no consumer is admitted before the W1 cutover release
 test('a retry keeps its admitted consumer: an exact or consumer-less retry returns the receipt, a different consumer is refused', async () => {
   const bridge = await bridgeUp('http-consumer-retry');
   try {
-    const sent = { consumer: 'session:claude:s1', action: 'merge the fix' };
+    const sent = { consumer: 'session:claude:s1', caller_waiting: true, action: 'merge the fix' };
     const direct = job(undefined, 2);
     const first = await bridge.call('/submit', 'POST', submitBody(direct, sent));
     assert.equal(first.status, 200, JSON.stringify(first.body));
     const exact = await bridge.call('/submit', 'POST', submitBody(direct, sent));
     assert.equal(exact.status, 200, JSON.stringify(exact.body));
     assert.equal(exact.body.duplicate, true, 'an exact retry returns the original receipt');
-    const omitted = await bridge.call('/submit', 'POST', submitBody(direct, { action: sent.action }));
+    const omitted = await bridge.call('/submit', 'POST', submitBody(direct, { action: sent.action, caller_waiting: true }));
     assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
     assert.equal(omitted.body.duplicate, true, 'a retry that omits the consumer keeps the admitted one');
     const changed = await bridge.call('/submit', 'POST', submitBody(direct, { ...sent, consumer: 'owner-digest' }));
@@ -426,11 +426,12 @@ test('a retry keeps its admitted consumer: an exact or consumer-less retry retur
     // Policy work follows the same retry rules.
     const policyJob = { ...job(undefined, 2), valid_until: new Date(Date.now() + 3_600_000).toISOString() };
     const routed = extra => bridge.call('/submit', 'POST', submitBody(policyJob, { execution: 'worker', routing: { version: 1, allowed_workers: ['dot'], fan_out: 1 }, ...extra }));
-    assert.equal((await routed(sent)).status, 200);
-    assert.equal((await routed(sent)).status, 200, 'an exact policy retry is accepted');
+    const policySent = { consumer: 'owner-digest', action: sent.action };
+    assert.equal((await routed(policySent)).status, 200);
+    assert.equal((await routed(policySent)).status, 200, 'an exact policy retry is accepted');
     const policyOmitted = await routed({ action: sent.action });
     assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
-    const policyChanged = await routed({ ...sent, consumer: 'owner-digest' });
+    const policyChanged = await routed({ ...policySent, consumer: 'steward' });
     assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
     assert.equal(policyChanged.body.code, 'consumer_changed', JSON.stringify(policyChanged.body));
   } finally { await bridge.stop(); }

@@ -24,7 +24,7 @@ const workspace = await import('../src/workspace.mjs');
 const { hostCheckRefusal } = await import('../src/host-execution-policy.mjs');
 const { isSensitiveRepoPath } = await import('../src/submission-policy.mjs');
 const { typedReasons } = await import('../src/delegated-verification-followup.mjs');
-const { notRunFix } = await import('../src/forge-verification.mjs');
+const { notRunFix, verificationEvidence } = await import('../src/forge-verification.mjs');
 
 const run = (args, cwd) => { const x = spawnSync('git', args, { cwd, encoding: 'utf8' }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); };
 function repoTracking(name, files) {
@@ -73,13 +73,54 @@ test('a scope that only excludes sensitive paths gets the new reason; a narrowed
 
 test('the reason settles the owner leg typed not run, and its fix covers both causes without a repository-wide read', () => {
   assert.ok(typedReasons.has(REASON));
-  const text = notRunFix(REASON, { id: 'req_x', repo: 'example-owner/fixture' }).join('\n');
-  assert.match(text, /files marked sensitive/);
-  assert.match(text, /remove them from the tree/);
-  assert.match(text, /remove them from your sensitive-paths policy if they aren't secret/);
-  assert.match(text, /rely on the worker's verified check/);
-  assert.doesNotMatch(text, /repository-wide read/);
+  for (const workerChecked of [false, true]) {
+    const text = notRunFix(REASON, { id: 'req_x', repo: 'example-owner/fixture', workerChecked }).join('\n');
+    assert.match(text, /files marked sensitive/);
+    assert.match(text, /remove them from the tree/);
+    assert.match(text, /remove them from your sensitive-paths policy if they aren't secret/);
+    assert.doesNotMatch(text, /repository-wide read/);
+  }
   assert.match(notRunFix('scope_paths_read_isolation_unavailable').join('\n'), /repository-wide read/, 'a real narrowed scope keeps its advice');
+});
+
+// A successful exact-diff check is different from a check that merely stopped running.
+test('the fix names the worker check only when one completed on the delivered change', () => {
+  const patch = 'a'.repeat(64);
+  const job = (checks, liveChecks) => ({ request_id: 'req_x', status: 'finished', assignment: { inputs: [{ github_repo: 'example-owner/fixture' }] },
+    checks: liveChecks, report: { workspace_evidence: { patch_artifact: { sha256: patch }, checks },
+      delegated_result: { verification: { state: 'not_run', reason: REASON } } } });
+  const fix = (checks, liveChecks) => verificationEvidence(job(checks, liveChecks)).reasons.find(entry => entry.reason === REASON).fix.join('\n');
+  const clause = /or rely on the worker's verified check/;
+  const passed = { check_id: 'verify', status: 'completed', phase: 'check', exit_code: 0, diff_sha256: patch };
+  assert.doesNotMatch(fix(undefined), clause, 'patch-only result: no worker check');
+  assert.doesNotMatch(fix([]), clause);
+  assert.match(fix(undefined), /remove them from the tree, or remove them from your sensitive-paths policy if they aren't secret\./);
+  assert.doesNotMatch(fix([{ ...passed, exit_code: 1 }]), clause, 'a completed failing check');
+  assert.doesNotMatch(fix([{ ...passed, phase: 'install' }]), clause, 'installation is not a check');
+  assert.doesNotMatch(fix([{ ...passed, phase: undefined }]), clause, 'a missing phase is not a pass');
+  assert.doesNotMatch(fix([{ ...passed, timed_out: true }]), clause, 'a timed-out check');
+  assert.doesNotMatch(fix([{ ...passed, cancelled: true }]), clause, 'a cancelled check');
+  assert.doesNotMatch(fix([{ ...passed, skipped_segments: 1 }]), clause, 'a partial check');
+  assert.doesNotMatch(fix([{ ...passed, diff_sha256: 'b'.repeat(64) }]), clause, 'a check on an earlier change');
+  assert.doesNotMatch(fix([{ ...passed, status: 'failed' }]), clause, 'a failed check');
+  assert.match(fix([passed]), clause);
+  assert.match(fix([passed]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or rely on the worker's verified check\./);
+
+  const { phase, ...row } = passed;
+  assert.match(fix(undefined, [{ ...row, evidence: JSON.stringify({ phase }) }]), clause, 'a later check with JSON evidence');
+  assert.match(fix(undefined, [{ ...row, evidence: { phase } }]), clause, 'a later check with object evidence');
+  assert.doesNotMatch(fix(undefined, [{ ...row, evidence: { phase, cancelled: true } }]), clause, 'cancelled in the receipt');
+  assert.doesNotMatch(fix(undefined, [{ ...row, evidence: '{' }]), clause, 'malformed evidence');
+  assert.doesNotMatch(fix([passed, { ...passed, exit_code: 1 }]), clause, 'a later failure of the same check');
+  assert.doesNotMatch(fix([passed], [{ ...row, exit_code: 1, evidence: { phase } }]), clause, 'a later run failed after the report');
+  assert.match(fix([{ ...passed, exit_code: 1 }, passed]), clause, 'a later pass of the same check');
+  assert.match(fix([passed, { ...passed, check_id: 'lint', exit_code: 1 }]), clause, 'another check failing does not undo this pass');
+  assert.doesNotMatch(fix([{ ...passed, evidence: { cancelled: true } }]), clause, 'cancelled in a snapshot receipt');
+});
+
+test('unknown reasons do not expand check-clause placeholders', () => {
+  const unknown = 'future_{worker_check}{worker_check_or}';
+  assert.equal(notRunFix(unknown, { workerChecked: true })[0], 'Dalan did not check it (' + unknown + ').');
 });
 
 test('the owner verification launch uses both decisions', () => {

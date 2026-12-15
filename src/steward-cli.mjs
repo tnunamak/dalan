@@ -7,7 +7,8 @@ import { materialize, materializeDecision, readMaterializeGrant } from './patch-
 import { publicationLedgerOver } from './publication-operations-client.mjs';
 import { readPublicationByBranch } from './forge-verification.mjs';
 import { isDalanBranch, legacyRequestId } from './publication-ref.mjs';
-import { loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
+import { baseAdvanceOf, loadStewardPolicy, repoPolicy } from './steward-policy.mjs';
+export { baseAdvanceOf };
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
 import { baseTipOrNull, buildFixCommit, changesOnBase, remoteForRepo } from './steward-git.mjs';
@@ -19,8 +20,6 @@ import { readEnv } from './env.mjs';
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const usage = 'usage: dalan steward tick [--dry-run] [--json] | check [--json] | status [--json] | adopt OWNER/REPO#N [--json]';
 const adoptTarget = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#([1-9]\d{0,8})$/;
-// The owner's per-repository choice for a base that moved, read from steward.json; absent means the default.
-export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo)?.base_advance : undefined);
 export const stewardPolicyFile = home => defaultPath(home, '.config/dot-bridge', 'steward.json');
 
 // deps: { home, root, receipts, request(route,method,payload,headers), receiptFor(id), downloadBytes(artifactId, headers), submitFile(payloadText, worker, execution) }
@@ -43,7 +42,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, prBase, baseAdvanceFor: baseAdvanceOf(policy), ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, defaultPrBase: prBase, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
     // The job a content-addressed branch was published for, from the publication record.

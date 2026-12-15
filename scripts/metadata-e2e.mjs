@@ -65,7 +65,13 @@ try {
     assert.notEqual(r.status, 0, `${name}: server must refuse to start`);
     assert.match(r.stderr, /refusing to start the public route without OAuth|OAuth config missing/, `${name}: ${r.stderr}`);
   };
-  refuse('unset auth mode', {}, home);
+  // On its own home with the same OAuth config: the running server above owns `home`, and a second service on a home that
+  // has an owner is refused before any route check (v3 W6.1, one owner per home).
+  const unsetHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-bridge-unset-auth-'));
+  fs.mkdirSync(path.join(unsetHome, '.config/dot-bridge'), { recursive: true });
+  fs.writeFileSync(path.join(unsetHome, '.config/dot-bridge/oauth.env'), fs.readFileSync(path.join(configDir, 'oauth.env')), { mode: 0o600 });
+  refuse('unset auth mode', {}, unsetHome);
+  fs.rmSync(unsetHome, { recursive: true, force: true });
   const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-bridge-failclosed-'));
   refuse('oauth mode without oauth.env', { DOT_BRIDGE_AUTH_MODE: 'oauth', DALAN_TRUST_PROXY: '1' }, emptyHome);
   fs.rmSync(emptyHome, { recursive: true, force: true });

@@ -161,10 +161,14 @@ TLC outputs (tla2tools 1.7.4, one worker, `-deadlock`): `results/tlc.out` (`Clai
 
 ## W1 model gates
 
-`W1.tla` (config `W1.cfg`, all scenarios, two tenants) models the W1 credit domain: pool cap K, tenant partitions C_t, one H,H,H,L pointer and FIFO sequence per domain, exposure from the grant, unknown stops, one retirement with an immutable decision, held resume, and a discovery scan with a high-water mark. It states five gates: `W1NoUnchargedOrCrossTenantGrant`, `W1ExposedEarlierEpochNeverReissuesEffect`, `W1OneRetirementAndImmutableDecision`, `W1ScopedHeldResumePreservesOrder` (invariants) and `W1BoundedScanProgressGivenFairMaintenance` (temporal, needs fair `StartPass` and `ScanStep`). Same checker as above (everystate 0.4.2).
+`W1.tla` (config `W1.cfg`: all scenarios, two tenants, the four safety invariants; config `W1Scan.cfg`: the scan scenario with the temporal scan property, which is vacuous outside it) models the W1 credit domain: pool cap K, tenant partitions C_t, one H,H,H,L pointer and FIFO sequence per domain, exposure from the grant, unknown stops, one retirement with an immutable decision, held resume, and a discovery scan with a high-water mark. It states five gates: `W1NoUnchargedOrCrossTenantGrant`, `W1ExposedEarlierEpochNeverReissuesEffect`, `W1OneRetirementAndImmutableDecision`, `W1ScopedHeldResumePreservesOrder` (invariants) and `W1BoundedScanProgressGivenFairMaintenance` (temporal, needs fair `StartPass` and `ScanStep`). Same checker as above (everystate 0.4.2).
 
 ```sh
 node --test scripts/w1-model-gates-test.mjs   # EVERYSTATE_BIN=path to use a local binary
+npx -y everystate@0.4.2 -config spec/tla/W1.cfg spec/tla/W1.tla       # four safety gates, no error
+npx -y everystate@0.4.2 -config spec/tla/W1Scan.cfg spec/tla/W1.tla   # scan gate, no error
 ```
+
+The test also requires that the two checked-in configs together name all five gates and that both pass as written. With `Fault` set to a mutant name in a copy of `W1.cfg` (for example `"uncharged"` or `"over-budget"`), the checker reports the matching invariant as violated with a trace.
 
 The test runs the model per scenario and then each mutant (the `Fault` constant), and requires the named property to fail with a trace: exit 12 for an invariant, 13 for the scan property. It does not prove the code; it checks the model at these bounds (5 jobs, K = 2, scan window 2).

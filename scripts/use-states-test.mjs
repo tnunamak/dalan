@@ -7,7 +7,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
-import { formatUseStates } from '../src/owner-use.mjs';
+import { formatUseStates, useStateCounts, useStates } from '../src/owner-use.mjs';
+import { buildInbox } from '../src/inbox.mjs';
+import { unreceiptedResults } from '../src/consumption.mjs';
 
 const MIN=60000, HOUR=60*MIN, DAY=24*HOUR, dir=mkdtempSync(join(tmpdir(),'dalan-use-states-'));
 let now=Date.parse('2026-12-01T00:00:00.000Z');
@@ -132,6 +134,36 @@ try {
   now+=MIN;
   assert.equal(s.status().use_states.stale,swept.length);
   pass('a stale-swept job shows stale independently of the other states');
+
+  // a job deleted unread was never read: the inbox drops it, but no use state or count calls it fetched, read or unread
+  const dl=finished();
+  const base=useStateCounts(s.db,now), waiting=()=>Object.values(unreceiptedResults(s.db,now)).reduce((n,k)=>n+k.count,0), waitingBefore=waiting();
+  s.deleteJob(dl,'owner');
+  const after=useStateCounts(s.db,now);
+  assert.deepEqual({finished:after.finished,fetched:after.fetched,unread:after.unread,stale:after.stale,deleted:after.deleted},
+    {finished:base.finished-1,fetched:base.fetched,unread:base.unread-1,stale:base.stale,deleted:1},'a deleted unread job counts only as deleted');
+  const shown=useStates(s.db,{id:dl,status:'finished',report:null,events:s.db.prepare('SELECT type,at,reason FROM lifecycle_events WHERE request_id=? ORDER BY id').all(dl)});
+  assert.equal(shown.fetched.value,false); assert.equal(shown.unread.value,false);
+  assert.deepEqual(buildInbox([{request_id:dl,status:'finished',inbox:s.ownerInbox(dl)}],'all').items,[],'the inbox still does not list it');
+  assert.equal(waiting(),waitingBefore-1,'the status unread line no longer counts it');
+  pass('a job deleted unread is not counted as fetched, read or unread, and the inbox still drops it');
+
+  // a job read, accepted or applied before it was deleted keeps its real fetched and landed facts; the fake delete event is the only one dropped
+  const rd=finished(), ap=finished();
+  s.consumeOnce(rd,'wait'); s.consumeOnce(ap,'wait');
+  s.decide(ap,'applied',{note:'applied by hand',via:'test'});
+  const beforeDel={rd:states(rd),ap:states(ap)}, countsBefore=useStateCounts(s.db,now), waitingBeforeDel=waiting();
+  s.deleteJob(rd,'owner'); s.deleteJob(ap,'owner');
+  const countsAfter=useStateCounts(s.db,now);
+  const shownNow=id=>Object.fromEntries(Object.entries(useStates(s.db,{id,status:'finished',report:null,events:s.db.prepare('SELECT type,at,reason FROM lifecycle_events WHERE request_id=? ORDER BY id').all(id)})).map(([k,v])=>[k,v.value]));
+  assert.equal(shownNow(rd).fetched,true,'read then deleted still counts as fetched');
+  assert.equal(shownNow(ap).landed,true,'applied then deleted still counts as landed');
+  assert.equal(shownNow(ap).stale,false,'a real decision is not overwritten by the delete stale mark');
+  assert.equal(beforeDel.ap.landed,true);
+  assert.deepEqual({finished:countsAfter.finished,fetched:countsAfter.fetched,landed:countsAfter.landed,deleted:countsAfter.deleted},
+    {finished:countsBefore.finished,fetched:countsBefore.fetched,landed:countsBefore.landed,deleted:countsBefore.deleted},'real counts survive the delete');
+  assert.equal(waiting(),waitingBeforeDel-2,'a deleted job can never be receipted, so it no longer waits for its reader');
+  pass('a job read or applied and then deleted keeps its real fetched and landed counts');
 
   // the receipt table refuses UPDATE and DELETE
   assert.throws(()=>s.db.prepare('UPDATE owner_use_receipts SET revision=? WHERE request_id=?').run(OTHER,u),/append-only/);

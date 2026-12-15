@@ -44,6 +44,9 @@ export function migrateW2Installation(db) {
     CREATE TABLE IF NOT EXISTS w2_installation_holds(
       installation_id TEXT PRIMARY KEY, reason TEXT NOT NULL, effect_key TEXT, held_ms INTEGER NOT NULL);
   `);
+  // The key that proved the credential. A credential outlives no key: it dies when its key retires (W2a-50, v3:490).
+  if(!db.prepare('PRAGMA table_info(w2_installation_credentials)').all().some(c=>c.name==='kid'))
+    db.exec('ALTER TABLE w2_installation_credentials ADD COLUMN kid TEXT');
 }
 
 function receiptKey(pem) {
@@ -55,9 +58,12 @@ function receiptKey(pem) {
   } catch { return null; }
 }
 
-function issueCredential(db,installationId,incarnation,now) {
-  const credential=randomBytes(32).toString('base64url'), expiresAt=now+CREDENTIAL_TTL_MS;
-  db.prepare('INSERT INTO w2_installation_credentials VALUES(?,?,?,?,?,NULL)').run(sha(credential),installationId,incarnation,now,expiresAt);
+function issueCredential(db,installationId,incarnation,now,kid) {
+  // A key in its overlap window has a retire time; a credential it mints never outlives that time.
+  const retiresAt=db.prepare('SELECT retired_at_ms FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,kid)?.retired_at_ms??null;
+  const credential=randomBytes(32).toString('base64url'), expiresAt=retiresAt===null?now+CREDENTIAL_TTL_MS:Math.min(now+CREDENTIAL_TTL_MS,retiresAt);
+  db.prepare('INSERT INTO w2_installation_credentials(credential_hash,installation_id,incarnation,issued_at_ms,expires_at_ms,revoked_at_ms,kid) VALUES(?,?,?,?,?,NULL,?)')
+    .run(sha(credential),installationId,incarnation,now,expiresAt,kid);
   return {credential,expiresAt};
 }
 
@@ -103,17 +109,26 @@ export function pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation
 function rollbackRefusal(reason) { const error=new Error(reason); error.code=reason; throw error; }
 
 /** Exact checks in a fixed order. Writes nothing. Every ack, reserve, accept and protected read calls this. */
-export function verifyInstallation(db,{installationId,incarnation,credential,now}) {
+export function verifyInstallation(db,{installationId,incarnation,credential,now,needCredential=true}) {
   requireTransaction(db);
   const row=typeof installationId==='string'?db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId):null;
   if(!row) return {ok:false,reason:'installation_unknown'};
   if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
   if(incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  // A retry is scheduled between two attempts, when no credential is held; the next attempt proves the key again.
+  if(!needCredential) return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
+    qualified:row.isolation===ISOLATION.isolated};
   const cred=typeof credential==='string'?db.prepare('SELECT * FROM w2_installation_credentials WHERE credential_hash=?').get(sha(credential)):null;
   if(!cred||cred.installation_id!==installationId) return {ok:false,reason:'credential_invalid'};
   if(cred.incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
   if(cred.revoked_at_ms!==null) return {ok:false,reason:'credential_invalid'};
   if(!NAT(now)||now>=cred.expires_at_ms) return {ok:false,reason:'credential_expired'};
+  // Whatever its own expiry, a credential minted with a key that has retired is refused.
+  // A credential from before the kid column has none: the key that proved it is the newest one valid when it was issued.
+  const kid=cred.kid??db.prepare('SELECT kid FROM w2_installation_keys WHERE installation_id=? AND incarnation=? AND valid_from_ms<=? ORDER BY valid_from_ms DESC LIMIT 1')
+    .get(installationId,cred.incarnation,cred.issued_at_ms)?.kid??null;
+  if(kid!==null&&db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=? AND retired_at_ms IS NOT NULL AND retired_at_ms<=?').get(installationId,kid,now))
+    return {ok:false,reason:'receipt_key_retired'};
   return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
     qualified:row.isolation===ISOLATION.isolated};
 }
@@ -134,7 +149,7 @@ export function authenticateInstallation(db,{installationId,incarnation,kid,nonc
   // Each nonce mints at most one credential, so a proof seen on the wire cannot be replayed.
   if(db.prepare('INSERT OR IGNORE INTO w2_installation_auth_nonces VALUES(?,?,?)').run(sha(nonce),installationId,now).changes!==1)
     return {ok:false,reason:'auth_nonce_reused'};
-  return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now)};
+  return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now,kid)};
 }
 
 export function depairInstallation(db,{installationId,now,fence=noFence}) {
@@ -147,17 +162,40 @@ export function depairInstallation(db,{installationId,now,fence=noFence}) {
   return {ok:true};
 }
 
-export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
-  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
-  if(!checked.ok) return checked;
+// The one rotation: the old key keeps verifying for the declared overlap window and then stops; the new key verifies at once.
+function rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now}) {
   const key=receiptKey(receiptPublicKeyPem);
   if(!key) return {ok:false,reason:'receipt_key_invalid'};
   if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
     return {ok:false,reason:'receipt_key_reused'};
+  db.prepare(`UPDATE w2_installation_credentials SET expires_at_ms=min(expires_at_ms,?) WHERE installation_id=? AND incarnation=? AND (kid IS NULL
+      OR kid IN (SELECT kid FROM w2_installation_keys WHERE installation_id=? AND incarnation=? AND retired_at_ms IS NULL))`)
+    .run(now+KEY_OVERLAP_MS,installationId,incarnation,installationId,incarnation);
   db.prepare(`UPDATE w2_installation_keys SET retired_at_ms=? WHERE installation_id=? AND incarnation=? AND retired_at_ms IS NULL`)
     .run(now+KEY_OVERLAP_MS,installationId,incarnation);
   db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);
   return {ok:true,kid:key.kid};
+}
+
+export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
+  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
+  if(!checked.ok) return checked;
+  return rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now});
+}
+
+/** The owner's `wake pair` (v3:374, audit ruling W2a-50). Pairing an installation that is already paired in the same isolation
+ *  rotates its receipt key under the one declared overlap window (KEY_OVERLAP_MS): the old kid still verifies until then and the
+ *  incarnation holds. Everything else is a new pairing with no overlap: a first pair, a change of isolation, or a restore
+ *  (pairInstallation fences the predecessor at once). De-pair and a lost machine never get an overlap. */
+export function repairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid=null,now,fence=noFence}) {
+  requireTransaction(db);
+  const prior=typeof owner==='string'&&typeof harness==='string'?activeRow(db,owner,harness):null;
+  if(!prior||prior.isolation!==isolation||!NAT(now)||(osUid!==null&&!NAT(osUid)))
+    return pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid,now,fence});
+  const rotated=rotateKey(db,{installationId:prior.installation_id,incarnation:prior.incarnation,receiptPublicKeyPem,now});
+  if(!rotated.ok) return rotated;
+  db.prepare('UPDATE w2_installations SET os_uid=? WHERE installation_id=?').run(osUid,prior.installation_id);
+  return {ok:true,installationId:prior.installation_id,incarnation:prior.incarnation,kid:rotated.kid,isolation,rotated:true};
 }
 
 /** Verify a receipt signed by the installation's current-incarnation key over the exact payload bytes. */

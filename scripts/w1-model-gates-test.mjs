@@ -3,7 +3,7 @@
 // other name.  Checker: everystate 0.4.2 (EVERYSTATE_BIN, or `npx everystate@0.4.2`).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,3 +85,20 @@ for (const [scenario, tenancy, fault, expected] of cases) {
     }
   });
 }
+
+// The checked-in configs are what a person runs. W1.cfg checks the four safety gates over every scenario with two tenants;
+// the scan gate is a temporal property that is vacuous outside the scan scenario, so W1Scan.cfg carries it. Together they
+// name all five gates, and both pass as written (audit row W1-43).
+test('W1.cfg and W1Scan.cfg together name all five gates, and both pass as checked in', () => {
+  const specDir = dirname(spec);
+  const names = file => readFileSync(join(specDir, file), 'utf8').split('\n')
+    .filter(line => /^(INVARIANTS|PROPERTY)\s/.test(line)).flatMap(line => line.split(/\s+/).slice(1)).filter(name => name !== 'TypeOK');
+  assert.deepEqual([...names('W1.cfg'), ...names('W1Scan.cfg')].sort(), [...safety, ScanProgress].sort());
+  for (const file of ['W1.cfg', 'W1Scan.cfg']) {
+    const [cmd, pre] = checker();
+    const res = spawnSync(cmd, [...pre, '-json', '-workers', '2', '-config', join(specDir, file), spec], { cwd: dir, encoding: 'utf8', timeout: 120000 });
+    const result = JSON.parse((res.stdout ?? '').trim().split('\n').at(-1));
+    assert.equal(res.status, 0, `${file}: ${JSON.stringify(result)}`);
+    assert.equal(result.status, 'ok');
+  }
+});

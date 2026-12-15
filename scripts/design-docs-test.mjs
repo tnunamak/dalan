@@ -68,6 +68,10 @@ const outsideCore = new Set([
 const legacyStoreEdges = new Set([
   'src/env.mjs', 'src/paths.mjs', 'src/workers.mjs', 'src/destinations/index.mjs',
 ]);
+// Ratchet (v3 dependency direction is incremental): the legacy edge count may only go down.
+// Lower this number when an edge is removed; never raise it.
+const legacyStoreEdgeCeiling = 4;
+const seenLegacyStoreEdges = new Set();
 const assignmentInput = 'src/assignment-input.mjs';
 function localImportSpecifiers(source) {
   // Repository ESM uses literal specifiers. Cover multiline imports, bare
@@ -83,10 +87,21 @@ for (const core of guardedCore) {
   for (const specifier of localImportSpecifiers(source)) {
     const target = relative(root, resolve(dirname(file), specifier)).split(sep).join('/');
     if (target === assignmentInput) guardedCore.add(target);
+    if (core === 'src/store.mjs' && legacyStoreEdges.has(target)) seenLegacyStoreEdges.add(target);
     if (outsideCore.has(target) && !(core === 'src/store.mjs' && legacyStoreEdges.has(target))) {
       fail(core + ': core must not import ' + target);
     }
     if (core === assignmentInput) fail(core + ': pinned input validation must not import ' + target);
+  }
+}
+// The ceiling must equal the allowlist size, so a removed edge lowers the ceiling for good and cannot be traded for a new one later.
+if (legacyStoreEdges.size !== legacyStoreEdgeCeiling) {
+  fail('legacyStoreEdges has ' + legacyStoreEdges.size + ' entries but the ratchet ceiling is ' + legacyStoreEdgeCeiling +
+    ': the legacy store edge count may only go down; set legacyStoreEdgeCeiling to the new, lower count (v3 dependency direction; A-09)');
+}
+for (const edge of legacyStoreEdges) {
+  if (!seenLegacyStoreEdges.has(edge)) {
+    fail('src/store.mjs no longer imports ' + edge + ': remove it from legacyStoreEdges and lower legacyStoreEdgeCeiling (A-09 ratchet)');
   }
 }
 let citations = 0;

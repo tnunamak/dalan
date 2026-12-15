@@ -39,6 +39,10 @@ The sandbox points each package manager at `/cache`, so whatever setup installs 
 | `BUNDLE_PATH` | `/cache/bundle` |
 | `NUGET_PACKAGES`, `DOTNET_CLI_HOME` | `/cache/nuget`, `/cache/dotnet` |
 
+## A check that selects no tests
+
+A check that picks its tests at run time, for example only the test files a change touched, can find none. Declare `"no_tests_exit_code": N` (1 to 124) on the check and make the command exit with N in that case: Dalan then reports the run as not run with reason `no_tests_selected` and keeps its output, instead of a failed test. Dalan never infers this from output; without the declaration, any non-zero exit is a failure.
+
 ## Toolchains
 
 The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command installed there. For any other command that a check or setup names (`uv`, `cargo`, `mvn`), the bridge searches `DALAN_TOOL_PATH` and then its own `PATH`. It then makes that command visible, read-only:
@@ -51,7 +55,7 @@ Nothing else from the owner's home directory is visible. When a command cannot b
 
 No check or setup ever sees your GitHub login (the gh login that Dalan publishes with) or your home directory itself. Before a run starts, the bridge looks at every directory the sandbox would mount. If one of them is your home directory, a parent of it, or holds the gh login, the check does not run. It is reported as not run with `credential_isolation_unavailable`, never as passed or failed.
 
-Owner verification (the owner host re-running its checks on a worker's finished change) runs with no file masks in this version. If the repository tracks a file marked sensitive, either a hard-sensitive file such as a private-key fixture or a path in your sensitive-paths policy, owner verification does not run. It is reported as not run with `owner_verification_sensitive_paths_present`. To let it run, remove those files from the tree, or remove a path from your sensitive-paths policy if it isn't secret. Otherwise rely on the worker's verified check. A repository-wide read grant does not change this.
+Owner verification (the owner host re-running its checks on a worker's finished change) runs with no file masks in this version. If the repository tracks a file marked sensitive, either a hard-sensitive file such as a private-key fixture or a path in your sensitive-paths policy, owner verification does not run. It is reported as not run with `owner_verification_sensitive_paths_present`. To let it run, remove those files from the tree, or remove a path from your sensitive-paths policy if it isn't secret. If the worker ran a check that completed on the change it delivered, the result says you can rely on that check instead. A repository-wide read grant does not change this.
 
 `dalan checks enable` stores your shell's `PATH` as `DALAN_TOOL_PATH` in the bridge service environment. If you install a toolchain later, run `dalan checks enable` again, or add its directory to that variable.
 

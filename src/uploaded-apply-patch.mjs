@@ -48,7 +48,7 @@ export async function selectUploadedPatch(got,{fetch,parseFiles,allowsPath}) {
     try { files=parseFiles(patch); }
     catch { continue; }
     if(!Array.isArray(files)||!files.length) continue;
-    if(allowsPath&&files.some(file=>!allowsPath(file)))
+    if(allowsPath&&files.some(file=>!allowsPath(file,text)))
       throw new Error(`upload ${artifact.name} touches paths outside the assignment; not applied`);
     valid.push({artifact,patch});
   }

@@ -14,6 +14,7 @@ import {priorUse} from './owner-use.mjs';
 /** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
 export const DELIVERY_ATTEMPTS=3;
 export const DELIVERY_WINDOW_MS=15*60*1000;
+export const W2_HOST_RECEIPT_PROTOCOL_VERSION=1;
 export const RECEIPT_STAGES=Object.freeze(['turn_started','uncertain','preaccept_rejected']);
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
@@ -73,13 +74,16 @@ export const OWNER_SWITCH_ROUTE='harness:claude';
  *  nothing holds again: new evidence, and holding fails closed. */
 export function sweepResumeFetch(db,{now}) {
   requireTransaction(db);
-  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w JOIN w2_effects e ON e.effect_key=w.effect_key
+  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w LEFT JOIN w2_effects e ON e.effect_key=w.effect_key
     WHERE w.fetched_ms IS NULL AND w.missed_ms IS NULL AND w.deadline_ms<=?`).all(now);
   const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
   for(const w of missed) {
     db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
     db.prepare("UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,now,w.effect_key);
-    if(w.reserved_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+    // A watch whose effect row is gone has no reservation time. Its deadline (after the reservation) at or before the latest
+    // `wake on` still proves the owner decided after it; otherwise hold (fail closed).
+    const reserved=w.reserved_ms??(w.deadline_ms<=lastOn?-Infinity:Infinity);
+    if(reserved>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
   }
   return missed.length;
 }
@@ -104,7 +108,10 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
 /** The atomic host accept (v3:358). Checks, in this transaction: the installation's current credential and incarnation, that
  *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
  *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
- *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit. */
+ *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit.
+ *  Route qualification is not re-checked here: the claim transaction in createW2Wake (src/w2-wake-service.mjs) is where it is decided,
+ *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
+ *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
   currentStopGeneration,protectedWork=false,now}) {
   requireTransaction(db);
@@ -163,7 +170,7 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
   const decoded=decodeSigned(signed??{});
   if(!decoded) return {ok:false,reason:'receipt_malformed'};
   const {bytes,payload}=decoded;
-  if(payload.v!==1||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
+  if(payload.v!==W2_HOST_RECEIPT_PROTOCOL_VERSION||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
   if(source==='query'&&(typeof queryId!=='string'||payload.query_id!==queryId)) return {ok:false,reason:'query_id_mismatch'};
   const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
   if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};

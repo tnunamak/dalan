@@ -54,6 +54,20 @@ test('a failed file fsync leaves the job unfinished and no artifact bytes or row
   assert.equal(fs.readdirSync(findArtifactsDir()).filter(x=>x.startsWith(ARTIFACT_STAGING_PREFIX)).length,0);
 });
 
+test('W2a-19: bytes that read back different from disk are not durable: no final file, no staging file, no row',()=>{
+  const {id,claim}=job(),{io:base}=spyIo();
+  const io={...base,readFileSync:(p,...a)=>{const bytes=base.readFileSync(p,...a);return String(p).includes(ARTIFACT_STAGING_PREFIX)?Buffer.concat([bytes.subarray(0,bytes.length-1),Buffer.from('X')]):bytes;}};
+  // Make sure the artifacts directory exists so the leftovers can be listed.
+  const probe=ws.saveArtifact(id,claim.claim_id,'check-output',Buffer.from('probe'));
+  const dir=path.dirname(store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(probe.artifact_id).path);
+  const before=fs.readdirSync(dir).sort();
+  ws.artifactIo=io;
+  try {assert.throws(()=>ws.saveArtifact(id,claim.claim_id,'patch',Buffer.from('exact bytes')),error=>error.code==='artifact_not_durable');}
+  finally {ws.artifactIo=undefined;}
+  assert.deepEqual(fs.readdirSync(dir).sort(),before,'no final file and no staging file left');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='patch'").get(id).n,0);
+});
+
 test('a failed directory fsync aborts the owner-report capture inside the finish transaction',async()=>{
   const {captureOwnerReportArtifact}=await import('../src/owner-report-artifact.mjs');
   const {id,claim}=job(),{io}=spyIo({failFsyncOn:p=>fs.statSync(p).isDirectory()});

@@ -138,10 +138,10 @@ try {
     await writeFile(connectorsCfg, JSON.stringify({ repo_selection: { exclude: ['example-connectors/private*'] }, deny_path_terms: ['auth', 'token'] }));
     const connectorsEnv = { ...env1, DOT_ACP_REPO_CONFIG: connectorsCfg };
     assert.match(buildIneligible('example-connectors/private-repo', ['a'], connectorsEnv), /excluded/);
-    assert.match(buildIneligible('example-connectors/example-repo', ['src/auth/client.py'], connectorsEnv), /credential path term/);
+    assert.equal(buildIneligible('example-connectors/example-repo', ['src/auth/client.py'], connectorsEnv), null);
     assert.match(buildIneligible('example-connectors/sample-data', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-owner,example-partner' }), /outside the configured owner allowlist/);
     assert.equal(buildIneligible('example-owner/x', ['a', 'b', 'c', 'd', 'e', 'f'], env1), null);
-    assert.match(buildIneligible('example-owner/x', ['src/auth/a.py'], env1), /credential path term/);
+    assert.equal(buildIneligible('example-owner/x', ['src/auth/a.py'], env1), null);
     assert.match(buildIneligible('example-org/secrets', ['a'], { ...env1, DOT_ACP_BUILD_OWNERS: 'example-org' }), /excluded/);
     assert.match(buildIneligible('example-owner/x', ['a'], { ...env1, DOT_ACP_REPO_CONFIG: join(workDirs, 'missing.json') }), /unreadable/);
   }

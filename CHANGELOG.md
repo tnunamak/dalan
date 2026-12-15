@@ -2,6 +2,20 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.86
+
+Finished work now finds its way back to the session that asked for it. Workers that need a decision ask the owner. Publishing to a repository is recorded and rechecked before every write. The owner can see and fix held jobs, and an idle bridge uses far less CPU.
+
+- **Getting results back.** A job must name a reader that can actually take its result, or it is refused at once. The session-start inbox notice answers within a few seconds even on a slow or busy bridge, and each paired app keeps its own place in the inbox. A long result is handed over in pieces of at most 256 KiB, and a result counts as finished only after its saved bytes read back exactly. The owner can delete a finished job and its stored result. A deleted job no longer shows as unread, and nothing of it stays on disk after a crash.
+- **Waking a session when its result is ready.** This is off until the owner runs `dalan wake on`. A wake starts only on a route proven for that worker on this release. It checks the result again at the moment it starts, and stops at a total spending cap per chain, session and owner. A repository, or a server with a look-alike name, can no longer pose as the Dalan server to start a wake. The owner status says a host accepted a wake only when the host sends a receipt. Pairing the wake machine again retires the old key 15 minutes later, along with anything it signed in.
+- **Questions to the owner.** A worker that needs a decision asks instead of ending the job blocked, and it is told how many questions it has left. A model may answer a question for the owner only after the owner allows it on the bridge's admin socket. That permission is off by default.
+- **Publishing.** Each publication is frozen when it is admitted, needs a publish-policy revision, and is recorded before every send and rechecked just before it goes. It publishes only with a real check receipt, prepares in a private repository, and refuses a branch-only publication on an unproven route. Commits carry the publisher login's identity.
+- **Held jobs and fair claims.** The owner is told once when a job is held because its run has not been shown to stop. `dalan pool show` gives a reason for every held or counted seat. An owner abandon no longer frees a worker's lane while its run may still be working. The W1 fair claim order still ships switched off (`DALAN_W1_LIVE`).
+- **Hosted-worker routes.** In `dalan status`, the destination routes show a hosted-worker pairing only for workers the owner configured, and say whether each one can return results to a thread. Release notes that name a route are checked against recorded proof.
+- **Safety and setup.** A second Dalan service on the same home refuses to start. Removing a worker also cuts off the jobs it has claimed. Pairing refuses to start while the bridge clock is wrong, and tokens end exactly at expiry. Build jobs no longer lose ordinary files whose names contain a credential-like word, while new credential-named files are still caught. `dalan setup --client opencode` writes the config OpenCode 2.5 reads.
+- **Performance.** An idle bridge no longer rereads old cancelled jobs twice a second, and the owner status page no longer runs unbounded history reads. The bridge waits out a short database lock at startup and during `dalan backup` instead of failing.
+- The database stays at schema 88, so going back to 0.9.85 needs no restore. One caution: 0.9.86 also seals a settlement record's payload digest. If you go back to 0.9.85 and a settlement record that was open at the switch passes its 8-day due time, 0.9.85 cannot verify that record and stops the settlement round, so go forward again before then.
+
 ## 0.9.85
 
 Workers that report back late are told what to fix, claim errors can be traced, and hosted workers see the question tool in more places.

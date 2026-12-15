@@ -11,7 +11,13 @@ import { Store } from './store.mjs';
 import { W1_UNQUALIFIED_RESERVATION_WIDTH, w1Domain } from './w1-chooser.mjs';
 import { createHash } from 'node:crypto';
 import { pollGeneration } from './w4-returning-poll.mjs';
-process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
+// The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
+// Every test restores the value the file was started with, so a test that sets the switch twice cannot leave it changed.
+const AMBIENT_W1 = process.env.DALAN_W1_LIVE;
+function withW1(t, on) {
+  if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+  t.after(() => { if (AMBIENT_W1 === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = AMBIENT_W1; });
+}
 
 const subject = 'local-principal', worker = 'dot';
 const start = Date.parse('2026-12-14T00:00:00Z');
@@ -37,6 +43,7 @@ function fixture(t, limits = {}, options = {}) {
 }
 
 test('a route with no record gets exactly one seat per poll, and the advice width is one', async t => {
+  withW1(t, true);
   const f = fixture(t);
   assert.equal(W1_UNQUALIFIED_RESERVATION_WIDTH, 1);
   assert.deepEqual(f.store.routeWidths().find(w => w.worker === worker), { worker, width: 1, source: 'default', generation: 0 });
@@ -48,6 +55,7 @@ test('a route with no record gets exactly one seat per poll, and the advice widt
 });
 
 test('a route with a record of N gets at most N seats per poll; removing it returns to one at the next poll', async t => {
+  withW1(t, true);
   const f = fixture(t);
   const set = f.store.setRouteWidth(worker, 3, { evidence: 'measured: pool-a starts 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   assert.deepEqual([set.width, set.source, set.generation], [3, 'record', 1]);
@@ -61,6 +69,7 @@ test('a route with a record of N gets at most N seats per poll; removing it retu
 });
 
 test('a record above the job limit, without evidence, with a stale generation or by a worker is refused', t => {
+  withW1(t, true);
   const f = fixture(t, { workerMaxClaims: { [worker]: 4 } });
   const write = (width, over = {}) => f.refusal(() => f.store.setRouteWidth(worker, width, { evidence: 'measured', expectedGeneration: 0, actor: 'operator', ...over }));
   assert.equal(write(5), 'route_width_above_limit');
@@ -79,6 +88,7 @@ test('a record above the job limit, without evidence, with a stale generation or
 // the job's pool (its target worker: no other worker can be granted it, so an unassigned seat is unusable), the one
 // tenant, the claim's credential (subject) and the lane key of its epoch, and no Store path changes a claimed job's compatibility profile.
 test('a seat is bound to its pool, credential and lane: another worker is refused and the claim binding cannot be rewritten', async t => {
+  withW1(t, true);
   const f = fixture(t);
   const other = (() => { try { f.store.claim('job-1', 'pool-b-run', subject, 8, null, 'muse', null, 3600000); } catch (error) { return error; } })();
   assert.ok(other, 'a worker outside the job pool gets no seat');
@@ -94,6 +104,7 @@ test('a seat is bound to its pool, credential and lane: another worker is refuse
 // Chooser gap: the queue-position estimate a requester sees (submit admission, routing rank) counts the jobs the
 // chooser grants first, not the old list order (src/store.mjs admissionAnswer).
 test('the admission estimate counts the jobs the chooser serves first', t => {
+  withW1(t, true);
   const f = fixture(t);
   const ahead = opts => f.store.admissionAnswer(worker, 'review', opts.priority ?? 'normal', opts).ahead.count;
   // Eight ordinary jobs are queued. A waiting caller's new job still goes behind them all (W1-10).
@@ -108,6 +119,7 @@ test('the admission estimate counts the jobs the chooser serves first', t => {
 // Chooser gap, v3 W1.1 (line 193): a takeover after a releasable lease expiry is a new attempt that takes a new tail sequence and passes
 // the ordinary chooser; it never jumps older queued work of its domain.
 test('a takeover after a lease expiry waits behind older queued work of its domain', t => {
+  withW1(t, true);
   const f = fixture(t);
   f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-first', 60000);
   f.tick(3600000 + 60000);
@@ -126,6 +138,7 @@ test('a takeover after a lease expiry waits behind older queued work of its doma
 // Audit ruling (W1-08, list and grant share one predicate): the returning poll offers an idle claim as resume only when the
 // chooser would grant its new epoch now (Store.w1MayRotate, the same check the claim makes).
 test('an idle claim is offered as resume only when the chooser would grant it now', t => {
+  withW1(t, true);
   const f = fixture(t, {}, { resumeIdleMs: 1 });
   const resumes = () => f.store.listPending(worker, { generation: pollGeneration({ subject }) }).filter(x => x.resume).map(x => x.request_id);
   const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
@@ -162,6 +175,7 @@ test('an idle claim is offered as resume only when the chooser would grant it no
 // pointer as it was. The listing offers no new-epoch resume for it: that route needs stop proof first, so the claim
 // refuses it the same way.
 test('the holder continues its own live or held epoch without the chooser, and no new epoch is offered for it', t => {
+  withW1(t, true);
   const f = fixture(t, {}, { resumeIdleMs: 1 });
   // A workspace-capable run: its lease expiry opens a stop-unproved hold instead of releasing the job.
   f.store.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
@@ -202,6 +216,7 @@ test('an ordinary profile key is unchanged by the protocol profile mark', () => 
 });
 
 test('protocol jobs are granted in their own FIFO order, apart from ordinary work of the same worker', t => {
+  withW1(t, true);
   const f = fixture(t);
   const protocol = id => f.store.submit({ schema_version: 1, request_id: id, brief: `protocol ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only',
     protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } }, { mode: 'none' }, null, 'owner');
@@ -214,4 +229,38 @@ test('protocol jobs are granted in their own FIFO order, apart from ordinary wor
   assert.equal(code(() => native('proto-2', 'a3')), 'granted');
   assert.equal(code(() => f.store.claim('job-2', 'run', subject, 8, null, worker, 'acq-j2', 3600000)), 'allocation_order', 'ordinary FIFO is unchanged');
   assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-j1', 3600000)), 'granted');
+});
+
+// W1-03 (v3 W1.1: "no fresh valid reservation means no grant"; Amendment 6 default: the authenticated poll's acquisition_id plus its
+// declared available is the v1 reservation). The Store enforces it at the grant: the live connection of the poll (assertLiveConnection),
+// the poll's slot in its batch plan, the route width, and, when the bridge issued a lane reservation for one request, that request first.
+// A reservation that has lapsed (admissionReservation returns null) reserves nothing: the ordinary order applies.
+test('a live admission reservation keeps its request first; a lapsed one reserves nothing', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  let reserved = 'job-3';
+  f.store.admissionReservation = name => name === worker && reserved ? { request_id: reserved } : null;
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000)), 'allocation_order', 'the oldest job yields to the request the lane was reserved for');
+  assert.equal(code(() => f.store.claim('job-3', 'run', subject, 8, null, worker, 'acq-3', 3600000)), 'granted', 'the reserved request is granted');
+  reserved = null; // the reservation lapsed
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000)), 'granted', 'with no reservation the ordinary order applies');
+});
+
+test('a poll whose connection is not live gets no grant (the reservation is bound to the live connection)', async t => {
+  withW1(t, true);
+  const f = fixture(t);
+  f.store.connectionIsLive = () => false; // the connection that made the poll is gone
+  const refusalOf = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  assert.equal(refusalOf(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000, null, 'conn-gone')), 'connection_not_live');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims").get().n, 0);
+});
+
+// With the go-live switch off the chooser does not run, so an admission reservation orders nothing and claims keep today's order.
+test('W1 off: a live admission reservation does not make the oldest job yield', t => {
+  withW1(t, false);
+  const f = fixture(t);
+  const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error; } catch { return error.message; } } };
+  f.store.admissionReservation = name => name === worker ? { request_id: 'job-3' } : null;
+  assert.equal(code(() => f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-1', 3600000)), 'granted', 'no allocation_order while W1 is off');
 });

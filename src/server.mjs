@@ -1,6 +1,7 @@
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
+import {deletedArtifactJob,deletedError} from './job-delete.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute } from './requester-route.mjs';
@@ -18,6 +19,7 @@ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs'
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
+import {callerRouteOfJob} from '../qualification/caller-route.mjs';
 import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
@@ -27,6 +29,7 @@ import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
@@ -55,7 +58,8 @@ import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES,
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
-import { stewardStatus } from './steward-health.mjs';
+import { stewardHealth, stewardStatus } from './steward-health.mjs';
+import { baseAdvanceOf, loadStewardPolicy } from './steward-policy.mjs';
 import { checkAlerts, sanitizeAlertFields, redactNote } from './alerts.mjs';
 import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
@@ -66,13 +70,15 @@ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
-import {serveW2InboxProjection,serveW2ReportProjection} from './w2-owner-inbox.mjs';
+import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds} from './w2-owner-inbox.mjs';
+import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
+import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
@@ -99,7 +105,7 @@ import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { retainLifecycle, controlScopeText, withCheckBusy } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
@@ -117,8 +123,8 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
-import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
@@ -130,11 +136,26 @@ import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue }
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
+import { workContinuity } from './work-recovery.mjs';
 
 export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
+// New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY), and only
+// while REACHABILITY_ENFORCED is on. Steward state is stewardHealth(), the same source /status and the alerts use. T3 state is
+// the live route records /status shows as caller_routes (callerRoutes), read at each check: qualified only when the records hold
+// at least one T3 route and every T3 route is qualified; an unreadable record set counts as not qualified.
+const reachabilityEnforced=()=>REACHABILITY_ENFORCED||process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_REACHABILITY_ENFORCED')==='1';
+const t3RouteQualified=()=>{
+  const routes=callerRoutes(process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_ROUTE_RECORDS_DIR')||undefined);
+  const t3=routes==='unavailable'?[]:routes.filter(route=>String(route.route_id).startsWith('t3-'));
+  return t3.length>0&&t3.every(route=>route.qualified===true);
+};
+const assertReachable=(consumer,body,delivery)=>consumer==null?consumer:assertConsumerReachable(consumer,{delivery,enforced:reachabilityEnforced(),
+  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
+  subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
+  t3RouteQualified:reachabilityEnforced()&&consumer.startsWith('t3:')?t3RouteQualified():false});
 const configDir = defaultPath(home,'.config/dot-bridge');
 const dataDir = defaultPath(home,'.local/share/dot-bridge');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
@@ -169,6 +190,16 @@ try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../pack
 catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+// v3 W6.1 and Amendment 4: one owner per home. The built-in authorization server's lock above covers only that mode, so every mode takes
+// this one on the data directory, where the Store lives. The kernel releases it when this process ends, however it ends. The
+// exit handler below holds the only reference to the lock's database handle: without it the garbage collector closes the handle
+// and drops the lock while the service still runs. A second service on the same home stops here, before it opens the Store or
+// takes over the admin socket.
+const homeOwnerLock=(()=>{
+  try { return acquirePrivateLock(path.join(dataDir,'home-owner.sqlite'),`another Dalan service already owns this home (${dataDir}); a home has one owner. Stop that service, or give this one its own home`); }
+  catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
+})();
+process.on('exit',()=>{try{homeOwnerLock();}catch{}});
 const envPath = path.join(configDir, 'env');
 if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
 fs.chmodSync(envPath, 0o600);
@@ -250,9 +281,9 @@ const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
-  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
-  readOwnerVerificationConfig:ownerChecks,upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home)},
+  readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home)},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
@@ -270,9 +301,9 @@ const workerIdleSourceKey=workerIdle?randomBytes(32):null;
 if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
 // A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
 // The request log is created further down, so this block only records the outcome; it is logged once `log` exists.
-let bootRevokedSettled=[], bootRevokedHeld=[];
+let bootRevokedSettled=[], bootRevokedFenced=[], bootRevokedHeld=[];
 if(!legacyProfile) {
-  try { ({settled:bootRevokedSettled,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
+  try { ({settled:bootRevokedSettled,fenced:bootRevokedFenced,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
   catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
 }
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
@@ -297,7 +328,8 @@ const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 // and no successor is offered until a route wave qualifies a pairing and the bridge records the caller route.
 const routeRecordsDir=readEnv('DALAN_ROUTE_RECORDS_DIR');
 const successorGate=createSuccessorGate({dir:routeRecordsDir?pathToFileURL(path.resolve(routeRecordsDir)+path.sep):undefined,log});
-const requesterRouteOf=()=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||null;
+// The caller route is what the bridge recorded at admission (qualification/caller-route.mjs); the test variable only overrides it in fixtures.
+const requesterRouteOf=requestId=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||callerRouteOfJob(id=>store.jobRoute(id),requestId);
 successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(([name])=>name));
 // The finish handoff setting, only when the worker's route is qualified for the finished job's caller route (A-23).
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
@@ -313,10 +345,11 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
 if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
+if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
 for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
 if(bootRevokedHeld.length) {
-  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}: ${h.error}`);
-  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} queued job(s) for a removed worker could not be settled at startup and stay queued. No worker can claim them. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
+  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
+  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
     `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
 }
 const guardArtifactDownload = createArtifactDownloadGuard({log});
@@ -618,7 +651,8 @@ if(builtinMode) {
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
-    onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
+    onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
+    clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
@@ -689,10 +723,11 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
+  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy).map(withCheckOutcome);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&!store.isProtocolJob(response.request_id)&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
-    ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
+    ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' '),
+      question_limit:store.questionLimit(response.request_id)}:{};
   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
@@ -764,6 +799,14 @@ function withoutOwnerEvidence(response) {
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!OWNER_EVIDENCE_FIELDS.includes(key)));
   return {...kept,...(response.report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
 }
+// What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
+// output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
+const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','artifacts','checks','pr_preflights'];
+function withheldFromOtherConnection(response,withheld) {
+  if(!withheld) return response;
+  const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
+  return {...kept,report:null,result_withheld:'This result was made under an earlier connection for this worker. A new pairing does not open it; the owner can read it with dalan get.'};
+}
 function publicWorkerGet(response) {
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
@@ -808,7 +851,7 @@ function attachmentReply(res,run) {
     throw error;
   }
 }
-function adminOwner(req,idValue) { store.owner(id(idValue),req.headers['x-owner-capability']); }
+function adminOwner(req,idValue,options) { store.owner(id(idValue),req.headers['x-owner-capability'],options); }
 // Cancel names its two non-owner outcomes instead of the generic denial: an
 // unknown job is unknown_request, and a job this home's owner credentials
 // cannot be attributed to says why in one sentence naming the fix. A foreign
@@ -1163,13 +1206,14 @@ function hostCheckSummary(requestId,report) {
   const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
     ? snapshot.diff_sha256 : null;
   const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,
+    CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
   const checks=rows.map(c=>({check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
-    timed_out:c.timed_out==null?null:!!c.timed_out,duration_ms:c.duration_ms??null,
+    timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
     diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
   return describeHostCheckObservations(checks,report?.delegated_result);
@@ -1244,13 +1288,15 @@ function sweepSkipped() {
   for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
   return ids;
 }
-// A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs: they settle worker_authority_revoked.
+// A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs, which settle worker_authority_revoked,
+// and its claimed jobs, which are fenced with the same reason (a fence is not stop evidence; see Store.settleRevokedWorkerJobsReport).
 function settleRevokedWorkerJobs(scope) {
-  const {settled:ids,held}=store.settleRevokedWorkerJobsReport(scope);
+  const {settled:ids,fenced,held}=store.settleRevokedWorkerJobsReport(scope);
   if(ids.length) log({kind:'worker_authority_revoked',count:ids.length,request_ids:ids.slice(0,20)});
+  if(fenced.length) log({kind:'worker_authority_revoked_fenced',count:fenced.length,request_ids:fenced.slice(0,20)});
   for(const item of held) log({kind:'worker_authority_revoked_held',...item});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
-  return ids;
+  for(const requestId of [...ids,...fenced]) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  return {settled:ids,fenced,held};
 }
 function notifyStalePrCancellation(requestId) {
   log({kind:'pr_head_mismatch_cancelled',request_id:requestId});
@@ -1302,7 +1348,9 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const w2Wake=createW2Wake({store,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
-  stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir))});
+  stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir)),
+  // The worker release id the server hands to workers (metadata.release_id), read when a check runs: workerRelease is built further down.
+  servingReleaseId:()=>workerRelease.metadata.release_id});
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
@@ -1602,7 +1650,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
   const offer=async()=>{
     // W1: while a failure exchange waits for ready_at, the pull gets no grant. Inside the window the grant is the exchange's.
     const exchange=store.w1Exchanges.openFor(worker,subject,connectionId);
-    if(exchange&&Date.now()<Date.parse(exchange.ready_at)) return null;
+    if(store.w1Exchanges.beforeReady(exchange)) return null;
     if(exchange&&!store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,'expired');
     const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
@@ -1867,6 +1915,7 @@ async function submitPolicy(body,req,dryRun) {
   const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
   if(execution==='host')throw new Error('routing v1 supports execution none or worker only');
   const delivery=parseDelivery(body.delivery??'none'),destination=await destinations.for(delivery);
+  if(!old)assertReachable(consumer,body,delivery);
   if(body.allow_main===true)adminOperator(req);
   destination.admit(delivery,{allowMain:body.allow_main===true});
   if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available()))throw new Error('delivery t3 needs T3 Code on the bridge host');
@@ -2147,8 +2196,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     return {key:a.command_key,revision:a.expected_revision,operation,args,...(a.epoch===undefined?{}:{epoch:a.epoch})};
   };
   switch(name) {
-    case 'list_tools': return toolRegistry.listTools(worker);
+    case 'list_tools': store.markWorkerExposure(worker,'list_tools'); return toolRegistry.listTools(worker);
     case 'call_tool_read': case 'call_tool_write': {
+      // W1-20: the Store commits the disclosure mark before the tool is used (the live grant may expire or be revoked afterwards).
+      store.markWorkerExposure(worker,name);
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
       try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result; }
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
@@ -2262,9 +2313,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
       // A claim row stays 'active' after finish; the grant ends when the job leaves 'claimed' or the claim is no longer active.
       const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
+      // v3 W6.1: no role change opens a committed result. A built-in connection reads a report only if it made the claim; a later
+      // pairing of the same worker name does not. The key is the pairing's connection_id (from its grant), which a refreshed token
+      // and a new MCP session keep. A claim recorded before connections were (connection_id NULL) matches no connection, so it
+      // fails closed. The owner recovers the result through owner authority, not here.
+      const otherConnection=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
       const slot=store.workerSlotFacts(row,worker,subject);
-      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
@@ -2310,8 +2366,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       notifyAttachedWaiter(requestId);
       // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
       if(purpose!=='clarification'&&receipt?.duplicate===false)
-        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`));
-      return receipt;
+        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`,{requestId}));
+      // v3 W2.3 / V2-85: the worker is told the limit and what remains, counted exactly as the refusal counts.
+      const advertised=receipt&&typeof receipt==='object'?store.advertisedQuestionLimit(requestId):null;
+      return advertised?{...receipt,question_limit:advertised}:receipt;
     }
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
@@ -2574,6 +2632,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
+        if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return p.name==='claim'?withClaimErrorAdvice(error,p.arguments??{},principal):error;
       } finally {
@@ -2845,7 +2904,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
     if(url.pathname==='/submit'&&body.after!==undefined) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
-      admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
+      const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
+      if(!(typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id)))
+        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       const reply=submitAfter(store,body);
@@ -2908,6 +2969,8 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
+      // A held --after job was checked when it was held; the release replay (follows set, ID held) is not checked again.
+      if(!retry&&!(body.follows!==undefined&&hasHeldFollowup(store.db,body.assignment.request_id)))assertReachable(consumer,body,delivery);
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       let payload=renderAssignment(body.assignment);
@@ -3030,6 +3093,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
       if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
       if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
+      if(body.consumer_waits!==undefined&&typeof body.consumer_waits!=='boolean') throw new Error('invalid consumer_waits');
       if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
       if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
       if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
@@ -3289,6 +3353,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!operatorPeek) Object.assign(got,store.returningPoll.requesterView(requestId));
       const membership=store.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(requestId);
       if(membership)got.subagent_id=membership.subagent_id;
+      if(membership)got.continuity=workContinuity(store,requestId);
       if(!operatorPeek)Object.assign(got,store.continuingAttribution(requestId));
       const offer=operatorPeek?store.offerView(requestId):store.ownerOfferView(requestId);
       if(offer)got.offer=offer;
@@ -3320,7 +3385,7 @@ const adminServer=http.createServer(async(req,res)=>{
         owner:req.headers['x-owner-capability'],res}))return;
       const artifactId=id(url.searchParams.get('id'),'artifact_id');
       const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
-      if(!row) throw new Error('artifact not found');
+      if(!row) { const gone=deletedArtifactJob(store.db,artifactId); if(gone) { adminOwner(req,gone,{deleted:true}); throw deletedError(gone); } throw new Error('artifact not found'); }
       adminOwner(req,row.request_id);
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
@@ -3358,13 +3423,20 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const limit=url.searchParams.get('limit');
-      const page=store.readOwnerInboxPage(limit===null?{}:{limit:Number(limit)});
+      const page=ownerInboxStream(store,{installationId:url.searchParams.get('installation')}).read(limit===null?{}:{limit:Number(limit)});
       const ids=[...new Set(page.events.map(e=>e.requestId))];
       return json(res,200,{page,states:ids.map(ownerStateRow)});
     }
+    // Which requests changed since a time: the start-of-session inbox reads these, not every receipt on the host. Ids only;
+    // each state is still read through /owner-states with the request's own capability.
+    if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      const limit=url.searchParams.get('limit');
+      return json(res,200,recentOwnerRequestIds(store.db,{sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)})}));
+    }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
-      return json(res,200,store.acknowledgeOwnerInboxPage(body.receipt));
+      return json(res,200,ownerInboxStream(store,{installationId:url.searchParams.get('installation')}).acknowledge(body.receipt));
     }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
     if(url.pathname==='/owner-mark-read'&&req.method==='POST') {
@@ -3439,7 +3511,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),w1_allocation:store.w1AllocationStatus(),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),routes:routeQualifications({workers:[...workers.workers.keys()]}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3528,9 +3600,9 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields}));
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link}));
     }
-    if(['/publication/settle','/publication/observe','/publication/complete','/publication/resolve'].includes(url.pathname)&&req.method==='POST') {
+    if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');
       adminOwner(req,requestId);
       const action=url.pathname.slice('/publication/'.length), ledger=store.publication;
@@ -3548,14 +3620,24 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/answer'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       const questionId=str(body.question_id,'question_id',128);
+      // v3 W2.3: the requester tool marks a model's answer; an unmarked answer is the owner's own.
+      if(body.answered_by!==undefined&&body.answered_by!=='model'&&body.answered_by!=='owner') throw new Error('answered_by must be model or owner');
       const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
-        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req));
+        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req),
+        body.answered_by==='model'?{answered_by:'model',authority:body.authority}:undefined);
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
       return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
         ...store.continuingAttribution(requestId)});
     }
-    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.ownerQuestions(requestId),...store.continuingAttribution(requestId)}); }
+    // v3 W2.3: the owner's opt-in for a model to answer ordinary clarifications. Default off; the operator key sets it.
+    if(url.pathname==='/clarification-optin'&&req.method==='GET') { adminOperator(req); return json(res,200,{model_may_answer_clarifications:store.modelAnswerOptIn()}); }
+    if(url.pathname==='/clarification-optin'&&req.method==='POST') {
+      adminOperator(req);
+      if(typeof body.enabled!=='boolean') throw new Error('enabled must be true or false');
+      return json(res,200,{model_may_answer_clarifications:store.setModelClarificationOptIn(body.enabled).enabled});
+    }
+    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.ownerQuestions(requestId),...(store.advertisedQuestionLimit(requestId)?{question_limit:store.advertisedQuestionLimit(requestId)}:{}),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
       if(body.request_id!==undefined) {
@@ -3611,7 +3693,14 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       if(typeof body.worker!=='string'||!body.worker) throw new Error('worker name required');
       if(loadWorkers(workersFile,{builtin:builtinMode}).workers.has(body.worker)) throw new Error('worker is still in workers.json; remove it with dalan worker remove');
-      return json(res,200,{worker:body.worker,settled:settleRevokedWorkerJobs({worker:body.worker})});
+      const outcome=settleRevokedWorkerJobs({worker:body.worker});
+      // The worker is already removed; a job that cannot be settled now is the owner's to act on, so tell the owner.
+      if(outcome.held.length) {
+        const lines=outcome.held.map(h=>`${h.request_id} [${h.status}]: ${h.error}`);
+        try { await ownerNotices.alert('Worker removed; '+outcome.held.length+' job(s) still pending',`${body.worker} is removed. These jobs could not be settled yet; a service restart retries them, or cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,`worker_removed_held:${body.worker}:${outcome.held.map(h=>h.request_id).join(',')}`); }
+        catch(error) { log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}); }
+      }
+      return json(res,200,{worker:body.worker,...outcome});
     }
     if(url.pathname.startsWith('/connect/')) {
       adminOperator(req);
@@ -3696,7 +3785,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
-    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths()}); }
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths(),route_pending_starts:store.routePendingStarts(),w1_live:w1Live()}); }
     if(url.pathname==='/pool'&&req.method==='POST') {
       adminOperator(req);
       const pool=str(body.pool,'pool',128), generation=body.generation;
@@ -3706,9 +3795,15 @@ const adminServer=http.createServer(async(req,res)=>{
         log({kind:'route_width_configured',pool,width:width.width,source:width.source,generation:width.generation});
         return json(res,200,width);
       }
+      // W1-17 (audit ruling 12-15 R3): the route's pending-start bound, a field of the same route record. ms null returns it to unqualified.
+      if(body.op==='set_pending_start') {
+        const route=store.setRoutePendingStart(pool,body.pending_start_ms??null,{evidence:body.evidence,expectedGeneration:generation,actor:'operator'});
+        log({kind:'route_pending_start_configured',pool,qualified:route.qualified,pending_start_ms:route.pending_start_ms??null,generation:route.generation});
+        return json(res,200,route);
+      }
       const result=body.op==='set_cap'?store.setPoolCap(pool,body.cap_k??null,generation,'operator'):
         body.op==='enroll_tenant'?store.enrollTenant(pool,str(body.tenant,'tenant',128),body.cap_c??null,generation,'operator'):null;
-      if(!result) throw new Error('pool op must be set_cap, enroll_tenant or set_width');
+      if(!result) throw new Error('pool op must be set_cap, enroll_tenant, set_width or set_pending_start');
       log({kind:'pool_configured',op:body.op,pool,generation:result.generation});
       return json(res,200,result);
     }
@@ -3717,7 +3812,8 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id),result=store.abandon(requestId,{actor:'operator',reason:body.reason===undefined||body.reason===null?'operator_abandon':str(body.reason,'reason',512)});
       log({kind:'claim_abandoned',request_id:requestId,epoch:result.abandoned.epoch,actor:'operator'});
       runDrain();
-      return json(res,200,{...result,scope:controlScopeText('detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
+      // W1-46: a held lane is a revoked grant with the job still bound to its run, not a detach.
+      return json(res,200,{...result,scope:controlScopeText(result.lane==='held'?'revoke_grant':'detach',{ref:`claim:${result.abandoned.claim_id}@${result.abandoned.epoch}`})});
     }
     // v3 W1.2 explicit retirement of a held charge: owner only (operator key), one named review at a time.
     if(url.pathname==='/retire/reviews'&&req.method==='GET') { adminOperator(req); return json(res,200,store.debtReviews({state:url.searchParams.get('state')||null})); }
@@ -3768,6 +3864,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
       const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
     }
+    if(url.pathname==='/delete'&&req.method==='POST') {
+      const requestId=id(body.id);
+      return json(res,200,store.deleteJob(requestId,req.headers['x-owner-capability']));
+    }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);
       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
@@ -3807,7 +3907,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.action==='ack') return json(res,200,store.settlement.acknowledgeIncident(String(body.incident_id??''),'operator'));
       if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
       if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
-      throw new Error('settlement action must be ack, attest-clock or reconcile-version');
+      if(body.action==='reconcile') return json(res,200,store.settlement.reconcile(id(body.request_id),'operator'));
+      if(body.action==='attest-unable') return json(res,200,store.settlement.attestUnable(id(body.request_id),'operator'));
+      throw new Error('settlement action must be ack, attest-clock, reconcile-version, reconcile or attest-unable');
     }
     // W4 input revocation (v3 W4.3): the operator withdraws a sealed artifact as a job input, or grants it again as a new
     // generation. Every open job bound to a revoked artifact is blocked at once and keeps its original deadline.
@@ -3845,7 +3947,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
-    if(e.code===CONSUMER_REQUIRED||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
+    if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
@@ -3872,7 +3975,7 @@ const adminServer=http.createServer(async(req,res)=>{
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
-      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { if(tracked)admittedInFlight--; }
 });
 
@@ -4022,6 +4125,7 @@ function maintain() {
   if(sealing())return;
   try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
   try { store.sweepW2Effects(); } catch(error) { log({kind:'w2_effect_retire_error',reason:String(error?.message).slice(0,200)}); }
+  try { const n=store.sweepPublications(); if(n) log({kind:'publication_indeterminate',count:n}); } catch(error) { log({kind:'publication_sweep_error',reason:String(error?.message).slice(0,200)}); }
   try {
     for(const requestId of store.dueFacadeWithdrawals()) {
       try {
@@ -4136,6 +4240,9 @@ const sweepStale=()=>{if(sealing())return;try{const ids=store.sweepStaleDecision
 sweepStale(); setInterval(sweepStale,3600000).unref();
 const sweepW2Notices=()=>{if(sealing())return;try{const n=store.sweepW2ExpiryNotices();if(n)log({kind:'w2_expiry_notices',count:n});}catch(error){log({kind:'w2_expiry_notices_error',reason:error.message});}};
 sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
+// A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
+const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
+retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
 setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;

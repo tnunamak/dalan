@@ -590,14 +590,13 @@ export function addWorker(file,name) {
   });
 }
 // Remove `name`; its repository grants go with it, and the audit line records them as the `before` list so a later add of the
-// same name starts from none. `claimedCount` is read by the caller from the queue: removing a worker that holds claims strands them.
-export function removeWorker(file,name,claimedCount=0) {
+// same name starts from none. Removal never waits for the worker's claimed jobs: the service fences them when told (v3 W6.1).
+export function removeWorker(file,name) {
   if(!validWorkerName(name)) fail('invalid worker name');
   return withAuditLock(file,db=>{
     assertAuditAppendable(file,db);
     const {raw,profile}=readWorkersForEdit(file);
     if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
-    if(claimedCount>0) fail(`worker_has_claims: ${claimedCount} job${claimedCount===1?'':'s'} claimed; wait or abandon them`);
     if(profile.workers.size===1) fail('cannot remove the only worker; add another first');
     const before={mode:'exact',repos:profile.repoPolicy(name).repos};
     delete raw.workers[name];

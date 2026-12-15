@@ -7,12 +7,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
-import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects } from '../src/patch-apply.mjs';
+import { gitEnv } from '../src/git-env.mjs';
+import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, readPublisherCredential } from '../src/publisher-credential.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 // W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
 {
@@ -21,15 +24,17 @@ import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, read
   const job = extra => ({ execution_scope: 'implementation', inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40) }], ...extra });
   const admit = (assignment, config = owner, execution = 'host') => evaluateFrozenAdmission(assignment, { execution, readConfig: () => config });
   for (const publication of ['patch_only', 'branch', 'draft']) {
-    assert.equal(admit(job({ publication })).publication, publication, publication + ' is frozen');
-    assert.equal(publicFrozenRequirements(admit(job({ publication }))).publication, publication, publication + ' is shown with the plan');
+    assert.equal(freezePublication(job({ publication })).publication, publication, publication + ' is frozen');
+    assert.equal(publicFrozenRequirements(admit(job({ publication })), freezePublication(job({ publication }))).publication, publication, publication + ' is shown with the plan');
   }
-  const silent = admit(job({}));
+  const silent = freezePublication(job({}));
   assert.equal(Object.hasOwn(silent, 'publication'), false, 'nothing declared stays absent, never a default');
-  assert.equal(Object.hasOwn(publicFrozenRequirements(silent), 'publication'), false);
+  assert.equal(Object.hasOwn(publicFrozenRequirements(admit(job({})), silent), 'publication'), false);
   assert.throws(() => admit(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
+  assert.throws(() => freezePublication(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
   assert.equal(reasonsFromError(Object.assign(new Error('x'), { code: 'invalid_publication' }))[0].field, 'publication');
-  // Without a plan nothing commits a branch or a draft: the work is still admitted, and publication later refuses check_receipt_absent.
+  // Without a plan there is no check receipt to commit: the work is still admitted (the intent is frozen apart from the plan, W3-09),
+  // and publication later refuses check_receipt_absent.
   for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
     for (const publication of ['patch_only', 'branch', 'draft']) assert.equal(admit(job({ publication }), config, execution), null, publication + ' without a plan is admitted, not committed');
   }
@@ -54,6 +59,9 @@ try {
   const diffOf = change => { change(); git(work, 'add', '-A'); const d = git(work, 'diff', '--cached', '--binary') + '\n'; git(work, 'reset', '-q', '--hard', base); return Buffer.from(d); };
   const regular = diffOf(() => fs.writeFileSync(path.join(work, 'a.txt'), 'one\nTWO\n'));
   const symlink = diffOf(() => fs.symlinkSync('a.txt', path.join(work, 'link.txt')));
+  // W3-21: a delta that declares attributes (filter, textconv, eol) changes how Git reads the very bytes Dalan scanned.
+  const attributes = diffOf(() => fs.writeFileSync(path.join(work, '.gitattributes'), '*.txt filter=evil diff=evil eol=crlf\n'));
+  const nestedAttributes = diffOf(() => { fs.mkdirSync(path.join(work, 'sub')); fs.writeFileSync(path.join(work, 'sub', '.gitattributes'), 'a.txt eol=crlf\n'); });
   const gitlink = Buffer.from(`diff --git a/sub b/sub\nnew file mode 160000\nindex 0000000..${base}\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit ${base}\n`);
   // The change and its exact reversal: applied in order, the tree equals the base.
   const reverse = Buffer.from(regular.toString().replace('-two\n+TWO', '-TWO\n+two').replace(/index ([0-9a-f]+)\.\.([0-9a-f]+)/, 'index $2..$1'));
@@ -72,15 +80,16 @@ try {
     if(a[0]==='repo') console.log('main'); else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const passed = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = (id, patch, opts = {}) => bindCheckReceipts(makeRawRow(id, patch, opts));
+  const makeRawRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: scope, title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha }] },
     report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
-  const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ...extra });
+  const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra });
   const refusedShape = (value, refusal, label) => {
     assert.equal(value.outcome, REFUSED_BEFORE_WRITE, label + ': outcome'); assert.equal(value.refusal, refusal, label + ': cause');
     assert.equal(value.patch_available, true, label + ': the patch is kept');
@@ -101,17 +110,55 @@ try {
   // W3-13: a result the worker did not complete is never published, on the standing path or with the owner's --approve.
   await returned(makeRow('refuse_blocked_1', regular, { outcome: 'blocked' }), regular, 'report_not_completed');
   await returned(makeRow('refuse_blocked_2', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { standingOnly: true });
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
+  // W3-13: a completed report that arrived late, or that the bridge marks non-authoritative, is not published either.
+  { const late = makeRow('refuse_late_1', regular); late.report.late = true; await returned(late, regular, 'report_not_completed');
+    const notAuthoritative = makeRow('refuse_late_2', regular); notAuthoritative.report.result_authority = false; await returned(notAuthoritative, regular, 'report_not_completed'); }
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
   await returned(makeRow('refuse_blocked_3', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { approve: true });
   // The preview of a per_pr job names the missing owner check before the owner approves, not after.
   await returned(makeRow('refuse_check_preview_1', regular, { verification: null }), regular, 'check_receipt_absent');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   // A failed owner check is the reason given even when a draft was required and none is allowed: the real blocker comes first.
   await returned(makeRow('refuse_check_order_1', regular, { verification: { state: 'failed' } }), regular, 'check_failed', { requireDraft: true });
   // W3-12/-41: no passed owner check, a failed one, and a change outside the job's scope all return the same refusal shape.
   await returned(makeRow('refuse_check_1', regular, { verification: { state: 'failed' } }), regular, 'check_failed');
   await returned(makeRow('refuse_check_2', regular, { verification: null }), regular, 'check_receipt_absent');
   await returned(makeRow('refuse_scope_1', regular, { scope: ['b.txt'] }), regular, 'patch_outside_scope');
+  // W3-12: a passed state is not a receipt. The owner check receipt must be this job's, report's, artifact's, base's and tree's, under the
+  // frozen plan id and version, and from a run that passed. Each break below refuses check_receipt_absent with nothing written.
+  {
+    const broken = (label, change) => { const row = makeRow('refuse_receipt_' + label, regular); change(row.report.delegated_result, row); return row; };
+    for (const [label, change] of [
+      ['none', r => { delete r.receipts; }],
+      ['empty', r => { r.receipts.e5_check_runs = []; }],
+      ['no_plan', r => { delete r.requirements.plan; }],
+      ['no_candidate', r => { delete r.candidate; }],
+      ['other_artifact', r => { r.candidate.patch_sha256 = 'f'.repeat(64); }],
+      ['other_base', r => { r.candidate.base_sha = 'e'.repeat(40); }],
+      ['other_job', r => { r.candidate.request_id = 'other_job'; }],
+      ['other_report', r => { r.candidate.report_id = 'receipt_other'; }],
+      ['other_tree', r => { r.receipts.e5_check_runs[0].candidate_tree_digest = 'd'.repeat(64); }],
+      ['other_plan_id', r => { r.receipts.e5_check_runs[0].plan_id = 'other-plan'; }],
+      ['other_plan_version', r => { r.receipts.e5_check_runs[0].plan_version = 2; }],
+      ['plan_not_frozen', r => { r.verification.plan = { ...r.verification.plan, version: 2 }; }],
+      ['other_run', r => { r.receipts.e5_check_runs[0].run_id = 'run-elsewhere'; }],
+      ['run_not_passed', r => { r.receipts.e5_check_runs[0].state = 'failed'; }],
+      ['exit_not_zero', r => { r.receipts.e5_check_runs[0].exit_code = 1; }],
+      ['check_missing', r => { r.requirements.plan.checks = ['unit', 'lint']; }],
+    ]) await returned(broken(label, change), regular, 'check_receipt_absent');
+  }
+  // W3-19 / audit ruling R5: with no W4 disclosure record, publish only to the same pinned repository the job's input came from, and
+  // say so; any other destination (a fork, a mirror, another repository) is refused w4_class_missing before any write.
+  for (const destination of ['example-owner/example-repo-mirror', 'someone-else/example-repo', 'example-owner/other-repo']) {
+    await returned(makeRow('refuse_w4_' + destination.replace(/\W/g, '_'), regular), regular, 'w4_class_missing', { destination });
+  }
+  assert.match(publicationReasonHelp('w4_class_missing', 'refuse_w4_x1x1'), /no W4 disclosure record/);
+  // W3-19: a publication never touches the job's check state or its terminal: the result row is the same after a refusal.
+  {
+    const row = makeRow('refuse_w4_untouched', regular), before = structuredClone(row);
+    await publish(row, regular, { destination: 'someone-else/example-repo' });
+    assert.deepEqual(row, before, 'a refused publication leaves the finished result as it was');
+  }
   // W3-25: a patch that leaves the base tree unchanged is no_change: no push and no pull request.
   {
     const before = writes();
@@ -121,6 +168,9 @@ try {
   // W3-26: a symlink or a submodule commit (gitlink) stays a patch, with the missing capability named.
   await thrown(makeRow('refuse_symlink_1', symlink), symlink, 'unsupported_entry:symlink', /cannot publish a symlink entry/);
   await thrown(makeRow('refuse_gitlink_1', gitlink), gitlink, 'unsupported_entry:gitlink', /cannot publish a gitlink entry/);
+  // W3-21: a .gitattributes change (any directory) stays a patch, named unsupported_entry:attributes, with nothing written.
+  await thrown(makeRow('refuse_attributes_1', attributes, { scope: ['.gitattributes'] }), attributes, 'unsupported_entry:attributes', /cannot publish an attributes entry/);
+  await thrown(makeRow('refuse_attributes_2', nestedAttributes, { scope: ['sub'] }), nestedAttributes, 'unsupported_entry:attributes', /cannot publish an attributes entry/);
   // W3-05: a SHA-256 repository and a forge other than GitHub are named shortfalls.
   await thrown(makeRow('refuse_sha256_1', regular, { base_sha: 'a'.repeat(64) }), regular, 'unsupported_object_format', /SHA-256/);
   git(work, 'remote', 'set-url', 'origin', 'https://gitlab.com/example-owner/example-repo.git');
@@ -132,13 +182,23 @@ try {
   // W3-07: a request that needs a draft, on a grant without drafts, is refused before any write.
   await thrown(makeRow('refuse_draft_1', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/, { requireDraft: true });
   // --branch-only on a grant that allows drafts publishes the branch and opens no draft; it cannot be combined with --require-draft.
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
-    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true });
+    // W3-17: the owner's choice is allowed, but never silent: it is on the ledger record as consent and in the result.
+    const consentLedger = testLedger();
+    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true, ledger: consentLedger });
     assert.equal(branchOnly.published, true); assert.ok(!branchOnly.pr_url); assert.equal(drafts(), before, '--branch-only opens no draft');
+    assert.equal(branchOnly.owner_narrowing, 'owner chose branch-only; the requester asked for a draft', 'W3-17 the result shows the narrowing');
+    const consent = (await consentLedger.show(branchOnly.operation)).observations.filter(o => o.kind === 'owner_consent');
+    assert.equal(consent.length, 1, 'W3-17 the ledger holds the owner consent for this intent');
+    assert.deepEqual({ ...consent[0].data, note: undefined }, { consent: 'branch_only', declared: 'draft', published: 'branch', note: undefined });
+    // A branch-only request that the requester declared as branch has no narrowing, so no consent is invented.
+    const plainLedger = testLedger();
+    const plain = await publish(makeRow('refuse_branchonly_2', regular, { publication: 'branch' }), regular, { branchOnly: true, routeQualified: () => true, ledger: plainLedger });
+    assert.equal(plain.owner_narrowing, undefined); assert.equal((await plainLedger.show(plain.operation)).observations.filter(o => o.kind === 'owner_consent').length, 0);
   }
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const cli = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'dalan.mjs'), 'materialize', 'refuse_cli_flags_1', '--require-draft', '--branch-only'], { encoding: 'utf8', env: { ...process.env, DALAN_URL: 'http://127.0.0.1:9' } });
     assert.notEqual(cli.status, 0); assert.match(cli.stderr + cli.stdout, /\[--require-draft \| --branch-only\]/, 'the two flags are one choice');
@@ -152,13 +212,13 @@ try {
   // A declared draft is a required draft: on a grant without drafts it is refused, not turned into a branch.
   await thrown(makeRow('refuse_intent_5', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/);
   // A declared branch never opens a pull request, even on a grant that allows drafts.
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
     const branch = await publish(makeRow('refuse_intent_6', regular, { publication: 'branch' }), regular, { routeQualified: () => true });
     assert.equal(branch.published, true); assert.ok(!branch.pr_url); assert.equal(drafts(), before, 'a declared branch opens no pull request');
   }
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   // v3:571, Amendment 8: publication uses only the dedicated publisher login, in single custody, and only for the repositories it names.
   {
     const dir = publisherCredentialDir(grantFile), attestation = publisherAttestationFile(grantFile), kept = fs.readFileSync(attestation);
@@ -181,6 +241,13 @@ try {
     fs.writeFileSync(attestation, kept, { mode: 0o600 });
     assert.ok(readPublisherCredential(grantFile)?.covers('Example-Owner/Example-Repo'), 'repository names compare case-insensitively');
     assert.match(publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1'), /publisher-gh folder beside materialize\.json/);
+    // TXT: only the --dir placeholder is replaced; the literal GH_CONFIG_DIR in the same hint stays intact.
+    {
+      const hint = publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1', '/home/me/my repo');
+      assert.match(hint, /GH_CONFIG_DIR=<that folder> gh auth login/); assert.doesNotMatch(hint, /GH_CONFIG_\/home/);
+      assert.match(hint, /dalan apply refuse_publisher_1 --dir \/home\/me\/my repo;/, 'the placeholder after --dir names the directory');
+      assert.match(publicationReasonHelp('publisher_credential_missing', 'x1x1x1x1'), /--dir DIR;/, 'the default keeps the placeholder');
+    }
     assert.match(publicationReasonHelp('publisher_credential_scope', 'refuse_publisher_5'), /adds the repository to the publisher token/);
   }
   // The same work with nothing wrong publishes: the refusals above are the cause, not the fixture. A shared login in the environment
@@ -191,6 +258,12 @@ try {
   const ok = await publish(makeRow('refuse_none_1', regular, { publication: 'branch' }), regular);
   delete process.env.GH_TOKEN; delete process.env.SSH_AUTH_SOCK;
   assert.equal(ok.published, true); assert.equal(ok.outcome, undefined);
+  assert.equal(ok.disclosure, 'no W4 record', 'a same-repository publication with no W4 record says so');
+  {
+    const same = makeRow('refuse_w4_same', regular), kept = structuredClone(same);
+    await publish(same, regular, { destination: 'EXAMPLE-owner/example-repo' });
+    assert.deepEqual(same, kept, 'a publication never changes the finished result or its checks');
+  }
   {
     const calls = fs.readFileSync(trace + '.env', 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const network = calls.filter(([tool, args]) => tool === 'gh' || ['push', 'fetch', 'ls-remote'].includes(args.find(arg => !arg.startsWith('-') && !['core.hooksPath=/dev/null'].includes(arg))));
@@ -200,6 +273,30 @@ try {
       assert.equal(token, false, 'no token from the environment'); assert.equal(agent, false, 'no ssh agent');
       if (tool === 'git') { assert.equal(gitGlobal, '/dev/null'); assert.equal(ssh, 'false'); assert.ok(args.includes(remote), 'git reaches GitHub by the HTTPS URL: ' + args.join(' ')); }
     }
+  }
+  // W3-27: the publish enumerated the objects the push discloses from the object graph, not only from the changed-path list.
+  {
+    const enumerated = fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["git"')).map(l => JSON.parse(l))
+      .filter(a => a.includes('rev-list') && a.includes('--objects'));
+    assert.ok(enumerated.some(a => a.includes(ok.verified_head_sha) && a[a.indexOf('--not') + 1] === base), 'rev-list --objects HEAD --not BASE ran for the published head');
+  }
+  // W3-27: an object reachable from the new commit but outside the changed-blob list is scanned like any other; one that cannot be
+  // qualified is content_unqualified and nothing is published. (Dalan's own commit never has one, so build one by hand.)
+  {
+    const disc = path.join(root, 'disclosed'), run = (...a) => { const r = spawnSync('git', ['-C', disc, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+    fs.mkdirSync(disc); run('init', '-q', '-b', 'main'); fs.writeFileSync(path.join(disc, 'a.txt'), 'one\n'); run('add', '.'); run('commit', '-qm', 'base');
+    const parent = run('rev-parse', 'HEAD'), budget = publicationBudget(20000), env = gitEnv();
+    const next = (name, body) => { fs.writeFileSync(path.join(disc, name), body); run('add', '-A'); run('commit', '-qm', name); return run('rev-parse', 'HEAD'); };
+    const clean = next('fine.txt', 'plain text\n');
+    const blob = run('rev-parse', clean + ':fine.txt');
+    assert.deepEqual(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [blob], budget, env }), { objects: 3, extra_blobs: 0 }, 'commit, tree and the one expected blob');
+    assert.equal(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [], budget, env }).extra_blobs, 1, 'a blob outside the list is found and scanned');
+    const leak = next('leak.txt', 'token ' + 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' + '\n');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: leak, parent, expectedBlobs: [], budget, env }), error => error.publicationCode === 'content_unqualified', 'an unlisted secret blob is refused');
+    const named = next('ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8', 'x\n');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: named, parent, expectedBlobs: [run('rev-parse', named + ':' + 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'), blob, run('rev-parse', named + ':leak.txt')], budget, env }), error => error.publicationCode === 'content_unqualified', 'a secret in a new tree entry name is refused');
+    fs.writeFileSync(path.join(disc, 'bin.dat'), Buffer.from([0, 1, 2, 3])); run('add', '-A'); run('commit', '-qm', 'bin');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: run('rev-parse', 'HEAD'), parent, expectedBlobs: [], budget, env }), error => error.publicationCode === 'content_unqualified', 'unscannable bytes are content_unqualified');
   }
   // The publisher git environment on a real git: a url.insteadOf to ssh in the global config is not read, one in the checkout's own
   // config cannot reach ssh, and the publisher gh is the one credential helper, whatever helper the checkout names.
@@ -233,6 +330,14 @@ try {
     const unfilled = realGit(['-C', clone, 'credential', 'fill'], { input: 'protocol=https\nhost=nothing-here.example\n\n' });
     assert.notEqual(unfilled.status, 0, 'no publisher credential here means no credential at all');
     assert.equal(fs.existsSync(askLog), false, 'the checkout\'s askpass program was never run');
+  }
+  // TXT part 2: workers are told an earlier unverified stop is no reason to withhold finish, and only what the code guarantees:
+  // the bridge starts a check only when its unit can start (host_busy otherwise), records a check it did not run as not run
+  // (host_busy, host_stop_unverified), and holds the claim slot until every stop is verified (chargesWithoutStopProof).
+  {
+    const workspace = fs.readFileSync(new URL('../src/workspace.mjs', import.meta.url), 'utf8');
+    const guidance = /const CHECK_GUIDANCE='((?:[^'\\]|\\.)*)';/.exec(workspace)?.[1] ?? '';
+    assert.match(guidance, /a check still running then is recorded as not run\. An earlier check whose stop is not verified \(stop_verified null or false, host_stop_unverified\) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified\. Finish with your patch and name the unverified stop in the report\./);
   }
   console.log('publish refusals: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

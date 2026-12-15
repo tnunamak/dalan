@@ -18,7 +18,9 @@ const wantJson = flag('--json');
 const only = opt('--traces')?.split(',');
 const outFile = opt('--out');
 
-const canon = v => Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
+// undefined is encoded explicitly: JSON.stringify drops undefined-valued keys, which would let {a:1, extra:undefined} equal {a:1}.
+const UNDEFINED = '\u0000undefined';
+const canon = v => v === undefined ? UNDEFINED : Array.isArray(v) ? v.map(canon) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
 const same = (a, b) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 // Diagnostic only (never counts toward PASS): the step differs from the golden only by journal granularity, i.e. revision/seq/id
 // numbering, lease times, and domain events the bridge never journals. Used to separate "concept absent" from semantic differences.
@@ -59,13 +61,12 @@ export function knownV3Divergence(r) {
   if (want?.type !== 'expired' || stop?.type !== 'stop_observed' || expired?.type !== 'expired' ||
       !Number.isSafeInteger(want.seq) || !Number.isSafeInteger(want.revision) ||
       !Number.isSafeInteger(step.expected.reply?.value?.revision)) return false;
-  return stop.seq === want.seq && stop.revision === want.revision &&
-    expired.seq === want.seq + 1 && expired.revision === want.revision + 1 &&
-    stop.v === want.v && stop.source === want.source && stop.job === want.job && stop.epoch === want.epoch &&
-    stop.state === STOP_STATE_BEFORE_EXPIRY[r.id] &&
-    same(semEvents([want], false), semEvents([expired], false)) &&
-    same(stripNum(step.expected.reply), stripNum(step.actual.reply)) &&
-    step.actual.reply.value?.revision === step.expected.reply.value.revision + 1;
+  // Both events and the reply are compared whole: the stop event is the fixture expiry renamed, at the fixture's numbers,
+  // in the pre-expiry state; the expiry is the fixture's own event one seq and one revision later. No field may be added.
+  if (want.id !== `${want.job}:${want.seq}`) return false;
+  const at = n => ({ ...want, id: `${want.job}:${want.seq + n}`, seq: want.seq + n, revision: want.revision + n });
+  const reply = { ...step.expected.reply, value: { ...step.expected.reply.value, revision: step.expected.reply.value.revision + 1 } };
+  return same(stop, { ...at(0), type: 'stop_observed', state: STOP_STATE_BEFORE_EXPIRY[r.id] }) && same(expired, at(1)) && same(step.actual.reply, reply);
 }
 export function evaluateGate({ manifestTraceCount, manifestIds, loadedIds, selectedIds, results, variants }) {
   const errors = [];

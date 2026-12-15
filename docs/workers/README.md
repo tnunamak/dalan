@@ -48,7 +48,7 @@ Names are lowercase letters, digits, `-` and `_`, up to 32 characters, starting 
 
 `dalan service install --worker a --worker b` on an existing home also adds names that are missing. It refuses a worker set that leaves one out, because that would drop the worker and its repository grants.
 
-To remove a worker, run `dalan worker remove NAME`. It refuses while the worker holds claims (`worker_has_claims: N jobs claimed; wait or abandon them`). Otherwise it removes the worker and its repository grants, revokes its connection, and prints the restart command. You cannot remove the only worker.
+To remove a worker, run `dalan worker remove NAME`. It removes the worker and its repository grants, revokes its connection, and prints the restart command. Removal never waits for the worker's jobs: a queued job for it settles `worker_authority_revoked`, and a job it has claimed is fenced with the same reason, so every later call on that claim is refused. A fence is not proof that the worker stopped, so the job's lane stays charged, and the reply says so. The fence frees the lane only when all of these hold: the service is running when you remove the worker, the worker's record declares `unmediated_effects` (either value), and the job is not a protocol job and holds no tool that acts outside Dalan. With `unmediated_effects: true` the release is recorded with a warning that the stopped run may still push to GitHub. A job that cannot be settled now stays as it was and is listed in the reply; a service restart retries it. You cannot remove the only worker.
 
 ## How a worker finds work
 

@@ -31,9 +31,13 @@ export function implementationGuidance(base,assignment,{workspaceReads=false,pub
 }
 
 export function implementationSubmissionWarnings(assignment) {
-  return assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
-    Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
-    ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[];
+  const withheld=assignment?.execution_scope==='implementation'?assignment.scope_excluded?.length??0:0;
+  return [
+    ...(assignment?.execution_scope==='implementation'&&typeof assignment.brief==='string'&&
+      Buffer.byteLength(assignment.brief,'utf8')>=SPLIT_IMPLEMENTATION_BRIEF_BYTES
+      ? [{code:'implementation_brief_large',message:'Split this implementation brief by result ID so each patch has a clear, independently verifiable scope.'}]:[]),
+    ...(withheld>0?[{code:'inputs_withheld',message:`${withheld} path(s) will be withheld from the worker's checkout as sensitive. The worker's checks will report not run (inputs_withheld), not passed or failed; the owner's check or CI checks the sealed result.`}]:[]),
+  ];
 }
 
 // True when finish evidence holds a nonempty patch that the bridge itself captured from the workspace.
@@ -46,6 +50,7 @@ export function hasSealedWorkspacePatch(evidence) {
 // A blocked finish that names one of these reasons describes a gap around a delivered patch, not a missing patch.
 const PATCH_CAVEAT_REASONS=new Set(['needs_decision','tests_not_runnable','other']);
 export const SEALED_PATCH_TURN_BACK='Finish not stored: this job has a sealed patch (the bridge saved your workspace diff), so its result is completed. Call finish again with outcome completed and the same claim_id. In the result, list each check that did not run and each choice the owner must make; they stay with the patch. If the patch must not be used at all, finish blocked again with your reason; that finish is stored.';
+export const DECISION_QUESTION_TURN_BACK='Finish not stored: a choice your requester must make is a question, not a blocked ending. Save a checkpoint of your work first, then ask it with ask_question (purpose clarification; if ask_question is not in your tool list, use list_tools and call_tool_write). Asking parks this job; release the claim and pick other work. If ask_question is refused or unavailable, finish blocked again: that finish is stored.';
 export function sealedPatchBlockedFinish(executionScope,outcome,reason,evidence) {
   return executionScope==='implementation'&&outcome==='blocked'&&PATCH_CAVEAT_REASONS.has(reason)&&hasSealedWorkspacePatch(evidence);
 }

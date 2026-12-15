@@ -106,6 +106,7 @@
         "host_schedule",
         "host_event",
         "native_endpoint",
+        "poll",
         "unknown"
       ]
     },
@@ -231,7 +232,16 @@
             "t3-child-worker-a",
             "t3-child-worker-b",
             "mcp-stdio",
-            "cli"
+            "cli",
+            "gemini",
+            "goose",
+            "amp",
+            "kiro",
+            "factory",
+            "cursor",
+            "copilot",
+            "opencode",
+            "pi"
           ]
         },
         "product_surface": {
@@ -446,6 +456,8 @@
         "additionalProperties": false,
         "required": [
           "receipt_id",
+          "wave_id",
+          "serving_release_id",
           "scenario",
           "outcome_kind",
           "outcome",
@@ -466,6 +478,23 @@
           "receipt_id": {
             "type": "string",
             "minLength": 1
+          },
+          "wave_id": {
+            "description": "The wave (one run of the packet) the receipt belongs to. Qualification is decided per wave; no receipt replaces or supersedes another.",
+            "type": "string",
+            "minLength": 1
+          },
+          "serving_release_id": {
+            "description": "The serving release of the receipt's route when the wave ran: a 64-hex digest for a live receipt, null for a source or fixture receipt.",
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            ]
           },
           "scenario": {
             "enum": [
@@ -593,10 +622,15 @@
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
+                  "scenario_id",
                   "description",
                   "evidence_ref"
                 ],
                 "properties": {
+                  "scenario_id": {
+                    "type": "string",
+                    "pattern": "^T([1-9]|1[0-7])$"
+                  },
                   "description": {
                     "type": "string",
                     "minLength": 1
@@ -617,6 +651,25 @@
           }
         },
         "allOf": [
+          {
+            "if": {
+              "properties": {
+                "outcome_kind": {
+                  "const": "live"
+                }
+              },
+              "required": [
+                "outcome_kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "serving_release_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           {
             "if": {
               "properties": {

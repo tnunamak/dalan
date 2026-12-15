@@ -8,9 +8,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { Store } from '../src/store.mjs';
+import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { W1_DEFAULT_POOL_CAP_K } from '../src/w1-pool.mjs';
-process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
+// The go-live switch is read at call time (w1Live). The proofs above assert W1 caps and order, so they run with it on; the block at the
+// end runs with it off, and the switch is put back as it was.
+const w1Before=process.env.DALAN_W1_LIVE;
+const setW1=on=>{ if(on) process.env.DALAN_W1_LIVE='1'; else delete process.env.DALAN_W1_LIVE; };
+setW1(true);
 
 const MIN=60000, LEASE=60*MIN, CAP=10;
 const root=join(homedir(),'.tmp'), dir=mkdtempSync(join(root,'dalan-w1-pool-'));
@@ -102,6 +107,10 @@ try {
     assert.deepEqual([cut.cap_k,cut.charges,cut.over_cap,cut.generation],[1,3,true,generation+1],'a cap cut below charges is accepted and shown over cap');
     assert.equal(s.db.prepare("SELECT count(*) n FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").get().n,3,'a cap cut frees no lane');
     assert.throws(()=>s.claim('c4','dot','subject_a',CAP),refused('capacity_unavailable'),'over cap refuses fresh grants');
+    // W1-06: the cut also stops the list advice at once, and an occupied seat cannot be moved to another pool or tenant.
+    assert.equal(s.freeLanes('subject_a','dot'),0,'the advice offers no seat while over cap');
+    assert.throws(()=>s.db.prepare("UPDATE claims SET worker='muse' WHERE request_id='c1'").run(),/immutable/,'an occupied seat cannot be transferred to another pool');
+    assert.deepEqual({...s.db.prepare("SELECT worker,state FROM claims WHERE request_id='c1'").get()},{worker:'dot',state:'active'});
     s.finish('c1',grants[0].claim_id,'completed','done','done','subject_a');
     assert.throws(()=>s.claim('c4','dot','subject_a',CAP),refused('capacity_unavailable'),'still over cap after one release');
     s.finish('c2',grants[1].claim_id,'completed','done','done','subject_a');
@@ -233,4 +242,35 @@ try {
     s.db.close();
   }
   pass('credential rotation, reconnect and restart do not reset K');
-} finally { rmSync(dir,{recursive:true,force:true}); }
+
+  // W1-05 (v3 W1.1 line 104: "migration/legacy claims and retained charges count"): a claim row written before claims.worker existed
+  // carries the column default 'unknown' (the store.mjs migration that added the column). It is still a held seat of the job's pool.
+  {
+    const s=open('migration-claim');
+    submit(s,'g1','g2');
+    s.setPoolCap('dot',1,pool(s).generation,'operator');
+    s.claim('g1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    const guard=s.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='claims_worker_immutable'").get().sql;
+    s.db.exec('DROP TRIGGER claims_worker_immutable');
+    fixtureEdit(s.db,()=>s.db.prepare("UPDATE claims SET worker='unknown' WHERE request_id='g1'").run());
+    s.db.exec(guard);
+    assert.equal(s.db.prepare("SELECT worker FROM claims WHERE request_id='g1'").get().worker,'unknown');
+    assert.equal(pool(s).charges,1,'a migrated claim with no worker counts once against the pool its job targets');
+    assert.throws(()=>s.claim('g2','dot-run-2','subject_b',CAP,null,'dot','run-2'),refused('capacity_unavailable'),'the migrated seat still counts toward K');
+    s.db.close();
+  }
+  pass('a migrated claim with no recorded worker counts against the pool its job targets');
+
+  // W1 off: the pool cap K is not enforced, so claims keep today's worker limits (the gate is behind w1Live: assertPoolCapacity, poolRoom).
+  setW1(false);
+  {
+    const s=open('pool-off');
+    submit(s,'o1','o2');
+    s.setPoolCap('dot',1,pool(s).generation,'operator');
+    s.claim('o1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    s.claim('o2','dot-run-2','subject_b',CAP,null,'dot','run-2');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM claims WHERE state='active'").get().n,2,'a second claim is granted past K=1 while W1 is off');
+    s.db.close();
+  }
+  pass('with W1 off the pool cap does not refuse a claim');
+} finally { if(w1Before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=w1Before; rmSync(dir,{recursive:true,force:true}); }

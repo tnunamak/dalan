@@ -10,6 +10,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -68,14 +70,14 @@ try {
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
   installFixturePublisher(installFile);
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
+  const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
   const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, fetchBase: true, ...extra });
+  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, fetchBase: true, ledger: testLedger(), ...extra });
   const nothing = async (row, reason, label) => {
     const before = [pushes(), drafts()], result = await publish(row);
     assert.equal(result.published, false, label); assert.equal(result.reason, reason, label);
@@ -176,7 +178,7 @@ try {
     });
     const refsBefore = git(root, 'ls-remote', bare, 'refs/heads/*');
     const operationsBefore = [pushes(), drafts()];
-    const text = await materializeBuildResult(row, 'Changed a.txt', patch, null, {
+    const text = await materializeBuildResult(row, 'Changed a.txt', patch, null, { ledger: testLedger(),
       cwd: work, getCurrent: async () => row,
     });
     assertKeptWithoutPublication(text, row);
@@ -186,10 +188,10 @@ try {
     assert.equal(git(root, 'ls-remote', bare, 'refs/heads/*'), refsBefore, `${worker}: remote refs unchanged`);
   }
   // A per_pr owner who approves still needs the work grant.
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'per_pr', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const refused = await publish(makeRow('pubgrant_perpr_1', { publication_authority: null }), undefined, { approve: true });
   assert.equal(refused.published, false); assert.equal(refused.reason, 'no_work_grant'); assert.equal(pushes(), 1);
-  fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(installFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
 
   // A patch outside the work's scope is kept as a patch and never pushed.
   const outsideRow = makeRow('pubgrant_scope_1'); outsideRow.assignment.scope_paths = ['b.txt'];
@@ -209,7 +211,7 @@ try {
   const lostAuthority = makeRow('pubgrant_late_reply_1');
   const beforeLostAuthority = [pushes(), drafts()];
   reads = 0;
-  const lostAuthorityReply = await materializeBuildResult(lostAuthority, 'Changed a.txt', patch, null, {
+  const lostAuthorityReply = await materializeBuildResult(lostAuthority, 'Changed a.txt', patch, null, { ledger: testLedger(),
     cwd: work,
     getCurrent: async () => ++reads < 2 ? lostAuthority : {
       ...lostAuthority, publication_authority: {...grantedAuthority, ended:true},
@@ -226,7 +228,7 @@ try {
   assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Published head SHA:/);
   fs.writeFileSync(path.join(root,'lost-push-reply'),'fixture');
   const lostPush = makeRow('pubgrant_lost_push_1'), beforeLostPush = [pushes(), drafts()];
-  const lostPushReply = await materializeBuildResult(lostPush, 'Changed a.txt', patch, null, {
+  const lostPushReply = await materializeBuildResult(lostPush, 'Changed a.txt', patch, null, { ledger: testLedger(),
     cwd:work, getCurrent:async()=>lostPush,
   });
   fs.unlinkSync(path.join(root,'lost-push-reply'));
@@ -238,16 +240,24 @@ try {
   assert.doesNotMatch(lostPushReply, /dalan apply|push only|Published head SHA:/);
 
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
-  await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft identity or state changed; publication not verified/);
+  const movedLedger = testLedger();
+  await assert.rejects(publish(makeRow('pubgrant_moved_1'), undefined, { ledger: movedLedger }), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'move-head'));
+  // W3-43: the draft at this ref has another head, so the live path records the contradiction and the lineage ends.
+  const moved = (await movedLedger.peek({ op_id: 'pubgrant_moved_1~1' })).op;
+  assert.equal(moved?.terminal, 'observed_conflict', 'a draft with another head ends the publication as observed_conflict');
   fs.writeFileSync(path.join(root,'foreign-pr'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_fork_1')), /draft identity or state changed; publication not verified/);
   fs.unlinkSync(path.join(root,'foreign-pr'));
   for(const mutation of ['head-ref','base-repo','base-ref','closed','ready']) {
     fs.writeFileSync(path.join(root,'pr-mutation'),mutation);
     const row=makeRow('pubgrant_'+mutation.replace('-','_')+'_1');
-    const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>row});
+    const mutationLedger=testLedger();
+    const reply=await materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:mutationLedger,cwd:work,getCurrent:async()=>row});
     assert.match(reply,/Publication unverified:.*draft identity or state changed/);
+    // W3-43: only another head or base contradicts the intent; a closed or ready draft is a state change, not a conflict.
+    const mutated=(await mutationLedger.peek({op_id:row.request_id+'~1'})).op;
+    assert.equal(mutated?.terminal==='observed_conflict',['base-repo','base-ref'].includes(mutation),'conflict recorded for '+mutation);
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
     assert.doesNotMatch(reply,/Published head SHA:/);
@@ -256,7 +266,7 @@ try {
 
   fs.writeFileSync(path.join(root,'private-failure'),'fixture');
   const failed=makeRow('pubgrant_private_failure_1');
-  const failedReply=await materializeBuildResult(failed,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>failed});
+  const failedReply=await materializeBuildResult(failed,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>failed});
   assert.match(failedReply,/Not published:.*could not verify publication/i);
   assert.doesNotMatch(failedReply,/synthetic local detail|\/private\/fixture\/path/);
   assert.match(failedReply,/git apply[\s\S]*dalan apply/);
@@ -266,7 +276,7 @@ try {
   const slow=makeRow('pubgrant_serial_deadline_1'),beforeSlow=[pushes(),drafts()];
   const serialStarted=Date.now();
   const slowReply=await materializeBuildResult(slow,'Changed a.txt',patch,null,
-    {cwd:work,getCurrent:async()=>slow,timeoutMs:1900});
+    {ledger:testLedger(),cwd:work,getCurrent:async()=>slow,timeoutMs:1900});
   assert.match(slowReply,/Not published:.*deadline/i);
   assert.match(slowReply,/git apply[\s\S]*dalan apply/);
   assert.deepEqual([pushes(),drafts()],beforeSlow,'the cumulative budget must expire before any publication');
@@ -276,10 +286,15 @@ try {
   fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
   const stalled=makeRow('pubgrant_stalled_1');
   const started=Date.now();
-  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
+  const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
   assert.match(timedText,/Publication unverified:.*deadline reached/);
-  assert.match(timedText,/^Final branch readback did not confirm the prepared commit: dalan\/v1\/[a-f0-9]{40}\.$/m);
-  assert.match(timedText,/^Readback found the expected open draft at the time checked\.$/m);
+  // The deadline may land on the final readback or on an earlier ledger round trip; both stages claim only what was verified.
+  const atReadback=/^Final branch readback did not confirm the prepared commit: dalan\/v1\/[a-f0-9]{40}\.$/m.test(timedText);
+  if(atReadback) assert.match(timedText,/^Readback found the expected open draft at the time checked\.$/m);
+  else {
+    assert.match(timedText,/^Push command succeeded; remote head not independently verified: dalan\/v1\/[a-f0-9]{40}\.$/m);
+    assert.match(timedText,/^No draft creation was attempted in this run; an earlier draft is not ruled out\.$/m);
+  }
   assert.match(timedText,/Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(timedText,/dalan apply|push only/);
   assert.doesNotMatch(timedText,/Published head SHA:/);
@@ -290,7 +305,7 @@ try {
   const beforeAuthority=[pushes(),drafts()];
   let authorityReads=0, authorityAborted=false;
   const authorityReply=await materializeBuildResult(stalledAuthority,'Changed a.txt',patch,null,
-    {cwd:work,timeoutMs:6500,getCurrent:({signal})=>{
+    {ledger:testLedger(),cwd:work,timeoutMs:6500,getCurrent:({signal})=>{
       if(++authorityReads===1) return stalledAuthority;
       return new Promise(resolve=>signal.addEventListener('abort',()=>{
         authorityAborted=true;
@@ -309,7 +324,7 @@ try {
   for(const verified of [false,true]) {
     const retained=makeRow('pubgrant_cleanup_'+Number(verified));
     let reads=0;
-    const reply=await materializeBuildResult(retained,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>{
+    const reply=await materializeBuildResult(retained,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>{
       if(++reads===1||verified) return retained;
       return {...retained,publication_authority:{...grantedAuthority,ended:true}};
     }});
@@ -330,8 +345,10 @@ try {
     assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),{checkout:work,worktree:path.join(temp,'checkout')});
     assert.equal(fs.statSync(receipt).mode&0o777,0o600);
     const worktrees=()=>git(work,'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
-    assert.deepEqual(worktrees(),['worktree '+work,'worktree '+path.join(temp,'checkout')]);
-    git(work,'worktree','remove','--force',path.join(temp,'checkout'));
+    // W3-21: the leftover registration lives in the private preparation repository, never in the owner's checkout.
+    assert.deepEqual(worktrees(),['worktree '+work]);
+    const privateWorktrees=git(path.join(temp,'prep.git'),'worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree '));
+    assert.ok(privateWorktrees.includes('worktree '+path.join(temp,'checkout')));
     fs.rmSync(temp,{recursive:true});
     assert.deepEqual(worktrees(),['worktree '+work]);
   }

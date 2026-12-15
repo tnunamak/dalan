@@ -39,6 +39,43 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+// A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
+// pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).
+export const INVALID_CONSUMER = 'invalid_consumer';
+const PLACEHOLDER_IDS = new Set(['current', 'id', 'self', 'this', 'me', 'session', 'sessionid', 'session_id', 'your-session', 'yours', 'none', 'null', 'undefined', 'thread', 'handle', 'thread_id', 'handle_id']);
+export function consumerPlaceholder(value) {
+  if (typeof value !== 'string') return false;
+  const id = value.slice(value.lastIndexOf(':') + 1).trim();
+  return /[<>{}[\]]/.test(value) || id === '' || PLACEHOLDER_IDS.has(id.toLowerCase());
+}
+// The agent session this process runs in: the one name it may speak for. Same kind first, else the first detected.
+const detectedSession = (kind, env) => {
+  const found = consumerCandidates({ env }).filter(name => name.startsWith('session:'));
+  return found.find(name => kind && name.startsWith(`session:${kind}:`)) ?? found[0];
+};
+export const invalidConsumerError = () => Object.assign(
+  new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
+  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real id: session:claude:<session id>, session:codex:<thread id>, t3:<thread id>, steward, owner-digest or subagent:<handle>'] });
+/** The consumer an MCP or CLI caller's explicit choice stands for: undefined when none was given, the explicit name when real,
+ *  the detected session when the choice is a placeholder or names another session of the same kind, else a typed refusal. */
+// otherSession: false keeps an explicit session name that differs from this process's own. Recovery uses it: the reader
+// name there only picks which of the job's stored readers the read counts for, and the bridge records nothing for any
+// other name, so a session woken under a different id can still count the read for the session that asked.
+export function resolveExplicitConsumer(explicit, env = process.env, { otherSession = 'replace' } = {}) {
+  if (explicit === undefined || explicit === null || explicit === '') return undefined;
+  const session = typeof explicit === 'string' ? /^session:(claude|codex):/.exec(explicit) : null;
+  if (!isConsumerName(explicit) || consumerPlaceholder(explicit)) {
+    const detected = detectedSession(session?.[1], env);
+    if (detected) return detected;
+    throw invalidConsumerError();
+  }
+  if (session && otherSession === 'replace') {
+    const own = consumerCandidates({ env }).find(name => name.startsWith(`session:${session[1]}:`));
+    if (own) return own;
+  }
+  return explicit;
+}
+
 export const CONSUMER_UPDATE_FIX = 'update the Dalan plugin and the dalan command: an older client does not name who takes the result';
 export const CONSUMER_FIX = 'name who takes the result: run it from an agent session (Claude Code or Codex), or pass --consumer owner-digest (you read it yourself), --consumer steward (the steward process reads it), or --thread T3_THREAD_ID';
 
@@ -63,6 +100,71 @@ export function admissionConsumer(sent, version, legacyOpen = false) {
   }
   if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
   throw consumerRequiredError();
+}
+
+// Reachability (release 0.9.83): a job is admitted only when its named consumer can actually take the result in.
+// One entry per consumer kind, so a later ruling is a one-line change here plus the matching branch below.
+export const READER_REACHABILITY = Object.freeze({
+  'owner-digest': 'always', // reads through get/wait, which records a consumption receipt
+  steward: 'steward-schedule-on',
+  t3: 't3-route-qualified',
+  session: 'resume-route-to-same-session-or-caller-waiting',
+  subagent: 'continuing-subagent-offer-with-matching-id',
+  [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
+});
+export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
+// The one switch for the whole refusal (every consumer kind). It stays false until a T3 route is qualified on a live bridge,
+// because the T3 rule would otherwise refuse every t3 consumer. It turns on in the release whose route records carry a
+// qualified T3 route (v3 Amendment 5, W2a-11). While false, admission behaves as before: nothing new is refused. Tests turn it
+// on through the `enforced` option (the bridge reads DALAN_TEST_REACHABILITY_ENFORCED outside production only).
+export const REACHABILITY_ENFORCED = false;
+const WAIT_FIX = 'wait for the result yourself: submit with --wait so this caller takes it in (a later dalan wait does not make an unreturned job reachable)';
+const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
+export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
+  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}`),
+  { code: CONSUMER_UNREACHABLE, fix: [...(specificFix ? [specificFix] : []), WAIT_FIX, OWNER_DIGEST_FIX] });
+
+// The delivery a submit records, as one route string ('none', 't3:THREAD', 'resume:HARNESS:ID'), from either the
+// wire string or the parsed delivery the server stores.
+const recordedDelivery = delivery => typeof delivery === 'string' ? delivery
+  : delivery?.mode === 'resume' ? `resume:${delivery.address ?? `${delivery.harness}:${delivery.sessionId}`}`
+  : delivery?.mode === 't3' ? `t3:${delivery.threadId}`
+  : delivery?.mode ?? 'none';
+
+// Refuse a newly admitted consumer with no way to receive or read the result. The caller supplies what only it
+// knows: the recorded delivery, whether the caller waits, the continuing-subagent id on the offer, whether the
+// steward schedule is on for this bridge, and whether the T3 route is qualified on this bridge. A null consumer
+// (a retry that omits it and keeps the admitted one) is not re-checked.
+export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
+  if (!enforced || consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
+  if (consumer === 'steward') {
+    if (READER_REACHABILITY.steward === 'steward-schedule-on' && !stewardEnabled)
+      throw consumerUnreachableError(consumer, 'the steward schedule is off for this bridge, so no steward pass will read it',
+        'turn the steward schedule on for this bridge (dalan steward on), then submit again');
+    return consumer;
+  }
+  if (consumer.startsWith('t3:')) {
+    if (READER_REACHABILITY.t3 === 't3-route-qualified' && !t3RouteQualified)
+      throw consumerUnreachableError(consumer, 'the T3 route is not qualified on this bridge, so the result cannot be delivered to that thread',
+        'use a qualified T3 route on this bridge, or deliver to a thread this bridge can reach');
+    return consumer;
+  }
+  if (consumer.startsWith('session:')) {
+    const [, harness, ...rest] = consumer.split(':');
+    const route = `resume:${harness}:${rest.join(':')}`;
+    if (callerWaiting !== true && recordedDelivery(delivery) !== route)
+      throw consumerUnreachableError(consumer, `this submit records no return route to that session (delivery is ${recordedDelivery(delivery)}, not ${route}) and the caller is not waiting`,
+        `record a return route to that same session (delivery ${route}), if that session can be resumed`);
+    return consumer;
+  }
+  if (consumer.startsWith('subagent:')) {
+    const handle = consumer.slice('subagent:'.length);
+    if (subagentId !== handle)
+      throw consumerUnreachableError(consumer, 'it is not the continuing subagent on this offer, so nothing will recover or wait for the result under that handle',
+        'submit it as that subagent\'s continuing work offer, with its matching subagent_id');
+    return consumer;
+  }
+  return consumer;
 }
 
 

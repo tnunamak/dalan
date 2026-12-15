@@ -4,18 +4,20 @@ export const W1_EXCHANGE_MS=120_000;
 export const W1_RETRY_DELAY_MIN_MS=30_000;
 export const W1_DISPOSITIONS=Object.freeze(['granted','no_matching_work','expired','held','stopped','departed']);
 
-// Pending-start is a verified per-route policy, not a universal 30 s / 90 s. Those two stay as the proposed default
-// and ceiling on a qualified fast route. W1 v3-silent: which routes are "qualified fast": none until a route record
-// says so, so every route keeps today's start bound and the row records the policy name that applied.
-export const W1_PENDING_START_POLICY=Object.freeze({default_ms:30_000,ceiling_ms:90_000,qualified_routes:Object.freeze({})});
+// Pending-start is a verified per-route policy, not a universal 30 s / 90 s (v3 W1.1). Those two stay as the proposed default
+// and ceiling on a qualified fast route. Audit ruling 12-15 R3: a route is qualified when its route-width record carries a
+// pending_start_ms (src/w1-route-width.mjs); with none, today's start_deadlines bound applies and the route reports
+// pending-start unqualified.
+export const W1_PENDING_START_POLICY=Object.freeze({default_ms:30_000,ceiling_ms:90_000});
 export const W1_LEGACY_START_POLICY='legacy_start_bound';
 
 // Clamp to the earlier of the policy bound, the job deadline, the grant lease and the run cap (absolute ms or null).
-export function pendingStartBound({worker,legacyBoundMs,atMs,jobDeadlineMs=null,leaseDeadlineMs=null,runCapMs=null,policy=W1_PENDING_START_POLICY}) {
-  const route=Object.hasOwn(policy.qualified_routes,worker)?policy.qualified_routes[worker]:null;
-  const base=route?Math.min(route.pending_start_ms??policy.default_ms,policy.ceiling_ms):legacyBoundMs;
+// routePendingStartMs is the route record's pending_start_ms, or null for an unqualified route.
+export function pendingStartBound({worker,legacyBoundMs,atMs,routePendingStartMs=null,jobDeadlineMs=null,leaseDeadlineMs=null,runCapMs=null,policy=W1_PENDING_START_POLICY}) {
+  const qualified=Number.isSafeInteger(routePendingStartMs)&&routePendingStartMs>=1;
+  const base=qualified?Math.min(routePendingStartMs,policy.ceiling_ms):legacyBoundMs;
   const bound=Math.max(0,Math.min(base,...[jobDeadlineMs,leaseDeadlineMs,runCapMs].filter(Number.isFinite).map(t=>t-atMs)));
-  return {bound_ms:bound,policy:route?`qualified:${worker}`:W1_LEGACY_START_POLICY};
+  return {bound_ms:bound,policy:qualified?`qualified:${worker}`:W1_LEGACY_START_POLICY};
 }
 
 export function migrateW1Exchanges(db) {
@@ -55,6 +57,9 @@ export class W1Exchanges {
   get(key) { return this.db.prepare('SELECT * FROM w1_exchanges WHERE finish_key=?').get(key); }
   // True only while the exchange may still grant: undisposed, past ready_at, before ends_at.
   mayGrant(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at>=Date.parse(row.ready_at)&&at<Date.parse(row.ends_at); }
+  // True while a job-local-failure exchange is still before its 30 s lower edge: the pull gets no grant yet, and the exchange stays open.
+  // Reads the Store clock, the same one that stamped ready_at, never the host clock.
+  beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
   dispose(key,disposition,takenRequestId=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
     const at=this.nowMs();

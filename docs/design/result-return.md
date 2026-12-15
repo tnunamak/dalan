@@ -42,9 +42,16 @@ This meets D16: at most one notice per finished job, several jobs in one line, n
 
 The likeliest wrong assumption is that a new session can see a job from an earlier one. The receipt is written to the bridge home, not to the session, and `--all` reads every receipt in the home (`bin/dot-worker.mjs#function producerReceipts`). The test `scripts/result-return-e2e.mjs` proves it end to end against a real bridge: it submits under session A, finishes the job, then starts new processes as session B. The new session gets the notice once, a second session start gets none, three concurrent session starts name each job in exactly one notice, a job already read or already listed is not announced, the Claude Code hook script shows the line once, `dalan_inbox` over MCP stdio lists the job unread, `dalan_result` reads it, and after that neither the tool nor the notice lists it.
 
-## Wake on result (built, off by default, not available yet)
+## Wake on result (off by default)
 
-Not enabled in this release: `dalan wake on` is refused with `auto_continuation_not_enabled` (v3 W2, Amendment 5). Until a release turns it on, every result waits in the inbox and no session is started.
+Off by default; each owner opts in. Set up once, then turn it on:
+
+```sh
+dalan wake policy --zone America/Chicago --quiet 22:00-07:00   # your IANA time zone; --quiet is optional
+dalan wake pair --isolation isolated-account                    # or same-uid
+```
+
+Then add `mcp__plugin_dalan_dalan__dalan_work_recover` to `permissions.allow` in `~/.claude/settings.json` and run `dalan wake on`. Until you run it, nothing wakes and every result waits in the inbox.
 
 
 `dalan wake on` turns the resume adapter on for Claude Code. A job submitted from a Claude Code session then carries the route `resume:claude:<session-id>` (`return_to` on `dalan_submit` and `dalan_work_offer` sets or clears it). The session id is `CLAUDE_CODE_SESSION_ID` when the MCP server has it, else the session the `SessionStart` hook recorded for that Claude Code process. When the job finishes, the bridge inspects the session: still running, unknown or not resumable keeps the wake pending; the process has exited and its transcript exists, so the paired installation's runner runs `dalan resume-run`, which starts `claude --resume <id> -p <message>` in the recorded folder with the session's own HOME (and `CLAUDE_CONFIG_DIR` only if the session named one), and reports delivered only after the transcript shows a new user record carrying the effect id. The runner signs a `turn_started` receipt for the bridge. No receipt in 25 seconds is recorded as uncertain and is never sent again. Only a transcript positively known to have existed and now gone ends the wake; the result stays in the inbox either way.

@@ -13,6 +13,8 @@ import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src
 import { headObservation, readJobVerification, readPublication, readPublishedHead, recordPublication, verificationLines } from '../src/forge-verification.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const only = process.env.READBACK_ONLY ? new Set(process.env.READBACK_ONLY.split(',')) : null;
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-readback-')));
@@ -64,10 +66,10 @@ try {
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
   const publisherDir = path.join(process.env.HOME, 'publisher-gh');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = (id, publication = 'draft') => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = (id, publication = 'draft') => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication }, verification: bridgeVerified },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
@@ -79,7 +81,7 @@ try {
   const reset = (target = { visibility: 'private' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ...extra }); };
+    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ledger: testLedger(), ...extra }); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);

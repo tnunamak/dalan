@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+// ACC-01: a session's start-of-session `dalan inbox --all --since 7d` on a host with thousands of old receipts.
+// A fixture bridge on the admin socket answers; the test counts the owner-state reads it receives.
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {spawn} from 'node:child_process';
+import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {ownerReceiptFile} from '../src/paths.mjs';
+
+const repo=resolve(new URL('..',import.meta.url).pathname);
+const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
+const DAY=86400000, now=Date.now();
+const recentId='req_recent_unread_job', staleId='req_older_than_window_job', badPageId='req_recent_on_failing_page';
+const jobs=new Map([[recentId,now-3600000],[staleId,now-10*DAY]]);
+const parent=await mkdtemp(join(process.env.TMPDIR??tmpdir(),'wi-'));
+const home=join(parent,'home'), dir=join(home,'.local/share/dot-bridge'), receipts=join(dir,'receipts');
+await mkdir(receipts,{recursive:true,mode:0o700}); await mkdir(join(home,'.config/dot-bridge'),{recursive:true,mode:0o700});
+await writeFile(join(home,'.config/dot-bridge/operator.key'),'fixture-operator-key\n',{mode:0o600});
+const receipt=id=>writeFile(ownerReceiptFile(receipts,id),JSON.stringify({request_id:id,token:'cap-'+id,producer:'p'}),{mode:0o600});
+for(let i=0;i<OLD_RECEIPTS;i++) await receipt('req_old_resolved_'+i);
+for(const id of jobs.keys()) await receipt(id);
+const state=(id,at)=>({request_id:id,status:'finished',inbox:{target_worker:'dot',brief:'fixture '+id,finished_at:new Date(at).toISOString(),delivered_t3:false,consumed:false,decision:null}});
+
+let reads, recentCalls, recentStatus=200, failPagesWithout=null, hangPages=false;
+const faux=http.createServer((req,res)=>{
+  let data=''; req.on('data',c=>data+=c);
+  req.on('end',()=>{
+    const url=new URL(req.url,'http://x'), send=(code,body)=>{res.writeHead(code,{'content-type':'application/json'}).end(JSON.stringify(body));};
+    if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
+      recentCalls++; if(recentStatus!==200) return send(recentStatus,{error:'fixture'});
+      if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key'});
+      const since=Number(url.searchParams.get('since'));
+      return send(200,{ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
+    }
+    if(url.pathname==='/owner-states') {
+      reads++;
+      if(hangPages) return;
+      const {items}=JSON.parse(data);
+      if(failPagesWithout&&!items.some(i=>i.id===failPagesWithout)) return send(503,{error:'fixture page failed'});
+      return send(200,{states:items.map(i=>jobs.has(i.id)?state(i.id,jobs.get(i.id)):{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
+    }
+    send(404,{error:'not found'});
+  });
+});
+await new Promise((ok,bad)=>{faux.once('error',bad);faux.listen(join(dir,'admin.sock'),ok);});
+const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
+for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>r({code,stdout,stderr,ms:performance.now()-t}));});
+const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;};
+try {
+  // 0. The session-start notice (`inbox --notice`) is bounded the same way and stays under the hook's 10 s kill.
+  // It runs first: a listing by `inbox` marks a job announced, which the notice then skips.
+  reset();
+  let r=await cli('inbox','--notice','--json');
+  assert.equal(r.code,0,r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[recentId]);
+  assert.ok(recentCalls>=1,'the notice asks the bridge for the recent window');
+  assert.ok(reads<=MAX_OWNER_STATE_READS,`notice owner-state reads ${reads} must not grow with ${OLD_RECEIPTS} receipts`);
+  assert.ok(r.ms<TIME_BUDGET_MS,`notice took ${Math.round(r.ms)} ms`);
+  // 1. The windowed inbox answers quickly and reads a bounded number of owner-state pages.
+  reset();
+  r=await cli('inbox','--all','--since','7d','--json');
+  assert.equal(r.code,0,r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[recentId]);
+  assert.ok(reads<=MAX_OWNER_STATE_READS,`owner-state reads ${reads} must not grow with ${OLD_RECEIPTS} receipts`);
+  assert.ok(r.ms<TIME_BUDGET_MS,`inbox took ${Math.round(r.ms)} ms`);
+  // 3. A result older than the window stays out of --since 7d and shows under --since all.
+  assert.ok(!r.stdout.includes(staleId));
+  reset();
+  r=await cli('inbox','--all','--since','all','--json');
+  assert.ok(JSON.parse(r.stdout).items.some(i=>i.request_id===staleId),'plain --all still lists the older unread result');
+  // 2. A bridge without the recent route (older bridge) is walked in pages; a failing page does not fail the call.
+  reset(); recentStatus=404; failPagesWithout=recentId;
+  r=await cli('inbox','--all','--since','7d','--json');
+  const got=JSON.parse(r.stdout);
+  assert.deepEqual(got.items.map(i=>i.request_id),[recentId]);
+  assert.ok(got.partial_read?.failed_pages.length>0,'the failed pages are named in a typed marker');
+  assert.equal(r.code,1);
+  // 4. Owner-state pages that never answer: the notice process still prints its JSON and exits inside the hook's 10 s kill.
+  reset(); hangPages=true;
+  r=await cli('inbox','--notice','--json');
+  assert.ok(r.ms<10000,`notice with a silent bridge took ${Math.round(r.ms)} ms`);
+  const silent=JSON.parse(r.stdout);
+  assert.equal(silent.notice,null); assert.ok(silent.error,'the silent bridge is named, not shown as an empty inbox');
+  assert.ok(reads>=1);
+  console.log('PASS inbox window: bounded reads, partial page failure, window honoured');
+} finally { faux.closeAllConnections?.(); await new Promise(r=>faux.close(r)); await rm(parent,{recursive:true,force:true}); }

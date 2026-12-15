@@ -78,6 +78,7 @@ try {
     assert.equal(view.checkpoint.epoch,first.epoch);
     assert.equal(view.checkpoint.evidence,'worker_report_accepted');
     assert.equal(view.runtime_state,'not_resumed');
+    assert.equal(view.continuity,'checkpoint_replay','a second epoch handed a checkpoint is a replay, never native_resume');
     assert.equal(view.context_availability,'checkpoint_only_no_runtime_state');
     assert.deepEqual(view.missing_context,['native_conversation','tool_state','unsaved_progress']);
   }

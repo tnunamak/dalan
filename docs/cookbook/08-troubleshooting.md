@@ -48,13 +48,13 @@ dalan claims --json         # active claims with epoch and lease deadline
 dalan get REQUEST_ID --json # the job's state, claim and progress history
 ```
 
-A lease that expires requeues the job by itself. To release a claim on purpose and queue the job again:
+A lease that expires requeues the job by itself, unless the run may still be working; then the job is held the same way as an abandon below. To release a claim on purpose:
 
 ```sh
 dalan abandon REQUEST_ID --reason "worker stuck"
 ```
 
-`abandon` releases the claim; the old `claim_id` stops working, but it does not prove the worker's session stopped. `dalan cancel` withdraws the job itself; a result arriving after a cancel is kept as audit evidence, not accepted.
+`abandon` ends the claim's grant: the old `claim_id` stops working, but that does not prove the worker's session stopped. If the worker declares it cannot act outside Dalan and the job used no outside tools, the job goes back to the queue at once (the reply shows `status: queued`). Otherwise the reply shows `lane: held`: the job and the worker's lane stay held until the host proves the run stopped, the run releases the job itself, or you retire the held run (`dalan retire`, off by default; abandoning it again runs the same checks). The reply's `note` names the route that works on your bridge, and the owner gets a held-job notice. `dalan cancel` withdraws the job itself; a result arriving after a cancel is kept as audit evidence, not accepted.
 
 If the host itself looks wrong:
 

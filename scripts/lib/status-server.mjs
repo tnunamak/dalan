@@ -40,9 +40,9 @@ export function prepareHome(home) {
 }
 
 /** Spawn the bridge with the spy. Resolves {socket, stop}; stop() returns the spy log and ends the bridge. */
-export async function startStatusBridge(home) {
+export async function startStatusBridge(home, { extraEnv = {} } = {}) {
   const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: '0', CLAUDE_CODE_SESSION_ID: '', CODEX_THREAD_ID: '',
-    DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1' };
+    DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_T3_DRY_RUN: '1', ...extraEnv };
   delete env.DALAN_HOME;
   delete env.DOT_BRIDGE_HOME;
   delete env.NODE_TEST_CONTEXT;
@@ -61,10 +61,23 @@ export async function startStatusBridge(home) {
   // The spy log, then stop: the log is read over the socket because the bridge's shutdown does not run exit hooks.
   const stop = async () => {
     const log = JSON.parse((await timedGet(socket, '/__status_spy')).body);
-    if (child.exitCode === null) { child.kill('SIGTERM'); await new Promise(resolve => child.once('exit', resolve)); }
+    await end();
     return log;
   };
-  return { socket, stop, stderr: () => err };
+  const end = () => terminate(child);
+  // The off-request statements the spy aggregated since the last reset (needs STATUS_SPY_IDLE=1 in extraEnv).
+  const idle = async ({ reset = false } = {}) => JSON.parse((await timedGet(socket, `/__idle_spy${reset ? '?reset=1' : ''}`)).body);
+  return { socket, pid: child.pid, stop, end, idle, stderr: () => err };
+}
+
+/** End a child with SIGTERM, then SIGKILL after graceMs: a bridge that ignores SIGTERM must not hang the test or hold the fixture open. */
+export async function terminate(child, graceMs = 5000) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
+  await exited;
+  clearTimeout(timer);
 }
 
 /** GET an owner route on the admin socket. Returns {status, ms, body}; ms is the client-side wall time. */

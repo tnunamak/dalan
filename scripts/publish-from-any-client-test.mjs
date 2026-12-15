@@ -11,7 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { materialize, materializeDecision, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
 const saved = { ...process.env };
@@ -66,12 +68,12 @@ try {
 
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile, [repoName]);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const row = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
-  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got }); };
+  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };
 
   // gh is not installed, then not signed in.
   const realGh = process.env.DALAN_GH;
@@ -100,10 +102,7 @@ try {
   process.env.DALAN_SSH = path.join(root, 'ssh-stub');
   fs.unlinkSync(aliasHost);
 
-  // git has no author identity: say how to set one before anything is pushed.
-  git(work, 'config', '--unset', 'user.name'); git(work, 'config', '--unset', 'user.email'); git(work, 'config', 'user.useConfigOnly', 'true');
-  await reject(publish('anyclient_identity'), 'git_identity_missing', 'git -C ' + work + ' config user.name "Your Name" && git -C ' + work + ' config user.email you@example.com');
-  git(work, 'config', 'user.name', 'Fixture'); git(work, 'config', 'user.email', 'fixture@example.invalid');
+  // The checkout's own git identity is never used (W3 F2); the refusal for an unusable publisher identity is tested in apply-test.mjs.
   assert.equal(git(root, '--git-dir=' + bare, 'for-each-ref', 'refs/heads/dalan'), '', 'no refusal pushed a branch');
 
   // A failed git or gh command says what it said, redacted and bounded.
@@ -128,7 +127,7 @@ try {
   assert.equal(lines().length, 1, 'a replay adds no audit line');
 
   // Every refusal reason the decision can return carries a meaning and a fix.
-  const owner = { mode: 'per_pr', grant: ['repo:' + repoName] };
+  const owner = { policy_revision: 'fixture-1', mode: 'per_pr', grant: ['repo:' + repoName] };
   const reasons = new Set([
     materializeDecision(owner, repoName, 'anyclient_reason', authority).reason,
     materializeDecision(null, repoName, 'anyclient_reason', authority).reason,

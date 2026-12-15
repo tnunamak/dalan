@@ -27,6 +27,7 @@ export const UNSEEN_SQL=Object.freeze({
   // reports, which are a fraction of the finished jobs.
   blocked_results:`SELECT count(*) n,min(r.created_at) oldest FROM reports r CROSS JOIN assignments a ON a.request_id=r.request_id
     WHERE r.outcome='blocked' AND a.status='finished'
+      AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,

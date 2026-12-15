@@ -177,6 +177,23 @@ test('W2a-40: three attempts inside the window, retried only from a definite pre
   assert.equal(effects.get(key).state,'rejected_before_accept');
 });
 
+test('W2a-40: a retried row stays fenced: no start without a fence or with the old one, and its own claim starts', t => {
+  const {effects,state,reserve,tx}=ledger(t);
+  const a=reserve({job:1,fenced:true}), key=a.effectKey;
+  assert.equal(typeof a.fence,'string');
+  assert.equal(effects.markSending(key,{fence:a.fence}),true);
+  effects.transition(key,'sending','rejected_before_accept','host_refused');
+  tx(()=>effects.retry(key));
+  state.now+=W.RETRY_BACKOFF_BASE_MS.continue;
+  assert.equal(effects.sendRefusal(key),'fence_required','no fence, after the backoff, is refused');
+  assert.equal(effects.markSending(key),false);
+  assert.equal(effects.markSending(key,{fence:a.fence}),false,'the old fence does not start the retried attempt');
+  const claim=reserve({job:1,fenced:true});
+  assert.equal(typeof claim.fence,'string'); assert.notEqual(claim.fence,a.fence);
+  assert.equal(reserve({job:1,fenced:true}).fence,undefined,'a later replay gets no fence');
+  assert.equal(effects.markSending(key,{fence:claim.fence}),true,'the retried attempt starts with its own fresh fence');
+});
+
 test('W2a-40: even a forced reserved row cannot start a fourth attempt, and backoff is exponential and bounded', t => {
   const {db,effects,state,reserve,tx}=ledger(t);
   const key=reserve({job:1}).effectKey;

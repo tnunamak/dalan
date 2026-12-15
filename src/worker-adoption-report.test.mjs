@@ -144,3 +144,52 @@ test('native metrics keep host usage, cache semantics and absent observations se
   const mixed=aggregateNativeMetrics({host:'codex',clock_id,events:[...events,{...events[7],observation_id:'delta2',cache_semantics:'input_excludes_cache_read'}]});
   assert.equal(mixed.wrapper.input_tokens,null);assert.equal(mixed.wrapper.output_tokens,6);
 });
+
+test('daily evidence: a finish alone is neither a read nor a use; reads and uses count distinct jobs per day and worker',()=>{
+  const base={now:Date.parse('2026-12-07T00:00:00.000Z'),jobs:[],events:[],claims:[]};
+  const rows=(request_id,worker,...at)=>at.map(a=>({request_id,worker,at:a}));
+  const reads=[
+    ...rows('read-twice','dot','2026-12-05T10:00:00.000Z','2026-12-05T11:00:00.000Z'),
+    ...rows('read-then-used','dot','2026-12-05T12:00:00.000Z'),
+    ...rows('edge-late','muse','2026-12-05T23:59:59.999Z'),
+    ...rows('edge-early','muse','2026-12-06T00:00:00.000Z'),
+    ...rows('unknown-worker','unknown','2026-12-05T12:00:00.000Z')];
+  const uses=[...rows('read-then-used','dot','2026-12-06T09:00:00.000Z')];
+  const day1=releaseAdoptionReport({...base,day:'2026-12-05',reads,uses});
+  const day2=releaseAdoptionReport({...base,day:'2026-12-06',reads,uses});
+  assert.equal(day1.workers['dot'].exact_reads,2);       // read-twice once, read-then-used once; finished-only in neither
+  assert.equal(day1.workers['dot'].use_receipts,0);
+  assert.equal(day1.workers.muse.exact_reads,1);      // 23:59:59.999 is day 1
+  assert.equal(day2.workers.muse.exact_reads,1);      // 00:00:00.000 is day 2
+  assert.equal(day2.workers['dot'].exact_reads,0);
+  assert.equal(day2.workers['dot'].use_receipts,1);      // used the next day
+  assert.deepEqual(Object.keys(day1.workers),['dot','muse']);
+  assert.match(day1.reads_and_use_coverage,/finish alone counts in neither/);
+  assert.deepEqual(releaseAdoptionReport({...base,day:'2026-12-05',reads,uses}),day1,'replay is identical');
+  assert.doesNotMatch(JSON.stringify(day1),/read-twice|finished-only|request_id/);
+});
+
+test('daily evidence from the real tables: the finishing worker, receipts only, nothing from a bare finish',async()=>{
+  const {Store}=await import('./store.mjs');
+  let wall=Date.parse('2026-12-05T10:00:00.000Z');
+  const store=new Store(':memory:',{now:()=>wall});
+  try{
+    const finish=id=>{
+      const payload={schema_version:1,request_id:id,inputs:[],brief:'inert fixture',expected_output:'one fixture',execution_scope:'read-only'};
+      store.submit(payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,'dot','worker','worker',
+        null,null,'original-command-'+id,null,null,null,null,null,null,null,true);
+      const claim=store.claim(id,'fixture-worker','fixture-subject',4);
+      store.finish(id,claim.claim_id,'completed','fixture summary','fixture output','fixture-subject');
+    };
+    for(const id of ['fixture_bare','fixture_read','fixture_used'])finish(id);
+    const receipt=(id,at)=>store.db.prepare("INSERT OR IGNORE INTO consumption_receipts(request_id,consumer,at,result_digest,path) VALUES(?,?,?,?,?)").run(id,'c',at,'d','get');
+    receipt('fixture_read','2026-12-05T12:00:00.000Z');receipt('fixture_used','2026-12-05T13:00:00.000Z');
+    store.db.prepare("INSERT INTO owner_use_receipts(request_id,revision,receipt,actor,at) VALUES(?,?,?,?,?)").run('fixture_used',null,null,'o','2026-12-06T01:00:00.000Z');
+    const opts={now:Date.parse('2026-12-07T00:00:00.000Z'),handoffs:[]};
+    const one=collectReleaseAdoption(store.db,{...opts,day:'2026-12-05'}),two=collectReleaseAdoption(store.db,{...opts,day:'2026-12-06'});
+    assert.equal(one.workers['dot'].exact_reads,2);assert.equal(one.workers['dot'].use_receipts,0);
+    assert.equal(two.workers['dot'].exact_reads,0);assert.equal(two.workers['dot'].use_receipts,1);
+    assert.equal(one.workers['dot'].claimed_slot_hours,one.workers['dot'].claimed_ms/3_600_000,'existing fields stay');
+    assert.doesNotMatch(JSON.stringify(one),/fixture_|inert|fixture output/);
+  }finally{store.db.close();}
+});

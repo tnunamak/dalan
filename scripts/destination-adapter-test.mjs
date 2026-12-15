@@ -358,6 +358,7 @@ await row('generation drift: another thread or fewer runs than at submit holds t
   assert.match(generationDrift(recorded,at(2)),/went back since submit \(run 3 to 2\)/);
   assert.match(generationDrift(recorded,{...at(3),ordinal:null}),/went back since submit \(run 3 to none\)/);
   assert.match(generationDrift(recorded,{...at(3),threadId:'other'}),/thread or environment changed/);
+  assert.match(generationDrift(recorded,{...at(3),runId:'run:3:replaced'}),/parent run changed since submit/);
   assert.equal(generationDrift({...recorded,ordinal:null},{...at(1),ordinal:null}),null,'a thread with no runs at submit has no ordinal to compare');
   const drifted=await run({kind:'blocker',rows:[baseRow({status:'claimed',parent_generation:JSON.stringify(recorded)})],inspect:[{state:'active',generation:at(2)}]});
   assert.equal(drifted.result.state,'pending'); assert.match(drifted.seen.held[0][1],/went back since submit/); expectNoSend(drifted.seen);
@@ -744,7 +745,10 @@ assert.doesNotMatch(destinationIndex,/from\s+['"]\.\/t3\.mjs['"]|import\s+['"]\.
 function importGraph(entry) {
   const seen=new Set(), stack=[path.resolve(entry)];
   while(stack.length) {
-    const file=stack.pop(); if(seen.has(file)) continue; seen.add(file);
+    const file=stack.pop(); if(seen.has(file)) continue;
+    // The route-record decision module is optional (src/w2-route-qualification.mjs imports it in a try); an absent file has no edges.
+    if(!fs.existsSync(file)) continue;
+    seen.add(file);
     // Comments cannot hide an import: import/*x*/('../t3.mjs') is valid syntax.
     const text=fs.readFileSync(file,'utf8').replace(/\/\*[\s\S]*?\*\//g,' ').replace(/(^|[^:'"`])\/\/.*$/gm,'$1');
     const specs=[...text.matchAll(/\b(?:import|export)\s[^'"`;]*?\bfrom\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]|\bimport\s*\(\s*([^)]*)\)/g)].map(m=>{

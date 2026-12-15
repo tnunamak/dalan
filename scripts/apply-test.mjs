@@ -10,6 +10,8 @@ import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { publisherAttestationFile } from '../src/publisher-credential.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -119,7 +121,7 @@ assert.equal(git(renameRollback, 'status', '--porcelain'), '');
 // Simulate extra permission flags in stat metadata only; no special mode is set on disk.
 if (typeof process.getuid === 'function') {
   const grant = path.join(renameRepo, 'fixture-grant.json');
-  fs.writeFileSync(grant, JSON.stringify({ grant: ['repo:fixture/repo'], mode: 'standing' }), { mode: 0o600 });
+  fs.writeFileSync(grant, JSON.stringify({ grant: ['repo:fixture/repo'], policy_revision: 'fixture-1', mode: 'standing' }), { mode: 0o600 });
   assert.equal(readMaterializeGrant(grant).mode, 'standing');
   const stat = fs.fstatSync;
   try {
@@ -224,7 +226,7 @@ let reservation = null, dropConfirm = false, correctionAfterReserve = false, rel
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } })); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -257,7 +259,9 @@ const server = http.createServer((req, res) => {
   // The publication record the CLI reserves with before it sends anything: this stand-in always answers positively.
   if (url.pathname.startsWith('/publication/') && req.method === 'POST') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b || '{}'); res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
+    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } }
+      // peek reads an earlier publication of the job: this stand-in holds none.
+      : url.pathname === '/publication/peek' ? { ok: true, op: null } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
   }); return; }
   res.statusCode = 404; res.end('{"error":"nope"}');
 });
@@ -284,7 +288,7 @@ try {
   assert.equal(ungranted.code, 0, ungranted.stderr);
   assert.equal(JSON.parse(ungranted.stdout).decision.push, false);
   for (const key of ['org:EXAMPLE-OWNER', 'repo:example-owner/EXAMPLE-REPO', 'repo:example-owner/other-repo', 'org:example-owne']) {
-    grantFile(JSON.stringify({grant:[key],mode:'standing',draft:true}));
+    grantFile(JSON.stringify({grant:[key],policy_revision: 'fixture-1', mode: 'standing',draft:true}));
     const trial = await preview();
     assert.equal(trial.code, 0, trial.stderr);
     const result = JSON.parse(trial.stdout);
@@ -294,7 +298,7 @@ try {
     assert.equal(result.decision.branch, 'dalan/' + RID);
     assert.equal(result.decision.push, key === 'org:EXAMPLE-OWNER' || key === 'repo:example-owner/EXAMPLE-REPO');
   }
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr'}));
   const prompted = await preview();
   assert.equal(prompted.code, 0, prompted.stderr);
   assert.deepEqual(JSON.parse(prompted.stdout).decision, {
@@ -356,19 +360,47 @@ try {
   assert.equal(denied.code,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).decision.needs_approval,true);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],mode:'standing'}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/other-repo'],policy_revision: 'fixture-1', mode: 'standing'}));
   assert.equal((await materialize('--approve')).code,0);
   empty();
-  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],mode:'per_pr',draft:true}));
+  grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr',draft:true}));
   fs.writeFileSync(fail,'');
   assert.notEqual((await materialize('--approve')).code,0);
   empty();
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   fs.unlinkSync(fail);
+  // W3 F2: a publisher attestation with no usable commit identity (here an invalid commit_email) refuses git_identity_missing before any write, whatever the checkout's identity is.
+  {
+    const file=publisherAttestationFile(fixtureConfig), good=fs.readFileSync(file,'utf8');
+    fs.writeFileSync(file,JSON.stringify({...JSON.parse(good),commit_email:'not an <email>'}));
+    const noIdentity=await materialize('--approve');
+    fs.writeFileSync(file,good);
+    assert.notEqual(noIdentity.code,0);
+    assert.match(noIdentity.stdout+noIdentity.stderr,/git_identity_missing/);
+    empty();
+  }
+  // W3-21: the checkout's own .git/config and info/attributes are hostile. Publication must read neither: the commit is the sealed
+  // bytes, the push still reaches the bare fixture (the url rewrite would send it elsewhere), and no hostile program runs.
+  const marker=path.join(base,'hostile-marker'), hostile=path.join(base,'hostile.sh');
+  const hooksDir=path.join(base,'hostile-hooks'), included=path.join(base,'hostile-include.gitconfig');
+  const checkoutConfig=path.join(checkout,'.git','config'), checkoutAttributes=path.join(checkout,'.git','info','attributes');
+  const originalConfig=fs.readFileSync(checkoutConfig,'utf8');
+  fs.writeFileSync(hostile,'#!/bin/sh\ntouch '+marker+'\ncat\n',{mode:0o700});
+  fs.mkdirSync(hooksDir);
+  for(const hook of ['pre-commit','commit-msg','pre-push','post-checkout','reference-transaction','prepare-commit-msg']) fs.writeFileSync(path.join(hooksDir,hook),'#!/bin/sh\ntouch '+marker+'\n',{mode:0o700});
+  fs.writeFileSync(included,'[core]\n\tsshCommand = '+hostile+'\n[filter "evil"]\n\tclean = '+hostile+'\n');
+  fs.writeFileSync(checkoutConfig,originalConfig+['[filter "evil"]','\tclean = '+hostile,'\tsmudge = '+hostile,'\trequired = true',
+    '[diff "evil"]','\ttextconv = '+hostile,'[core]','\thooksPath = '+hooksDir,'\tfsmonitor = '+hostile,
+    '[include]','\tpath = '+included,'[url "https://evil.invalid/"]','\tinsteadOf = '+bare,'[user]','\tname = Hostile','\temail = hostile@example.test',''].join('\n'));
+  fs.mkdirSync(path.dirname(checkoutAttributes),{recursive:true});
+  fs.writeFileSync(checkoutAttributes,'* filter=evil diff=evil text eol=crlf\n');
   // pr create fails after a fresh push although the draft exists: the draft is found, not stranded.
   fs.writeFileSync(createFails,'');
   const published=await materialize('--approve');
   fs.unlinkSync(createFails);
+  assert.equal(fs.existsSync(marker),false,'no filter, textconv, hook, include or fsmonitor program from the checkout ran');
+  fs.writeFileSync(checkoutConfig,originalConfig);
+  fs.rmSync(checkoutAttributes,{force:true});
   assert.equal(published.code,0,published.stderr);
   // The branch is named for the commit it holds, not for the job alone.
   const publishedBranch=JSON.parse(published.stdout).branch;
@@ -376,7 +408,8 @@ try {
   branch='refs/heads/'+publishedBranch;
   assert.match(JSON.parse(published.stdout).pr_url,/\/pull\/1$/);
   assert.equal(git(bare,'cat-file','-t',branch+':new.txt'),'blob');
-  assert.equal(git(bare,'show','-s','--format=%ae',branch),'materialize@example.test');
+  // W3 F2: the commit carries the publisher login's identity (publisher.json principal), never the checkout's own user.name/user.email.
+  assert.equal(git(bare,'show','-s','--format=%an <%ae> | %cn <%ce>',branch),'fixture <fixture@users.noreply.github.com> | fixture <fixture@users.noreply.github.com>');
   const args=JSON.parse(fs.readFileSync(trace,'utf8').trim());
   assert.ok(args.includes('--draft'));
   assert.equal(args[args.indexOf('--base')+1],'main');
@@ -395,7 +428,7 @@ try {
 
   grantFile('{invalid');
   assert.notEqual((await preview()).code, 0);
-  grantFile(JSON.stringify({grant:['org:example-owner'],mode:'standing'}), 0o644);
+  grantFile(JSON.stringify({grant:['org:example-owner'],policy_revision: 'fixture-1', mode: 'standing'}), 0o644);
   const wide = await preview();
   assert.notEqual(wide.code, 0);
   assert.match(wide.stdout + wide.stderr, /materialize_grant_unsafe/);

@@ -241,6 +241,8 @@ export function generationDrift(recorded,current) {
   if(!recorded||!current) return null;
   if(recorded.threadId!==current.threadId||recorded.environmentId!==current.environmentId) return 'parent thread or environment changed since submit';
   if(Number.isInteger(recorded.ordinal)&&(!Number.isInteger(current.ordinal)||current.ordinal<recorded.ordinal)) return `parent runs went back since submit (run ${recorded.ordinal} to ${current.ordinal??'none'})`;
+  // The same run count under another run id means the thread was rewound and then run again: not the generation submit saw.
+  if(Number.isInteger(recorded.ordinal)&&recorded.ordinal===current.ordinal&&typeof recorded.runId==='string'&&typeof current.runId==='string'&&recorded.runId!==current.runId) return 'parent run changed since submit';
   return null;
 }
 export function classifyThread(thread) {

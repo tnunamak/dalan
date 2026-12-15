@@ -152,7 +152,7 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
 async function workerAddRemove({action,name,file,root,request,operator}) {
   const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
-  let revoked=false;
+  let revoked=false,fenced=[],held=[];
   if(action==='add') {
     if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
     if(haveDb) {
@@ -163,22 +163,20 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
       } finally { db.close(); }
     }
   } else {
-    let claimed=0;
-    if(haveDb) {
-      const db=new DatabaseSync(dbFile,{readOnly:true});
-      try { claimed=db.prepare("SELECT count(*) AS n FROM assignments WHERE target_worker=? AND status='claimed'").get(name)?.n??0; } catch { /* no queue tables yet */ } finally { db.close(); }
-    }
-    removeWorker(file,name,claimed);
-    // Queued jobs for the removed worker settle worker_authority_revoked; no running service means the next start does it.
-    try { await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()}); } catch { /* no running service */ }
+    // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
+    removeWorker(file,name);
+    // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
+    // no running service means the next start does both. A fence is not proof the worker stopped.
+    try { ({fenced=[],held=[]}=await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()})); } catch { /* no running service */ }
     // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
     try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
   }
   const {serviceRestartCommand}=await import('../src/service.mjs');
   const restart=serviceRestartCommand(home);
   const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
-  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
-  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked}:{}),restart_command:restart,text};
+  const fence=action==='remove'&&(fenced.length||held.length)?`${fenced.length?`\nFenced ${fenced.length} claimed job${fenced.length===1?'':'s'} (${fenced.join(', ')}): the worker can no longer report on ${fenced.length===1?'it':'them'}. Withdrawing the worker's authority is not proof that its work stopped.`:''}${held.length?`\n${held.length} job${held.length===1?'':'s'} could not be settled yet and stay${held.length===1?'s':''} as ${held.length===1?'it was':'they were'} (${held.map(h=>h.request_id).join(', ')}); a service restart retries ${held.length===1?'it':'them'}.`:''}`:'';
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
 }
 
 function workerSetup() {
@@ -207,7 +205,7 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 // --json output keeps `dalan`, so scripts see the same text as before.
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--native-tasks','--allow-main','--exclude-sensitive','--pass-result'];
+const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result'];
 const SUBMIT_VALUES=['--publication','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 const existingRequestId=/^[-\w]{8,128}$/;
@@ -254,7 +252,7 @@ function bridgeNotRunning(error) {
   }
   return Object.assign(error,details);
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false, signal=null) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
     const context=adminRequestContext(route,method,payload);
@@ -286,7 +284,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -297,6 +295,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
       else req.setTimeout(timeoutMs,expire);
     }
+    if(signal) { const gone=()=>req.destroy(Object.assign(new Error('admin request abandoned'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})); if(signal.aborted) gone(); else signal.addEventListener('abort',gone,{once:true}); }
     req.on('error',transportFailure); req.end(bytes);
   });
 }
@@ -532,7 +531,7 @@ function nativeInboxReceipts(producer) {
   }
   return [...owned.values()];
 }
-const peekInboxPage=(items,timeoutMs)=>request('/owner-states','POST',{items},{},timeoutMs,true);
+const peekInboxPage=(items,timeoutMs,signal)=>request('/owner-states','POST',{items},{},timeoutMs,true,signal);
 
 // A failure worth retrying: the bridge restarting (transport) or unavailable (5xx).
 const transient=e=>e.kind==='transport'||e.http_status>=500;
@@ -562,23 +561,27 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
   return {states,refill:{held}};
 }
 const inboxStreamPageCap=50;
+// `--installation ID` reads the stream as that paired installation; without it the bridge picks the one active installation.
+const inboxStreamRoute=path=>args.includes('--installation')?`${path}?installation=${encodeURIComponent(option('--installation'))}`:path;
 // Reads the owner inbox stream from its server-stored position without acknowledging it. A bridge that predates the
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
-  const out={pages:[],states:[],gaps:[],held:[]};
+  const out={pages:[],states:[],gaps:[],held:[],parked:[]};
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
-      const got=await request('/owner-inbox','GET',null,headers);
+      const got=await request(inboxStreamRoute('/owner-inbox'),'GET',null,headers);
       const page=got.page;
       // Held entries and standing parked entries come back on every page; they alone do not stop the walk.
       const seen=new Set(out.held.map(h=>h.request_id));
       if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
+        if(!out.parked.length) out.parked=page.parked_effects??[];
         out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
       out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
+      if(!out.parked.length) out.parked=page.parked_effects??[];
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }
@@ -586,12 +589,27 @@ async function readOwnerInboxStream() {
   return out;
 }
 async function acknowledgeOwnerInboxPage(page,headers) {
-  try { await request('/owner-inbox/ack','POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness}},headers); return true; }
+  try { await request(inboxStreamRoute('/owner-inbox/ack'),'POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness,installation:page.installation,scope_generation:page.scope_generation}},headers); return true; }
   catch { return false; }
 }
 async function acknowledgeOwnerInboxStream(stream) {
   if(!stream.pages.length) return;
   try { await acknowledgeOwnerInboxPage(stream.pages.at(-1),{'x-operator-key':operator()}); } catch {}
+}
+// The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
+// files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
+// has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
+async function readRecentWindow(cutoff) {
+  let got;
+  try { got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()}); }
+  catch { return null; }
+  if(!Array.isArray(got?.ids)) return null;
+  const receiptsFor=[];
+  for(const id of got.ids) {
+    let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
+    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
+  }
+  return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true};
 }
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
@@ -600,7 +618,7 @@ async function inbox() {
     if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
-  const valued=['--producer','--since','--before','--consumer'];
+  const valued=['--producer','--since','--before','--consumer','--installation'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':flag==='--consumer'?'invalid --consumer':`${flag} requires a time`);
   }});
@@ -619,14 +637,18 @@ async function inbox() {
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
-  const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
+  const legacy={on:false};
+  // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
+  // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
+  const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
+  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
   if(!markRead) {
-    const owned=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+    const owned=new Map(nativeInboxReceipts(producer).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -634,7 +656,7 @@ async function inbox() {
     if(read.partial_read) process.exitCode=1;
     // The bridge's own inbox stream answers "what have I not read" for the whole owner, so a lost receipt file loses
     // nothing. A producer-scoped view shows only part of the owner's stream and so neither reads nor acknowledges it.
-    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[]};
+    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[],parked:[]};
     const have=new Set(read.states.map(x=>x.request_id));
     const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
     const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
@@ -642,7 +664,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -654,10 +676,13 @@ async function inbox() {
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
 async function inboxNotice() {
   try {
-    const owned=new Map(nativeInboxReceipts(null).map(r=>[r.id,r]));
-    for(const receipt of producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
+    // bridge without the route (null) is walked receipt by receipt.
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs);
+    const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
+    for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     if(!owned.size) return {notice:null,items:[]};
-    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
@@ -969,6 +994,9 @@ async function main() {
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
         if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
+      // Guided order (v3 line 750): a home with no bridge and no worker hears the setup step before any requester refusal below.
+      // A responding bridge is authoritative even if the CLI has no local profile. A retry with a saved receipt skips this.
+      if(!dryRun&&!fs.existsSync(receiptPath(id))&&!workerSetup().configured&&!(await socketListening(socket)))await request('/status');
       // The bridge's own admission rule decides, so the two cannot disagree (v3 lines 59 and 62): before the W1 cutover release a
       // contract-version-1 job with no consumer is sent without one and admitted as unnamed-legacy; from it, it is refused here.
       if(!consumer&&!dryRun&&admissionConsumer(undefined,body.schema_version,!w1LegacyAdmissionClosed())===UNNAMED_LEGACY)
@@ -994,10 +1022,8 @@ async function main() {
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       let localWorkers=null;
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
+        // A disconnected unconfigured home was already diagnosed before the requester checks above.
         const {workersFile,configured}=workerSetup();
-        // A responding bridge is authoritative even if the CLI has no local profile.
-        // Before creating an owner receipt, diagnose a disconnected unconfigured home.
-        if(!configured&&!(await socketListening(socket)))await request('/status');
         if(configured||body.inputs.length||routing||revisesGiven||followsGiven||afterGiven)localWorkers=workersFile;
       }
       if(localWorkers) {
@@ -1057,7 +1083,7 @@ async function main() {
       const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
       if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1199,6 +1225,7 @@ async function main() {
       break;
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
+    case 'delete': { const id=args[0]; if(!id) throw new Error('delete requires request id'); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); break; }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       if(supportMode) {
@@ -1221,7 +1248,7 @@ async function main() {
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
-        const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500});
+        const recovery=await readInboxPages(native,peekInboxPage,{budgetMs:500,hardCapMs:500});
         if(!recovery.legacy) {
           const available=buildInbox(recovery.states,'native').counts.finished_unread;
           result={...result,native_results_available:available,
@@ -1312,7 +1339,10 @@ async function main() {
       if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
         readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
-        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
+        // v3 W2.3: the requester tool sets DALAN_ANSWERED_BY=model for its model caller; the bridge then needs opt-in, budget and exact authority.
+        post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'
+          ?{...envelope,answered_by:'model',authority:{request_id:id,question_id:questionId,epoch:listing.questions.find(q=>q.question_id===questionId).epoch,
+            answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
         readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }
     case 'tell': {
@@ -1385,8 +1415,9 @@ async function main() {
       const count=(value,name)=>{ if(!/^\d+$/.test(value??'')) throw new Error(`${name} must be a whole number`); return Number(value); };
       if(sub==='show'&&!rest.length) {
         result=await request('/pool','GET',null,headers);
-        const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w]));
-        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}`:'')(widths.get(p.pool))}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
+        const inactive=result.w1_live===false?' [recorded, not in force: the W1 go-live switch is off]':'';
+        const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w])),starts=new Map((result.route_pending_starts??[]).map(w=>[w.worker,w]));
+        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll${inactive} (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}\n  pending-start: ${(s=>s?.qualified?`${s.pending_start_ms} ms${inactive} (owner record: ${s.evidence})`:'unqualified (the bridge-wide start bound applies)')(starts.get(p.pool))}`:'')(widths.get(p.pool))}${(a=>a?`\n  seat accounting: ${Object.entries(a.counts).filter(([,n])=>n).map(([k,n])=>`${k.replace(/_/g,' ')} ${n}`).join(', ')||'no claims'}${a.unaccounted.length?` (UNACCOUNTED, report this: ${a.unaccounted.join(', ')})`:''}${a.unmarked.length?` (unmarked, written before the disclosure mark: ${a.unmarked.length})`:''}`:'')(p.charge_accounting)}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
       } else if(sub==='set-cap') { const g=generation(); if(rest.length!==2) throw new Error('usage: dalan pool set-cap WORKER K|live --generation N'); result=await request('/pool','POST',{op:'set_cap',pool:rest[0],cap_k:rest[1]==='live'?null:count(rest[1],'K'),generation:g},headers); }
       else if(sub==='set-width') {
         // W1-03: how many jobs one poll of this worker's route may start. "default" removes the record (width 1).
@@ -1394,15 +1425,22 @@ async function main() {
         if(rest.length!==2) throw new Error('usage: dalan pool set-width WORKER N|default --evidence "why" --generation N');
         result=await request('/pool','POST',{op:'set_width',pool:rest[0],width:rest[1]==='default'?null:count(rest[1],'width'),evidence,generation:g},headers);
       }
+      else if(sub==='set-start') {
+        // W1-17: the route's pending-start bound in milliseconds (at most 90000). "default" returns the route to the bridge-wide start bound.
+        const g=generation(), i=rest.indexOf('--evidence'); const evidence=i<0?undefined:rest[i+1]; if(i>=0) rest.splice(i,2);
+        if(rest.length!==2) throw new Error('usage: dalan pool set-start WORKER MS|default --evidence "why" --generation N');
+        result=await request('/pool','POST',{op:'set_pending_start',pool:rest[0],pending_start_ms:rest[1]==='default'?null:count(rest[1],'MS'),evidence,generation:g},headers);
+      }
       else if(sub==='enroll-tenant') { const g=generation(), i=rest.indexOf('--cap'); const cap=i<0?null:count(rest[i+1],'--cap'); if(i>=0) rest.splice(i,2); if(rest.length!==2) throw new Error('usage: dalan pool enroll-tenant WORKER TENANT [--cap C] --generation N'); result=await request('/pool','POST',{op:'enroll_tenant',pool:rest[0],tenant:rest[1],cap_c:cap,generation:g},headers); }
-      else throw new Error('pool takes show, set-cap WORKER K|live, set-width WORKER N|default --evidence TEXT or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
+      else throw new Error('pool takes show, set-cap WORKER K|live, set-width WORKER N|default --evidence TEXT, set-start WORKER MS|default --evidence TEXT or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
       break;
     }
     case 'settlement': {
-      const action=args[0];
-      if(action==='ack'){ if(args.length!==2||!/^inc_[0-9a-f-]{36}$/.test(args[1])) throw new Error('settlement ack requires one incident id (inc_...)'); }
-      else if(!['attest-clock','reconcile-version'].includes(action)||args.length!==1) throw new Error('settlement requires ack INCIDENT_ID, attest-clock or reconcile-version');
-      result=await request('/settlement','POST',{action,...(action==='ack'?{incident_id:args[1]}:{})},{'x-operator-key':operator()}); break;
+      const sargs=args.filter(a=>a!=='--json'), action=sargs[0];
+      if(action==='ack'){ if(sargs.length!==2||!/^inc_[0-9a-f-]{36}$/.test(sargs[1])) throw new Error('settlement ack requires one incident id (inc_...)'); }
+      else if(['reconcile','attest-unable'].includes(action)){ if(sargs.length!==2||!existingRequestId.test(sargs[1])) throw new Error(`settlement ${action} requires one request id`); }
+      else if(!['attest-clock','reconcile-version'].includes(action)||sargs.length!==1) throw new Error('settlement requires ack INCIDENT_ID, attest-clock, reconcile-version, reconcile REQUEST_ID or attest-unable REQUEST_ID');
+      result=await request('/settlement','POST',{action,...(action==='ack'?{incident_id:sargs[1]}:['reconcile','attest-unable'].includes(action)?{request_id:sargs[1]}:{})},{'x-operator-key':operator()}); break;
     }
     case 'input': {
       const [action,artifactId,...extra]=args.filter(a=>a!=='--json');
@@ -1477,14 +1515,11 @@ async function main() {
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
          parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
-      // The owner's per-repository choice for a base that moved lives in steward.json; an invalid file stops here, naming its fix.
-      const {loadStewardPolicy}=await import('../src/steward-policy.mjs'), {baseAdvanceOf,stewardPolicyFile}=await import('../src/steward-cli.mjs');
-      const baseAdvanceFor=baseAdvanceOf(loadStewardPolicy(stewardPolicyFile(home)));
       const headers={'x-owner-capability':receipt(id).token};
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
-        baseAdvanceFor, ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
+        ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
@@ -1498,7 +1533,7 @@ async function main() {
         const reason=refused??result.decision.reason;
         const help=publicationReasonHelp(reason,id,parsed.get('--dir')||'DIR');
         const message=result.pr_url ? 'Draft pull request: '+result.pr_url
-          : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')
+          : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
           : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'');
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
@@ -1939,4 +1974,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

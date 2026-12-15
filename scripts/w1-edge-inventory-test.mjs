@@ -45,9 +45,11 @@ const TOOLS={
   list_pending:{kind:'readback'},
   get:{kind:'readback'},
   ack_message:{kind:'readback'},
-  list_tools:{kind:'worker_grant'},
-  call_tool_read:{kind:'worker_grant'},
-  call_tool_write:{kind:'worker_grant'},
+  // W1-20: these two edges disclose or use effect-capable authority with no claim write of their own, so the Store commits the
+  // effect-capable disclosure mark (Store.markWorkerExposure) before the reply or the dispatch.
+  list_tools:{kind:'claim_edge',entry:'store.markWorkerExposure('},
+  call_tool_read:{kind:'claim_edge',entry:'store.markWorkerExposure('},
+  call_tool_write:{kind:'claim_edge',entry:'store.markWorkerExposure('},
   notify_owner:{kind:'worker_grant'},
   t3_thread_list:{kind:'worker_grant'},
   t3_thread_read:{kind:'worker_grant'},
@@ -75,13 +77,13 @@ const REGISTRY_HANDLERS={
 // public). /a2a-worker/step: operator-driven bridge-as-worker; its adapter asserts the claim (a2a-worker-adapter.mjs).
 // /protocol/service/: capability-header protocol services for native protocol jobs.
 const WORKER_HTTP={'/a2a-worker/step':'operator_driven_claim_edge','/protocol/service/':'protocol_capability'};
-const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/inputs','/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
-  '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims',
+const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/inputs','/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/clarification-optin','/owner-inbox/recent','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
+  '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims','/delete',
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/approved','/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
   '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/inbox','/continuing/inbox/ack','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
-  '/owner-states','/pause','/pool','/publication/complete','/publication/observe','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
+  '/owner-states','/pause','/pool','/publication/check','/publication/complete','/publication/observe','/publication/peek','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
   '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
   '/verify-stops','/wait','/.well-known/oauth-protected-resource']);

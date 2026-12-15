@@ -26,10 +26,18 @@ const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true
 // resolve inside it. The copy sits outside the default database location, so the default-home migration guard does not apply.
 const privateHome = dir => ({ HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache') });
 
+// What the owner needs from the child's stderr is the error line (which table, which step), not the tail of a stack trace that starts after it:
+// keep everything before the first stack frame, and fall back to the tail of the output when there is no frame.
+function childFailure(stderr) {
+  const text = String(stderr).trim();
+  const frame = text.search(/\n\s+at /);
+  return (frame > 0 ? text.slice(0, frame).trim() : text).slice(-600);
+}
+
 function runChild(node, args, timeout, dir) {
   return new Promise((resolve, reject) => {
     execFile(node, ['--input-type=module', '-e', CHILD, ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
-      (error, stdout, stderr) => error ? reject(new Error(`the candidate could not open a copy of your database: ${String(stderr || error.message).trim().slice(-600)}`)) : resolve(stdout));
+      (error, stdout, stderr) => error ? reject(new Error(`the candidate could not open a copy of your database: ${childFailure(stderr || error.message)}`)) : resolve(stdout));
   });
 }
 

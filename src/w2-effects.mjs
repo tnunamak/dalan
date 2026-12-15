@@ -1,7 +1,7 @@
 // W2 effect ledger: the one Store action ledger for automatic continuation and owner alerts (docs/design/target-architecture-v3.md:347).
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
 import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kinds.mjs';
@@ -10,6 +10,13 @@ import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kin
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
+});
+/** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
+ *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
+ *  binding allows a unit cost above 1 or an effect costs more than 1. Every counted effect adds its reserved cost, an effect whose
+ *  outcome is unknown (sending, uncertain) included: unknown acceptance is charged at its worst case, never refunded. */
+export const W2_COST_CEILINGS=Object.freeze({
+  continue:Object.freeze({chain:2,binding24h:4,owner24h:8}),
 });
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
@@ -25,9 +32,17 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
   turn_started:['used'],
   uncertain:['host_accepted','turn_started','used'], // readback only; no edge leaves uncertain to a retry
 });
+/** v3:Amendment 5 item 2: `host_accepted` and `turn_started` are claimed to the owner only once host receipt is live (a verified
+ *  host receipt for the route). Until then the owner-facing display shows `sent_unconfirmed` for both. The ledger itself keeps its
+ *  states; this constant gates only what is displayed. */
+export const HOST_RECEIPT_LIVE=true;
+export const UNCLAIMED_STAGE='sent_unconfirmed';
+export const displayStage=(state,live=HOST_RECEIPT_LIVE)=>!live&&(state==='host_accepted'||state==='turn_started')?UNCLAIMED_STAGE:state;
 /** v3:471: bound report text to 64 KiB. A start read above it holds with this typed reason and leaves the result in the inbox. */
 export const REPORT_TEXT_MAX_BYTES=64*1024;
 export const START_READ_MAX_BYTES=REPORT_TEXT_MAX_BYTES;
+/** States a start read may run in: before the host turn begins (reserved, sending) and after it was accepted. */
+export const START_READ_STATES=Object.freeze(['reserved','sending','host_accepted','turn_started']);
 export const REPORT_TOO_LARGE='inbox_only:report_too_large';
 /** v3:468: three delivery attempts per effect inside its window. Retry only from a definite pre-accept refusal, never after unknown acceptance. */
 export const MAX_DELIVERY_ATTEMPTS=3;
@@ -48,6 +63,7 @@ const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transac
 
 export function migrateW2Effects(db) {
   upgradeEffectsTable(db);
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS w2_bindings(
       binding_id TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('continue','attention')), route TEXT NOT NULL,
@@ -76,6 +92,7 @@ export function migrateW2Effects(db) {
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_update BEFORE UPDATE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_delete BEFORE DELETE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
   `);
+  if(!db.prepare("SELECT name FROM pragma_table_info('w2_effects')").all().some(c=>c.name==='fence_token')) db.exec('ALTER TABLE w2_effects ADD COLUMN fence_token TEXT');
 }
 
 /** Longest link walk we trust. A chain that does not end inside it is not given a root: the caller gets the job's own id,
@@ -157,7 +174,7 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
  *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
  *  quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
-  check(db,{binding,installationId=null,incarnation=null,credential=null,now}) {
+  check(db,{binding,installationId=null,incarnation=null,credential=null,now,needCredential=true}) {
     if(binding.kind==='attention') {
       const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
       return !policy.ok&&policy.reason==='inbox_only:quiet_hours'?{state:'held',reason:policy.reason}:null;
@@ -165,7 +182,7 @@ export const w2Gates=Object.freeze({
     const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
     if(!policy.ok) return {state:'held',reason:policy.reason};
     if(typeof installationId!=='string') return {state:'held',reason:'inbox_only:installation_missing'};
-    const installation=verifyInstallation(db,{installationId,incarnation,credential,now});
+    const installation=verifyInstallation(db,{installationId,incarnation,credential,now,needCredential});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
     if(installation.owner!==binding.owner_ref) return {state:'held',reason:'inbox_only:installation_owner_mismatch'};
     // Same-UID is visibly unqualified but still allowed to continue (v3:374 ruling); the continuation owner checks qualification at accept.
@@ -176,6 +193,8 @@ export const w2Gates=Object.freeze({
 /** Called by pairInstallation/depairInstallation inside their transaction. Nothing live calls those yet; the first caller passes
  *  `fence: w2EffectFence` (the installation owner wires it). Unstarted work is held; an effect already `sending` may have been
  *  accepted, so it stays counted as uncertain. */
+// A row that was ever fenced stays fenced: a retry holds this marker (plus random hex, so no caller can name it) until its own claim.
+const RETRY_PENDING='pending:';
 export function w2EffectFence(db,{installationId,incarnation,reason='installation_fenced',now=Date.now()}) {
   requireTransaction(db);
   const typed=`inbox_only:${reason==='incarnation_superseded'||reason==='depaired'?'installation_fenced':reason}`;
@@ -189,7 +208,7 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
+export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
     generation:r.generation,bindingId:r.binding_id,rootRef:r.root_ref,costCharged:COUNTING_STATES.includes(r.state)?r.cost:0});
@@ -211,7 +230,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
   }
 
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
-  function capRefusal({owner,kind,binding,rootRef,now}) {
+  function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
     const limits=W2_LIMITS[kind];
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
@@ -220,6 +239,13 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       if(count('root_ref=?',[rootRef])>=limits.chain) return 'inbox_only:budget_exhausted:chain';
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'inbox_only:budget_exhausted:binding';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'inbox_only:budget_exhausted:owner';
+      // Summed worst-case cost, over the same scopes. The effect itself is not in a counting state yet, so it is added here.
+      const ceilings=costCeilings.continue;
+      const spent=(where,args)=>db.prepare(`SELECT COALESCE(SUM(cost),0) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
+        .get(owner,kind,...args).n;
+      if(spent('root_ref=?',[rootRef])+cost>ceilings.chain) return 'inbox_only:budget_exhausted:cost_chain';
+      if(spent('binding_id=? AND reserved_ms>?',[binding.binding_id,since])+cost>ceilings.binding24h) return 'inbox_only:budget_exhausted:cost_binding';
+      if(spent('reserved_ms>?',[since])+cost>ceilings.owner24h) return 'inbox_only:budget_exhausted:cost_owner';
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
@@ -245,7 +271,9 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     return null;
   }
 
-  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null}) {
+  /** `fenced` (v3:404 "reject heartbeat-only takeover"): the first reserve of the occurrence gets a fence token, returned once as
+   *  `fence` and never to a replay. markSending then needs that token (and the binding generation it was reserved under). */
+  function reserve({owner,requestId,revision=0,eventId,kind,route,caller,bodyDigest,cost,installationId=null,incarnation=null,credential=null,sessionId=null,stopGeneration=null,fenced=false}) {
     requireTransaction(db);
     if(typeof owner!=='string'||!NAME.test(owner)||typeof requestId!=='string'||(requestId===''&&kind!=='attention')||
       typeof eventId!=='string'||!NAME.test(eventId)||!['continue','attention'].includes(kind)||typeof route!=='string'||
@@ -270,6 +298,14 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       if(binding&&binding.binding_id===existing.binding_id&&binding.generation===existing.generation&&existing.body_digest===bodyDigest) {
         // Native and receiver are two callers of one reserve: only the caller that acquired the reservation may replay it.
         if(existing.caller!==caller) return {state:'refused',reason:'occurrence_taken_by_other_caller',replayed:false};
+        // A retry scheduled after a pre-accept refusal replaced the old fence with a pending marker nobody holds (the first claimant is
+        // done with it). The next claim of the same caller, binding and digest swaps it for a fresh token, once; any later replay gets
+        // none and cannot start.
+        if(fenced&&existing.state==='reserved'&&existing.fence_token?.startsWith(RETRY_PENDING)&&existing.next_attempt_ms!==null) {
+          const fence=randomBytes(16).toString('hex');
+          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token=?').run(fence,existing.effect_key,existing.fence_token);
+          return {...view(existing,true),fence};
+        }
         return view(existing,true);
       }
       return {state:'refused',reason:'occurrence_conflict',replayed:false};
@@ -287,6 +323,12 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
         if(refusal) return {state:'refused',reason:refusal,replayed:false};
       }
     }
+    // v3:356: a job sealed `native_followed` (the MCP Tasks route) is exclusive native compatibility: no receiver continuation is
+    // ever armed for it, whatever binding or route asks. The mark is the immutable return record sealed at admission.
+    if(kind==='continue'&&caller==='receiver'&&requestId!==''&&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_return_binding'").get()&&
+      db.prepare("SELECT 1 FROM w2_return_binding WHERE request_id=? AND mode='native_followed'").get(requestId))
+      return {state:'inbox_only',reason:'inbox_only:native_followed_exclusive',replayed:false};
     // 2. default zero.
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};
     const limits=W2_LIMITS[kind];
@@ -296,12 +338,13 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
     const write=(state,reason)=>{
       const key=effectKeyOf(owner,requestId,revision,eventId,kind,binding.generation);
+      const fence=fenced&&state==='reserved'?randomBytes(16).toString('hex'):null;
       db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,
-        installation_id,incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        installation_id,incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms,fence_token)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(key,owner,requestId,revision,eventId,kind,binding.binding_id,binding.generation,bodyDigest,rootRef,caller,installationId,incarnation,
-          sessionId,stopGeneration,cost,state,reason,ready??now,expires,now,now);
-      return view(row(key),false);
+          sessionId,stopGeneration,cost,state,reason,ready??now,expires,now,now,fence);
+      return {...view(row(key),false),...(fence?{fence}:{})};
     };
     if(kind==='continue') {
       // 3. finite cost: unknown or unbounded cost is inbox only.
@@ -314,16 +357,24 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,now});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const capped=capRefusal({owner,kind,binding,rootRef,now});
+    const capped=capRefusal({owner,kind,binding,rootRef,now,cost});
     if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);
   }
 
   /** Why this effect may not start an attempt now, or null. Attempts are counted per occurrence across revisions. */
-  function sendRefusal(effectKey,now=clock()) {
+  function sendRefusal(effectKey,now=clock(),{fence}={}) {
     const current=row(effectKey);
     if(!current||current.state!=='reserved') return 'not_reserved';
+    if(current.fence_token) {
+      if(current.fence_token.startsWith(RETRY_PENDING)) return 'fence_required'; // a retry waits for its own claim; nobody holds a fence yet
+      // v3:404: only the holder of the fence starts, and only under the binding generation it was reserved under.
+      if(typeof fence!=='string') return 'fence_required';
+      if(fence!==current.fence_token) return 'fence_mismatch';
+      const bound=db.prepare('SELECT enabled,generation FROM w2_bindings WHERE binding_id=?').get(current.binding_id);
+      if(!bound||bound.enabled!==1||bound.generation!==current.generation) return 'epoch_fenced';
+    }
     if(now>=current.expires_ms) return 'window_expired';
     if(attemptsOf(current)>=MAX_DELIVERY_ATTEMPTS) return 'retry_attempts_exhausted';
     if(current.next_attempt_ms!==null&&now<current.next_attempt_ms) return 'retry_backoff';
@@ -332,8 +383,8 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
 
   /** reserved -> sending, durable before the first invocation, with the attempt recorded first (a crash between the two over-counts,
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
-  function markSending(effectKey) {
-    const now=clock(), refusal=sendRefusal(effectKey,now);
+  function markSending(effectKey,{fence}={}) {
+    const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
     }
@@ -349,7 +400,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
    *  ledger refuses a fourth attempt, an attempt past the window, a route over its fair retry share, and a retry with no cap room or
    *  failing the reservation gates. Backoff (exponential, bounded) and the host's retry-after become next_attempt_ms; markSending
    *  enforces it. The permit time never moves. */
-  function retry(effectKey,{retryAfterMs=0,installationId,incarnation,credential=null}={}) {
+  function retry(effectKey,{retryAfterMs=0,installationId,incarnation,credential=null,needCredential=true}={}) {
     requireTransaction(db);
     if(!NAT(retryAfterMs)) throw new Error('w2_retry_invalid_input');
     const last=row(effectKey), now=clock();
@@ -363,12 +414,12 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     if(last.action_kind==='continue'&&next>=last.expires_ms) return {ok:false,reason:'retry_window_expired'};
     const binding=db.prepare('SELECT * FROM w2_bindings WHERE binding_id=?').get(last.binding_id);
     if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
-    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now});
+    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now,needCredential});
     if(gated) return {ok:false,reason:gated.reason};
-    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now});
+    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
-    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
-      .run(next,now,effectKey).changes===1;
+    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,fence_token=CASE WHEN fence_token IS NULL THEN NULL ELSE ? END,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
+      .run(RETRY_PENDING+randomBytes(8).toString('hex'),next,now,effectKey).changes===1;
     return moved?{ok:true,effectKey,attempt:attemptsOf(last)+1,nextAttemptMs:next}:{ok:false,reason:'retry_not_after_rejection'};
   }
 
@@ -393,11 +444,14 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     return inObligationTransaction(db,()=>{ const changed=write(); if(changed) openW2EffectReconcile(db,effectKey); return changed; });
   }
 
-  /** Recheck at turn start (v3:358/375): window, exact size and digest, current authority. A typed refusal, never earlier bytes. */
+  /** Recheck at turn start (v3:358/375): window, exact size and digest, current authority. A typed refusal, never earlier bytes.
+   *  v3:412 "missing/oversize/withdrawn/invalid holds before host dispatch": the read may run on a reserved effect (the wake path
+   *  reads before it makes the effect `sending`), not only after the host accepted. `authorize` may name why it refuses
+   *  ({qualified:false,reason:'withdrawn'}); the default is authority_changed. */
   function startRead({effectKey,reference,size,sha256,authorize,loadBytes}) {
     const deny=reason=>({state:'withheld',reason});
     const current=row(effectKey);
-    if(!current||!['host_accepted','turn_started'].includes(current.state)) return deny('effect_not_accepted');
+    if(!current||!START_READ_STATES.includes(current.state)) return deny('effect_not_accepted');
     if(clock()>=current.expires_ms) return deny('window_expired');
     // v3:471: report text over 64 KiB is never delivered to the woken turn. The effect keeps its accepted state; the typed reason is
     // recorded on it and the result stays in the inbox.
@@ -406,9 +460,9 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       return {state:'held',reason:REPORT_TOO_LARGE};
     };
     if(NAT(size)&&size>START_READ_MAX_BYTES) return tooLarge();
-    if(!NAT(size)||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_unavailable');
+    if(!NAT(size)||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_invalid');
     let authority; try { authority=authorize?.(current,'start'); } catch { authority=null; }
-    if(authority?.qualified!==true) return deny('authority_changed');
+    if(authority?.qualified!==true) return deny(/^[a-z_]{1,40}$/.test(authority?.reason??'')?authority.reason:'authority_changed');
     let bytes; try { bytes=loadBytes(reference); } catch { return deny('reference_unavailable'); }
     if(Buffer.isBuffer(bytes)&&bytes.length>START_READ_MAX_BYTES) return tooLarge();
     if(!Buffer.isBuffer(bytes)||bytes.length!==size||sha(bytes)!==sha256) return deny('reference_changed');
@@ -432,7 +486,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:r.state,reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
+      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
     return out;
   }
 

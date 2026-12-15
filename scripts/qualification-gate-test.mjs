@@ -11,6 +11,7 @@ import addFormats from 'ajv-formats';
 import {CAPABILITY_NAMES,ADAPTER_CAPABILITY_NAMES,ADAPTER_QUALIFICATIONS} from '../src/execution.mjs';
 import {ROUTE_IDS,loadRouteRecords,stateProblems,capabilityProblems} from '../qualification/route-records.mjs';
 import {cancellationProblems,caseId,expectedCancellation} from '../qualification/cancellation-cases.mjs';
+import {checkCitations} from '../qualification/citations.mjs';
 
 const root=new URL('..',import.meta.url);
 const ajv=new Ajv({allErrors:true});addFormats(ajv);
@@ -102,6 +103,9 @@ for(const id of ['t3-child-worker-a','t3-child-worker-b','mcp-stdio','cli']) {
   assert(stateProblems(claimed).length>0,`${id}: a passed capability without a receipt must be refused`);
 }
 assert.equal(routeRecords.find(r=>r.route.route_id==='codex-lane').qualification.state,'not_run');
+// A note in a record that points at a line of source carries that line's hash: an edit above it fails here and names the note.
+const citationProblems=checkCitations();
+assert.equal(citationProblems.length,0,`a cited line of source changed; update the citation, or run node qualification/citations.mjs --rewrite if it is still the right line:\n${citationProblems.join('\n')}`);
 const protocol=records.find(r=>r.adapter_id==='protocol-v0');
 const observation={adapter:'protocol-v0',name:'identified_questions',declared:'yes',status:0,script:'scripts/question-lifecycle-http-e2e.mjs'};
 // Exercise the release decision on real receipt rows in a disposable store. A

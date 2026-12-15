@@ -1,0 +1,64 @@
+import { createHash } from 'node:crypto';
+
+// The names a publication is bound to at admission and at reserve (v3 W3: base_advance, the base branch, the binding record).
+// One small module with no dependencies, so the bridge store and the owner-side publish path read the same rules.
+
+// A branch name the pull request can target: one name, no path tricks, no trailing slash or .lock.
+export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
+
+// What the owner may choose per repository for a base that moved (v3:479, v3:595). Frozen with the job at admission.
+export const BASE_ADVANCE = Object.freeze(['allow_same_ref', 'archive_only', 'refuse']);
+// The value v3:595 offers as the default for a new job when the owner chose nothing. A job admitted before the value was frozen has
+// none, and publishes as `refuse` (v3:595: unbound legacy intent gets no automatic widening).
+export const DEFAULT_BASE_ADVANCE = 'allow_same_ref';
+export const LEGACY_BASE_ADVANCE = 'refuse';
+
+
+// The owner grant's policy revision (v3:447 "reviewed policy revision"): an id the owner chooses and bumps when the policy is
+// reviewed, plus a digest Dalan computes over the effective grant. The id says which review the owner meant; the digest says what
+// the grant actually held, so an edit that keeps the id still changes the revision.
+export const POLICY_REVISION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const grantRevision = grant => ({
+  id: grant.policy_revision,
+  digest: createHash('sha256').update(JSON.stringify({
+    mode: grant.mode, grant: [...new Set(grant.grant.map(entry => entry.toLowerCase()))].sort(), draft: grant.draft === true,
+  })).digest('hex'),
+});
+export const sameRevision = (a, b) => !!a && !!b && a.id === b.id && a.digest === b.digest;
+
+// What the local text scan that gates every outgoing byte is called (the rules themselves live in src/redaction.mjs and
+// materializePatch). Recorded with each publication so a later reader can tell which rules a pass or refusal was made under (W3-29).
+export const PUBLICATION_SCAN_RULES_VERSION = 'dalan-publication-text-scan-v1';
+
+// The immutable binding of one publication (v3:454, v3:471, W3-10, W3-29, W3-38), stored beside the ref identity in the ledger at
+// reserve. It is not part of the ref hash: the ref names an intent, the binding says what the intent was read against.
+// `target` is the first read of the publication target under the publisher login (src/publication-target.mjs).
+export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch }) {
+  const base = { repo_id: target.repo_id, owner_id: target.owner_id, ref: baseRef, oid: baseOid };
+  return {
+    schema: 'dalan.publication_binding.v1',
+    forge: 'github.com',
+    base: { ...base },
+    // Dalan publishes into the repository the work is for and nowhere else (no forks), so the head repository is the base repository.
+    head: { repo_id: target.repo_id, owner_id: target.owner_id },
+    repo_name_at_reserve: repo,
+    policy_revision: policyRevision ?? null,
+    base_advance: baseAdvance,
+    qualification: { state: qualification?.state ?? 'not_run', receipt_id: qualification?.receipt_id ?? null },
+    publisher: { principal: publisher.attestation.principal, credential_id: publisher.attestation.credential_id },
+    audience: { visibility: target.visibility },
+    outgoing: { head_digest: outgoingDigest },
+    scan: { rules_version: PUBLICATION_SCAN_RULES_VERSION, epoch: scanEpoch },
+  };
+}
+// What must still be true when the same publication is reserved again (the draft after the branch, or a run after a crash): the
+// forge instance, both repositories and their owners by ID (a rename keeps them, a deleted and recreated repository does not), the
+// base ref and commit, the policy revision, the base_advance mode and the publisher principal. Returns the names that differ.
+export function bindingMismatch(stored, fresh) {
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  return [
+    ['forge', stored.forge, fresh.forge], ['base', stored.base, fresh.base], ['head', stored.head, fresh.head],
+    ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
+    ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
+  ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
+}

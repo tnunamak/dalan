@@ -391,6 +391,8 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   if (!Number.isInteger(timeout_ms) || timeout_ms < 100 || timeout_ms > HOST_BUDGET_CEILINGS.wall_ms) throw new Error(`invalid timeout ${id}`);
   if (!Number.isInteger(output_bytes) || output_bytes < 1024 || output_bytes > 1048576) throw new Error(`invalid output cap ${id}`);
   if (check.readiness_argv !== undefined && !argvOk(check.readiness_argv)) throw new Error(`invalid readiness ${id}`);
+  // The owner names the exit code that means the check selected no tests; the bridge never guesses it from output.
+  if (check.no_tests_exit_code !== undefined && (!Number.isInteger(check.no_tests_exit_code) || check.no_tests_exit_code < 1 || check.no_tests_exit_code > 124)) throw new Error(`invalid no_tests_exit_code ${id}`);
   if (check.test_paths !== undefined && (!Array.isArray(check.test_paths) || !check.test_paths.length || !check.test_paths.every(relPath))) throw new Error(`invalid test_paths ${id}`);
   // A declared test file is a promise about what argv runs: it must be named in argv, so the id, the list and the command cannot drift apart.
   // Directories stay informational because a command like `npm run test:sandbox` reaches them through a script.
@@ -403,6 +405,7 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
     readiness_argv: check.readiness_argv || null,
+    ...(check.no_tests_exit_code === undefined ? {} : { no_tests_exit_code: check.no_tests_exit_code }),
     ...normalizeTestTemplate(check,id),
     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
   };
@@ -484,7 +487,7 @@ export function normalizeOwnerCheck(check, id) {
     const setting = [
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
-      ['invalid test_paths ', 'test_paths'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
+      ['invalid test_paths ', 'test_paths'], ['invalid no_tests_exit_code ', 'no_tests_exit_code'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
       ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
     const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';

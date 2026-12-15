@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
+import {Store} from '../src/store.mjs';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {fakeRunner} from './w2-fake-runner.mjs';
+import {fakeRunner,signed} from './w2-fake-runner.mjs';
 import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
-  reconcileAfterRestart,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
+  reconcileAfterRestart,recordReceipt,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
 
 const sha=v=>createHash('sha256').update(v).digest('hex');
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -19,13 +20,18 @@ const SESSION='11111111-2222-4333-8444-555555555555';
 const ROUTE=`resume:claude:${SESSION}`;
 const STOP=sha('stop-1');
 
-function world(t,{quiet=[]}={}) {
-  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
-  for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
-  // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
-  db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
+function world(t,{quiet=[],realStore=false}={}) {
   const clock={now:T0};
-  const store={db,transaction(fn){ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } }};
+  const dir=realStore?fs.mkdtempSync(path.join(os.tmpdir(),'w2-receipt-store-')):null;
+  const real=dir?new Store(path.join(dir,'store.db'),{now:()=>clock.now,random:()=>0.5,capacity:2}):null;
+  const db=real?.db??new DatabaseSync(':memory:');
+  t.after(()=>{ db.close(); if(dir) fs.rmSync(dir,{recursive:true,force:true}); });
+  if(!real) {
+    for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
+    // Lightweight fixture for protocol paths that do not use Store.integrated.
+    db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
+  }
+  const store=real??{db,transaction(fn){ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } }};
   const tx=fn=>store.transaction(fn);
   tx(()=>sealOwnerPolicy(db,{owner:'owner',timeZone:'UTC',quiet,presenceRequired:false,now:T0-1000}));
   const keys=generateReceiptKeyPair();
@@ -115,6 +121,40 @@ test('a receipt signed by another key is refused; the signed query readback sett
   const out=await deliver(w,runner);
   assert.equal(runner.calls.queries,1); assert.equal(out.state,'delivered');
   assert.deepEqual(w.db.prepare('SELECT stage,source FROM w2_host_receipts').all().map(r=>({...r})),[{stage:'turn_started',source:'query'}]);
+});
+
+// v3:425 audience/key-usage separation on the one installation key: a signature made for one use (auth proof, start receipt,
+// readback answer) never verifies as another.
+test('a signature made for one use is refused in the others: auth proof, receipt and readback answer', async t => {
+  const w=world(t), runner=fakeRunner(w,{dieAt:'after-accept'});
+  await deliver(w,runner);
+  const key=w.keyFor('req1'), effect=w.row(key);
+  assert.equal(effect.state,'uncertain');
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,stage:'turn_started'};
+  const receipt=signed(w.keys,kid,{...facts,session_id:SESSION,observed_at_ms:w.clock.now,receipt_id:'rcpt-0000000001'});
+  const answer=signed(w.keys,kid,{...facts,query_id:'qid-0000000001'});
+  const nonce=randomBytes(32).toString('base64url');
+  const authBytes=authMessage({nonce,installationId,incarnation,kid});
+  const authProof={payload_b64:authBytes.toString('base64url'),signature:sign(null,authBytes,createPrivateKey(w.keys.privateKeyPem)).toString('base64url'),kid};
+  const asReceipt=s=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now}));
+  const asAnswer=(s,queryId)=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now,source:'query',queryId}));
+  const asAuth=signature=>w.tx(()=>authenticateInstallation(w.db,{installationId,incarnation,kid,nonce,signature,now:w.clock.now}));
+  // An auth proof is not a receipt or an answer.
+  assert.equal(asReceipt(authProof).reason,'receipt_malformed');
+  assert.equal(asAnswer(authProof,'qid-0000000001').reason,'receipt_malformed');
+  // A receipt or an answer is not an auth proof, even over the bridge's own nonce.
+  assert.equal(asAuth(receipt.signature).reason,'receipt_signature_invalid');
+  assert.equal(asAuth(answer.signature).reason,'receipt_signature_invalid');
+  // A receipt is not an answer to a query, and an answer is not a receipt, nor an answer to another query.
+  assert.equal(asAnswer(receipt,'qid-0000000001').reason,'query_id_mismatch');
+  assert.equal(asReceipt(answer).reason,'receipt_malformed');
+  assert.equal(asAnswer(answer,'qid-0000000002').reason,'query_id_mismatch');
+  assert.equal(w.row(key).state,'uncertain','no cross-use signature moved the effect');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+  // Each signature still works for its own use.
+  assert.ok(asAuth(authProof.signature).credential);
+  assert.equal(asAnswer(answer,'qid-0000000001').state,'turn_started');
 });
 
 test('an accepted start with no receipt and no readback stays uncertain and is never sent again', async t => {
@@ -239,6 +279,24 @@ test('an owner use recorded before the turn_started receipt makes the turn used 
   assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch').get().n,0,'a used turn opens no fetch watch');
 });
 
+test('the real Store owner use before the host receipt promotes the exact effect without leaving a watch', async t => {
+  const w=world(t,{realStore:true}), id='req1';
+  w.store.submit({schema_version:1,request_id:id,brief:'inert owner-use fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  let use=null;
+  const runner=fakeRunner(w,{before:{receipt:()=>{
+    assert.equal(w.row(w.keyFor(id)).state,'host_accepted');
+    use=w.store.integrated(id,'fixture owner accepted result',{revision:'a'.repeat(40),receipt:'fixture@result'});
+    assert.equal(w.row(w.keyFor(id)).state,'host_accepted','nothing has started yet');
+  }}});
+  assert.equal((await deliver(w,runner,{requestId:id})).state,'delivered');
+  assert.equal(use?.duplicate,false);
+  assert.equal(w.db.prepare('SELECT type FROM lifecycle_events WHERE request_id=? AND type=?').get(id,'integrated').type,'integrated');
+  assert.equal(w.db.prepare('SELECT revision FROM owner_use_receipts WHERE request_id=?').get(id).revision,'a'.repeat(40));
+  const effect=w.row(w.keyFor(id));
+  assert.equal(effect.state,'used'); assert.equal(effect.reason,'used:owner_integrated');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch WHERE request_id=? AND fetched_ms IS NULL AND missed_ms IS NULL').get(id).n,0);
+});
+
 test('an owner use recorded while the start was uncertain makes the turn used when the readback settles it', async t => {
   const w=world(t);
   assert.equal((await deliver(w,fakeRunner(w,{dieAt:'after-accept'}))).state,'uncertain');
@@ -246,6 +304,39 @@ test('an owner use recorded while the start was uncertain makes the turn used wh
   const late=fakeRunner(w,{queryStage:'turn_started'});
   await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now});
   assert.equal(w.row(w.keyFor('req1')).state,'used');
+});
+
+test('a past-due fetch watch without an effect still closes and holds the installation', async t => {
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const {describeInstallation}=await import('../src/w2-installation.mjs');
+  const w=world(t), key=w.keyFor('req1');
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  // Simulate an orphan left by a repair or retention issue, not an owner override.
+  w.db.exec('PRAGMA foreign_keys=OFF');
+  try { w.db.prepare('DELETE FROM w2_effects WHERE effect_key=?').run(key); }
+  finally { w.db.exec('PRAGMA foreign_keys=ON'); }
+  const now=T0+RESUME_FETCH_WINDOW_MS;
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now})),1);
+  assert.equal(w.db.prepare('SELECT missed_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(key).missed_ms,now);
+  assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold?.reason,'resume_no_fetch');
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now})),0,'the orphan is settled only once');
+});
+
+test('a watch without an effect does not hold again once the owner turned wake on after its deadline', async t => {
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const {describeInstallation}=await import('../src/w2-installation.mjs');
+  const w=world(t), key=w.keyFor('req1');
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  w.db.exec('PRAGMA foreign_keys=OFF');
+  try { w.db.prepare('DELETE FROM w2_effects WHERE effect_key=?').run(key); }
+  finally { w.db.exec('PRAGMA foreign_keys=ON'); }
+  const {deadline_ms:deadline}=w.db.prepare('SELECT deadline_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(key);
+  // The sweep ran late (bridge down); the owner turned wake off and on after the deadline, before it ran.
+  w.clock.now=deadline+1; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  const now=T0+RESUME_FETCH_WINDOW_MS+60_000;
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now})),1);
+  assert.notEqual(w.db.prepare('SELECT missed_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(key).missed_ms,null);
+  assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold??null,null,'the owner already decided after it');
 });
 
 // The host's wall clock jumps forward when it resumes from sleep; the effect ledger's clock does not. Whether a turn came

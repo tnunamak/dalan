@@ -1,6 +1,6 @@
 # OpenCode
 
-[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; the JSON below shows the older shape that `dalan setup --client opencode` still prints. On v2.5, nest the `dalan` object under `"servers"`, or run `opencode mcp add --global dalan -- dalan mcp --client opencode`.
+[OpenCode](https://opencode.ai/) runs Dalan's local MCP server, so an OpenCode session can hand a whole job to your hosted worker and read the result back as tool calls. OpenCode configures MCP servers in the `"mcp"` block of its `opencode.json` (global: `$XDG_CONFIG_HOME/opencode/opencode.json`, usually `~/.config/opencode/opencode.json`; or a project `opencode.json`). Dalan registers there as an ordinary `type: "local"` stdio server. OpenCode v2.5 reads servers from `mcp.servers.<name>` and ignores the older `mcp.<name>` shape; `dalan setup --client opencode` writes and prints the v2.5 shape and removes a stale `mcp.dalan` it finds. On an older OpenCode that still reads `mcp.<name>`, move the `dalan` object up one level.
 
 OpenCode has no native MCP Tasks and no push channel, and it does not surface MCP elicitation. Dalan degrades cleanly: the delegation task tool stays off, the plain tools do the work, and you learn a job finished by calling `dalan_wait`, which holds for up to 295 seconds and can be called again. OpenCode has a shell, so every command-line feature works from inside it.
 
@@ -26,16 +26,18 @@ Limits: no background push, so a finished job waits until the agent calls `dalan
    dalan setup --client opencode --write
    ```
 
-   which merges only the `mcp.dalan` key into your global `opencode.json` and keeps every server and setting already there, or run `dalan setup --client opencode` to print the entry and merge it into the `"mcp"` block by hand, without replacing the block:
+   which merges only the `mcp.servers.dalan` key into your global `opencode.json` and keeps every server and setting already there, or run `dalan setup --client opencode` to print the entry and merge it into the `"mcp"` block by hand, without replacing the block (the `"servers"` level is OpenCode v2.5's):
 
    ```json
    {
      "mcp": {
-       "dalan": {
-         "type": "local",
-         "command": ["dalan", "mcp", "--client", "opencode"],
-         "enabled": true,
-         "timeout": 305000
+       "servers": {
+         "dalan": {
+           "type": "local",
+           "command": ["dalan", "mcp", "--client", "opencode"],
+           "enabled": true,
+           "timeout": 305000
+         }
        }
      }
    }

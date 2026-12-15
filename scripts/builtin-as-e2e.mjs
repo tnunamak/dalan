@@ -136,7 +136,7 @@ class Bridge {
     this.exited = null; this.stderr = '';
     const child = gate
       ? armStartBarrier(fork('src/server.mjs', [], { cwd: repo, env: { ...this.env, AS_START_GATE: gate }, execArgv: ['--import', barrierPreload], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }))
-      : spawn(process.execPath, [...(this.clockFile ? ['--import', clockModule] : []), 'src/server.mjs'], { cwd: repo, env: { ...this.env, ...(this.clockFile ? { AS_TEST_CLOCK: this.clockFile } : {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
+      : spawn(process.execPath, [...(this.clockFile ? ['--import', clockModule] : []), 'src/server.mjs'], { cwd: repo, env: { ...this.env, ...(this.clockFile ? { AS_TEST_CLOCK: this.clockFile, CONFORMANCE_CLOCK_FILE: this.clockFile } : {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
     this.child = child;
     let ready = false;
     child.stdout.on('data', b => { if (/MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):\d+/.test(String(b))) ready = true; });
@@ -612,6 +612,14 @@ try {
   await check('9b', 'offline rotation retains real ID tokens and every captured cookie for their full lifetimes; new artifacts use the new keys', async () => {
     const jwksFile = path.join(main.config, 'as-jwks.json'), cookieFile = path.join(main.config, 'as-cookie-keys.json');
     await main.stop();
+    // The faked clock also drives the bridge's elapsed time (CONFORMANCE_CLOCK_FILE), so a jump is not a W4 clock fault.
+    // The settlement clock was anchored on the real clock and boot by the checks before this one. This check moves to a test
+    // clock, which the bridge would rightly treat as a clock fault and refuse new pairings for; the fixture forgets that anchor
+    // for its own step only, exactly as the teardown below does on the way back.
+    if (main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length > 0) {
+      main.bridgeDb('DROP TRIGGER IF EXISTS w1_witness_settlement_clock_delete');
+      main.bridgeDb('DELETE FROM settlement_clock');
+    }
     main.clockFile = path.join(root, 'clock');
     const issuedAt = Math.floor(Date.now() / 1000) * 1000;
     const clock = ms => fs.writeFileSync(main.clockFile, String(ms));

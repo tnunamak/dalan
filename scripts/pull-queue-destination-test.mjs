@@ -9,7 +9,8 @@ import {routingPolicy} from '../src/pull-queue.mjs';
 const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pull-dest-'));
 const declaration={provider:'Fixture provider',operator:'Fixture owner',data_categories:['assignment'],retention:'one day',training:'none',terms:'v1'};
 let connections={alpha:['conn-alpha'],beta:['conn-beta']},provider='Fixture provider';
-const profile=()=>parseWorkers({workers:{alpha:{destination:{...declaration,provider}},beta:{destination:declaration}},default_execution:'worker'},{builtin:true,builtinConnectionIds:worker=>connections[worker]});
+// alpha declares it cannot act outside Dalan, so an owner abandon is freed on the fence basis (W1-46) and the job regrants below.
+const profile=()=>parseWorkers({workers:{alpha:{unmediated_effects:false,destination:{...declaration,provider}},beta:{destination:declaration}},default_execution:'worker'},{builtin:true,builtinConnectionIds:worker=>connections[worker]});
 let current=profile(),now=Date.now();
 const store=new Store(path.join(dir,'store.db'),{workers:current,destinationProfile:()=>current,connectionIsLive:id=>Object.values(connections).flat().includes(id),now:()=>now});
 const admit=(worker,payload,execution,revision)=>{const snap=store.destinationSnapshot(worker,execution,payload);if(snap.revision!==revision||!snap.policy.allowed||!connections[worker].length)throw new Error('destination changed');};

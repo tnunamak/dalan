@@ -50,9 +50,17 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
     else if (!isRecord(holder[key])) throw new Error(`${file}: "${trail.join('.')}" is not an object; add the entry by hand`);
     holder = holder[key];
   }
+  // A client that moved its server list leaves `dalan` at the old key; drop only that entry, never other servers.
+  let stale = document;
+  for (const key of profile.config.staleKey ?? []) stale = isRecord(stale) ? stale[key] : undefined;
+  const dropStale = profile.config.staleKey && isRecord(stale) && stale !== holder && Object.hasOwn(stale, 'dalan');
+  // A stale entry that differs from ours may hold the user's own edits: same rule as a differing current entry.
+  if (dropStale && !util.isDeepStrictEqual(stale.dalan, entry) && !replaceExisting) return { action: 'conflict' };
+  if (dropStale) delete stale.dalan;
   if (Object.hasOwn(holder, 'dalan')) {
-    if (util.isDeepStrictEqual(holder.dalan, entry)) return { action: 'unchanged', text };
-    if (!replaceExisting) return { action: 'conflict' };
+    const same = util.isDeepStrictEqual(holder.dalan, entry);
+    if (same && !dropStale) return { action: 'unchanged', text };
+    if (!same && !replaceExisting) return { action: 'conflict' };
   }
   const action = Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
   holder.dalan = entry;

@@ -24,23 +24,27 @@ export const W1_PROTECTED_WRITES=[
   {table:'claims',guard:'store_witness',rules:'insert/update witnessed; no delete; request fixed (worker is fixed by claims_worker_immutable); epoch +1 only with a new claim id; claimed_at never moves back; a revived claim takes epoch+1',
     writers:['claimInTransaction (allocator/seal: grant, takeover)','startNextEpoch (resume, next epoch)','abandonInTransaction / releaseWorkerClaim (revoke/fence, finish)','setClaimDeadlineInTransaction / renewClaim / endLeaseNowInTransaction / refreshClaimActivity / recordToolActivity / recordSuccessfulClaimWork / progressInTransaction / observeClaimActivity (exposure/start/heartbeat)','initializeLeaseClock (startup sweep/clock)','destinationGrantedInTransaction']},
   {table:'stop_unproved_holds',guard:'store_witness',rules:'insert/update witnessed; no delete; keys and held_at fixed forward only; a resolved row (except holder_returned) is immutable apart from its successor link; resolved_at not before held_at',
-    writers:['holdStopUnprovedInTransaction (hold/sweep)','resolveStopUnprovedInTransaction (finish/settlement, release)','recordFencedRecovery','takePreviousRunNotice']},
+    writers:['holdStopUnprovedInTransaction (hold/sweep)','resolveStopUnprovedInTransaction (finish/settlement, release)','recordFencedRecovery','takePreviousRunNotice','markStopUnprovedHoldsAlerted (alerted_at only, open rows)']},
   {table:'fenced_call_refusals',guard:'store_witness',rules:'witnessed; no delete',writers:['recordFencedCallRefusal (revoke/fence audit)']},
   {table:'w1_holds',guard:'store_witness',rules:'witnessed; no delete; key columns and since fixed; cleared/expired set once',writers:['openAllocatorHold','clearAllocatorHold','expireAllocatorHolds (hold/sweep/clock)']},
   {table:'settlement_clock',guard:'store_witness',rules:'witnessed; no delete; the persisted trusted-time high-water never moves back',writers:['createSettlementClock in src/w4-clock.mjs (clock)']},
   {table:'w1_debt_reviews',guard:'store_witness',rules:'witnessed; append-only (no delete); decided row immutable; decided_at not before opened_at',writers:['openDebtReviewInTransaction','retire / retirementDecisionInTransaction','sweepDebtReviews','openLinkedReview (retirement and audit)']},
   {table:'w1_retirement_policy',guard:'pool_config',rules:'owner authority only; generation advances by one; updated_at never moves back; no delete',writers:['setRetirementPolicy (retirement-policy/risk-budget generation)']},
   {table:'w1_pools / w1_tenants / w1_pool_audit',guard:'pool_config',rules:'see src/w1-pool.mjs: witness, generation +1, append-only audit',writers:['setPoolCap','enrollTenant','recordDefaultPools (K/C_t, seat assignment, capability/profile enrollment)']},
+  {table:'w1_route_widths / w1_route_width_audit',guard:'pool_config',rules:'owner authority only, inside the configuration witness; generation advances by one; set_at never moves back; append-only audit; no delete',
+    writers:['setRouteWidth (seat/profile enrollment: the route reservation width)']},
+  {table:'lifecycle_events',guard:'not_guarded',rules:'append-only already (no update, no delete outside authorized retention). The retirement notice intent and the fence/stop audit are revoke_grant events written only by Store methods. A witness trigger would call a connection-local function, so every second connection that seeds a legacy row (scripts/decision-test.mjs) would fail with "no such function"; W1 v3-silent: a raw second connection can still append an event, it cannot change or delete one',
+    writers:['Store.lifecycle (retirementDecisionInTransaction notice, holdStopUnprovedInTransaction fence, stop proof)']},
   {table:'w1_exchanges',guard:'store_witness',rules:'witnessed; no delete; a disposed exchange is immutable',writers:['W1Exchanges.open / dispose (finish/settlement)']},
   {table:'w1_domain_pointer / w1_scan',guard:'store_witness',rules:'witnessed; the pointer generation never moves back; the pointer is not deleted',writers:['Store chooser: w1GateInTransaction (allocator pointer and scan)']},
   {table:'w1_service_counter',guard:'not_guarded',rules:'assignment and work-order admission triggers advance it for every writer by design (an enqueue or an admitted pull order by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
 // Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,
-// held_run_retirement, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
+// held_run_retirement, provider_physical_ceiling, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
 // once, so there is no Store transition to witness. W1 v3-silent: a restart with a larger worker_max_claims raises the
 // default K without a generation row; K itself (w1_pools) is witnessed.
-export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','requester_allowance'];
+export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','provider_physical_ceiling','requester_allowance'];
 
 // Registered by the Store on its own connection before any migration or write.
 export function registerStoreWitness(db,{stamp}) {
@@ -145,6 +149,18 @@ export function installStoreWitness(db) {
       BEGIN ${refuse('w1_retirement_policy needs the owner witness and advances one generation without backdating')}; END;
     CREATE TRIGGER IF NOT EXISTS w1_retirement_policy_no_delete BEFORE DELETE ON w1_retirement_policy
       BEGIN ${refuse('w1_retirement_policy rows are retained history')}; END;`);
+
+  // Route widths are seat/profile enrollment configuration: the pool configuration witness and owner authority, one generation
+  // step, no backdating (the generation and delete triggers are in src/w1-route-width.mjs); an audit row only with the witness.
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_insert BEFORE INSERT ON w1_route_widths
+      WHEN w1_pool_witness()=0 OR NEW.set_by NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_widths requires the owner configuration witness')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_update BEFORE UPDATE ON w1_route_widths
+      WHEN w1_pool_witness()=0 OR NEW.set_by NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_widths requires the owner configuration witness and one generation step')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_width_audit_witness_insert BEFORE INSERT ON w1_route_width_audit
+      WHEN w1_pool_witness()=0 OR NEW.actor NOT IN (${OWNER_AUTHORITIES})
+      BEGIN ${refuse('w1_route_width_audit requires the owner configuration witness')}; END;`);
 
   db.exec(`${guard('w1_exchanges')}
     CREATE TRIGGER IF NOT EXISTS w1_exchanges_disposed BEFORE UPDATE ON w1_exchanges

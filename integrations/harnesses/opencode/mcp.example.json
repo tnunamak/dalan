@@ -4,7 +4,10 @@
     "servers": {
       "dalan": {
         "type": "local",
-        "command": ["dalan", "mcp"],
+        "command": [
+          "dalan",
+          "mcp"
+        ],
         "enabled": true,
         "codemode": false,
         "timeout": 305000

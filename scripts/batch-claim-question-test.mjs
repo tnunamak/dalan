@@ -5,6 +5,9 @@
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 const fetch = fetchForPublicHost('dot-bridge.example.test');
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { createRequesterWorkRoute, handleFrame } from '../src/mcp-stdio.mjs';
 
@@ -72,6 +75,16 @@ try {
   const questions = await rpc('dalan_work_questions', { subagent_id: handle, request_id: id });
   assert.notEqual(questions.isError, true, JSON.stringify(questions));
   assert.ok(questions.structuredContent.questions.some(q => q.question_id === 'Q'), JSON.stringify(questions.structuredContent));
+  // v3 W2.3: the requester tool is a model's route. Without the owner's opt-in it is refused and the question stays parked.
+  const refusedAnswer = await rpc('dalan_work_answer', { subagent_id: handle, request_id: id, question_id: 'Q', text: 'Use option A.' });
+  assert.equal(refusedAnswer.isError, true, JSON.stringify(refusedAnswer));
+  assert.equal(adapter.q1('SELECT state FROM question_parks WHERE request_id=? AND question_id=?', id, 'Q')?.state, 'parked');
+  const operator = fs.readFileSync(path.join(adapter.home, '.config/dot-bridge/operator.key'), 'utf8').trim();
+  await new Promise((resolve, reject) => {
+    const body = JSON.stringify({ enabled: true });
+    const req = http.request({ socketPath: adapter.socket, method: 'POST', path: '/clarification-optin', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-operator-key': operator } }, res => { res.resume(); res.on('end', () => res.statusCode === 200 ? resolve() : reject(new Error('opt-in refused'))); });
+    req.on('error', reject); req.end(body);
+  });
   const answered = await rpc('dalan_work_answer', { subagent_id: handle, request_id: id, question_id: 'Q', text: 'Use option A.' });
   assert.notEqual(answered.isError, true, JSON.stringify(answered));
   assert.equal(adapter.q1('SELECT state FROM question_parks WHERE request_id=? AND question_id=?', id, 'Q')?.state, 'input_ready');

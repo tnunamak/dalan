@@ -15,7 +15,7 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { isLiteralScopePath, submissionLimits, matchesCredentialPathTerm, withheldRepoPath } from './submission-policy.mjs';
+import { isLiteralScopePath, submissionLimits, withheldRepoPath } from './submission-policy.mjs';
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
@@ -462,8 +462,9 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     if (policy.reason) throw new Refusal(policy.reason);
     denyPathTerms = policy.terms;
     const [marker,...body]=brief.split('\n');
+    // A name term never withholds a tracked file; admission applies the terms to paths that are not tracked at the pinned base.
     const hints=marker.trim().split(/[ 	]+/).slice(1)
-      .filter(file=>!matchesCredentialPathTerm(file,denyPathTerms)&&!withheldRepoPath(file));
+      .filter(file=>!withheldRepoPath(file));
     brief=[[BUILD_MARKER,...hints].join(' '),...body].join('\n');
   }
   // Identity is the requester's brief only; packed context and notes are presentation and never enter this hash.
@@ -581,16 +582,26 @@ function buildRepositoryPolicy(repo, env) {
   try { cfg = JSON.parse(fs.readFileSync(env.DALAN_ACP_REPO_CONFIG || env.DOT_ACP_REPO_CONFIG || defaultPath(os.homedir(),'.config/dot-bridge/producer.json'), 'utf8')); }
   catch { return {reason:'[dot-build] refused: the repo exclusion config is unreadable'}; }
   const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
-  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  const malformed = {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  const validTerms = value => Array.isArray(value) && value.every(x => typeof x === 'string' && x);
+  if (!validTerms(exclude) || !validTerms(terms)) return malformed;
+  const byRepo = new Map();
+  if (Object.hasOwn(cfg, 'deny_path_terms_by_repo')) {
+    const configured = cfg.deny_path_terms_by_repo;
+    if (configured === null || typeof configured !== 'object' || Array.isArray(configured)) return malformed;
+    for (const [key, value] of Object.entries(configured)) {
+      const normalized = key.toLowerCase();
+      if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(normalized) || !validTerms(value) || byRepo.has(normalized)) return malformed;
+      byRepo.set(normalized, value);
+    }
+  }
   if (exclude.some(g => glob(g).test(name))) return {reason:`[dot-build] refused: ${repo} is excluded by the repo exclusion config`};
-  return {terms};
+  return {terms: byRepo.get(name) ?? terms};
 }
+// Whether a repository may be built. Credential path terms never refuse a build: they cannot tell a tracked file from a new one
+// here, and admission applies them only to paths that are not tracked at the pinned base. `files` is kept for callers.
 export function buildIneligible(repo, files, env = process.env) {
-  const {reason, terms} = buildRepositoryPolicy(repo, env);
-  if (reason) return reason;
-  const hit = files.find(f => terms.some(t => f.toLowerCase().includes(t.toLowerCase())));
-  if (hit) return `[dot-build] refused: ${hit} matches a credential path term`;
-  return null;
+  return buildRepositoryPolicy(repo, env).reason ?? null;
 }
 const BUILD_OUTPUT = 'A patch: make the change with apply_patch, run the named check with run_check, then finish with a short summary, the check result and anything you could not do.';
 

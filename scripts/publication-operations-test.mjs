@@ -15,6 +15,7 @@ import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.m
 import { continuingPage } from '../src/continuing-events.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
@@ -38,6 +39,11 @@ function fixture(root) {
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
+    // W3-36: another writer takes the ref after the ls-remote check and before the push (a race file holds the commit it writes).
+    if(args.includes('push')&&fs.existsSync(${JSON.stringify(path.join(root, 'race'))})) {
+      const ref=args.at(-1).split(':').at(-1);
+      spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref',ref,fs.readFileSync(${JSON.stringify(path.join(root, 'race'))},'utf8').trim()]);
+    }
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
@@ -51,10 +57,10 @@ function fixture(root) {
       console.log(['${REPO}',sha,name,'${REPO}','main','open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   installFixturePublisher(grantFile);
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = id => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
@@ -77,7 +83,8 @@ function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
     return reply;
   };
   return { reserve: call('reserve', p => store.publication.reserve(p)), settle: call('settle', p => store.publication.settle(p)),
-    observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)) };
+    observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)),
+    check: call('check', p => store.publication.check(p)), peek: call('peek', p => store.publication.peek(p)) };
 }
 const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
@@ -129,9 +136,81 @@ test('W3-15 one durable intent per publication and one dispatch per stage', asyn
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('W3-35 the published branch is dalan/v1/<40 hex> from the stored intent fields, and no other name reaches the remote', async () => {
+  const root = tmp('w3-35-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const result = await f.publish(f.makeRow('ledger_ref_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    const [op] = store.publication.forRequest('ledger_ref_1');
+    const encoded = encodePublicationRef(op.intent_fields);
+    assert.match(encoded.ref, /^refs\/heads\/dalan\/v1\/[a-f0-9]{40}$/);
+    assert.equal(result.branch, encoded.ref.slice('refs/heads/'.length), 'the result names the derived branch');
+    assert.deepEqual(f.remoteBranches(), [encoded.ref], 'the only ref on the remote is the derived one, never dalan/<request id>');
+    assert.deepEqual(op.intent_fields.slice(0, 2), ['example-owner', 'github.com']);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 const steps = f => f.calls(/./).map(c => c[0] === 'ledger' ? 'ledger:' + c[1] + ':' + c[2] : c[0] === 'git' ? (c.includes('push') ? 'git:push' : null) : (c[1] === 'pr' && c[2] === 'create' ? 'gh:create' : null)).filter(Boolean);
 const refused = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected the publication to be refused'); };
 const ledgerLines = f => f.calls(/^\["ledger"/);
+
+test('W3-31 a missing ledger refuses before any write, and the claim is rechecked immediately before each send (W3-15, W3-42, W3-48)', async () => {
+  const root = tmp('w3-31m-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    // No ledger at all: nothing is pushed and no pull request is opened, and the refusal says so.
+    const f = fixture(root), store = openStore(root, clock);
+    for (const missing of [null, undefined]) {
+      const none = await f.publish(f.makeRow('ledger_none_1'), { ledger: missing });
+      assert.equal(none.published, false); assert.equal(none.outcome, 'refused_before_write'); assert.equal(none.refusal, 'ledger_missing'); assert.equal(none.patch_available, true);
+    }
+    assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0); assert.deepEqual(f.remoteBranches(), []);
+    // The order, with the ledger: reserve, recheck, send; then reserve, recheck, send for the draft.
+    const ok = await f.publish(f.makeRow('ledger_epoch_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(ok.published, true);
+    const seq = steps(f), at = name => seq.indexOf(name), lastAt = name => seq.lastIndexOf(name);
+    assert.ok(at('ledger:reserve:branch') < at('ledger:check:null') && at('ledger:check:null') < at('git:push'), 'branch: reserve, recheck, push: ' + seq);
+    assert.ok(at('ledger:reserve:draft') < lastAt('ledger:check:null') && lastAt('ledger:check:null') < at('gh:create'), 'draft: reserve, recheck, create: ' + seq);
+    // The epoch is stored and rises with each new claim of the same intent: branch claim 1, draft claim 2.
+    const [op] = store.publication.forRequest('ledger_epoch_1');
+    assert.equal(op.epoch, 2);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-48 a holder whose claim is no longer the current one sends nothing (stale epoch, lapsed lease), for the branch and for the draft', async () => {
+  const clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  const newerClaim = store => payload => {   // another holder took a newer claim between this holder's reserve and its send
+    store.db.prepare("UPDATE publication_operations SET claim_id='newer-holder',epoch=epoch+1 WHERE op_id=?").run(payload.id ? payload.id + '~1' : payload.request_id + '~1');
+  };
+  const cases = [
+    { id: 'ledger_stale_1', stage: 'branch', how: 'newer', pushes: 0, creates: 0 },
+    { id: 'ledger_stale_2', stage: 'draft', how: 'newer', pushes: 1, creates: 0 },
+    { id: 'ledger_stale_3', stage: 'branch', how: 'lapsed', pushes: 0, creates: 0 },
+    { id: 'ledger_stale_4', stage: 'draft', how: 'lapsed', pushes: 1, creates: 0 },
+  ];
+  for (const c of cases) {
+    const root = tmp('w3-48s-');
+    try {
+      const f = fixture(root), store = openStore(root, clock);
+      const act = c.how === 'newer' ? newerClaim(store) : () => { clock.t += PUBLICATION_CLAIM_MS + 1000; };
+      const ledger = ledgerOver(store, { trace: f.trace, hooks: { reserve: p => { if (p.stage === c.stage) act(p); } } });
+      const error = await refused(f.publish(f.makeRow(c.id), { ledger }));
+      assert.equal(error.publicationCode, 'ledger_refused', c.id + ': refused by the recheck'); assert.match(error.message, /newer claim/);
+      assert.equal(f.pushes(), c.pushes, c.id + ': pushes'); assert.equal(f.creates(), c.creates, c.id + ': pull requests');
+      if (c.stage === 'branch') { assert.deepEqual(f.remoteBranches(), []); assert.equal(error.outcome, 'refused_before_write'); }
+      const [op] = store.publication.forRequest(c.id);
+      if (c.how === 'newer') {
+        assert.equal(store.db.prepare('SELECT claim_id FROM publication_operations WHERE op_id=?').get(op.op_id).claim_id, 'newer-holder', 'the stale holder did not touch the newer claim');
+        assert.ok(op.epoch >= 2, 'the epoch never goes down'); assert.equal(op.terminal, null);
+      }
+      // The refused holder wrote nothing to the record either: no settle for a send that never happened.
+      assert.equal(ledgerLines(f).filter(l => l[1] === 'settle').length, c.stage === 'draft' ? 1 : 0, c.id + ': settles');
+      store.db.close();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
 
 test('W3-31 reserve before write: the push and the draft are sent only after a positive reply', async () => {
   const root = tmp('w3-31-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
@@ -268,6 +347,22 @@ test('W3-40 the deadlines are persisted at reservation, never reset, and at most
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('W3-36 a writer that creates the dalan/v1 ref between the check and the push is refused, and nothing is overwritten', async () => {
+  const root = tmp('w3-36-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    fs.writeFileSync(path.join(root, 'race'), f.base + '\n');
+    const err = await refused(f.publish(f.makeRow('ledger_race_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.ok(err, 'the push was refused');
+    assert.equal(f.creates(), 0, 'no pull request was opened');
+    const [op] = store.publication.forRequest('ledger_race_1');
+    assert.equal(f.remoteBranches().length, 1);
+    assert.equal(gitIn(path.join(root, 'remote.git'), 'rev-parse', op.branch_ref), f.base, 'the other writer\'s ref is untouched');
+    assert.ok(!store.publication.show(op.op_id).terminal || store.publication.show(op.op_id).terminal !== 'published');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('W3-43 a dispatch with no settle is uncertain and is read back read-only, never sent again', async () => {
   const root = tmp('w3-43-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {
@@ -275,7 +370,7 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     // The process dies after the push: every call to the Store after the reserve is lost.
     const inner = ledgerOver(store, { trace: f.trace });
     let reserved = false;
-    const dying = { reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+    const dying = { check: inner.check, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
       settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
     const first = await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: dying }));
     assert.ok(reserved); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
@@ -303,6 +398,38 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     assert.equal(two.stage, 'dispatch_uncertain'); assert.equal(two.terminal, null);
     assert.ok(two.observations.some(o => o.kind === 'branch_head' && o.data.head === null), 'absence is an observation, not a conclusion');
     s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-43 a branch head or a pull request that contradicts the intent ends the operation as observed_conflict, and nothing is sent', async () => {
+  const root = tmp('w3-43c-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    // Branch: the ref exists at another head while the dispatch is uncertain.
+    const id1 = uncertain(store, 'ledger_conf_1');
+    const read = store.publication.observe({ op_id: id1, kind: 'branch_head', head: sha(9) });
+    assert.equal(read.ok, true);
+    const one = store.publication.show(id1);
+    assert.equal(one.terminal, 'observed_conflict');
+    assert.deepEqual(one.terminal_detail, { stage: 'branch', expected: one.commit_oid, observed: sha(9) });
+    assert.equal(store.publication.reserve({ stage: 'draft', request_id: 'ledger_conf_1', repo: REPO, fields: one.intent_fields }).ok, false, 'no claim after a conflict');
+    // Draft: the pull request at the ref has another head or base than the intent.
+    const r = reserveBranch(store, 'ledger_conf_2'); assert.equal(r.ok, true);
+    assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'sent' }).ok, true);
+    store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: r.op.commit_oid });
+    const d = store.publication.reserve({ stage: 'draft', request_id: 'ledger_conf_2', repo: REPO, fields: r.op.intent_fields });
+    assert.equal(d.ok, true);
+    assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: d.claim, outcome: 'unknown' }).ok, true);
+    const seen = store.publication.observe({ op_id: r.op.op_id, kind: 'draft', exact: false, contradicts: true, pr_url: 'https://github.com/example-owner/example-repo/pull/7', head: sha(8), base: 'other' });
+    assert.equal(seen.ok, true);
+    const two = store.publication.show(r.op.op_id);
+    assert.equal(two.terminal, 'observed_conflict'); assert.equal(two.terminal_detail.stage, 'draft');
+    assert.ok(two.observations.some(o => o.kind === 'draft' && o.data.exact === false));
+    // A draft observation that does not contradict anything ends nothing.
+    const id3 = uncertain(store, 'ledger_conf_3');
+    store.publication.observe({ op_id: id3, kind: 'draft', exact: false });
+    assert.equal(store.publication.show(id3).terminal, null);
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -340,6 +467,181 @@ test('W3-44 an uncertain stage ends once as indeterminate, and late evidence is 
     const none = store.publication.observe({ op_id: bare, kind: 'branch_head', head: sha(2) });
     assert.equal(none.op.observations.at(-1).notice, 'no_destination');
     assert.equal(none.op.terminal, 'publication_indeterminate');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-44 an unresolved intent becomes indeterminate at its bound with no caller touching the ledger, and the late notice goes only to a destination that still holds its rights', async () => {
+  const root = tmp('w3-44b-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    admitJob(store, 'ledger_sweep_1');
+    const opId = uncertain(store, 'ledger_sweep_1');
+    // Nobody calls show, peek, reserve or observe: only the bridge's own periodic sweep runs, on the Store clock.
+    clock.t += PUBLICATION_RECONCILE_MS - 1000;
+    assert.equal(store.sweepPublications(), 0, 'not yet at the bound');
+    assert.equal(store.db.prepare('SELECT terminal FROM publication_operations WHERE op_id=?').get(opId).terminal, null);
+    clock.t += 1000;
+    assert.equal(store.sweepPublications(), 1);
+    const row = store.db.prepare('SELECT terminal,terminal_detail FROM publication_operations WHERE op_id=?').get(opId);
+    assert.equal(row.terminal, 'publication_indeterminate');
+    assert.deepEqual(JSON.parse(row.terminal_detail), { stage: 'branch', target: store.db.prepare('SELECT branch_ref FROM publication_operations WHERE op_id=?').get(opId).branch_ref, prior_effect: 'none', fence: 'retained' });
+    assert.equal(store.sweepPublications(), 0, 'ends once');
+    // An unsettled claim with no one calling lapses to uncertain by the same sweep, then ends at the bound.
+    admitJob(store, 'ledger_sweep_2');
+    const open = reserveBranch(store, 'ledger_sweep_2');
+    clock.t += PUBLICATION_CLAIM_MS + 1; store.sweepPublications();
+    assert.equal(store.db.prepare('SELECT stage FROM publication_operations WHERE op_id=?').get(open.op.op_id).stage, 'dispatch_uncertain');
+    clock.t += PUBLICATION_RECONCILE_MS; store.sweepPublications();
+    assert.equal(store.db.prepare('SELECT terminal FROM publication_operations WHERE op_id=?').get(open.op.op_id).terminal, 'publication_indeterminate');
+
+    // The later readback notice goes to the original W2 destination while it holds its rights, as a typed event a poll-only reader replays.
+    const events = id => continuingPage(store.db, id, { limit: 100 }).events.filter(e => e.kind === 'publication_evidence');
+    const ok = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(ok.op.observations.at(-1).notice, 'enqueued');
+    const replay = continuingPage(store.db, 'ledger_sweep_1', { after: 0, limit: 1 });
+    const first = continuingPage(store.db, 'ledger_sweep_1', { after: 0, limit: 100 }).events.filter(e => e.kind === 'publication_evidence');
+    assert.equal(first.length, 1); assert.equal(first[0].operation, opId); assert.ok(replay.next_cursor >= 0);
+
+    // The destination's rights lapsed (its retention ended): the notice is recorded undeliverable and sent nowhere.
+    admitJob(store, 'ledger_sweep_3');
+    store.db.prepare("INSERT INTO w2_return_terminal(request_id,receipt_id,outcome,occurred_ms) VALUES(?,?,?,?)").run('ledger_sweep_3', null, 'completed', clock.t - 31 * 86400000);
+    const lapsed = uncertain(store, 'ledger_sweep_3');
+    clock.t += PUBLICATION_RECONCILE_MS + 1; store.sweepPublications();
+    const before = store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n;
+    const none = store.publication.observe({ op_id: lapsed, kind: 'branch_head', head: sha(2) });
+    assert.equal(none.op.observations.at(-1).notice, 'undeliverable');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before, 'no event anywhere');
+    assert.equal(events('ledger_sweep_3').length, 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 a later owner selection that changes the base or narrows the effect is a new linked intent, never a broader one, and the first intent is unchanged', async () => {
+  const root = tmp('w3-18-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const effect = (declared, selected) => ({ schema: 'x', base: { ref: 'refs/heads/main' }, effect: { declared, selected } });
+    const first = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1'), binding: effect('draft', 'draft') });
+    assert.equal(first.ok, true);
+    store.publication.settle({ op_id: first.op.op_id, claim: first.claim, outcome: 'unknown' });
+    const before = JSON.stringify(store.publication.show(first.op.op_id));
+    const link = (reason, declared, selected) => ({ from: first.op.op_id, reason, declared, selected });
+    // The same number with another base is a collision (never a silent second intent) unless it is linked under a new number.
+    assert.equal(store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { base: sha(3) }) }).code, 'generation_conflict');
+    const other = intent('ledger_link_1', { generation: 2, base: sha(3) });
+    const second = store.publication.reserve({ stage: 'branch', ...other, binding: effect('draft', 'draft'), link: link('owner_base', 'draft', 'draft') });
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.op.generation, 2); assert.deepEqual(second.op.linked_from, link('owner_base', 'draft', 'draft'));
+    assert.equal(JSON.stringify(store.publication.show(first.op.op_id)), before, 'the original intent is unchanged');
+    // A link that names no change of base or effect is refused, and so is one that would do more than the job declared.
+    const same = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3 }), link: link('owner_base', 'draft', 'draft') });
+    assert.equal(same.code, 'link_not_a_selection');
+    const broaden = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3, base: sha(4) }), link: link('owner_base', 'branch', 'draft') });
+    assert.equal(broaden.code, 'broadens_declared_effect');
+    const strange = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3, base: sha(4) }), link: { from: 'other_job~1', reason: 'owner_base', declared: 'draft', selected: 'draft' } });
+    assert.equal(strange.code, 'intent_invalid');
+    assert.equal(store.publication.forRequest('ledger_link_1').length, 2, 'refusals created nothing');
+    // Narrowing: less than the earlier intent did, never more.
+    const narrower = store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 3 }), binding: effect('draft', 'branch'), link: link('owner_narrowed', 'draft', 'branch') });
+    assert.equal(narrower.ok, true); assert.equal(narrower.op.linked_from.reason, 'owner_narrowed');
+    assert.equal(store.publication.reserve({ stage: 'branch', ...intent('ledger_link_1', { generation: 4 }), link: { from: second.op.op_id, reason: 'owner_narrowed', declared: 'draft', selected: 'draft' } }).code, 'link_not_a_selection');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 materialize: --base chosen later after a first publication creates a linked intent under a new number, and a draft for a branch job writes nothing', async () => {
+  const root = tmp('w3-18b-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    gitIn(f.bare, 'branch', 'release', f.base);
+    const ledger = ledgerOver(store, { trace: f.trace });
+    const row = f.makeRow('ledger_sel_1');
+    const first = await f.publish(row, { ledger });
+    assert.equal(first.generation, 1); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    const op1 = store.publication.show('ledger_sel_1~1'), before = JSON.stringify(op1);
+    // The owner chooses another base, and a branch only, on the same job later.
+    const pushes = f.pushes();
+    const later = await f.publish(row, { ledger, prBase: 'release', branchOnly: true });
+    assert.equal(later.generation, 2, 'a new generation, not generation_conflict');
+    const op2 = store.publication.show('ledger_sel_1~2');
+    assert.equal(op2.linked_from.from, 'ledger_sel_1~1'); assert.equal(op2.linked_from.reason, 'owner_base');
+    assert.deepEqual(op2.linked_from, { from: 'ledger_sel_1~1', reason: 'owner_base', declared: 'draft', selected: 'branch' });
+    assert.equal(f.pushes(), pushes + 1); assert.equal(f.creates(), 1, 'branch only: no second pull request');
+    assert.equal(JSON.stringify(store.publication.show('ledger_sel_1~1')), before, 'the original intent is unchanged');
+    // A job that declared a branch is never given a draft by a later selection: nothing is written and no intent is created.
+    const branchJob = f.makeRow('ledger_sel_2'); branchJob.report.delegated_result.requirements.publication = 'branch';
+    const writes = { pushes: f.pushes(), creates: f.creates() };
+    const refusal = await f.publish(branchJob, { ledger, requireDraft: true });
+    assert.equal(refusal.published, false); assert.equal(refusal.reason, 'draft_not_requested');
+    assert.deepEqual({ pushes: f.pushes(), creates: f.creates() }, writes);
+    assert.equal(store.publication.forRequest('ledger_sel_2').length, 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-44 a destination whose relationship ended is undeliverable and gets no event', async () => {
+  const root = tmp('w3-44c-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    admitJob(store, 'ledger_ended_1');
+    store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES('rel_ended','[]','x','outbound_only','inbox_only','none',?,?)").run('2026-12-14T09:00:00Z', '2026-12-14T09:30:00Z');
+    store.db.prepare("UPDATE assignments SET relationship_id='rel_ended' WHERE request_id='ledger_ended_1'").run();
+    const opId = uncertain(store, 'ledger_ended_1');
+    clock.t += PUBLICATION_RECONCILE_MS + 1; store.sweepPublications();
+    const before = store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n;
+    const late = store.publication.observe({ op_id: opId, kind: 'branch_head', head: sha(2) });
+    assert.equal(late.op.observations.at(-1).notice, 'undeliverable');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-18 a retry of an uncertain linked run adopts its number, and a selection made while an earlier publication is unsettled writes nothing', async () => {
+  const root = tmp('w3-18c-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    gitIn(f.bare, 'branch', 'release', f.base);
+    const dyingAfterReserve = () => { const inner = ledgerOver(store, { trace: f.trace }); let reserved = false;
+      return { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+        settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } }; };
+    // Run 1 publishes fully (main). Run 2 chooses another base and dies after its push: generation 2, linked, uncertain.
+    const row = f.makeRow('ledger_adopt_1');
+    await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    await f.publish(row, { ledger: dyingAfterReserve(), prBase: 'release', branchOnly: true }).catch(() => {});
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    assert.equal(store.publication.show('ledger_adopt_1~2').stage, 'dispatch_uncertain');
+    const pushes = f.pushes();
+    // Run 3 asks for the same thing: it adopts generation 2 (the ledger's own rules apply), and mints no generation 3.
+    await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }), prBase: 'release', branchOnly: true }).catch(() => {});
+    assert.equal(store.publication.forRequest('ledger_adopt_1').length, 2, 'no third generation');
+    assert.equal(f.pushes(), pushes, 'read-only: nothing sent again');
+
+    // The log-absent path: run 1 never succeeded, so no publication-log row exists. A later --base meets an unsettled run 1 and writes nothing.
+    const g = fixture(tmp('w3-18d-')); const s2 = openStore(g.root, clock);
+    gitIn(g.bare, 'branch', 'release', g.base);
+    const dying2 = () => { const inner = ledgerOver(s2, { trace: g.trace }); let reserved = false;
+      return { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+        settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } }; };
+    const rowG = g.makeRow('ledger_adopt_2');
+    await refused(g.publish(rowG, { ledger: dying2() }));
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    const before = g.pushes();
+    const baseRefusal = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), prBase: 'release' }));
+    assert.equal(baseRefusal.refusal, 'earlier_publication_unresolved'); assert.match(baseRefusal.message, /generation 1/);
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
+    // Narrowing a draft whose first attempt is unsettled is refused the same way, with nothing sent.
+    const narrow = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), branchOnly: true }));
+    assert.equal(narrow.refusal, 'earlier_publication_unresolved');
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
+    assert.equal(s2.publication.forRequest('ledger_adopt_2').length, 1, 'no new intent was made');
+    // Past its bound, run 1 ends indeterminate: a send may still land late, so a later --base is still refused until the owner resolves it.
+    clock.t += 30 * 24 * 3600 * 1000; s2.sweepPublications();
+    assert.equal(s2.publication.show('ledger_adopt_2~1').terminal, 'publication_indeterminate');
+    const lateRefusal = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), prBase: 'release' }));
+    assert.equal(lateRefusal.refusal, 'earlier_publication_unresolved');
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
+    s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -423,6 +725,105 @@ test('W3-48 a process killed between the push and the settle can never lead to a
     assert.equal(final.publicationCode, 'uncertain');
     assert.equal(store.publication.show(opTwo.op_id).terminal, 'publication_indeterminate');
     assert.equal(f.pushes(), 2, 'no push after the kill, with or without a receipt'); assert.equal(f.creates(), 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-35 the ref encoding is pinned: the same fields give the same name, and any changed field, split or invalid value does not', () => {
+  const o = 'a'.repeat(40), c = 'b'.repeat(40);
+  const fields = ['o', 'github.com', 'head-ns', 'head', 'base-ns', 'base', 'refs/heads/main', o, 'work', 1, c];
+  assert.deepEqual(encodePublicationRef(fields), {
+    sha256: '94e408b4315f39b1f1982ff1494daae31454d93a5a5c573b62430e5f4982a130',
+    ref: 'refs/heads/dalan/v1/94e408b4315f39b1f1982ff1494daae31454d93a',
+  });
+  const variant = (namespace, repo) => fields.with(2, namespace).with(3, repo);
+  assert.notEqual(encodePublicationRef(variant('x', 'yz')).sha256, encodePublicationRef(variant('xy', 'z')).sha256, 'field boundaries are part of the hash');
+  assert.notEqual(encodePublicationRef(variant('café', 'x')).sha256, encodePublicationRef(variant('CAfé', 'x')).sha256, 'case is kept');
+  assert.notEqual(encodePublicationRef(fields.with(4, 'other-ns')).ref, encodePublicationRef(fields).ref);
+  assert.throws(() => encodePublicationRef(fields.with(9, '01')), /generation/);
+  assert.throws(() => encodePublicationRef(fields.with(7, 'A'.repeat(40))), /OID/);
+  assert.throws(() => encodePublicationRef(fields.with(2, '\uD800')), /UTF-8/);
+});
+
+test('W3-31 a reserve whose transaction fails before commit leaves no row and no claim, and evidence for one operation never moves another', async () => {
+  const root = tmp('w3-31r-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    assert.throws(() => store.inTransaction(() => { assert.equal(reserveBranch(store, 'ledger_roll_1').ok, true); throw new Error('commit failed'); }), /commit failed/);
+    assert.equal(store.publication.forRequest('ledger_roll_1').length, 0, 'the rolled-back reserve left no row');
+    const again = reserveBranch(store, 'ledger_roll_1');
+    assert.equal(again.ok, true, 'the intent can still be reserved once, and the claim is the new one');
+    assert.equal(reserveBranch(store, 'ledger_roll_1').code, 'claim_active');
+    // Evidence names its operation: an exact head for another job's intent, an unknown operation and a bare event change nothing here.
+    const other = reserveBranch(store, 'ledger_roll_2', { head: sha(3) }), before = JSON.stringify(store.publication.show(again.op.op_id));
+    assert.equal(store.publication.observe({ op_id: 'missing~1', kind: 'branch_head', head: again.op.commit_oid }).recorded, false);
+    assert.equal(store.publication.observe({ op_id: other.op.op_id, kind: 'bare_event' }).code, 'observation_invalid');
+    assert.equal(store.publication.observe({ op_id: other.op.op_id, kind: 'branch_head', head: 'A'.repeat(40) }).code, 'observation_invalid');
+    assert.equal(JSON.stringify(store.publication.show(again.op.op_id)), before, 'the other operation is untouched');
+    assert.equal(store.publication.show(other.op.op_id).terminal, null);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-21 the shape of the checkout grants nothing: a linked worktree publishes the same tree and identity, a bare repository publishes nothing', async () => {
+  const root = tmp('w3-21k-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const linked = path.join(root, 'linked'), bareCopy = path.join(root, 'bare-copy.git');
+    gitIn(f.work, 'worktree', 'add', '--detach', linked);
+    const normal = await f.publish(f.makeRow('ledger_shape_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    const viaLinked = await f.publish(f.makeRow('ledger_shape_2'), { ledger: ledgerOver(store, { trace: f.trace }), dir: linked });
+    assert.equal(normal.published, true); assert.equal(viaLinked.published, true);
+    const show = name => gitIn(f.bare, 'show', '-s', '--format=%T %an <%ae> %cn <%ce> %aI', 'refs/heads/' + name);
+    assert.equal(show(viaLinked.branch), show(normal.branch), 'the same tree, author, committer and sealed time from either checkout');
+    // A bare repository is not a checkout: refused before any write.
+    gitIn(root, 'clone', '--bare', f.bare, bareCopy);
+    const pushes = f.pushes(), creates = f.creates();
+    const bareError = await refused(f.publish(f.makeRow('ledger_shape_3'), { ledger: ledgerOver(store, { trace: f.trace }), dir: bareCopy }));
+    assert.match(bareError.message, /verify checkout failed/);
+    assert.equal(f.pushes(), pushes); assert.equal(f.creates(), creates);
+    assert.equal(store.publication.forRequest('ledger_shape_3').length, 0, 'no operation was reserved for the refused run');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3.4 a clock earlier than the reservation refuses a new claim and a recheck as clock_discontinuity, while evidence is still recorded', async () => {
+  const root = tmp('w3-41-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const r = reserveBranch(store, 'ledger_clock_1');
+    assert.equal(r.ok, true);
+    // The clock moves back: the recheck before the send and a fresh claim both refuse; neither changes the operation.
+    clock.t -= 5000;
+    const check = store.publication.check({ op_id: r.op.op_id, claim: r.claim, epoch: r.epoch });
+    assert.equal(check.ok, false); assert.equal(check.code, 'clock_discontinuity');
+    // Evidence and observe calls are still recorded.
+    const seen = store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: null });
+    assert.equal(seen.ok, true); assert.equal(seen.recorded !== false, true);
+    assert.ok(store.publication.show(r.op.op_id).observations.some(o => o.kind === 'branch_head'), 'the observation was recorded');
+    // Back on time, the same claim passes; then a draft claim under a backward clock is refused.
+    clock.t += 5000;
+    assert.equal(store.publication.check({ op_id: r.op.op_id, claim: r.claim, epoch: r.epoch }).ok, true);
+    assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'sent' }).ok, true);
+    store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: r.op.commit_oid });
+    clock.t -= 5000;
+    const draft = store.publication.reserve({ stage: 'draft', ...intent('ledger_clock_1') });
+    assert.equal(draft.ok, false); assert.equal(draft.code, 'clock_discontinuity');
+    clock.t += 5000;
+    assert.equal(store.publication.reserve({ stage: 'draft', ...intent('ledger_clock_1') }).ok, true, 'with a sound clock the draft claim is granted');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3.4 a clock that moves back after the branch claim sends nothing through materialize', async () => {
+  const root = tmp('w3-41m-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const row = f.makeRow('ledger_clock_2');
+    const ledger = ledgerOver(store, { trace: f.trace, before: { check: () => { clock.t -= 5000; } } });
+    await assert.rejects(f.publish(row, { ledger }), /clock_discontinuity|clock/);
+    assert.equal(f.pushes(), 0, 'no push'); assert.equal(f.creates(), 0, 'no draft');
+    assert.deepEqual(f.remoteBranches(), []);
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

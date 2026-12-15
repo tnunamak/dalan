@@ -286,8 +286,10 @@ test('the discovery cursor persists across reopen and reaches a target beyond th
   assert.equal(claim(store, 'T').request_id, 'T');
   assert.equal(store.db.prepare('SELECT count(*) n FROM w1_scan').get().n, 0, 'a grant ends the pass');
   const status = store.w1AllocationStatus().domains.find(d => d.pool === worker);
-  assert.equal(status.discovery.qualified, false);
+  // Audit ruling 12-15 R2 (refined): N is the W4 settlement capacity, so a default bridge reports a qualified bound (src/w1-discovery-bound.test.mjs).
+  assert.equal(status.discovery.qualified, true);
   assert.equal(status.discovery.bound_source, 'w4_admission_bound');
+  assert.equal(status.discovery.n_source, 'w4_settlement_capacity');
   assert.equal(status.pointer_index, 1);
 });
 
@@ -312,3 +314,75 @@ test('bound: a target with b ahead in its class is selected within 4(b+1) grants
   assert.ok(grants <= 4 * (b + 1));
   assert.equal(domainKey(store), pointers(store)[0].domain);
 });
+
+// W1-19 row (b): a direct Store submit with no consumer, bypassing the test runner's fixture default (its unwrapped method).
+const submitUnnamed = (store, id) => {
+  const raw = Store.prototype.submitInTransaction.unwrapped ?? Store.prototype.submitInTransaction;
+  return store.transaction(() => raw.call(store, { schema_version: 1, request_id: id, brief: `W1 chooser ${id}`, inputs: [],
+    expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'));
+};
+test('W1-19: from the legacy cutover the Store refuses a new job with no consumer; before it, the job is stored unnamed-legacy', t => {
+  const { open } = fixture(t);
+  const before = open({ release: BEFORE_CUTOVER });
+  submitUnnamed(before, 'U0');
+  assert.equal(before.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get('U0').consumer, UNNAMED_LEGACY);
+  before.db.close();
+  const after = open({ release: CUTOVER });
+  assert.throws(() => submitUnnamed(after, 'U1'), error => error.code === 'consumer_required');
+  assert.equal(after.hasAssignment('U1'), false, 'nothing is stored');
+  assert.equal(submitUnnamed(after, 'U0').duplicate, true, 'an exact retry of a job admitted before the cutover still gets its receipt');
+});
+
+// W1-19 P2: after the cutover a queued legacy job is never granted, so it is not offered either, with the W1 switch off or on.
+const listed = store => store.listPending(worker).filter(item => item.kind === 'assignment').map(item => item.request_id);
+for (const on of [false, true]) {
+  test(`W1-19: after the legacy cutover a queued legacy job is not listed or counted as pending (W1 ${on ? 'on' : 'off'})`, t => {
+    withW1(t, on);
+    const { open, tick } = fixture(t);
+    const before = open({ release: BEFORE_CUTOVER });
+    // H1 names its consumer itself, so the test does not depend on the test runner's fixture default.
+    submitLegacy(before, 'Q0'); tick();
+    before.submit(...withConsumer(Store, [{ schema_version: 1, request_id: 'H1', brief: 'W1 chooser H1', inputs: [], expected_output: 'Result',
+      execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'], 'owner-digest')); tick();
+    assert.deepEqual(listed(before), ['Q0', 'H1'], 'before the cutover the legacy job is still offered');
+    before.db.close();
+    const after = open({ release: CUTOVER });
+    assert.deepEqual(listed(after), ['H1']);
+    assert.equal(head(after), 'H1');
+    assert.equal(after.hasQueuedFor([worker]), true, 'the named job still wakes the worker');
+    assert.deepEqual(after.listPending(worker, { batch: true }).filter(item => item.kind === 'assignment').map(item => item.request_id), ['H1'], 'the batch listing that claim-next uses agrees');
+    assert.throws(() => claim(after, 'Q0'), error => error.code === 'legacy_admission_closed');
+    assert.ok(claim(after, 'H1').claim_id);
+    // Only the legacy job is left queued: nothing is listed, counted or woken for it.
+    assert.deepEqual(listed(after), []);
+    assert.equal(after.hasQueuedFor([worker]), false, 'a never-grantable legacy job does not wake the worker');
+    assert.equal(after.hasWakeFor(worker), false);
+  });
+}
+
+// W1-18 (v3 W1.1 "What the bound says"): a successful contender's retry joins behind the target, so it cannot restore b, and new
+// arrivals of either class do not either. Both classes, every target class, every b from 0 to 3, contenders requeued after each grant.
+for (const targetClass of ['H', 'L']) for (const b of [0, 1, 2, 3]) {
+  test(`bound with retries: a ${targetClass} target with b=${b} ahead in its class is selected within 4(b+1) grants`, t => {
+    const { open, tick } = fixture(t);
+    const store = open();
+    const priority = cls => cls === 'L' ? 'background' : 'normal';
+    let n = 0;
+    const add = cls => { const id = `${cls}${++n}`; submit(store, id, priority(cls)); tick(); return id; };
+    for (let i = 0; i < b; i++) add(targetClass);
+    const target = add(targetClass);
+    add(targetClass === 'H' ? 'L' : 'H'); add(targetClass === 'H' ? 'L' : 'H'); // the other class is always waiting too
+    let grants = 0, selected = false;
+    while (!selected && grants < 4 * (b + 1) + 4) {
+      const id = head(store);
+      claim(store, id);
+      grants++;
+      selected = id === target;
+      if (selected) break;
+      free(store, id); // the contender ends and its retry (a new request of the same class) takes a new tail sequence behind the target
+      add(classOf(id)); add(classOf(id) === 'L' ? 'H' : 'L'); // and new work of either class keeps arriving
+    }
+    assert.ok(selected, `target not selected within the bound`);
+    assert.ok(grants <= 4 * (b + 1), `selected after ${grants} grants, bound ${4 * (b + 1)}`);
+  });
+}

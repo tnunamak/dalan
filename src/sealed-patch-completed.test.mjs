@@ -24,7 +24,7 @@ const finish=(f,outcome,summary,result,evidence,calls)=>f.s.finish(f.id,f.c,outc
 
 test('a sealed patch finished blocked for a caveat is turned back once, then stored as completed', t=>{
   const f=fixture(t), calls={captured:0,rolledBack:0};
-  const summary='reason: needs_decision, the typecheck could not run on this worker';
+  const summary='reason: tests_not_runnable, the typecheck could not run on this worker';
   const first=finish(f,'blocked',summary,'Patch sealed; typecheck not run.',sealed,calls);
   assert.equal(first.deferred,true);
   assert.equal(first.terminal,false);
@@ -51,10 +51,10 @@ test('a worker that insists on blocked after the turn-back is stored as blocked'
 
 test('blocked finishes without a sealed patch, or for a reason no patch can fix, are stored at once', t=>{
   for(const [summary,evidence,scope] of [
-    ['reason: needs_decision, which archive rule applies is the owner\'s choice',empty,'implementation'],
+    ['reason: tests_not_runnable, the typecheck has no runner here',empty,'implementation'],
     ['reason: scope_denied, the fix needs a file outside the allowed paths',sealed,'implementation'],
     ['reason: pin_unavailable, the pinned commit is not in the grant',sealed,'implementation'],
-    ['reason: needs_decision, the requested archive is not attached',sealed,'read-only'],
+    ['reason: tests_not_runnable, the requested archive is not attached',sealed,'read-only'],
   ]) {
     const f=fixture(t,scope), calls={captured:0,rolledBack:0};
     const stored=finish(f,'blocked',summary,'Detail.',evidence,calls);

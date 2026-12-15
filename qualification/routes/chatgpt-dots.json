@@ -15,7 +15,7 @@
     "worker"
   ],
   "continuity": "unknown",
-  "activation": "unknown",
+  "activation": "native_endpoint",
   "capabilities": [
     {
       "name": "private_loopback",
@@ -239,9 +239,9 @@
     "feature_flags": [],
     "auth_mode": "unknown: recorded by the wave",
     "adapter_version": "mcp",
-    "activation_claimed": false,
-    "activation_mechanism": null,
-    "activation_target": null,
+    "activation_claimed": true,
+    "activation_mechanism": "MCP Events webhook assignment.available with queue re-wake",
+    "activation_target": "dot",
     "input_stop_recovery": {
       "input": "worker pulls current grant and exact work input from the bridge; a keyed interaction carries each question",
       "stop": "cancel or pause at the bridge; the worker sees it on its next call",
@@ -252,7 +252,8 @@
       "end_turn",
       "recover",
       "clarification",
-      "restart_recovery"
+      "restart_recovery",
+      "activation"
     ],
     "pairing": [
       "claude-code-terminal",
@@ -270,7 +271,7 @@
     },
     "unresolved_assumptions": [
       "Hosted client version and negotiated MCP revision are not recorded: the connector does not report them. Record what the wave observes.",
-      "Optional matched wake: not claimed. Decide whether the route claims activation; if so set activation_claimed, name the mechanism and target, and add the activation receipt before qualifying."
+      "A verified, unexpired Events subscription can wake the `dot` worker. This route stays unqualified until a live T14 receipt binds the activated run to the original work and dot target. Polling and fixture evidence give no activation credit."
     ]
   },
   "receipts": []

@@ -31,10 +31,19 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   // epoch, so it counts for every epoch of its job.
   const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
     .all(claim.request_id, claim.claim_id, claim.epoch) : [];
+  // W1-22: the tools the epoch was exposed to are the live ones plus the ones the Store marked when it disclosed them (a grant
+  // revoked or expired since is still an authority the epoch used). A tool counts as a host command only on evidence: the kind the
+  // mark recorded when it marked the tool and the kind it has in the registry now must both be 'command' for every one that exists.
+  // A tool removed since the mark is judged by the recorded kind alone; one with no recorded kind and no registry entry (an older mark,
+  // or an unreadable handler) has no kind, and keeps the hold. A recorded 'mixed' is never a command.
   const onlyHostCommands = claim => {
-    const tools = store.outsideEffectTools(claim);
+    const mark = store.exposureMark(claim);
+    const tools = [...new Set([...store.outsideEffectTools(claim), ...(mark?.basis.tools ?? [])])];
     if (!tools.length) return false;
-    return tools.every(name => JSON.parse(db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name)?.handler ?? '{}').kind === HOST_STOP_TOOL_KIND);
+    return tools.every(name => {
+      const known = [mark?.basis.kinds[name], store.registeredToolKind(name)].filter(kind => kind !== undefined && kind !== null);
+      return known.length > 0 && known.every(kind => kind === HOST_STOP_TOOL_KIND);
+    });
   };
   const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
   // Whether the hold may be resolved from these runs and these unit readings. Pure: no write, so it can run twice.
@@ -44,10 +53,12 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     return runs.every(run => ended(run) && (!run.unit || (readings.has(run.unit) && unitStopped(readings.get(run.unit)))));
   };
 
-  // One pass over the open holds. Returns the request ids it resolved.
+  // One pass over the open holds. The CROSS JOIN fixes the order: the open holds come first (a partial index), then each one's job by key.
+  // Without it the planner walks every cancelled job (9,000 live, 8.5 KB rows) twice a second to find the few that are held.
+  // Returns the request ids it resolved.
   async function sweep() {
     const resolved = [];
-    const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h JOIN assignments a USING(request_id)
+    const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND ${heldJob} ORDER BY h.held_at LIMIT 50`).all();
     for (const first of holds) {
       try {

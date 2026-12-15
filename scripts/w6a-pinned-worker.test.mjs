@@ -1,0 +1,86 @@
+#!/usr/bin/env node
+// v3 W6.1, "Default and worker modes", row W6a-14: "For the pinned default ... may queue only on that named binding ... No approved
+// wait, a never-qualified/stale or revoked route ... yields the matching typed remedy, not a silent reroute." W6's piece is the
+// rule that a job pinned to a named worker is never moved to another worker, and that it ends with a typed reason when the
+// pinned worker cannot take it. (W1 and W4 own the queue, the deadline and the settlement; this test only watches that no other
+// worker ever gets the job.)
+// A real bridge on a frozen clock (scripts/w6a-clocked-bridge.mjs) with two paired workers. The other worker is idle, polls all
+// the time and has free lanes; the pinned worker is silent. The job must stay with the pinned worker until it ends.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { ClockedBridge } from './w6a-clocked-bridge.mjs';
+import { resolveContinuingWorker } from '../src/workers.mjs';
+
+const MIN = 60000;
+const job = (id, validUntil) => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Name one colour.', inputs: [], expected_output: 'One word',
+  execution_scope: 'read-only', ...(validUntil ? { valid_until: validUntil } : {}) });
+const rows = bridge => bridge.sql('SELECT request_id,target_worker,status,cancelled_reason FROM assignments ORDER BY created_at').map(r => ({ ...r }));
+const listing = async (bridge, access) => JSON.parse((await bridge.tool(access, 'list_pending', {})).text).assignments.map(a => a.request_id);
+
+async function setup(t) {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-'));
+  const bridge = new ClockedBridge(root, { alpha: {}, beta: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  return { bridge, alpha: await bridge.pair('alpha'), beta: await bridge.pair('beta') };
+}
+
+test('with two workers a job with no named worker is refused, and nothing is queued', async t => {
+  const { bridge } = await setup(t);
+  const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_none'));
+  assert.notEqual(r.code, 0, r.stdout);
+  assert.match(r.stderr + r.stdout, /needs a target worker: use --worker NAME/);
+  assert.deepEqual(rows(bridge), [], 'no default is guessed');
+});
+
+test('a job pinned to one worker is never offered to or claimed by another, and ends with its typed deadline reason', async t => {
+  const { bridge, alpha, beta } = await setup(t);
+  const deadline = new Date(bridge.nowMs + 20 * MIN).toISOString();
+  const sent = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_pin_expire', deadline));
+  assert.equal(sent.code, 0, sent.stderr + sent.stdout);
+  assert.deepEqual(rows(bridge).map(r => [r.target_worker, r.status]), [['alpha', 'queued']]);
+
+  // The pinned worker is silent. The other worker is awake and idle, pulling every five minutes for the whole wait.
+  for (let minute = 0; minute <= 15; minute += 5) {
+    assert.deepEqual(await listing(bridge, beta.access), [], `beta is never offered the pinned job at minute ${minute}`);
+    const claim = await bridge.tool(beta.access, 'claim', { request_id: 'req_pin_expire', claimant: 'beta-agent', acquisition_id: `acq_beta_${minute}` });
+    assert.ok(claim.error, `beta cannot claim the pinned job at minute ${minute}: ${claim.text}`);
+    bridge.advance(5);
+  }
+  assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM claims')[0].n, 0, 'no claim exists');
+  assert.deepEqual(rows(bridge).map(r => [r.target_worker, r.status]), [['alpha', 'queued']], 'still queued on the pinned worker');
+
+  // Past its deadline the job ends with a typed reason, still bound to the pinned worker, and the idle worker still gets nothing.
+  bridge.advance(6); await bridge.tick();
+  assert.deepEqual(rows(bridge).map(r => [r.target_worker, r.status, r.cancelled_reason]), [['alpha', 'cancelled', 'expired']]);
+  assert.deepEqual(await listing(bridge, beta.access), []);
+  assert.deepEqual(await listing(bridge, alpha.access), [], 'the pinned worker is not offered an expired job either');
+  assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM claims')[0].n, 0);
+});
+
+test('when the pinned worker is removed its queued job settles worker_authority_revoked and the other worker never sees it', async t => {
+  const { bridge, beta } = await setup(t);
+  const sent = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_pin_revoke'));
+  assert.equal(sent.code, 0, sent.stderr + sent.stdout);
+  assert.deepEqual(await listing(bridge, beta.access), []);
+  const removed = bridge.cli(['worker', 'remove', 'alpha', '--json']);
+  assert.equal(removed.code, 0, removed.stderr + removed.stdout);
+  assert.deepEqual(rows(bridge).map(r => [r.target_worker, r.status, r.cancelled_reason]), [['alpha', 'cancelled', 'worker_authority_revoked']]);
+  assert.deepEqual(await listing(bridge, beta.access), [], 'the revoked job is not handed to the remaining worker');
+  const claim = await bridge.tool(beta.access, 'claim', { request_id: 'req_pin_revoke', claimant: 'beta-agent', acquisition_id: 'acq_beta_revoked' });
+  assert.ok(claim.error, claim.text);
+  assert.equal(bridge.sql('SELECT COUNT(*) AS n FROM claims')[0].n, 0);
+});
+
+test('a pin outranks capacity: the pinned worker is kept even when another worker is free, and an ineligible pin fails instead of falling back', () => {
+  const free = { worker: 'beta', free_lanes: 4, admission_ms: 0, ahead: 0 }, busy = { worker: 'alpha', free_lanes: 0, admission_ms: 900000, ahead: 7 };
+  assert.equal(resolveContinuingWorker({ pin: 'alpha', candidates: [busy, free] }), 'alpha', 'the busy pinned worker stays chosen');
+  assert.throws(() => resolveContinuingWorker({ pin: 'alpha', candidates: [free] }), error => error.continuing_selection_code === 'no_eligible_worker',
+    'a pin that is not eligible fails with a typed code, not a different worker');
+  assert.throws(() => resolveContinuingWorker({ pin: 'beta', boundTarget: 'alpha', candidates: [free] }), error => error.continuing_selection_code === 'continuing_worker_conflict',
+    'a job already bound to a worker is not re-pinned elsewhere');
+  assert.equal(resolveContinuingWorker({ boundTarget: 'alpha', candidates: [free] }), 'alpha', 'a bound job stays bound');
+});

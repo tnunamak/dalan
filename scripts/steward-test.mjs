@@ -15,6 +15,8 @@ import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-test-'));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1573,8 +1575,8 @@ function materializeFixture({ mainHasShip = false } = {}) {
     else process.exit(1);`);
   const grantFile = path.join(dir, 'materialize.json');
   installFixturePublisher(grantFile, [REPO]);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
-  const job = (id, base, patch) => ({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
+  const job = (id, base, patch) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, summary: 'Added a file.',
       workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
@@ -1583,7 +1585,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
@@ -1647,7 +1649,8 @@ test('the private base ref is removed with hooks off, and a ref that stays is re
   const warned = await f.publish('job-hooks-2', f.shipBase, 'ship');
   assert.equal(warned.warnings.length, 1);
   assert.match(warned.warnings[0], /private ref refs\/dalan\/materialize-base\/.* could not be removed/);
-  assert.notEqual(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
+  // W3-21: the private ref lives in the private preparation repository, so the owner's clone never holds a leftover.
+  assert.equal(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
 });
 
 test('an unattended publication leaves FETCH_HEAD alone, and a base branch that cannot be fetched is a wait', async () => {
