@@ -14,6 +14,7 @@ import {priorUse} from './owner-use.mjs';
 /** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
 export const DELIVERY_ATTEMPTS=3;
 export const DELIVERY_WINDOW_MS=15*60*1000;
+export const W2_HOST_RECEIPT_PROTOCOL_VERSION=1;
 export const RECEIPT_STAGES=Object.freeze(['turn_started','uncertain','preaccept_rejected']);
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
@@ -163,7 +164,7 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
   const decoded=decodeSigned(signed??{});
   if(!decoded) return {ok:false,reason:'receipt_malformed'};
   const {bytes,payload}=decoded;
-  if(payload.v!==1||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
+  if(payload.v!==W2_HOST_RECEIPT_PROTOCOL_VERSION||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
   if(source==='query'&&(typeof queryId!=='string'||payload.query_id!==queryId)) return {ok:false,reason:'query_id_mismatch'};
   const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
   if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};

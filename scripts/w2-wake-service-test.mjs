@@ -10,7 +10,8 @@ import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
 import {migrateW2Installation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {createW2Wake} from '../src/w2-wake-service.mjs';
+import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake} from '../src/w2-wake-service.mjs';
+import {certifyRoute} from '../src/w2-route-qualification.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -19,24 +20,60 @@ const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 
 // Tests that drive the start path pass the release switch on in their scratch store; production passes nothing (off).
 // The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
-function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
+function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
   db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
-  const w={clock:{now:T0}};
+  const w={clock:{now:T0},fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
   const store={db,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
-    w2Effects:createW2Effects({db,clock:()=>w.clock.now,rootOf:id=>id,readyOf})};
+    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,rootOf:id=>id,readyOf})};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
-  const runner=fakeRunner(w,typeof runnerOpts==='function'?runnerOpts({transcript}):runnerOpts);
-  const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
+  const hooks=typeof runnerOpts==='function'?runnerOpts({transcript,w}):runnerOpts;
+  const runner=fakeRunner(w,hooks);
+  const talk=(command,args,...rest)=>{
+    if(args[0]==='start') hooks.beforeStart?.();
+    return runner.talk(command,args,...rest);
+  };
+  const wake=createW2Wake({store,clock:()=>w.clock.now,talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
+    observeRouteFingerprint:()=>w.fingerprint,
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
     inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
+  const qualify=()=>{
+    // These rows exist only in an isolated in-memory fixture. No real route is qualified by this test.
+    const {installation_id:installationId,incarnation}=db.prepare("SELECT * FROM w2_installations WHERE state='active'").get();
+    const installation={installationId,incarnation}, at=w.clock.now;
+    for(const [i,route] of [MASTER_ROUTE,CLARIFY_ROUTE].entries()) {
+      const id=`fixture-cert-${i}`;
+      store.inTransaction(()=>{
+        db.prepare("INSERT INTO w2_bindings VALUES (?, 'fixture-cert-owner', 'continue', ?, 1, 0, 1, ?, ?)")
+          .run(id,route,at,at);
+        db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
+          body_digest,root_ref,caller,installation_id,incarnation,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms)
+          VALUES (?, 'fixture-cert-owner', ?, 0, ?, 'continue', ?, 1, 'fixture-body', ?, 'native', ?, ?, 0, 'turn_started', ?, ?, ?, ?)`)
+          .run(id,id,id,id,id,installationId,incarnation,at,at+1,at,at);
+        db.prepare("INSERT INTO w2_host_receipts VALUES (?, ?, ?, ?, 'fixture-kid', 'turn_started', 'receipt', ?, 'fixture-signature', ?, ?)")
+          .run(id,id,installationId,incarnation,Buffer.from(JSON.stringify({route_fingerprint:w.fingerprint})).toString('base64url'),at,at);
+        assert.equal(certifyRoute(db,{route,installation,fingerprint:w.fingerprint,evidenceReceiptId:id,now:authorityNow(),timeSource:'settlement.clock'}).ok,true);
+        // Keep qualification rows, but do not pollute the older behavioral fixtures' effect/usage assertions.
+        db.prepare('DELETE FROM w2_host_receipts WHERE receipt_id=?').run(id);
+        db.prepare('DELETE FROM w2_effects WHERE effect_key=?').run(id);
+        db.prepare('DELETE FROM w2_bindings WHERE binding_id=?').run(id);
+      });
+    }
+  };
+  const pair=wake.pair;
+  wake.pair=async options=>{
+    const result=await pair(options);
+    if(result.ok&&primeQualification) qualify();
+    return result;
+  };
   const finished=(requestId,eventId)=>db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
@@ -51,7 +88,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
     const prompt=`Dalan result for request ${requestId}.`;
     return wake.deliver({harness:'claude',sessionId:SESSION,prompt,effectId:JSON.stringify([requestId,eventId]),kind,route,revision:0,
       claim:claimFor(requestId,eventId,prompt)}); };
-  return {db,wake,runner,w,deliver,transcript,store,dir,finished};
+  return {db,wake,runner,w,deliver,transcript,store,dir,finished,qualify};
 }
 
 test('with the release switch off (the shipped default), wake on, live, deliver and the claim all refuse; nothing is bound or reserved', async t => {
@@ -76,6 +113,48 @@ test('with the release switch off (the shipped default), wake on, live, deliver 
   assert.equal(wake.live().ok,false);
   assert.deepEqual(await deliver('req0b','n0b'),{state:'held',reason:'inbox_only:auto_continuation_not_enabled'});
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
+});
+
+test('with switch on, an unqualified configured route cannot start; a drifted result remains in the inbox', async t => {
+  const {wake,db,runner,deliver,store,w,qualify}=bridge(t,{},{primeQualification:false});
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().reason,'route_unqualified');
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue'").get().n,0);
+  store.w2Effects.bind({owner:'owner',kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
+  assert.equal(wake.live().reason,'route_unqualified');
+  assert.equal((await deliver('req-unqualified','event-unqualified')).reason,'inbox_only:route_unqualified');
+  assert.equal(runner.calls.ownerTurns,0);
+  qualify();
+  assert.equal(wake.on().ok,true);
+  assert.equal((await deliver('req-qualified','event-qualified')).state,'delivered');
+  w.fingerprint={...w.fingerprint,release:'successor-release'};
+  assert.equal((await deliver('req-drift','event-drift')).reason,'inbox_only:route_unqualified');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.deepEqual({...db.prepare('SELECT request_id FROM notifications WHERE id=?').get('event-drift')},{request_id:'req-drift'});
+});
+
+test('switch off is still first with a matching route certificate', async t => {
+  const {wake,deliver,qualify}=bridge(t,{},{autoContinuationEnabled:null});
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  qualify();
+  assert.equal(wake.on().reason,'auto_continuation_not_enabled');
+  assert.equal((await deliver('req-switch-off','event-switch-off')).reason,'inbox_only:auto_continuation_not_enabled');
+});
+
+test('route drift after inspection and before runner admission is fenced in the claim transaction', async t => {
+  const {wake,deliver,runner,db}=bridge(t,({w})=>({beforeStart:()=>{
+    w.fingerprint={...w.fingerprint,permission:'successor-mode'};
+  }}));
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  const held=await deliver('req-claim-drift','event-claim-drift');
+  assert.equal(held.state,'held');
+  assert.match(held.reason,/route_unqualified/);
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
 });
 
 test('wake on is refused until a policy is sealed and an installation is paired', async t => {
