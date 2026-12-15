@@ -332,8 +332,8 @@ try {
       add('rank_same_before'); add('rank_subject'); add('rank_same_after');
       rank.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'rank_older_skipped');
       const order=rank.queuedRows().map(row=>row.request_id);
-      // v3 W1.1 (target-architecture-v3.md line 104): the queue follows the chooser's FIFO service order; a skipped mark no longer sends the older row to the back.
-      assert.deepEqual(order,['rank_older_skipped','rank_same_before','rank_subject','rank_same_after']);
+      // Release cut 0.9.81 ships the W1 chooser off, so the previous order applies: a skipped mark sends the older row to the back.
+      assert.deepEqual(order,['rank_same_before','rank_subject','rank_same_after','rank_older_skipped']);
       for(const createdBefore of [null,iso(at)]) {
         const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
         assert.deepEqual(result.ahead,{count:1,oldest_age_ms:0});
@@ -533,6 +533,9 @@ try {
       nowTrack=cutoff-2;
       const completed=add('fixture_legacy_completed');legacyFinish(completed);
       const wrongEvent=add('fixture_legacy_wrong_event');legacyCancel(wrongEvent);
+      // These seeds stand for jobs sent before every job got an inbox return record (a967a429): they have none.
+      record.db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
+      for(const id of [completed,wrongEvent]) record.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
       const durable=add('fixture_durable_outcome');finish(durable,'completed','done',0);
       const older=add('fixture_legacy_older');legacyFinish(older);
       record.lifecycle(completed,'completed','system','older outcome');
@@ -541,7 +544,7 @@ try {
       nowTrack=latest;
       present(1); // exact boundary uses assignment time; one just outside does not
       record.lifecycle(wrongEvent,'completed','system','unrelated event for cancelled fixture');
-      record.lifecycle(durable,'completed','system','later lifecycle than durable report');
+      record.inTransaction(()=>record.lifecycle(durable,'completed','system','later lifecycle than durable report'));
       present(1); // an unrelated or lower-precedence timestamp cannot admit an outcome
       record.lifecycle(completed,'completed','system','most recent outcome');
       record.lifecycle(wrongEvent,'cancelled','system','matching cancellation event');
