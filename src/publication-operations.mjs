@@ -107,6 +107,13 @@ export function createPublicationOperations({ db, clock, transaction }) {
     db.prepare('UPDATE publication_operations SET terminal=?,terminal_ms=?,terminal_detail=? WHERE op_id=? AND terminal IS NULL')
       .run(terminal, clock(), JSON.stringify(detail ?? {}), op.op_id);
   };
+  // W3.4 clock discontinuity: the latest instant this operation has recorded (reservation, current claim, any observation). A clock that reads
+  // earlier than it cannot be trusted to time a fresh dispatch, so reserve and check refuse; observe and evidence stay allowed.
+  const clockBehind = op => {
+    const seen = db.prepare('SELECT MAX(at_ms) AS m FROM publication_observations WHERE op_id=?').get(op.op_id)?.m ?? 0;
+    const claimed = op.claim_id ? op.claim_expires_ms - PUBLICATION_CLAIM_MS : 0;
+    return clock() < Math.max(op.created_ms, seen, claimed);
+  };
   // A claim that was never settled, or an uncertain stage past its bound, is resolved here by the Store clock, on any touch of the row.
   function sweep(op) {
     const now = clock();
@@ -225,6 +232,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         const changed = bindingMismatch(JSON.parse(op.binding), binding);
         if (changed.length) return refuse('binding_changed', { changed, op: view(op) });
       }
+      if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       if (op.claim_id) return refuse('claim_active', { op: view(op) });
       if (op.stage === 'dispatch_uncertain') {
         if (stage === 'branch') appendObservation(op, 'branch_head', 'branch', { head: null });
@@ -252,6 +260,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       op = sweep(op);
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
+      if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       return { ok: true, epoch: op.epoch, op: view(op) };
     }),
 

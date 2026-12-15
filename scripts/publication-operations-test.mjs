@@ -786,3 +786,44 @@ test('W3-21 the shape of the checkout grants nothing: a linked worktree publishe
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('W3.4 a clock earlier than the reservation refuses a new claim and a recheck as clock_discontinuity, while evidence is still recorded', async () => {
+  const root = tmp('w3-41-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const r = reserveBranch(store, 'ledger_clock_1');
+    assert.equal(r.ok, true);
+    // The clock moves back: the recheck before the send and a fresh claim both refuse; neither changes the operation.
+    clock.t -= 5000;
+    const check = store.publication.check({ op_id: r.op.op_id, claim: r.claim, epoch: r.epoch });
+    assert.equal(check.ok, false); assert.equal(check.code, 'clock_discontinuity');
+    // Evidence and observe calls are still recorded.
+    const seen = store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: null });
+    assert.equal(seen.ok, true); assert.equal(seen.recorded !== false, true);
+    assert.ok(store.publication.show(r.op.op_id).observations.some(o => o.kind === 'branch_head'), 'the observation was recorded');
+    // Back on time, the same claim passes; then a draft claim under a backward clock is refused.
+    clock.t += 5000;
+    assert.equal(store.publication.check({ op_id: r.op.op_id, claim: r.claim, epoch: r.epoch }).ok, true);
+    assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'sent' }).ok, true);
+    store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: r.op.commit_oid });
+    clock.t -= 5000;
+    const draft = store.publication.reserve({ stage: 'draft', ...intent('ledger_clock_1') });
+    assert.equal(draft.ok, false); assert.equal(draft.code, 'clock_discontinuity');
+    clock.t += 5000;
+    assert.equal(store.publication.reserve({ stage: 'draft', ...intent('ledger_clock_1') }).ok, true, 'with a sound clock the draft claim is granted');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3.4 a clock that moves back after the branch claim sends nothing through materialize', async () => {
+  const root = tmp('w3-41m-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const row = f.makeRow('ledger_clock_2');
+    const ledger = ledgerOver(store, { trace: f.trace, before: { check: () => { clock.t -= 5000; } } });
+    await assert.rejects(f.publish(row, { ledger }), /clock_discontinuity|clock/);
+    assert.equal(f.pushes(), 0, 'no push'); assert.equal(f.creates(), 0, 'no draft');
+    assert.deepEqual(f.remoteBranches(), []);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -167,6 +167,7 @@ function ledgerRefusal(reply,stage) {
     issue_deadline_passed:'the time allowed to start this publication has passed',
     ref_held_by_other_intent:'this branch name is held by a different publication',
     generation_conflict:'another change already holds this publication number',
+    clock_discontinuity:'the clock reads earlier than this publication was reserved, so no new send is started',
     claim_stale:'a newer claim holds this publication, or this claim lapsed, so this holder sends nothing',
   };
   const error=Object.assign(publicationError(code==='branch_drifted'?'drifted':['dispatch_uncertain','claim_active','terminal','tombstoned'].includes(code)?'uncertain':'ledger_refused',
