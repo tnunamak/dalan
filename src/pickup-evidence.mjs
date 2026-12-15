@@ -98,6 +98,9 @@ export class PickupEvidence {
     const prev=this.db.prepare(`SELECT * FROM pickup_deadlines WHERE request_id=? AND worker=? AND id<? AND closed_reason='not_eligible'
       AND claim_id IS NULL ORDER BY id DESC LIMIT 1`).get(requestId,worker,newId);
     if(!prev) return false;
+    // A grant (a start_deadlines row) opened since the closure ends that stall: a direct poll grant leaves no pickup row, so the
+    // closed row still says 'never granted'. The job then comes back as a new attempt with no carried wait and no open notice.
+    if(this.db.prepare('SELECT 1 FROM start_deadlines WHERE request_id=? AND opened_at>=?').get(requestId,prev.closed_at)) return false;
     const closedAt=ms(prev.closed_at);
     this.db.prepare('UPDATE pickup_deadlines SET carried_wait_ms=?,confirmed_capacity_ms=?,episode_no=?,episode_base_ms=? WHERE id=?')
       .run(eligibleWaitMs(prev,closedAt),confirmedCapacityMs(prev,closedAt),prev.episode_no,prev.episode_base_ms,newId);
