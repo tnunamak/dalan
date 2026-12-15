@@ -372,7 +372,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
   const verdicts={accepted:0,rejected:0,consumed_only:0,unknown:0};
   for(const events of timelines.values()) {
     const done=events.find(e=>e.type==='completed'&&inWindow(e));
-    if(!done) continue;
+    if(!done||events.some(e=>e.type==='consumed'&&e.reason==='deleted')) continue; // deleted unread: neither read nor judged
     const verdict=events.filter(e=>e.type==='accepted'||e.type==='consumed'&&/^rejected/.test(e.reason??'')).at(-1);
     const label=verdict?verdict.type==='accepted'?'accepted':'rejected':events.some(e=>e.type==='consumed')?'consumed_only':'unknown';
     verdicts[label]++;
