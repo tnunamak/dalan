@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS settlement_faults(
 );
 -- A due row whose end met a transient refusal waits here, still open and charged, until its next attempt. The drain
 -- retries it with doubling backoff and isolates it only after retryLimit attempts, so one blip never costs a lane.
+-- One repair receipt per fault and action: the operator reconciled the exact original, or attested that the tenant
+-- remains unable to admit. The unique pair is the dedup: an exact replay returns the same receipt, never a second.
+CREATE TABLE IF NOT EXISTS settlement_repair_receipts(
+  seq INTEGER NOT NULL, action TEXT NOT NULL CHECK(action IN ('reconcile','attest-unable')),
+  request_id TEXT NOT NULL, operator TEXT NOT NULL, at TEXT NOT NULL, disposition TEXT,
+  UNIQUE(seq, action)
+);
 CREATE TABLE IF NOT EXISTS settlement_retries(
   seq INTEGER PRIMARY KEY, attempts INTEGER NOT NULL CHECK(attempts>=1), next_ms INTEGER NOT NULL, last_error TEXT
 );
@@ -159,10 +166,10 @@ export function createSettlement(store, options = {}) {
     if (own.n + 1 > cfg.capacity) {
       const held = own.isolated ?? 0;
       throw typed('settlement_capacity_full', `This bridge already holds ${own.n} of ${cfg.capacity} open obligations${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
-        { subreason: held ? 'repair_held_capacity' : null });
+        { subreason: held ? 'repair_held_capacity' : null, data: { code: 'settlement_capacity_full', subreason: held ? 'repair_held_capacity' : null } });
     }
     const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity);
-    if (occupancy(relationship).n + 1 > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship' });
+    if (occupancy(relationship).n + 1 > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
   }
 
   // The observed health of the drain: qualified, unarmed, or held with a reason.
@@ -208,7 +215,8 @@ export function createSettlement(store, options = {}) {
   function settleNormally(e, ended) {
     const settle = outcome => {
       if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
-      db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state='open'").run(outcome, store.stamp(), e.seq);
+      const done = db.prepare("UPDATE settlement_envelopes SET state='settled',outcome=?,settled_at=? WHERE seq=? AND state IN ('open','isolated')").run(outcome, store.stamp(), e.seq);
+      if (done.changes !== 1) throw new Error(`disposition refused: envelope ${e.seq} is not open or isolated`);
     };
     if (e.kind !== 'job') {
       const handler = kindHandlers.get(e.kind);
@@ -286,6 +294,38 @@ export function createSettlement(store, options = {}) {
     const held = recovery.held(store.nowMs());
     if (held) throw typed('settlement_service_unverified', `The bridge is settling ${held.remaining} deadlines that came due while it was stopped, oldest first, and admits no new ${what} until they are settled (expected within ${Math.ceil(held.bound_ms / 1000)} s).`,
       { reason: RECOVERY_REASON });
+  }
+
+
+  // Repair receipts for one job envelope, oldest first, in the shape readback shows.
+  const repairReceipts = seq => db.prepare('SELECT action,request_id,operator,at,disposition FROM settlement_repair_receipts WHERE seq=? ORDER BY rowid').all(seq)
+    .map(r => ({ action: r.action, request_id: r.request_id, operator: r.operator, at: r.at, disposition: r.disposition,
+      administrative_non_resolution: r.action === 'attest-unable' }));
+  const receiptFor = (seq, action) => repairReceipts(seq).find(r => r.action === action) ?? null;
+  // The one repair-held job envelope for a request, or a typed refusal. A settled envelope with a reconcile receipt
+  // is an exact replay, handled by the caller before this check.
+  function heldEnvelope(requestId) {
+    const e = row(requestId);
+    if (!e || e.state !== 'isolated' || e.outcome !== 'settlement_fault')
+      throw typed('settlement_repair_not_held', `Job ${requestId} is not held for repair, so there is nothing to reconcile or attest.`);
+    const fault = db.prepare('SELECT * FROM settlement_faults WHERE seq=?').get(e.seq);
+    if (!fault) throw typed('settlement_repair_not_held', `Job ${requestId} is held for repair with no fault record to link a receipt to.`);
+    return { e, fault };
+  }
+  // Re-read the exact original under its original scope and verify the envelope exactly as the drain does. Any
+  // mismatch or unreadable record is a typed refusal; the row stays isolated and keeps its charge.
+  function verifyOriginal(e) {
+    if (e.version !== ENVELOPE_VERSION || integrityOf(e) !== e.integrity)
+      throw typed('settlement_repair_mismatch', `Job ${e.request_id} does not match its settlement envelope, so it stays held for repair.`);
+    const a = db.prepare('SELECT request_id,status,payload,cancelled_reason,owner_hash,relationship_id FROM assignments WHERE request_id=?').get(e.request_id);
+    if (!a) throw typed('settlement_repair_unreadable', `Job ${e.request_id} has no original record to reconcile, so it stays held for repair.`);
+    let payload;
+    try { payload = JSON.parse(a.payload); } catch {
+      throw typed('settlement_repair_unreadable', `Job ${e.request_id} still does not decode, so it stays held for repair and keeps its charge.`);
+    }
+    if (payload?.request_id !== e.request_id || (a.owner_hash ?? '') !== e.owner_hash || (a.relationship_id ?? 'direct') !== e.relationship)
+      throw typed('settlement_repair_mismatch', `Job ${e.request_id} does not match its settlement envelope scope, so it stays held for repair.`);
+    return a;
   }
 
   return {
@@ -494,12 +534,50 @@ export function createSettlement(store, options = {}) {
     acknowledgeIncident: (id, by) => clock.acknowledge(id, by),
     attestClock: by => clock.attest(by),
     reconcileVersion: by => clock.reconcileVersion(by),
+    // The operator reconciles the exact original of one repair-held job: verify it under its original scope, apply
+    // the drain's own per-row disposition in one transaction, and link one repair receipt to the fault. No
+    // re-dispatch, no effect, no authority renewal; an exact replay returns the same receipt.
+    reconcile(requestId, by) {
+      return store.transaction(() => {
+        const existing = row(requestId);
+        const replay = existing ? receiptFor(existing.seq, 'reconcile') : null;
+        if (replay) return { ...replay, state: existing.state, outcome: existing.outcome };
+        const { e } = heldEnvelope(requestId);
+        verifyOriginal(e);
+        const ended = [];
+        try { settleNormally(e, ended); } catch (error) {
+          if (storageFailure(error) || error?.settlementStorage) throw error;
+          throw typed('settlement_repair_unreadable', `Job ${requestId} still cannot be settled (${String(error?.message ?? error).slice(0, 200)}), so it stays held for repair and keeps its charge.`);
+        }
+        const after = row(requestId);
+        db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,'reconcile',?,?,?,?)")
+          .run(e.seq, requestId, String(by ?? 'operator'), store.stamp(), after.outcome);
+        return { ...receiptFor(e.seq, 'reconcile'), state: after.state, outcome: after.outcome, ended };
+      });
+    },
+    // The operator attests that the tenant remains unable to admit: one receipt on the fault, shown as administrative
+    // non-resolution. The row stays isolated and keeps its charge; only exact reconciliation releases it.
+    attestUnable(requestId, by) {
+      return store.transaction(() => {
+        const existing = row(requestId);
+        const replay = existing ? receiptFor(existing.seq, 'attest-unable') : null;
+        if (replay) return { ...replay, state: existing.state, outcome: existing.outcome };
+        const { e } = heldEnvelope(requestId);
+        db.prepare("INSERT INTO settlement_repair_receipts(seq,action,request_id,operator,at,disposition) VALUES(?,'attest-unable',?,?,?,NULL)")
+          .run(e.seq, requestId, String(by ?? 'operator'), store.stamp());
+        const after = row(requestId);
+        return { ...receiptFor(e.seq, 'attest-unable'), state: after.state, outcome: after.outcome };
+      });
+    },
     pendingIncidentNotices: () => clock.pendingNotices(),
     markIncidentNotice: (id, stage, monitor) => clock.markNotice(id, stage, monitor),
     view(requestId) {
       const e = row(requestId);
       if (!e) return null;
-      return { state: e.state, outcome: e.outcome, due_at: new Date(e.due_ms).toISOString(), settled_at: e.settled_at };
+      const receipts = repairReceipts(e.seq);
+      return { state: e.state, outcome: e.outcome, due_at: new Date(e.due_ms).toISOString(), settled_at: e.settled_at,
+        ...(receipts.length ? { repair_receipts: receipts,
+          administrative_non_resolution: e.state === 'isolated' && receipts.some(r => r.action === 'attest-unable') } : {}) };
     },
     status() {
       const own = occupancy();
