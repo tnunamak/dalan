@@ -7556,11 +7556,16 @@ export class Store {
   deadlineCapacity(worker) {
     return this.workerCapacityEvidence(worker,this.activeSubscriptions().filter(sub=>sub.worker===worker),this.limits,this.capacity);
   }
-  openPickupDeadlines(worker,wakeId) {
+  // Eligible jobs for this worker that have no open pickup row yet (read-only).
+  unopenedPickupJobs(worker) {
+    const open=this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE request_id=? AND worker=? AND closed_at IS NULL');
+    return this.deadlineEligibleJobs(worker).filter(row=>!open.get(row.request_id,worker));
+  }
+  openPickupDeadlines(worker,wakeId,{unopenedOnly=false}={}) {
     if(!this.db.isTransaction) throw new Error('pickup deadlines must be recorded with wake acceptance');
     const capacity=this.deadlineCapacity(worker);
     if(capacity.state!=='known'||!(capacity.free_lanes>0))return;
-    const jobs=this.deadlineEligibleJobs(worker),at=this.stamp();
+    const jobs=unopenedOnly?this.unopenedPickupJobs(worker):this.deadlineEligibleJobs(worker),at=this.stamp();
     // When a route changes, a fresh wake must not collide with the old route's ledger row.
     const current=this.db.prepare('SELECT worker FROM pickup_deadlines WHERE request_id=? AND closed_at IS NULL');
     for(const row of jobs) {
@@ -7650,14 +7655,19 @@ export class Store {
   recordPickupPoll({worker,freeSlots}) {
     try {
       // Read first: a poll with nothing to record takes no write transaction (the poll path stays read-only).
+      // Rows open only for eligible jobs that lack one, so a job queued while another row is open still
+      // gets its own row, and an idle poll (no such job) never takes the writer lock.
       const openRow=()=>this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker);
-      if(!openRow()) {
+      const roomReported=!(Number.isInteger(freeSlots)&&freeSlots<=0);
+      const needsRows=()=>{
+        if(!roomReported)return false;
         const capacity=this.deadlineCapacity(worker);
-        if(capacity.state!=='known'||!(capacity.free_lanes>0))return;
-      }
+        return capacity.state==='known'&&capacity.free_lanes>0&&this.unopenedPickupJobs(worker).length>0;
+      };
+      if(!openRow()&&!needsRows())return;
       this.inTransaction(()=>{
-        if(!openRow()) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`);
-        this.deadlines.evidence.poll(worker,freeSlots,this.stamp());
+        if(needsRows()) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`,{unopenedOnly:true});
+        if(openRow()) this.deadlines.evidence.poll(worker,freeSlots,this.stamp());
       });
     } catch { /* evidence is observation, never admission */ }
   }

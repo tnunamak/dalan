@@ -211,4 +211,22 @@ test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and 
   const neverFree=openStore();
   neverFree.setFree(0);neverFree.poll();
   assert.equal(neverFree.rows(),0);
+  // A job queued while another row is open still gets its own row on the next poll.
+  const second=openStore();
+  second.poll();
+  assert.equal(second.rows(),1);
+  const job2={schema_version:1,request_id:'job-poll-2',brief:'second waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+  second.advance(60*S);
+  second.store.submit(job2,{mode:'none'},null,'owner',false,null,'normal',null,job2,null,'dot');
+  second.poll();
+  assert.equal(second.rows(),2,'the second job opens its own row while the first is open');
+  assert.equal(second.store.db.prepare('SELECT opened_at FROM pickup_deadlines WHERE request_id=?').get('job-poll').opened_at,new Date(origin).toISOString(),'the first row is not re-armed');
+  // An idle poll (free lanes, nothing eligible, no open row) takes no write transaction.
+  const idle=openStore();
+  idle.store.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id='job-poll'").run(idle.at());
+  let writes=0;const inTransaction=idle.store.inTransaction.bind(idle.store);
+  idle.store.inTransaction=fn=>{writes++;return inTransaction(fn);};
+  for(let i=0;i<3;i++){idle.advance(60*S);idle.poll();}
+  assert.equal(idle.rows(),0);
+  assert.equal(writes,0,'an idle poll stays read-only');
 });
