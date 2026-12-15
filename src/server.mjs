@@ -18,6 +18,7 @@ import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs'
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
+import {callerRouteOfJob} from '../qualification/caller-route.mjs';
 import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
@@ -297,7 +298,8 @@ const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 // and no successor is offered until a route wave qualifies a pairing and the bridge records the caller route.
 const routeRecordsDir=readEnv('DALAN_ROUTE_RECORDS_DIR');
 const successorGate=createSuccessorGate({dir:routeRecordsDir?pathToFileURL(path.resolve(routeRecordsDir)+path.sep):undefined,log});
-const requesterRouteOf=()=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||null;
+// The caller route is what the bridge recorded at admission (qualification/caller-route.mjs); the test variable only overrides it in fixtures.
+const requesterRouteOf=requestId=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||callerRouteOfJob(id=>store.jobRoute(id),requestId);
 successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(([name])=>name));
 // The finish handoff setting, only when the worker's route is qualified for the finished job's caller route (A-23).
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
