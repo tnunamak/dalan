@@ -1616,6 +1616,12 @@ export class Store {
         resolved_by TEXT, successor_claim_id TEXT, residual TEXT, PRIMARY KEY(request_id,claim_id));`);
       // residual: what a release on the fence cannot rule out (worker_unmediated_effects_possible). Added after the table.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='residual'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN residual TEXT');
+      // W1-20 (v3 W1.2): the disclosure mark, written in the claim transaction before any reply carries the grant.
+      // exposed_at: every grant is exposed_unproven from its grant transaction (Amendment 1 item 3). effect_exposed_at/basis: the
+      // refinement that holds a lapsed epoch: effect-capable authority (a write or command tool) was disclosed at that edge.
+      // Per epoch: every new epoch of the row resets and re-stamps them. Additive; an older binary ignores the columns.
+      for(const column of ['exposed_at TEXT','exposed_edge TEXT','effect_exposed_at TEXT','effect_exposed_basis TEXT'])
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name=?").get(column.split(' ')[0])) this.db.exec(`ALTER TABLE claims ADD COLUMN ${column}`);
       // A call refused because its epoch was fenced (superseded or expired): one row per claim, error and tool, with a count.
       this.db.exec(`CREATE TABLE IF NOT EXISTS fenced_call_refusals(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -3923,7 +3929,46 @@ export class Store {
       return 'legacy_held_claim';
     const tools=this.outsideEffectTools(c);
     if(tools.length) return `outside_effect_tools: ${tools.join(',')}`;
+    // W1-20 (v3 W1.2, agreed with the lease owner 12-15): a THIRD reason, added to the two above and never in place of them.
+    // Effect-capable authority was disclosed to this epoch, and a grant that has since expired or been revoked does not take that
+    // disclosure back. Read from the Store's own mark, never from the live grants.
+    const mark=this.exposureMark(c);
+    if(mark) return `exposed_unproven: ${mark.basis.edge} at ${mark.at}${mark.basis.tools.length?` (${mark.basis.tools.join(',')})`:''}`;
     return typeof this.workerUnmediatedEffects(c.worker)==='boolean'?null:'worker_unmediated_effects_undeclared';
+  }
+  // The disclosure mark of this exact epoch, or null. Rows written before the mark existed have none and keep the live check only.
+  exposureMark(c) {
+    const row=this.db.prepare('SELECT effect_exposed_at,effect_exposed_basis FROM claims WHERE request_id=? AND claim_id=?').get(c.request_id,c.claim_id);
+    if(!row?.effect_exposed_at) return null;
+    let basis; try { basis=JSON.parse(row.effect_exposed_basis); } catch { basis=null; }
+    return {at:row.effect_exposed_at,basis:{edge:basis?.edge??'unknown',tools:Array.isArray(basis?.tools)?basis.tools:[]}};
+  }
+  // Written inside the claim transaction, before the reply that carries the grant: exposed_at marks every grant (the job and its
+  // scope leave; Amendment 1 item 3). A new epoch resets the effect-capable mark: the claim reply itself carries no tool, so
+  // effect-capable authority is disclosed only at the tool edges below.
+  stampExposureInTransaction(id,claimId,edge) {
+    if(!this.db.isTransaction) throw new Error('exposure stamp requires a transaction');
+    this.db.prepare('UPDATE claims SET exposed_at=?,exposed_edge=?,effect_exposed_at=NULL,effect_exposed_basis=NULL WHERE request_id=? AND claim_id=?')
+      .run(this.stamp(),edge,id,claimId);
+  }
+  // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
+  // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
+  markWorkerExposure(worker,edge) {
+    // Read first, so a worker with nothing to mark (the usual case) never takes the write lock on a tool call.
+    const pending=()=>this.db.prepare("SELECT * FROM claims WHERE worker=? AND state='active'").all(worker).flatMap(claim=>{
+      const tools=this.outsideEffectTools(claim);
+      if(!tools.length) return [];
+      const had=this.exposureMark(claim),union=[...new Set([...(had?.basis.tools??[]),...tools])].sort();
+      return had&&union.length===had.basis.tools.length?[]:[{claim,had,union}];
+    });
+    if(!pending().length) return 0;
+    return this.transaction(()=>{
+      const rows=pending(),at=this.stamp();
+      for(const {claim,had,union} of rows)
+        this.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
+          .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union}),claim.request_id,claim.claim_id);
+      return rows.length;
+    });
   }
   // The worker record's declaration: true (it can act outside Dalan with its own credentials), false, or undefined.
   workerUnmediatedEffects(worker) { return this.workers.workers.get(worker)?.unmediatedEffects; }
@@ -5986,6 +6031,7 @@ export class Store {
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id,transport_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null,currentTransportSession());
     this.recordNoteDeliveries(id,claimId,old?old.epoch+1:1);
+    this.stampExposureInTransaction(id,claimId,'claim_grant');
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     if(a.status==='queued') {
       // A bridge-selected batch or handoff is not a worker jumping the line.
@@ -6042,6 +6088,7 @@ export class Store {
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
     this.recordNoteDeliveries(id,claimId,epoch);
+    this.stampExposureInTransaction(id,claimId,'claim_next_epoch');
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
     this.rebindClaim(id,claimId);
     this.openStartDeadline(this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id),old.worker,claimId,at);
