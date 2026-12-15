@@ -11,6 +11,13 @@ export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
 });
+/** v3 "Finite autonomous cost" (~476) and W2.4 P1-4: the summed worst-case cost the ledger lets one chain, one binding and one owner
+ *  reserve. v3 gives no number, so the named default is the count cap times the wake unit cost of 1: the ceilings only bite when a
+ *  binding allows a unit cost above 1 or an effect costs more than 1. Every counted effect adds its reserved cost, an effect whose
+ *  outcome is unknown (sending, uncertain) included: unknown acceptance is charged at its worst case, never refunded. */
+export const W2_COST_CEILINGS=Object.freeze({
+  continue:Object.freeze({chain:2,binding24h:4,owner24h:8}),
+});
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
@@ -189,7 +196,7 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
+export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
     generation:r.generation,bindingId:r.binding_id,rootRef:r.root_ref,costCharged:COUNTING_STATES.includes(r.state)?r.cost:0});
@@ -211,7 +218,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
   }
 
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
-  function capRefusal({owner,kind,binding,rootRef,now}) {
+  function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
     const limits=W2_LIMITS[kind];
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
@@ -220,6 +227,13 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
       if(count('root_ref=?',[rootRef])>=limits.chain) return 'inbox_only:budget_exhausted:chain';
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'inbox_only:budget_exhausted:binding';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'inbox_only:budget_exhausted:owner';
+      // Summed worst-case cost, over the same scopes. The effect itself is not in a counting state yet, so it is added here.
+      const ceilings=costCeilings.continue;
+      const spent=(where,args)=>db.prepare(`SELECT COALESCE(SUM(cost),0) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
+        .get(owner,kind,...args).n;
+      if(spent('root_ref=?',[rootRef])+cost>ceilings.chain) return 'inbox_only:budget_exhausted:cost_chain';
+      if(spent('binding_id=? AND reserved_ms>?',[binding.binding_id,since])+cost>ceilings.binding24h) return 'inbox_only:budget_exhausted:cost_binding';
+      if(spent('reserved_ms>?',[since])+cost>ceilings.owner24h) return 'inbox_only:budget_exhausted:cost_owner';
     } else {
       if(count('root_ref=? AND reserved_ms>?',[rootRef,since])>=limits.chain24h) return 'suppressed:attention_cap_chain';
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'suppressed:attention_cap_binding';
@@ -314,7 +328,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,now});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
-    const capped=capRefusal({owner,kind,binding,rootRef,now});
+    const capped=capRefusal({owner,kind,binding,rootRef,now,cost});
     if(capped) return write('suppressed',capped);
     // 7.
     return write('reserved',null);
@@ -365,7 +379,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
     const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now});
     if(gated) return {ok:false,reason:gated.reason};
-    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now});
+    const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
     const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
       .run(next,now,effectKey).changes===1;
