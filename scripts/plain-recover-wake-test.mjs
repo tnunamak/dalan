@@ -90,7 +90,7 @@ test('a consumer argument that is not a valid name is refused with a typed error
     const route=createRequesterWorkRoute({credential:()=>{ throw new Error('no handle'); },savedOwnerCredential:()=>'owner-x',
       call:async(raw,{token:t})=>{ const r=await bridge.call(raw,t); if(r.status>=400) throw Object.assign(new Error(r.body),{status:r.status}); return JSON.parse(r.body); }});
     const res=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_work_recover',arguments:{request_id:id,consumer:'not a valid name'}}},{requesterWork:route});
-    assert.match(JSON.stringify(res),/consumer_invalid/,JSON.stringify(res));
+    assert.match(JSON.stringify(res),/invalid_consumer/,JSON.stringify(res));
     assert.doesNotMatch(JSON.stringify(res),/"summary":"s"/);
     assert.deepEqual(bridge.receipts(id),[]);
   } finally { await bridge.stop(); }

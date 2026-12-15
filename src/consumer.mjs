@@ -39,6 +39,40 @@ export function consumerCandidates({ explicit = null, thread = null, env = proce
   return [...new Set(found.filter(isConsumerName))];
 }
 
+// A model copying the tool description can send its placeholder as if it were a name. Such a name is well-formed to the
+// pattern above but names nobody, so a job naming it would be woken and read by no one (W2a-11: the reader can take the result in).
+export const INVALID_CONSUMER = 'invalid_consumer';
+const PLACEHOLDER_IDS = new Set(['current', 'id', 'self', 'this', 'me', 'session', 'sessionid', 'session_id', 'your-session', 'yours', 'none', 'null', 'undefined']);
+export function consumerPlaceholder(value) {
+  if (typeof value !== 'string') return false;
+  const id = value.slice(value.lastIndexOf(':') + 1).trim();
+  return /[<>{}[\]]/.test(value) || id === '' || PLACEHOLDER_IDS.has(id.toLowerCase());
+}
+// The agent session this process runs in: the one name it may speak for. Same kind first, else the first detected.
+const detectedSession = (kind, env) => {
+  const found = consumerCandidates({ env }).filter(name => name.startsWith('session:'));
+  return found.find(name => kind && name.startsWith(`session:${kind}:`)) ?? found[0];
+};
+export const invalidConsumerError = () => Object.assign(
+  new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
+  { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real id: session:claude:<session id>, session:codex:<thread id>, t3:<thread id>, steward, owner-digest or subagent:<handle>'] });
+/** The consumer an MCP or CLI caller's explicit choice stands for: undefined when none was given, the explicit name when real,
+ *  the detected session when the choice is a placeholder or names another session of the same kind, else a typed refusal. */
+export function resolveExplicitConsumer(explicit, env = process.env) {
+  if (explicit === undefined || explicit === null || explicit === '') return undefined;
+  const session = typeof explicit === 'string' ? /^session:(claude|codex):/.exec(explicit) : null;
+  if (!isConsumerName(explicit) || consumerPlaceholder(explicit)) {
+    const detected = detectedSession(session?.[1], env);
+    if (detected) return detected;
+    throw invalidConsumerError();
+  }
+  if (session) {
+    const own = consumerCandidates({ env }).find(name => name.startsWith(`session:${session[1]}:`));
+    if (own) return own;
+  }
+  return explicit;
+}
+
 export const CONSUMER_UPDATE_FIX = 'update the Dalan plugin and the dalan command: an older client does not name who takes the result';
 export const CONSUMER_FIX = 'name who takes the result: run it from an agent session (Claude Code or Codex), or pass --consumer owner-digest (you read it yourself), --consumer steward (the steward process reads it), or --thread T3_THREAD_ID';
 

@@ -38,7 +38,7 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
-import { consumerCandidates, isConsumerName, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -74,7 +74,7 @@ const submitProperties = {
       publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
-  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in: session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
+  consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
@@ -245,7 +245,7 @@ const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
-    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (session:claude:ID, session:codex:ID, t3:THREAD, steward or owner-digest). The read counts as taken in for this reader.'}},[],true),
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
@@ -492,10 +492,18 @@ export function wakeRoute(returnTo) {
   try { return sessionReturnRoute({ returnTo, dataDir: defaultPath(serviceHomeFor(), '.local/share/dot-bridge') }); }
   catch (error) { if (returnTo !== undefined) throw error; return 'none'; }
 }
+// An explicit consumer is the caller's claim, not proof: a placeholder or another session's name is replaced by the detected session or refused.
+function withResolvedConsumer(args) {
+  if (!args || typeof args !== 'object' || args.consumer === undefined) return args;
+  const { consumer, ...rest } = args, resolved = resolveExplicitConsumer(consumer, process.env);
+  return resolved === undefined ? rest : { ...rest, consumer: resolved };
+}
 // Why a job has no return binding, when the route is none: the caller said none, or no session was found.
 const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
 
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+  try { rawArgs = withResolvedConsumer(rawArgs); }
+  catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [];
   const shorthand = expandShorthand(rawArgs);
   try { ({ args, filled } = await completeRequest(shorthand.args)); filled = [...shorthand.defaulted, ...filled]; }
@@ -861,6 +869,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
+      try { rawArgs=args=withResolvedConsumer(rawArgs); }
+      catch(e) { throw unavailable(e.code??'invalid_consumer',e.message,{fix:e.fix}); }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
@@ -950,8 +960,6 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(args.request_id===undefined)throw fail('give subagent_id or request_id');
         if(args.offer_fingerprint!==undefined)throw fail('offer_fingerprint requires subagent_id');
         if(args.after!==undefined)throw fail('after requires subagent_id');
-        if(args.consumer!==undefined&&args.consumer!==null&&args.consumer!==''&&!isConsumerName(args.consumer))
-          throw unavailable('consumer_invalid','That consumer name is not valid, so no receipt could be recorded for it. Nothing was read.');
         const work=args.request_id, owner=savedOwnerCredential?.(work);
         if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
         const reader=consumerCandidates({explicit:args.consumer,env:process.env}).join(',');

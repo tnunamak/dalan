@@ -685,6 +685,7 @@
   "node --test scripts/service-update-rollback-newer-rows-test.mjs",
   "node --test scripts/w2-return-pins-test.mjs",
   "node --test scripts/w2a-read-pins-test.mjs",
+  "node --test scripts/consumer-explicit-test.mjs",
   "node --test scripts/w2-effects-test.mjs",
   "node --test scripts/stop-unproved-hold-test.mjs",
   "node --test scripts/host-lent-stop-proof-test.mjs",
