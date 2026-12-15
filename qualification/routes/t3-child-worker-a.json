@@ -107,7 +107,7 @@
     "input_stop_recovery": {
       "input": "T3 delegate_task with the hosted worker as target; T3 starts the ACP facade (bin/dot-acp-agent.mjs, DOT_ACP_WORKER set to that worker) and sends the task as the child's first prompt",
       "stop": "T3 cancel sends session/cancel: queued work is withdrawn after a 2 s grace window, claimed work gets a stop request; the facade reports the interruption and the worker state separately",
-      "recovery": "session/load re-attaches the saved session to the same work id; a resent identical brief attaches, never resubmits"
+      "recovery": "session/load re-attaches the saved session to the same work id; a resent identical brief attaches within the same child session; a new child recovers only with the work id"
     },
     "required_scenarios": [
       "submit",
