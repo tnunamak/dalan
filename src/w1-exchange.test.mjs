@@ -42,8 +42,11 @@ test('a job-local failure retry is refused before 30 s and allowed in [30 s, 120
   assert.equal(x.mayGrant(row),false);
   advance(W1_RETRY_DELAY_MIN_MS-1);
   assert.equal(x.mayGrant(row),false);
+  // W1-16: the lower edge is read on the Store clock that stamped ready_at (the fixture clock is a day behind the host clock).
+  assert.equal(x.beforeReady(row),true);
   advance(1);
   assert.equal(x.mayGrant(row),true);
+  assert.equal(x.beforeReady(row),false);
   advance(W1_EXCHANGE_MS-W1_RETRY_DELAY_MIN_MS-1);
   assert.equal(x.mayGrant(row),true);
   advance(1);
