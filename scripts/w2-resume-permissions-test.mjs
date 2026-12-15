@@ -86,6 +86,14 @@ test('a never-trusted project can allow recover in local project settings alone'
   assert.equal(o.check({cwd:null}).reason,NOT_PERMITTED);
 });
 
+test('a relative recorded cwd is refused, as the check and the spawn would resolve it differently', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  // '.' and 'scripts' exist relative to the test's own cwd, so only the absolute-path rule refuses them.
+  for(const cwd of ['.','scripts','']) {
+    const out=o.check({cwd}); assert.equal(out.ok,false,JSON.stringify(cwd)); assert.equal(out.reason,NOT_PERMITTED);
+  }
+});
+
 test('a missing recorded cwd or a file cannot authorize a fallback folder', t => {
   const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
   assert.equal(o.check().ok,true);

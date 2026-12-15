@@ -288,6 +288,23 @@ test('a past-due fetch watch without an effect still closes and holds the instal
   assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now})),0,'the orphan is settled only once');
 });
 
+test('a watch without an effect does not hold again once the owner turned wake on after its deadline', async t => {
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const {describeInstallation}=await import('../src/w2-installation.mjs');
+  const w=world(t), key=w.keyFor('req1');
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  w.db.exec('PRAGMA foreign_keys=OFF');
+  try { w.db.prepare('DELETE FROM w2_effects WHERE effect_key=?').run(key); }
+  finally { w.db.exec('PRAGMA foreign_keys=ON'); }
+  const {deadline_ms:deadline}=w.db.prepare('SELECT deadline_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(key);
+  // The sweep ran late (bridge down); the owner turned wake off and on after the deadline, before it ran.
+  w.clock.now=deadline+1; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  const now=T0+RESUME_FETCH_WINDOW_MS+60_000;
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now})),1);
+  assert.notEqual(w.db.prepare('SELECT missed_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(key).missed_ms,null);
+  assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold??null,null,'the owner already decided after it');
+});
+
 // The host's wall clock jumps forward when it resumes from sleep; the effect ledger's clock does not. Whether a turn came
 // before the owner's latest off-then-on is read from the ledger alone (reserved_ms against the master's updated_ms).
 test('a missed fetch from a wake reserved before wake off then on does not hold again, even when the receipt time is far ahead', async t => {

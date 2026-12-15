@@ -114,6 +114,9 @@ const permissionsOf=s=>s?.value?.permissions&&typeof s.value.permissions==='obje
  *  RESUME_TOOL without a prompt; else {ok:false, reason, detail, fix}. `fix` names the exact allow rule to add. */
 export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,platform=process.platform,
   managedDirs=managedSettingsDirs(platform)}) {
+  // A relative folder would resolve against the bridge's own cwd here and the host's at spawn: refuse it too.
+  if(cwd!==null&&!(typeof cwd==='string'&&path.isAbsolute(cwd))) return {ok:false,reason:NOT_PERMITTED,
+    detail:`the session folder ${String(cwd)} is not an absolute path`,fix:'Start the session again from an existing folder.'};
   if(cwd!==null) {
     // A missing/non-directory recorded cwd makes resume-run fall back to
     // another folder, whose project permissions were not checked here.
