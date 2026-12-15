@@ -2246,7 +2246,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
       const slot=store.workerSlotFacts(row,worker,subject);
-      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+(pendingCheck?

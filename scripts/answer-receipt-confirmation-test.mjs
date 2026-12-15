@@ -65,11 +65,11 @@ try {
   // get says whether the caller's own live claim holds the job: only the current holder's does, until it finishes.
   assert.equal(ok(await a.mcp('W2','get',{request_id:id}),'holder get').holds_your_slot,true);
   const earlier=ok(await a.mcp('W1','get',{request_id:id}),'earlier get');
-  assert.equal(earlier.holds_your_slot,false);assert.match(earlier.guidance,/^Not yours; slot free\. No live claim of yours/);
+  assert.equal(earlier.holds_your_slot,false);assert.match(earlier.guidance,earlier.uses_your_lane?/^Not yours: no live claim of yours holds it, so do not work on it\./:/^Not yours; slot free\. No live claim of yours holds it/);
   ok(await a.mcp('W2','finish',{request_id:id,claim_id:next.claim_id,outcome:'completed',
     summary:'Fixture finished',result:'No external effects'}),'finish');
   const done=ok(await a.mcp('W2','get',{request_id:id}),'finished get');
-  assert.equal(done.holds_your_slot,false);assert.match(done.guidance,/^Not yours; slot free\. This job is \w+ and uses none of your slots/);
+  assert.equal(done.holds_your_slot,false);assert.equal(done.uses_your_lane,false);assert.match(done.guidance,/^Not yours; slot free\. It is finished and it uses none of your lanes/);
   const finished=snapshot(id);
   assert.deepEqual(ok(await reply(id),'retry after finish'),expected(id));
   assert.deepEqual(snapshot(id),finished);

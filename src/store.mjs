@@ -3061,12 +3061,15 @@ export class Store {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
   ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
-    if(!stops.length)return active.length;
+    return stops.length?this.laneCharges(subject,worker,exceptId,active,stops).size:active.length;
+  }
+  // The jobs that charge this subject's lanes for this worker: active claims, plus held jobs whose stop is unproved.
+  laneCharges(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
     const charged=new Set(active.map(row=>row.request_id));
     // Use the recorded lane binding, just as activeClaims does. In particular,
     // reconfiguration must not turn an old subject charge into a shared worker charge.
     for(const row of stops)if(row.lane_scope==='worker'||row.lane_key===subject)charged.add(row.request_id);
-    return charged.size;
+    return charged;
   }
   subscriptionFreeLanes(sub,laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,requestId=null) {
     const reserved=this.admissionReservation(sub.worker);
@@ -4883,17 +4886,21 @@ export class Store {
   }
   // Whether the caller's own live claim holds this job, for a worker get. A worker that keeps its own list of
   // running jobs otherwise counts a finished job, or one whose claim ended, as a full slot and stops claiming.
-  // Same ownership test as liveHeldClaim: this worker and subject, an active claim, and an unexpired lease.
+  // Ownership is liveHeldClaim's test: this worker and subject, an active claim, an unexpired lease. Whether the job
+  // still uses a lane is laneCharges, the set free_lanes counts, so "slot free" is said only when the lane is free.
   workerSlotFacts(row,worker,subject) {
     const c=row.status==='claimed'?this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active' AND worker=? AND subject=?").get(row.request_id,worker,subject):null;
-    const holds=!!c&&!this.leaseExpired(c);
-    if(holds) return {holds_your_slot:true};
-    const note=row.status==='queued'
-      ? 'Not yours; slot free. You hold no live claim on this job: it is queued again because your earlier claim ended. If you were working on it, claim it again to continue; otherwise leave it.'
-      : row.status==='claimed'
-        ? 'Not yours; slot free. No live claim of yours holds this job. It uses none of your slots; stop polling it.'
-        : `Not yours; slot free. This job is ${row.status} and uses none of your slots. Drop it from your active list and stop calling get on it.`;
-    return {holds_your_slot:false,slot_note:note};
+    if(c&&!this.leaseExpired(c)) return {holds_your_slot:true,uses_your_lane:true};
+    const charged=this.laneCharges(subject,worker).has(row.request_id);
+    const what=row.status==='queued'?'it is queued'
+      :row.status==='claimed'?'no live claim of yours holds it'
+      :`it is ${row.status}`;
+    const note=charged
+      ? `Not yours: ${what}, so do not work on it. It still uses one of your lanes until the bridge clears it (a lapsed claim is swept; a held run needs stop proof). Do not count that lane as free yet.`
+      : row.status==='queued'
+        ? 'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'
+        : `Not yours; slot free. ${what[0].toUpperCase()+what.slice(1)} and it uses none of your lanes. Drop it from your active list and stop calling get on it.`;
+    return {holds_your_slot:false,uses_your_lane:charged,slot_note:note};
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;
