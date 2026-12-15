@@ -137,8 +137,24 @@ test('an idle claim is offered as resume only when the chooser would grant it no
   for (let i = 2; i <= 8; i++) f.store.cancel(`job-${i}`);
   // Nothing older waits: the offer appears and the claim grants it.
   assert.deepEqual(resumes(), ['job-1']);
+  const state = () => ({ seq: f.store.db.prepare("SELECT service_sequence s FROM assignments WHERE request_id='job-1'").get().s,
+    counter: f.store.db.prepare('SELECT last FROM w1_service_counter').get().last,
+    generation: f.store.db.prepare('SELECT max(generation) g FROM w1_domain_pointer').get().g ?? 0 });
+  const before = state();
   const resumed = f.store.claim('job-1', 'first-run', subject, 8, null, worker, 'acq-resume', 60000);
   assert.equal(resumed.resumed, true);
+  // The rotation took a new tail service sequence and advanced the domain pointer (lines 191, 193).
+  const after = state();
+  assert.equal(after.seq, before.counter + 1);
+  assert.equal(after.generation, before.generation + 1);
+  // The other path: once the rotated run's lease also expires, another credential's takeover is granted the same way.
+  f.tick(60000 + 1000);
+  const mid = state();
+  const taken = f.store.claim('job-1', 'second-run', 'second-principal', 8, null, worker, 'acq-take', 60000);
+  assert.ok(taken.claim_id && !taken.resumed);
+  const end = state();
+  assert.equal(end.seq, mid.counter + 1, 'the takeover took a new tail service sequence');
+  assert.equal(end.generation, mid.generation + 1, 'the takeover advanced the pointer');
 });
 
 // Audit ruling on the chooser routes (v3 line 191; line 67): a native protocol job passes the chooser in its own profile.
