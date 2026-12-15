@@ -40,7 +40,7 @@ If you close Claude Code before a job finishes, the result waits in your inbox. 
 dalan wake on
 ```
 
-A job handed over from a session then resumes that session after it has ended, with a short message naming the job. It never resumes a session that is still open, and never more than 2 times per chain of jobs, 4 per session and 8 in all per 24 hours. The result stays in the inbox either way, and a wake never marks it as read or decided. Pass `return_to: "none"` on a job to opt that job out. Turn it off with `dalan wake off`; `dalan status --json` shows the switch and the last wake.
+A job handed over from a session then resumes that session after it has ended, with a short message naming the job. It never resumes a session that is still open, and never more than 2 times per chain of jobs, and 4 per session and 8 in all per 24 hours. The result stays in the inbox either way, and a wake never marks it as read or decided. Pass `return_to: "none"` on a job to opt that job out. Turn it off with `dalan wake off`; `dalan status --json` shows the switch and the last wake.
 
 The resumed turn runs without a terminal, so allow `dalan_result` and `dalan_inbox` for that project, or the turn cannot read the result. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
 

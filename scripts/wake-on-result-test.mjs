@@ -319,7 +319,7 @@ test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
   const {COMMANDS}=await import('../src/cli-help.mjs');
   const {W2_LIMITS:{continue:c}}=await import('../src/w2-effects.mjs');
   const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
-  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, ${c.binding24h} per session and ${c.owner24h} in all, in 24 hours`));
+  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session and ${c.owner24h} in all in 24 hours`));
   assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
   assert.match(text,/not enabled in this release/i);
 });
