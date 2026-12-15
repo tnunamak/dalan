@@ -10,9 +10,11 @@ import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
  *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
 export function wakeStatus({configDir},bridge=null) {
   const config=readWakeConfig(configDir), {continue:limits}=W2_LIMITS;
-  const qualified=bridge?.live===true;
-  return {enabled:qualified&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
-    ...(bridge&&!qualified?{reason:bridge.reason??'unknown'}:{}),clarify:bridge?.clarify===true,
+  // Qualified means both: continuation is live on this bridge AND its installation is qualified (isolated account, v3:374).
+  // A same-UID installation still wakes when on, but its status must never read as qualified.
+  const live=bridge?.live===true, qualified=live&&bridge.installation?.qualified===true;
+  return {enabled:live&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
+    ...(bridge&&!live?{reason:bridge.reason??'unknown'}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
     installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:config.harnesses,
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }

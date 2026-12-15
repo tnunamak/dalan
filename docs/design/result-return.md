@@ -44,12 +44,12 @@ The likeliest wrong assumption is that a new session can see a job from an earli
 
 ## Wake on result (built, off by default, not available yet)
 
-Not available yet: `dalan wake on` is refused until Dalan can prove a resumed session accepted the wake and quiet hours are built (v3 W2, Amendment 5). Until then every result waits in the inbox and no session is started.
+Not enabled in this release: `dalan wake on` is refused with `auto_continuation_not_enabled` (v3 W2, Amendment 5). Until a release turns it on, every result waits in the inbox and no session is started.
 
 
 `dalan wake on` turns the resume adapter on for Claude Code. A job submitted from a Claude Code session then carries the route `resume:claude:<session-id>` (`return_to` on `dalan_submit` and `dalan_work_offer` sets or clears it). The session id is `CLAUDE_CODE_SESSION_ID` when the MCP server has it, else the session the `SessionStart` hook recorded for that Claude Code process. When the job finishes, the bridge inspects the session: still running, unknown or not resumable keeps the wake pending; the process has exited and its transcript exists, so it runs `dalan resume-run`, which starts `claude --resume <id> -p <message>` in the recorded folder with the recorded `CLAUDE_CONFIG_DIR`, and prints the delivered receipt only after the transcript shows a new user record carrying the effect id. No receipt in 25 seconds is recorded as uncertain and is never sent again. Only a transcript positively known to have existed and now gone ends the wake; the result stays in the inbox either way.
 
-One wake per result: the resume send and a native `dalan_delegate` follower take one permit per job (a file in the bridge data folder, created exclusively); the loser does nothing. Caps are 2 wakes per chain of jobs, 6 per session and 12 per owner in 24 hours (`caps` in `wake.json`, an uncertain send counts); over a cap the job's delivery says so and the result waits in the inbox. A wake is delivery evidence only: it never marks a result consumed or decided.
+One wake per result: the resume send and a native `dalan_delegate` follower take one permit per job (a file in the bridge data folder, created exclusively); the loser does nothing. Caps are 2 wakes per chain of jobs, 4 per session and 8 per owner in 24 hours (fixed in the ledger; an uncertain send counts); over a cap the job's delivery says so and the result waits in the inbox. A wake is delivery evidence only: it never marks a result consumed or decided.
 
 Gaps: the permit is a per-job file, not the W2 fence (`createW2EffectFence`), whose qualification and budget inputs a Claude Code host cannot yet supply. The resumed turn runs non-interactively, so a tool that needs approval is denied until the owner allows `dalan_result` and `dalan_inbox` in that project.
 

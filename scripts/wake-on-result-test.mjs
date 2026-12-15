@@ -303,6 +303,27 @@ test('turning wake off holds a pending wake',async()=>{
   wakeOn(true);
 });
 
+// A status that says qualified must mean it: live on the bridge AND a qualified (isolated-account) installation.
+test('wake status is qualified only when the installation is, not merely when the bridge is live',async()=>{
+  const {wakeStatus}=await import('../src/wake-cli.mjs');
+  const sameUid={live:true,on:true,clarify:false,installation:{paired:true,isolation:'same-uid',qualified:false,
+    qualification:'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'}};
+  const s=wakeStatus({configDir,dataDir},sameUid);
+  assert.equal(s.qualified,false); assert.equal(s.installation.qualified,false); assert.equal(s.reason,'installation_unqualified');
+  const isolated=wakeStatus({configDir,dataDir},{...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
+  assert.equal(isolated.qualified,true); assert.equal('reason' in isolated,false);
+});
+
+// The help states the ledger's continuation caps and names no caps file.
+test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
+  const {COMMANDS}=await import('../src/cli-help.mjs');
+  const {W2_LIMITS:{continue:c}}=await import('../src/w2-effects.mjs');
+  const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
+  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, ${c.binding24h} per session and ${c.owner24h} in all, in 24 hours`));
+  assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
+  assert.match(text,/not enabled in this release/i);
+});
+
 // v3 Amendment 5: no automatic start until the bridge's W2 parts (policy, paired installation, wake on) are live in its Store.
 test('until the bridge reports continuation live, wake on is refused and a saved switch starts nothing',async()=>{
   const {wakeCommand,wakeStatus}=await import('../src/wake-cli.mjs');
