@@ -1,6 +1,8 @@
 import {createHash} from 'node:crypto';
 
 const MAX_PAGE=64;
+/** Most parked entries one page lists (v3:411 "bounded"; v3 sets no number). */
+export const PARKED_LIST_LIMIT=MAX_PAGE;
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const pageLimit=value=>Number.isSafeInteger(value)&&value>=1&&value<=MAX_PAGE;
 const pageWitness=value=>typeof value==='string'&&/^[0-9a-f]{64}$/u.test(value);
@@ -96,11 +98,12 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
         validRow(r,h.seq-1);
         back.push(r);
       }
-      // Parked entries are listed up to MAX_PAGE whatever the page size, and a longer list says so: none drops out unseen.
-      const parked=db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq DESC LIMIT ?`)
-        .all(...ledgerKey(fields),MAX_PAGE+1);
-      parkedMore=parked.length>MAX_PAGE;
-      for(const p of parked.slice(0,MAX_PAGE))
+      // v3:411 parks a bounded set: the oldest PARKED_LIST_LIMIT are listed on every page whatever its size, and
+      // parked_truncated says when more exist (all stay in the ledger and in the owner's held count).
+      const parked=db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq LIMIT ?`)
+        .all(...ledgerKey(fields),PARKED_LIST_LIMIT+1);
+      parkedMore=parked.length>PARKED_LIST_LIMIT;
+      for(const p of parked.slice(0,PARKED_LIST_LIMIT))
         standing.push({sequence:p.seq,eventId:p.event_id,reason:p.reason,...(p.request_id?{requestId:p.request_id}:{}),standing:true});
     }
     const all2=[...back,...rows];

@@ -6,6 +6,7 @@ import {dirname} from 'node:path';
 import {test} from 'node:test';
 import {harness} from './fault-cancel-finish-e2e.mjs';
 import {unseenAlerts} from '../src/owner-unseen.mjs';
+import {PARKED_LIST_LIMIT} from '../src/w2-inbox-question.mjs';
 
 const seal='/continuing/inbox', ackRoute='/continuing/inbox/ack';
 const q=o=>new URLSearchParams(o).toString();
@@ -164,6 +165,19 @@ test('every parked row stays listed at page size 1, and the owner counts each pa
   assert.equal(after.hasMore,false);
   await walk(f,'install-2');
   await walk(f,'install-2',{kind:'result_accepted'});
-  assert.equal(f.rows('w2_inbox_dispositions')>=6,true,'three readers parked both rows');
+  assert.equal(f.h.inspect(s=>s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE disposition='parked'").get().n),6,'three readers each parked both rows');
   assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),2,'one count per parked event');
+});
+
+test('past the parked bound a page lists the oldest parked rows in order and says the list is cut',async t=>{
+  const f=await fixture(t);
+  const extra=f.h.inspect(s=>Array.from({length:PARKED_LIST_LIMIT},(_,i)=>Number(s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')")
+    .run(f.id,'unknown-bulk-'+i,new Date().toISOString()).lastInsertRowid)));
+  await walk(f,'install-1',{limit:'64'});
+  const p=(await f.page('install-1',{limit:'64'})).body;
+  const listed=p.gaps.filter(g=>g.standing).map(g=>g.sequence);
+  assert.deepEqual(listed,[f.poison,...extra].slice(0,PARKED_LIST_LIMIT),'oldest first, in sequence order');
+  assert.equal(p.parked_truncated,true);
+  assert.equal(f.rows('w2_inbox_dispositions')>PARKED_LIST_LIMIT,true,'every parked row is kept in the ledger');
+  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),PARKED_LIST_LIMIT+1,'and counted for the owner');
 });
