@@ -97,6 +97,32 @@ async function main() {
   }
   console.log('PASS empty and blank summary');
 
+  for (const outcome of ['blocked', 'failed']) {
+    job = await newClaim(`explicit empty ${outcome} result`);
+    const summary = 'reason: other, explicit empty result';
+    finish = await call('finish', { request_id: job.requestId, claim_id: job.claimId, outcome, summary, result: '' });
+    assert(!finish.isError && finish.data?.status !== 'refused', `${outcome} explicitly empty result was refused: ${finish.text}`);
+    report = await reportOf(job.requestId);
+    assert(report, `${outcome} finish stored no report: ${finish.text}`);
+    assert.equal(report.result, '', outcome);
+    assert.equal(report.summary, summary, outcome);
+    assert.equal(report.outcome, outcome);
+  }
+
+  job = await newClaim('explicit empty blocked result and blank summary');
+  const noReason = await call('finish', {
+    request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', summary: '   ', result: '',
+  });
+  assert(noReason.isError || noReason.data?.status === 'refused', 'a blank summary must not authorize an empty blocked result');
+  assert.match(noReason.data?.error_code ?? noReason.text, /finish_result_required|summary/i);
+  assert.equal((await stored(job.requestId)).report, null);
+  assert.equal((await stored(job.requestId)).status, 'claimed');
+  const closedAfterRefusal = await call('finish', {
+    request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked', result: 'reason: other, explicit refusal case retried',
+  });
+  assert(!closedAfterRefusal.isError, `the same claim must still finish after the refusal: ${closedAfterRefusal.text}`);
+  console.log('PASS explicit empty results require a nonblank, non-completed report');
+
   // 3. A long derived summary is capped at the 4096-byte limit on a character boundary.
   job = await newClaim('long first line');
   const longLine = 'é'.repeat(3000);
