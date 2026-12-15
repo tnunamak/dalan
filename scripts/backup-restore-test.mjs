@@ -349,3 +349,41 @@ test('restore --archive never deletes a file that is already at OUT, and archive
   assert.throws(() => backupDatabase(archive, { out: path.join(elsewhere, 'b.bak') }), error => error.code === 'archive_not_writable');
   assert.ok(!fs.existsSync(path.join(elsewhere, 'b.bak')));
 });
+
+// A service stopped by a signal never closes its authorization store, so the folder it leaves has `-wal` and `-shm` beside `as.sqlite`. That is the normal
+// state after `systemctl stop`, and a restore that refuses it can never succeed on a real home.
+function addAuthStore(home, { sidecars }) {
+  const config = path.join(home, '.config/dalan');
+  const asFile = path.join(config, 'as.sqlite');
+  const db = new DatabaseSync(asFile);
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS probe(id INTEGER); PRAGMA wal_checkpoint(TRUNCATE);');
+  db.close();
+  for (const suffix of sidecars) fs.writeFileSync(`${asFile}${suffix}`, '', { mode: 0o600 });
+  return asFile;
+}
+
+test('a restore still works when the stopped service left -wal and -shm beside its own stores', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['job-1', 'job-2']);
+  const copy = path.join(scratch, `left-sidecars-${process.pid}.bak`);
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
+  addAuthStore(home, { sidecars: ['-wal', '-shm'] });
+  const done = await cli(home, 'restore', copy, '--yes');
+  assert.equal(done.status, 0, done.stderr + done.stdout);
+  assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
+  assert.deepEqual(jobIds(db), ['job-1', 'job-2']);
+  fs.rmSync(copy, { force: true });
+});
+
+test('an unfinished write beside a store (-journal) still stops a restore, and nothing changes', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['job-1']);
+  const copy = path.join(scratch, `left-journal-${process.pid}.bak`);
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
+  addAuthStore(home, { sidecars: ['-journal'] });
+  const before = fs.readFileSync(db);
+  await restoreFail(home, copy, 'restore_check_failed');
+  assert.ok(before.equals(fs.readFileSync(db)));
+  assert.deepEqual(asideFiles(data), []);
+  fs.rmSync(copy, { force: true });
+});

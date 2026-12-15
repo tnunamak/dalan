@@ -196,7 +196,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
         // Verify the staged copy with the same detached, read-only check a restored home gets, before the current database moves.
         const keyFile = `${path.join(fs.realpathSync(dir), base)}.secrets/storage.key`;
         if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-        const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), stage.stageDir, configRoot], { encoding: 'utf8' });
+        const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8' });
         const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim();
         if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
         plan.restore_check = { ok: true, output };
