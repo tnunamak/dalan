@@ -135,6 +135,12 @@ try {
   assert(!box.items.some(i=>i.request_id===foreign.request_id),'another producer leaked into the inbox');
   box=await inbox('--producer',other); assert.deepEqual(ids(box,'finished_unread'),[foreign.request_id]);
   box=await inbox('--all'); assert.deepEqual(ids(box,'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
+  // The start-of-session window: the bridge names the requests that changed since a time, newest first, behind the operator key.
+  { const key=(await readFile(join(home,'.config','dot-bridge','operator.key'),'utf8')).trim();
+    const recent=since=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox/recent?since='+since,method:'GET',headers:{'x-operator-key':key}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end();});
+    const inWindow=await recent(Date.now()-3600000); assert.equal(inWindow.status,200);
+    for(const id of [a.request_id,b.request_id,foreign.request_id]) assert.ok(inWindow.body.ids.includes(id),'a result finished in the window is named');
+    assert.deepEqual((await recent(Date.now()+3600000)).body,{ids:[],more:false},'nothing changed after a future time'); }
   const freshShell=await cli('inbox','--json'); assert.equal(freshShell.code,0,freshShell.stderr); assert.deepEqual(ids(json(freshShell),'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
   const human=await cli('inbox','--producer',producer); assert.match(human.stdout,/finished_unread {2}req_/); assert.match(human.stdout,/2 items: 2 finished_unread, 0 question, 0 undecided, 0 cancelled_unread, 0 held_wake/);
   const jobStatus = await cli('status','--request',a.request_id,'--json');

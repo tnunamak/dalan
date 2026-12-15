@@ -593,6 +593,21 @@ async function acknowledgeOwnerInboxStream(stream) {
   if(!stream.pages.length) return;
   try { await acknowledgeOwnerInboxPage(stream.pages.at(-1),{'x-operator-key':operator()}); } catch {}
 }
+// The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
+// files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
+// has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
+async function readRecentWindow(cutoff) {
+  let got;
+  try { got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()}); }
+  catch { return null; }
+  if(!Array.isArray(got?.ids)) return null;
+  const receiptsFor=[];
+  for(const id of got.ids) {
+    let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
+    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
+  }
+  return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true};
+}
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
@@ -619,14 +634,18 @@ async function inbox() {
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
-  const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
+  const legacy={on:false};
+  // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
+  // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
+  const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
+  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
   if(!markRead) {
-    const owned=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+    const owned=new Map(nativeInboxReceipts(producer).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -642,7 +661,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
