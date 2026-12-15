@@ -1,3 +1,4 @@
+import { assertSingleTenant, enrolledTenants, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
 // W1 pool cap K and its witnessed configuration (target-architecture-v3 W1.1, W1.3, Amendment 1).
 // Store.claim() and the policy work-order grant call (read only, in the grant transaction) assertPoolCapacity before a new charge;
 // the owner CLI (`dalan pool show|set-cap|enroll-tenant`) reaches the configuration writes through the admin socket.
@@ -109,6 +110,8 @@ export function recordDefaultPools(store) {
 // Free charges in a pool, read only. Keeps worker lane advice (Store.freeLanes) within K.
 // With one tenant enrolled, K is the only cap (Amendment 1): a recorded C_t partitions nothing.
 export function poolRoom(store,pool) {
+  // Audit ruling 12-15 R1: with two or more enrolled tenants no fresh seat is granted, so the advice offers none.
+  if(tenantPartitionsUnbuilt(store))return 0;
   return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size);
 }
 
@@ -121,6 +124,8 @@ export function assertPoolCapacity(store,id,pool,subject,capacity) {
   if(status!=='queued'&&status!=='claimed') return;
   const charged=poolCharges(store,pool);
   if(charged.has(id)) return;
+  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Held work returned above.
+  assertSingleTenant(store,{pool,request_id:id});
   const state=readPool(store,pool), total=charged.size;
   if(total<state.cap_k) return;
   // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them
@@ -194,7 +199,7 @@ export function poolStatus(store,pool) {
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
-    profile:state.profile,enrolled_tenants:state.enrolled_tenants,updated_by:state.updated_by,updated_at:state.updated_at,
+    profile:state.profile,enrolled_tenants:enrolledTenants(store).length||state.enrolled_tenants,tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
     charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 
