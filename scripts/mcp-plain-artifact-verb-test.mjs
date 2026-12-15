@@ -1,27 +1,14 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {execFile, spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
 import {test} from 'node:test';
-import {createRequesterWorkRoute,handleFrame,TOOLS} from '../src/mcp-stdio.mjs';
+import {handleFrame,TOOLS} from '../src/mcp-stdio.mjs';
+import {harness} from './fault-cancel-finish-e2e.mjs';
 
-const work='fixture_plain_job', art='art_fixture_plain';
-const bytes=Buffer.from('V2-25-PLAIN-ARTIFACT\n'),sha256=createHash('sha256').update(bytes).digest('hex');
-const ownerToken='fixture-home-authority';
-function fixture({listed=[art],large=false}={}){
-  const calls=[];
-  const run=createRequesterWorkRoute({credential(){throw new Error('plain verb must not use a subagent credential');},
-    homeCredential:id=>{assert.equal(id,work);return ownerToken;},
-    call:async(route,options)=>{
-      calls.push({route,options});
-      assert.equal(options.token,ownerToken);
-      if(route==='/get?id='+work+'&peek=1')return {request_id:work,status:'finished',
-        artifacts:listed.map(id=>({id,size:large?512*1024+1:bytes.length,sha256}))};
-      assert.equal(route,'/artifact?id='+art);
-      assert.equal(options.maxResponseBytes,512*1024);
-      return {bytes,sha256};
-    }});
-  return {calls,call:(artifact_id=art)=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',
-    params:{name:'dalan_artifact',arguments:{request_id:work,artifact_id}}},{requesterWork:run})};
-}
 test('plain catalog advertises dalan_artifact with request_id and artifact_id',async()=>{
   const tool=TOOLS.find(t=>t.name==='dalan_artifact');
   assert.deepEqual(tool.inputSchema.required,['request_id','artifact_id']);
@@ -29,26 +16,58 @@ test('plain catalog advertises dalan_artifact with request_id and artifact_id',a
   const list=(await handleFrame({jsonrpc:'2.0',id:2,method:'tools/list'})).result.tools;
   assert.ok(list.some(t=>t.name==='dalan_artifact'));
 });
-test('owner fetches a listed artifact: exact bytes and matching sha256',async()=>{
-  const f=fixture(),r=(await f.call()).result;
-  assert.equal(r.isError,undefined);
-  assert.deepEqual(r.structuredContent,{request_id:work,artifact_id:art,sha256,size:bytes.length});
-  assert.deepEqual(Buffer.from(r.content[0].resource.blob,'base64'),bytes);
-  assert.equal(createHash('sha256').update(Buffer.from(r.content[0].resource.blob,'base64')).digest('hex'),r.structuredContent.sha256);
-});
-test('an artifact id that is not listed is refused and no bytes are fetched',async()=>{
-  const f=fixture({listed:['art_fixture_other']}),r=(await f.call()).result;
-  assert.equal(r.isError,true);
-  assert.equal(r.structuredContent.code,'work_artifact_unavailable');
-  assert.ok(!r.content.some(x=>x.type==='resource'));
-  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1']);
-});
-test('an oversize artifact returns work_artifact_inline_limit with the file-fetch next step',async()=>{
-  const f=fixture({large:true}),r=(await f.call()).result;
-  assert.equal(r.isError,true);
-  assert.equal(r.structuredContent.code,'work_artifact_inline_limit');
-  assert.equal(r.structuredContent.inline_limit_bytes,512*1024);
-  assert.match(r.structuredContent.next_step,/dalan artifact ARTIFACT_ID --output NEW_FILE/);
-  assert.ok(!r.content.some(x=>x.type==='resource'));
-  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1']);
+
+// The live failure this guards: a job submitted from this home with `dalan submit` (not through a continuing offer)
+// has only its saved owner receipt as authority. The plain verb must read with it, as dalan_result and the CLI do.
+test('owner reads an artifact of a CLI-submitted job through real stdio: exact bytes, refusals fetch nothing',{timeout:60_000},async()=>{
+  const h=await harness('plain-artifact',{legacyHome:true,isolatedServiceHome:true});
+  const env={PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,DALAN_NO_FOLLOW:'1'};
+  const cli=async(args,input)=>{
+    const run=promisify(execFile)(process.execPath,['bin/dalan.mjs',...args],{env,timeout:15_000});
+    if(input!==undefined) run.child.stdin.end(input);
+    return JSON.parse((await run).stdout);
+  };
+  async function rpc(name,args) {
+    const cp=spawn(process.execPath,['bin/dalan.mjs','mcp'],{env,stdio:['pipe','pipe','pipe']});
+    const timer=setTimeout(()=>cp.kill('SIGKILL'),15_000);
+    try {
+      let stdout='';cp.stdout.setEncoding('utf8').on('data',v=>stdout+=v);
+      cp.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
+      const [status]=await once(cp,'close');
+      assert.equal(status,0);
+      const reply=JSON.parse(stdout);assert.equal(reply.error,undefined);return reply.result;
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    await h.start();
+    const work='fixture_plain_cli_job';
+    const submitted=await cli(['submit','--stdin','--json','--queue-anyway','--consumer','owner-digest'],JSON.stringify({
+      schema_version:1,request_id:work,brief:'plain artifact fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'}));
+    assert.equal(submitted.request_id,work,JSON.stringify(submitted));
+    const bytes=Buffer.from('V2-25-PLAIN-ARTIFACT\n'),sha256=createHash('sha256').update(bytes).digest('hex');
+    const big=Buffer.alloc(512*1024+1,0x61),bigSha=createHash('sha256').update(big).digest('hex');
+    await writeFile(join(h.home,'small.txt'),bytes);await writeFile(join(h.home,'big.txt'),big);
+    const claim=await h.tool('claim',{request_id:work,claimant:'fixture runner'});
+    assert.ok(claim.claim_id,claim.error);
+    h.inspect(s=>{
+      const add=s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,1,?)`);
+      add.run('art_fixture_plain',work,claim.claim_id,'upload',join(h.home,'small.txt'),bytes.length,sha256,s.stamp());
+      add.run('art_fixture_large',work,claim.claim_id,'upload',join(h.home,'big.txt'),big.length,bigSha,s.stamp());
+      s.finish(work,claim.claim_id,'completed','Done','Fixture result.','local-principal',{artifacts:[{id:'art_fixture_plain'},{id:'art_fixture_large'}]});
+    });
+    const r=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_plain'});
+    assert.equal(r.isError,undefined,JSON.stringify(r));
+    assert.deepEqual(r.structuredContent,{request_id:work,artifact_id:'art_fixture_plain',sha256,size:bytes.length});
+    assert.deepEqual(Buffer.from(r.content[0].resource.blob,'base64'),bytes);
+    const other=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_other'});
+    assert.equal(other.isError,true);assert.equal(other.structuredContent.code,'work_artifact_unavailable');
+    assert.ok(!other.content.some(x=>x.type==='resource'));
+    const large=await rpc('dalan_artifact',{request_id:work,artifact_id:'art_fixture_large'});
+    assert.equal(large.isError,true);assert.equal(large.structuredContent.code,'work_artifact_inline_limit');
+    assert.equal(large.structuredContent.inline_limit_bytes,512*1024);
+    assert.match(large.structuredContent.next_step,/dalan artifact ARTIFACT_ID --output NEW_FILE/);
+    assert.ok(!large.content.some(x=>x.type==='resource'));
+    const foreign=await rpc('dalan_artifact',{request_id:'fixture_not_this_home',artifact_id:'art_fixture_plain'});
+    assert.equal(foreign.isError,true);assert.ok(!foreign.content.some(x=>x.type==='resource'));
+  } finally { await h.close(); }
 });

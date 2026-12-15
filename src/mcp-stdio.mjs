@@ -601,6 +601,35 @@ const handlers = {
     return asResult({value,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
+  // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
+  // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
+  async dalan_artifact(args) {
+    const {request_id:work,artifact_id:id}=args;
+    const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
+      error:'This sealed artifact could not be verified for the requested work.'}});
+    const job=await readJob(work,{peek:true});
+    if(job.value===undefined) return asResult(job);
+    if(job.value?.request_id!==work) return unavailable();
+    const matches=Array.isArray(job.value.artifacts)?job.value.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    if(matches.length!==1) return unavailable();
+    const {sha256,size}=matches[0];
+    if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return unavailable();
+    if(size>MCP_ARTIFACT_MAX_BYTES) return asResult({isError:true,value:{code:'work_artifact_inline_limit',
+      error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
+      request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
+      next_step:'Run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-artifact-'));
+    try {
+      const file=path.join(dir,'artifact');
+      const run=await runCli(['artifact',id,'--output',file]);
+      if(run.code!==0) return unavailable();
+      const bytes=fs.readFileSync(file);
+      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return unavailable();
+      return {structuredContent:{request_id:work,artifact_id:id,sha256,size},content:[{type:'resource',resource:{
+        uri:'dalan://work/'+encodeURIComponent(work)+'/artifact/'+encodeURIComponent(id),mimeType:'application/octet-stream',
+        blob:bytes.toString('base64')}}]};
+    } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+  },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
@@ -759,22 +788,21 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       return value;
     }
   }
-  // One bounded, verified read of a sealed artifact listed on the job. handle is the continuing-work subagent, or
-  // undefined for the plain dalan_artifact verb, which the request's own owner authority alone authorizes.
+  // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
-    const plain=handle===undefined, suffix='?id='+esc(work);
+    const suffix='?id='+esc(work);
     const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
-    if(view?.request_id!==work||(!plain&&holder.token===token&&view.subagent_id!==handle))throw reject();
+    if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
     const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
     if(matches.length!==1)throw reject();
     const {sha256,size}=matches[0];
     if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
       typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
       // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
-      if(!plain&&view.subagent_id!==handle)throw reject();
+      if(view.subagent_id!==handle)throw reject();
       return asResult({isError:true,value:{code:'work_artifact_inline_limit',
         error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
         request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
@@ -788,7 +816,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     catch {throw reject();}
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-    const structuredContent={...(plain?{}:{subagent_id:handle}),request_id:work,artifact_id:id,sha256,size};
+    const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
@@ -817,11 +845,6 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
-      if(name==='dalan_artifact') {
-        if(typeof homeCredential!=='function') throw ownerUnsupported();
-        const token=homeCredential(rawArgs.request_id);
-        return await readArtifact(rawArgs.request_id,rawArgs.artifact_id,token,undefined,{token});
-      }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
@@ -1130,10 +1153,6 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
-        }
-        if(params.name==='dalan_artifact') {
-          const tool=TOOLS.find(t=>t.name==='dalan_artifact');
-          return ok(await invokeTool(tool,params.arguments,args=>requesterWork(tool.name,args)));
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
