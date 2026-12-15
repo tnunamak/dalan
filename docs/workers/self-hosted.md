@@ -54,4 +54,4 @@ The [worker loop](../pull-workers.md#what-one-run-does) has the full rules for l
 
 ## Agents that speak A2A
 
-An agent that offers the Agent2Agent (A2A) protocol instead of MCP can be configured as a worker by the bridge owner. See [A2A worker](../a2a-owner-worker.md).
+An agent that offers the Agent2Agent (A2A) protocol instead of MCP can be configured as a worker by the bridge owner. See [A2A worker](../a2a-owner-worker.md). An A2A client can also offer work to this bridge and recover the result; see [Inbound A2A](../a2a-requester.md).
