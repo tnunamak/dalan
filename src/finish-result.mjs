@@ -9,10 +9,13 @@ class FinishResultInputError extends Error {
     this.action=action;
   }
 }
+// The field name comes from the worker: echo it only when it looks like a field name.
+export const echoedFieldName=field=>/^[A-Za-z0-9_.-]{1,64}$/.test(field)?field:'that field';
 export function finishUnknownFieldError(field) {
+  const name=echoedFieldName(field);
   const action=field==='epoch'
-    ?'finish takes no epoch; your claim_id already names the epoch. Call finish again with the same claim_id and without epoch. Nothing was recorded, and your claim is still open.'
-    :`finish takes no ${field}. Call finish again with the same claim_id and without ${field}. Nothing was recorded, and your claim is still open.`;
+    ?'finish takes no epoch; your claim_id already names the epoch. Call finish again with the same claim_id and without epoch. No result was stored, and your claim is still open.'
+    :`finish takes no ${name}. Call finish again with the same claim_id and without ${name}. No result was stored, and your claim is still open.`;
   return new FinishResultInputError('finish_unknown_field',action);
 }
 export function blockedReportReason(summary) {

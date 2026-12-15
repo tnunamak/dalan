@@ -58,6 +58,10 @@ test('progress with an extra epoch is refused with the fix and the claim_id expl
   assert.ok(reply.error.startsWith('unknown field epoch'),reply.error);
   assert.match(reply.error,/call progress again without it/);
   assert.match(reply.error,/claim_id already names the epoch/);
+  const long='x'.repeat(100);
+  const odd=await adapter.mcp('W1','progress',{request_id:id,claim_id:claim.claim_id,[long]:1,note:'fixture note'});
+  assert.ok(odd.error?.startsWith('unknown field that field'),odd.error);
+  assert.ok(!odd.error.includes(long),'an overlong field name is not echoed');
 });
 
 test('release with claim_id and epoch still works unchanged',async()=>{
