@@ -68,6 +68,12 @@ const mutations = {
   'expiry seq jump of +2': (_, s) => { s.actual.events[1].seq += 1; },
   'expiry revision jump of +2': (_, s) => { s.actual.events[1].revision += 1; },
   'missing expected step result': (_, s) => { delete s.expected; },
+  'wrong stop id': (_, s) => { s.actual.events[0].id = 'J:99'; },
+  'missing stop id': (_, s) => { delete s.actual.events[0].id; },
+  'extra stop field': (_, s) => { s.actual.events[0].reason = 'extra'; },
+  'wrong expiry id': (_, s) => { s.actual.events[1].id = 'J:99'; },
+  'lease time on the expiry': (_, s) => { s.actual.events[1].leaseUntil = 1; },
+  'extra reply field': (_, s) => { s.actual.reply.value.leaseUntil = 1; },
 };
 const missed = [];
 for (const [name, mutate] of Object.entries(mutations)) {
