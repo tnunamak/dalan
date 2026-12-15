@@ -3957,6 +3957,9 @@ export class Store {
       return 'legacy_held_claim';
     const tools=this.outsideEffectTools(c);
     if(tools.length) return `outside_effect_tools: ${tools.join(',')}`;
+    // v3 Amendment 12 item 3: a job that asked for worker push AND was given push guidance has outside effects. The mark is written
+    // only when the guidance went out (publicationGuidanceOptions), so a job that did not ask, or was denied the guidance, is not here.
+    if(this.workerPushGuided(c.request_id)) return 'worker_push_outside_effect';
     // W1-20 (v3 W1.2, agreed with the lease owner 12-15): a THIRD reason, added to the two above and never in place of them.
     // Effect-capable authority was disclosed to this epoch, and a grant that has since expired or been revoked does not take that
     // disclosure back. Read from the Store's own mark, never from the live grants.
@@ -4032,7 +4035,10 @@ export class Store {
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
+      const pushLanes=this.heldWorkerPushLanes().filter(lane=>lane.worker===worker);
       return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
+        held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
+          note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
@@ -5251,6 +5257,26 @@ export class Store {
   // the guidance is marked here, before the text leaves, so the mark and the instruction cannot disagree.
   workerPushAsk(id) {
     return this.db.prepare('SELECT * FROM worker_push_jobs WHERE request_id=?').get(id)??null;
+  }
+  workerPushGuided(id) {
+    return this.db.prepare('SELECT 1 FROM worker_push_jobs WHERE request_id=? AND guided_at IS NOT NULL').get(id)!==undefined;
+  }
+  // Held lanes of jobs whose guidance let the worker push (open holds only), each with whether the lane has been held past the
+  // W1 cooling floor of its pool. Ids and times only.
+  heldWorkerPushLanes() {
+    const now=this.nowMs();
+    return this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
+        WHERE h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON).map(row=>{
+      const coolingMs=retirementPolicy(this,row.worker).cooling_ms;
+      const until=Date.parse(row.held_at)+coolingMs;
+      return {...row,cooling_ms:coolingMs,cooling_until:new Date(until).toISOString(),past_cooling:now>=until,
+        alerted:row.alerted_at!==null&&row.alerted_at>=row.held_at};
+    });
+  }
+  pendingWorkerPushHeldAlerts() { return this.heldWorkerPushLanes().filter(lane=>lane.past_cooling&&!lane.alerted); }
+  markWorkerPushHeldAlerted(lane) {
+    this.db.prepare('UPDATE worker_push_jobs SET alerted_at=? WHERE request_id=?').run(this.stamp(),lane.request_id);
   }
   recordWorkerPushAsk(id,askedBy) {
     this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());

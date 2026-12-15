@@ -6,6 +6,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store, loadRedeliveryLimits } from './store.mjs';
+import { parseWorkers } from './workers.mjs';
 
 import { scratchDir } from './test-support/scratch.mjs';
 const home=scratchDir('dalan-w1-retire-');
@@ -401,4 +402,34 @@ test('W1-32 (audit ruling R4): limits.json provider_physical_ceiling is a worker
   assert.deepEqual(loadRedeliveryLimits(file).providerPhysicalCeiling,{'dot':4});
   write({});
   assert.equal(loadRedeliveryLimits(file).providerPhysicalCeiling,undefined,'none recorded: retirement is ineligible once W1 is live');
+});
+
+// v3 Amendment 12 item 3a: a held push lane is retired only under W1's own conditions. The cooling floor alone is not enough.
+test('A12-4 retiring a held push lane is refused when only the cooling floor is met; every W1 condition frees exactly it', ()=>{
+  const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
+  const workers=parseWorkers({workers:{'dot':{repos:['owner/example'],worker_push:true,unmediated_effects:false}}},{builtin:true});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:3,limits:base,workers});
+  s.startedMs=clock.now-HOUR;
+  s.submit({schema_version:1,request_id:'a12_retire_job',brief:'change it',inputs:[{github_repo:'owner/example',base_sha:'a'.repeat(40)}],expected_output:'patch',execution_scope:'implementation'},
+    {mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'dot');
+  s.recordWorkerPushAsk('a12_retire_job','owner');
+  claim(s,'a12_retire_job','acq-a12');
+  assert.equal(s.workerPushGuided('a12_retire_job'),true);
+  clock.now+=HOUR+MIN;
+  assert.deepEqual(s.sweepStaleLeases().held,['a12_retire_job']);
+  const r=review(s,'a12_retire_job');
+  assert.equal(Date.parse(r.cooling_until)-Date.parse(hold(s,'a12_retire_job').held_at),30*MIN);
+  clock.now+=31*MIN; // the cooling floor is now met, and nothing else is
+  assert.equal(s.retirementPolicy('dot').enabled,false,'retirement is off by default');
+  assert.equal(typed(()=>s.retire(r.review_id,{actor:'operator',generation:0})),'disabled','cooling alone does not retire a push lane');
+  assert.equal(typed(()=>s.abandon('a12_retire_job',{actor:'operator',reason:'owner wants it back'})),'disabled');
+  assert.equal(hold(s,'a12_retire_job').resolved_at,null);assert.equal(status(s,'a12_retire_job'),'claimed');assert.equal(lane(s),2,'the lane stays charged');
+  // A worker cannot retire it, whatever the policy.
+  enable(s);
+  assert.equal(typed(()=>s.retire(r.review_id,{actor:'worker:dot',generation:s.retirementPolicy('dot').generation})),'not_owner');
+  assert.equal(hold(s,'a12_retire_job').resolved_at,null);
+  // With the switch on, cooling met, before the cutoff and with the allowance left, the owner's decision frees exactly this lane.
+  const out=s.retire(r.review_id,{actor:'operator',generation:s.retirementPolicy('dot').generation});
+  assert.equal(out.review.state,'retired_risk_accepted');
+  assert.equal(status(s,'a12_retire_job'),'queued');assert.equal(lane(s),3,'exactly one lane is freed');
 });
