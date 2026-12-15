@@ -32,6 +32,12 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
   turn_started:['used'],
   uncertain:['host_accepted','turn_started','used'], // readback only; no edge leaves uncertain to a retry
 });
+/** v3:Amendment 5 item 2: `host_accepted` and `turn_started` are claimed to the owner only once host receipt is live (a verified
+ *  host receipt for the route). Until then the owner-facing display shows `sent_unconfirmed` for both. The ledger itself keeps its
+ *  states; this constant gates only what is displayed. */
+export const HOST_RECEIPT_LIVE=false;
+export const UNCLAIMED_STAGE='sent_unconfirmed';
+export const displayStage=(state,live=HOST_RECEIPT_LIVE)=>!live&&(state==='host_accepted'||state==='turn_started')?UNCLAIMED_STAGE:state;
 /** v3:471: bound report text to 64 KiB. A start read above it holds with this typed reason and leaves the result in the inbox. */
 export const REPORT_TEXT_MAX_BYTES=64*1024;
 export const START_READ_MAX_BYTES=REPORT_TEXT_MAX_BYTES;
@@ -469,7 +475,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:r.state,reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
+      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state),reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
     return out;
   }
 

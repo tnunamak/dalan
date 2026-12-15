@@ -278,3 +278,17 @@ test('a job sealed native_followed never gets a receiver continuation, on any bi
   assert.equal(db.prepare("SELECT count(*) n FROM w2_effects WHERE request_id='job-native'").get().n,0,'nothing was written');
   assert.equal(reserve({job:'plain',requestId:'job-plain'}).state,'reserved','an inbox_only job is unaffected');
 });
+
+test('the owner display claims no host_accepted or turn_started stage until host receipt is live (W2a-63)', t => {
+  const {effects,state,reserve}=ledger(t,{root:id=>id});
+  const a=reserve({job:1}), b=reserve({job:2}), c=reserve({job:3});
+  for(const r of [a,b,c]) assert.equal(effects.markSending(r.effectKey),true);
+  assert.equal(effects.transition(a.effectKey,'sending','host_accepted'),true);
+  assert.equal(effects.transition(b.effectKey,'sending','host_accepted'),true);
+  assert.equal(effects.transition(b.effectKey,'host_accepted','turn_started'),true);
+  assert.equal(effects.get(b.effectKey).state,'turn_started','the ledger keeps its real state');
+  const shown=JSON.stringify(effects.status('o',state.now));
+  assert.doesNotMatch(shown,/host_accepted|turn_started/);
+  assert.equal(effects.status('o',state.now).recent.filter(r=>r.state==='sent_unconfirmed').length,2);
+  assert.equal(effects.status('o',state.now).recent.find(r=>r.state==='sending')!==undefined,true,'other stages show as they are');
+});
