@@ -35,6 +35,8 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
 /** v3:471: bound report text to 64 KiB. A start read above it holds with this typed reason and leaves the result in the inbox. */
 export const REPORT_TEXT_MAX_BYTES=64*1024;
 export const START_READ_MAX_BYTES=REPORT_TEXT_MAX_BYTES;
+/** States a start read may run in: before the host turn begins (reserved, sending) and after it was accepted. */
+export const START_READ_STATES=Object.freeze(['reserved','sending','host_accepted','turn_started']);
 export const REPORT_TOO_LARGE='inbox_only:report_too_large';
 /** v3:468: three delivery attempts per effect inside its window. Retry only from a definite pre-accept refusal, never after unknown acceptance. */
 export const MAX_DELIVERY_ATTEMPTS=3;
@@ -407,11 +409,14 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     return inObligationTransaction(db,()=>{ const changed=write(); if(changed) openW2EffectReconcile(db,effectKey); return changed; });
   }
 
-  /** Recheck at turn start (v3:358/375): window, exact size and digest, current authority. A typed refusal, never earlier bytes. */
+  /** Recheck at turn start (v3:358/375): window, exact size and digest, current authority. A typed refusal, never earlier bytes.
+   *  v3:412 "missing/oversize/withdrawn/invalid holds before host dispatch": the read may run on a reserved effect (the wake path
+   *  reads before it makes the effect `sending`), not only after the host accepted. `authorize` may name why it refuses
+   *  ({qualified:false,reason:'withdrawn'}); the default is authority_changed. */
   function startRead({effectKey,reference,size,sha256,authorize,loadBytes}) {
     const deny=reason=>({state:'withheld',reason});
     const current=row(effectKey);
-    if(!current||!['host_accepted','turn_started'].includes(current.state)) return deny('effect_not_accepted');
+    if(!current||!START_READ_STATES.includes(current.state)) return deny('effect_not_accepted');
     if(clock()>=current.expires_ms) return deny('window_expired');
     // v3:471: report text over 64 KiB is never delivered to the woken turn. The effect keeps its accepted state; the typed reason is
     // recorded on it and the result stays in the inbox.
@@ -420,9 +425,9 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
       return {state:'held',reason:REPORT_TOO_LARGE};
     };
     if(NAT(size)&&size>START_READ_MAX_BYTES) return tooLarge();
-    if(!NAT(size)||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_unavailable');
+    if(!NAT(size)||typeof sha256!=='string'||!DIGEST.test(sha256)) return deny('reference_invalid');
     let authority; try { authority=authorize?.(current,'start'); } catch { authority=null; }
-    if(authority?.qualified!==true) return deny('authority_changed');
+    if(authority?.qualified!==true) return deny(/^[a-z_]{1,40}$/.test(authority?.reason??'')?authority.reason:'authority_changed');
     let bytes; try { bytes=loadBytes(reference); } catch { return deny('reference_unavailable'); }
     if(Buffer.isBuffer(bytes)&&bytes.length>START_READ_MAX_BYTES) return tooLarge();
     if(!Buffer.isBuffer(bytes)||bytes.length!==size||sha(bytes)!==sha256) return deny('reference_changed');

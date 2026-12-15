@@ -107,7 +107,7 @@ function runOwnerCommand(argv,args) {
 
 // The exact host supplies the binding inspector and authorized wrapper. No implicit harness is supported.
 export function createResumeDestination({store,ackLedger,resumeBridgeHome,resumeCommands,
-  inspectResumeSession,runResume,runnerClaims=false,wakeGate,notify=()=>{},now=Date.now}={}) {
+  inspectResumeSession,runResume,runnerClaims=false,wakeGate,readWakeBytes=null,notify=()=>{},now=Date.now}={}) {
   const commands=new Map(Object.entries(resumeCommands??{}).filter(([name,argv])=>
     /^[a-z][a-z0-9-]{0,31}$/.test(name)&&validCommand(argv)).map(([name,argv])=>[name,[...argv]]));
   const runner=runResume??(args=>runOwnerCommand(resumeArgv(commands.get(args.harness),args),args));
@@ -242,10 +242,35 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         // The Store's action ledger decides whether this wake may start (v3:347, 356, 358, 360): one reserve in one transaction,
         // then `sending` made durable before anything can start a turn. A refusal is a typed `inbox_only:` reason, never a retry.
         // A runner with host receipts (runnerClaims) calls `claim` itself, after its installation proved its key.
+        // v3:421, v3:412: the queued wake is {reference, digest, size}. The bytes are read again here, at turn start, from the
+        // reference: only a current reference whose size and digest still match yields bytes. Anything else holds the effect
+        // before the runner is invoked, and the result stays in the inbox.
+        const wake={reference:effectFor(item),sha256:createHash('sha256').update(prompt).digest('hex'),size:Buffer.byteLength(prompt)};
+        let startBytes=null;
+        const authorize=()=>{
+          const now=store.get(item.request_id);
+          if(now?.status==='cancelled') return {qualified:false,reason:'withdrawn'};
+          if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
+          return {qualified:true};
+        };
+        const loadBytes=reference=>{
+          if(reference!==wake.reference) throw new Error('reference mismatch');
+          if(readWakeBytes) return readWakeBytes(item,store.get(item.request_id));
+          const text=promptFor(item,store.get(item.request_id));
+          if(text===null) throw new Error('reference missing');
+          return Buffer.from(text);
+        };
         const claim=(ctx=null)=>{
           const claimed=reserveWake(current,item,prompt,ctx);
           if(claimed.uncertain) return {state:'uncertain'};
           if(!claimed.ok) return {state:'refused',reason:claimed.reason};
+          const read=store.w2Effects.startRead({effectKey:claimed.effectKey,...wake,authorize,loadBytes});
+          if(read.state!=='ready') {
+            const why=typedReason(read.reason);
+            store.w2Effects.transition(claimed.effectKey,'reserved','held',why);
+            return {state:'refused',reason:why};
+          }
+          startBytes=read.bytes.toString('utf8');
           if(!store.w2Effects.markSending(claimed.effectKey)) return {state:'refused',reason:'inbox_only:window_expired'};
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
@@ -259,7 +284,9 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           if(claimed.state==='uncertain') return uncertain(false);
           if(claimed.state!=='sending') return answer('suppressed',claimed.reason);
         }
-        const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt,effectId:effectFor(item),
+        // A runner that calls `claim` itself needs the bytes on its command line before that call (the host receipt protocol), so it
+        // gets them up front and `claim` still refuses the start. Every other runner gets only what the start read returned.
+        const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt:runnerClaims?prompt:startBytes,effectId:effectFor(item),
           kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
         if(!sendStarted) return result?.state==='uncertain'?uncertain(false):answer('suppressed',typedReason(result?.reason));
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
