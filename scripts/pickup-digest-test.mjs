@@ -350,12 +350,26 @@ test('a non-cap suppression abandons the attempt unmarked; once sendable, a fres
   assert.equal(first.state,'abandoned');
   assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0,'abandoned without marking');
   h.sender.mode=()=>'ok';
-  await h.tick(1);
+  await h.tick(10);
   const pages=h.sender.pages(stage180);
   assert.equal(pages.length,1);
   assert.deepEqual(pages[0].ids.sort(),[...ids].sort());
   assert.notEqual(pages[0].key,`alert:pickup-digest:${first.id}`);
   assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NULL").length,0);
+});
+
+test('a held page (quiet hours) is tried at most once per 10 minutes, not on every tick',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.sender.mode=()=>'held:inbox_only:quiet_hours';
+  await h.tick(4);
+  const before=h.attempts().filter(a=>a.stage==='180s').length;
+  assert.equal(before,1,'one attempt by the first due tick');
+  await h.tick(8);
+  assert.equal(h.attempts().filter(a=>a.stage==='180s').length,1,'no new attempt inside the spacing');
+  await h.tick(3);
+  assert.equal(h.attempts().filter(a=>a.stage==='180s').length,2,'the next try after the spacing');
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0,'a held page marks nothing');
 });
 
 test('a cap suppression retries the same key and marks only when it sends',async t=>{
