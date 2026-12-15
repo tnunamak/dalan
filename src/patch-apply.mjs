@@ -16,7 +16,9 @@ import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-veri
 import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
-import { publicationRouteQualified } from '../qualification/publication-routes.mjs';
+import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, sameRevision, validPrBase } from './publication-binding.mjs';
+export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
 export function publicationVerificationLine(verification) {
@@ -29,7 +31,6 @@ export function publicationVerificationLine(verification) {
 // What the owner may choose per repository (steward.json) for a base that moved (v3:479). allow_same_ref publishes the original
 // verified commit, unchanged, with a "base advanced since verification" receipt; archive_only publishes it as a branch only, recorded
 // stale; refuse stops before any write. Nothing is ever rebased. A base that is no ancestor of the tip always refuses.
-export const BASE_ADVANCE = Object.freeze(['allow_same_ref', 'archive_only', 'refuse']);
 // The receipt line a publication on a moved base carries. moved: {original_base, observed_tip, commits_behind, branch}.
 export const movedBaseLine = moved => 'Base advanced since verification: this is the original verified commit, made on `' + moved.original_base.slice(0, 12)
   + '`; `' + moved.branch + '` was at `' + moved.observed_tip.slice(0, 12) + '`, ' + moved.commits_behind + ' commit' + (moved.commits_behind === 1 ? '' : 's')
@@ -51,7 +52,6 @@ const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
-export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
 // Every refusal before a publication write carries the same three facts (v3:491): its cause, that nothing was written, and that
 // the sealed patch is still there to apply by hand.
 export const REFUSED_BEFORE_WRITE = 'refused_before_write';
@@ -79,13 +79,18 @@ export function readMaterializeGrant(file) {
       throw grantError('materialize_grant_invalid', 'expected a small JSON grant document');
     }
     // An absent draft field is false: the grant allows the branch only until the owner says draft: true.
-    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).some(key => !['mode', 'grant', 'draft'].includes(key)) ||
+    if (!parsed || typeof parsed !== 'object' || Object.keys(parsed).some(key => !['mode', 'grant', 'draft', 'policy_revision'].includes(key)) ||
         !('mode' in parsed) || !('grant' in parsed) || ('draft' in parsed && typeof parsed.draft !== 'boolean') ||
         !['standing', 'per_pr'].includes(parsed.mode) || !Array.isArray(parsed.grant) ||
         !parsed.grant.every(entry => typeof entry === 'string' && materializeEntry.test(entry))) {
-      throw grantError('materialize_grant_invalid', 'expected mode standing or per_pr, exact org: or repo: entries and an optional draft true or false');
+      throw grantError('materialize_grant_invalid', 'expected mode standing or per_pr, exact org: or repo: entries, a policy_revision and an optional draft true or false');
     }
-    return parsed;
+    // W3-06, W3-22: every grant carries the owner's policy revision (v3:447). It is also the third key every valid grant has, which a
+    // release before 0.9.83 (it accepts exactly two keys) refuses, so an old process can never read this file as permission to push.
+    if (!('policy_revision' in parsed) || typeof parsed.policy_revision !== 'string' || !POLICY_REVISION_ID.test(parsed.policy_revision)) {
+      throw grantError('materialize_grant_invalid', 'the grant needs a "policy_revision": a short id you choose for this reviewed policy, such as "2026-12-15-1" (letters, digits, . _ -, at most 64); change it whenever you change the grant');
+    }
+    return { ...parsed, revision: grantRevision(parsed) };
   } finally { fs.closeSync(fd); }
 }
 
@@ -112,7 +117,7 @@ export function materializeDecision(grant, repo, requestId, authority, routeQual
 // What each closed reason code of a refused decision means and what to do. Wording follows docs/features/publish-pr.md.
 const reasonHelp = {
   per_pr_approval_required: ['this job needs your approval to publish', id => 'if you approve this patch, run: dalan materialize ' + id + ' --dir DIR --approve'],
-  no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"per_pr","grant":["repo:OWNER/REPO"]} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
+  no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"per_pr","grant":["repo:OWNER/REPO"],"policy_revision":"2026-12-15-1"} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
   no_work_grant: ['the job has no active relationship grant covering this repository', () => 'run dalan relationships list, and grant publication on the relationship only if you mean to'],
   relationship_ended: ['the relationship attached to this job ended', id => 'a new connection does not restore publication for this result; apply it yourself with dalan apply ' + id + ' --dir DIR'],
   attachment_standing_publication_forbidden: ['this job came through an attachment, which cannot publish on a standing grant', id => 'review it, then run dalan materialize ' + id + ' --dir DIR --approve, or apply it with dalan apply ' + id + ' --dir DIR'],
@@ -219,9 +224,10 @@ function publicationBudget(timeoutMs) {
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, baseAdvanceFor=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
+  if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
     throw new Error('materialize needs a current, finished result');
@@ -293,7 +299,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(checkState!=='passed' && couldWrite) return refused(result,decision,checkState==='failed'?'check_failed':'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
   // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
-  const intent=got.report?.delegated_result?.requirements?.publication;
+  const frozen=got.report?.delegated_result?.requirements;
+  const intent=frozen?.publication;
   if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');
   if(couldWrite && intent==='patch_only') return refused(result,decision,'publication_not_requested');
   if(couldWrite && intent==='branch' && requireDraft && !branchOnly) return refused(result,decision,'draft_not_requested');
@@ -343,9 +350,16 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // says the base advanced since verification.
       const buildDescription=(movedLines,headSha)=>[introduction,...(bridgeVerified?[]:[unverified]),...evidence(headSha),
         ...(movedLines??[]),publicationVerificationLine(got.report?.delegated_result?.verification)].join('\n\n');
-      const baseAdvance=baseAdvanceFor?.(repo);
+      // W3-37: base_advance was frozen with the job at admission. It is read from the job and nowhere else, on every entry point;
+      // a job with none (admitted before it was frozen) takes the conservative value.
+      const baseAdvance=frozen?.base_advance??LEGACY_BASE_ADVANCE;
+      // W3-11: the pull request base is the branch the requester named at submit (frozen with the job). --base (prBase) is the owner's
+      // override on the CLI only; the steward's pr_base is the default for a job that names none. Last, the repository's default branch.
+      const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
+      const effectiveBase=prBase??jobBase??defaultPrBase;
       Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase,baseAdvance,
+        repo,branch:decision.branch,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
+        qualification:publicationRouteReceipt(repo,{recordFile:routeRecordFile}),
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -361,12 +375,17 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           if(currentlyWritable && result.files.some(file=>!currentlyWritable(file,patchEditedFiles(body.toString('utf8'))))) {
             throw publicationError('selection','materialize scope changed before publication; '+after);
           }
-          const currentDecision=materializeDecision(readMaterializeGrant(grantFile),repo,id,current.publication_authority,draftRoute);
+          const currentGrant=readMaterializeGrant(grantFile);
+          const currentDecision=materializeDecision(currentGrant,repo,id,current.publication_authority,draftRoute);
           if(!currentDecision.push && !(currentDecision.needs_approval && approve)) {
             throw publicationError('authority','materialize authority changed before publication ('+currentDecision.reason+(currentDecision.reason==='relationship_ended'?': '+adviceFor('relationship_ended').fix:'')+'); '+after);
           }
           if(decision.draft_pr && !currentDecision.draft_pr) {
             throw publicationError('authority','materialize draft permission changed before publication; '+after);
+          }
+          // W3-06: the grant is the reviewed policy revision recorded at reserve. Any other revision, even one that still allows this, stops here.
+          if(!sameRevision(grant?.revision,currentGrant?.revision)) {
+            throw publicationError('authority','materialize policy revision changed before publication; '+after);
           }
         }}));
     }
@@ -528,9 +547,11 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
     throw publicationError('selection','materialize prepared commit bytes do not match the selected unsigned commit');
   }
   scanPublicationText(read.stdout,budget);
+  // The digest of exactly what leaves: the whole commit object, which names its tree, parent, author, committer and message.
+  return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
+async function materializePatch({publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -545,7 +566,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
       throw publicationError('content_unqualified','materialize local scan policy changed before publication');
     }
   };
-  if(!BASE_ADVANCE.includes(baseAdvance??'allow_same_ref')) throw new Error('materialize: base_advance must be allow_same_ref or refuse');
+  if(!BASE_ADVANCE.includes(baseAdvance)) throw new Error('materialize: base_advance must be allow_same_ref, archive_only or refuse');
   let description=buildDescription(null);
   for(const field of [title,introduction,description]) scanPublicationText(Buffer.from(field),budget);
   const run = (program, cwd, args, label, cleanup, env) => {
@@ -690,7 +711,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     return reply.claim;
   };
   const evidence=async(action,payload)=>{
-    if(!ledger) return null;
+    if(!ledger||typeof ledger[action]!=='function') return null;
     try { return await ledgerCall(action,payload); }
     catch(error) { warnings.push('the publication record could not take '+action+' ('+String(error.message).slice(0,120)+'); it will be read back later'); return null; }
   };
@@ -800,10 +821,10 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     if(!/^[a-f0-9]{40}$/.test(preparedHead) || parent!==parentSha || committedTree!==preparedTree || preparedExtra.length) {
       throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
     }
-    verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
-    return {preparedHead,preparedTree};
+    const outgoingDigest=verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
+    return {preparedHead,preparedTree,outgoingDigest};
     };
-    const {preparedHead}=prepare(baseSha);
+    const {preparedHead,outgoingDigest}=prepare(baseSha);
     // Only now, with the commit made and every local check passed, is the target branch read: has it moved since the job's base?
     if(moved===undefined) moved=observeTarget();
     // A moved base keeps the original verified commit (v3:479 allow_same_ref: "It is not a rebase"). archive_only keeps it too, as a
@@ -825,7 +846,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
-    if(ledger) { intent={request_id:id,repo,fields:refFields}; operation=publicationOperationId(id,refFields[9]); }
+    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null}; operation=publicationOperationId(id,refFields[9]); }
     // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
     // for this job? A branch of the old name is never given a second pull request.
     const legacyRef='refs/heads/'+legacyBranch;
@@ -849,6 +870,9 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead);
     scanPublicationText(Buffer.from(description),budget);
     checkTarget('push');
+    // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
+    // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
+    if(ledger) intent.binding=buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch});
     await recheck('push');
     checkTarget('push');
     requireCurrentScan();
@@ -872,6 +896,9 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     const expectedHead=preparedHead;
     // After a failed or lost create, and for a branch that already existed: read every pull request for this head, open or not, and adopt
     // one only if the publisher login opened it. Anything else is named and left alone, and no second pull request is ever created.
+    // W3-38: a pull request is adopted only if the publisher principal stored in the intent at reserve opened it. A credential rotated to
+    // another principal since then adopts nothing from the old one, and opens nothing either.
+    let adoptAs=publisher.attestation.principal;
     const findDraft=cause=>{
       let found;
       try {
@@ -887,7 +914,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
         let author;
         try { author=ghCmd(['api',`repos/${repo}/pulls/${url.slice(prefix.length)}`,'--jq','.user.login'],'read who opened the pull request'); }
         catch(error) { throw publicationError('draft_unconfirmed','could not read who opened an existing pull request',error); }
-        return author.toLowerCase()===target.login.toLowerCase();
+        return author.toLowerCase()===adoptAs.toLowerCase();
       });
       if(mine.length!==1) {
         throw publicationError('attribution',mine.length?'more than one pull request for this branch was opened by the publisher login; none is adopted and no second one is opened'
@@ -903,6 +930,15 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
+      if(ledger) {
+        const stored=(await evidence('peek',{}))?.op?.binding?.publisher?.principal;
+        if(typeof stored==='string') {
+          if(stored.toLowerCase()!==publisher.attestation.principal.toLowerCase()) {
+            throw publicationError('attribution','the publisher principal is '+publisher.attestation.principal+', but this publication was reserved under '+stored+'; no pull request is adopted and no second one is opened');
+          }
+          adoptAs=stored;
+        }
+      }
       if(tip) {
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();

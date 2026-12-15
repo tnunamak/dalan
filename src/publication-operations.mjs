@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
+import { bindingMismatch } from './publication-binding.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
 // claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
@@ -48,6 +49,15 @@ export function migratePublicationOperations(db) {
       BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;
     CREATE TRIGGER IF NOT EXISTS publication_operations_no_delete BEFORE DELETE ON publication_operations
       BEGIN SELECT RAISE(ABORT,'publication_operations_kept'); END;`);
+}
+
+// W3-10, W3-29, W3-38: what the intent was read against (forge instance, repository and owner IDs, base ref and commit, policy revision,
+// base_advance, route qualification, publisher principal, outgoing digest, scan rules). It is stored once with the intent, outside the
+// ref hash, and is as immutable as the intent. Added after the table, so a row from an earlier version holds none.
+export function migratePublicationBinding(db) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='binding'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN binding TEXT');
+  db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_binding_fixed BEFORE UPDATE OF binding ON publication_operations
+    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
 }
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
@@ -107,7 +117,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const detail = op.terminal_detail ? JSON.parse(op.terminal_detail) : null;
     return {
       op_id: op.op_id, request_id: op.request_id, generation: op.generation, repo: op.repo, branch_ref: op.branch_ref, commit_oid: op.commit_oid,
-      intent_sha256: op.intent_sha256, intent_fields: JSON.parse(op.intent_fields), epoch: op.epoch, stage: op.stage, uncertain_stage: op.uncertain_stage,
+      intent_sha256: op.intent_sha256, intent_fields: JSON.parse(op.intent_fields), binding: op.binding ? JSON.parse(op.binding) : null, epoch: op.epoch, stage: op.stage, uncertain_stage: op.uncertain_stage,
       prior_effect: priorEffect(op), terminal: op.terminal, terminal_detail: detail, issue_deadline_ms: op.issue_deadline_ms,
       reconcile_deadline_ms: op.reconcile_deadline_ms, created_ms: op.created_ms, pr_url: op.pr_url, tombstone: op.tombstone === 1,
       resolution: op.resolution ? JSON.parse(op.resolution) : null,
@@ -123,10 +133,15 @@ export function createPublicationOperations({ db, clock, transaction }) {
     if (!isOid(fields[10])) return refuse('intent_invalid', { message: 'candidate commit is required' });
     // The intent names this job and this repository; a caller cannot reserve one job's ref under another's.
     if (fields[8] !== input.request_id || input.repo.toLowerCase() !== fields[2] + '/' + fields[3]) return refuse('intent_invalid', { message: 'the intent does not name this job and repository' });
-    return { encoded, fields };
+    // The binding is optional for a caller that predates it; a caller that sends one sends a bounded record.
+    const binding = input.binding ?? null;
+    if (binding !== null && (typeof binding !== 'object' || Array.isArray(binding) || JSON.stringify(binding).length > 4096)) return refuse('intent_invalid', { message: 'the publication binding must be one small record' });
+    return { encoded, fields, binding };
   };
 
   return {
+    // The stored operation for the caller that must check an old fact against it (who the publisher was when the branch was sent).
+    peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),
@@ -138,16 +153,16 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
       const checked = checkIntent(input);
       if (checked.ok === false) return checked;
-      const { encoded, fields } = checked;
+      const { encoded, fields, binding } = checked;
       const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
       const held = byRef(encoded.ref);
       let op = held ?? get(opId);
       if (!op) {
         if (stage !== 'branch') return refuse('stage_order', { message: 'a draft needs its branch first' });
         db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
-          claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?)`)
+          claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?)`)
           .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
-            now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now);
+            now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now, binding === null ? null : JSON.stringify(binding));
         op = get(opId);
         return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
       }
@@ -162,6 +177,12 @@ export function createPublicationOperations({ db, clock, transaction }) {
         return refuse('branch_drifted', { op: view(op) });
       }
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
+      // The same publication is reserved again (the draft after the branch, or a run after a crash): what it was read against must
+      // still be true. A different repository or owner ID, base, policy revision, base_advance or publisher principal refuses, with nothing sent.
+      if (op.binding && binding) {
+        const changed = bindingMismatch(JSON.parse(op.binding), binding);
+        if (changed.length) return refuse('binding_changed', { changed, op: view(op) });
+      }
       if (op.claim_id) return refuse('claim_active', { op: view(op) });
       if (op.stage === 'dispatch_uncertain') {
         if (stage === 'branch') appendObservation(op, 'branch_head', 'branch', { head: null });

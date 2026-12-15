@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { BASE_ADVANCE, validPrBase } from './patch-apply.mjs';
+import { BASE_ADVANCE, validPrBase } from './publication-binding.mjs';
 
 export const MAX_POLICY_BYTES = 16 * 1024;
 const repoName = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -96,3 +96,7 @@ export const repoPolicy = (policy, repo) => {
   const key = Object.keys(policy.repos).find(name => name.toLowerCase() === String(repo).toLowerCase());
   return key ? { name: key, ...policy.repos[key] } : null;
 };
+
+// The owner's per-repository choice for a base that moved, read from steward.json; absent means no choice. Read once, at admission,
+// and frozen with the job: a later edit of the file never changes a job already admitted (W3-37).
+export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo)?.base_advance : undefined);

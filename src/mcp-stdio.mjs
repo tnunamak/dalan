@@ -467,7 +467,7 @@ function normalizedAssignment(args) {
   if (taskInstructionFields(args).length) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
-    ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base }] } : {}) };
+    ...(args.repo !== undefined ? { inputs: [{ github_repo: args.repo, base_sha: args.base, head_sha: args.base, ...(args.base_ref !== undefined ? { base_ref: args.base_ref } : {}) }] } : {}) };
   return assignment;
 }
 

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
 import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
+import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, validPrBase } from './publication-binding.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -28,6 +29,7 @@ const refuse = (code, message) => Object.assign(new Error(message), { code });
 // What the requester asks Dalan to do with a checked patch (v3:551). patch_only: the patch only, never pushed.
 // branch: a branch, never a pull request. draft: a draft pull request. Absent means nothing was declared,
 // and it stays absent in the frozen record: publication then refuses with publication_intent_not_declared.
+// The intent is frozen with the job whether or not an owner verification plan exists (W3-09): see freezePublication.
 export const PUBLICATION_INTENTS = Object.freeze(['patch_only', 'branch', 'draft']);
 export function publicationIntent(assignment) {
   if (!Object.hasOwn(assignment, 'publication')) return undefined;
@@ -54,6 +56,44 @@ export function migrateFrozenRequirements(db) {
       fields TEXT NOT NULL CHECK(json_valid(fields))
     );
   `);
+}
+
+// What publication needs from the job, frozen once at admission and never changed (v3 W3-09, W3-11, W3-37). It is its own record
+// because a job without an owner verification plan has no frozen_requirements row, and publication must still know what the
+// requester declared, which branch the work was made on and what the owner chose for a moved base at that time.
+export function migrateFrozenPublication(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS frozen_publication (
+      request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+      fields TEXT NOT NULL CHECK(json_valid(fields))
+    );
+  `);
+}
+// The branch the requester named at submit for the pinned repository (input field base_ref). Optional; a name that is not one valid
+// branch name refuses at admission, so a bad value is never frozen.
+export function pinnedBaseRef(assignment) {
+  const inputs=(assignment.inputs??[]).filter(candidate=>candidate?.github_repo!==undefined);
+  const value=inputs.length===1?inputs[0].base_ref:undefined;
+  if(value===undefined) return undefined;
+  if(!validPrBase(value)) throw refuse('invalid_base_ref','base_ref must be one branch name such as main (the branch the work was made on).');
+  return value;
+}
+// pure: {publication?, base_ref?, base_advance}. `baseAdvance` is the owner's choice for this repository at this moment
+// (steward.json), or undefined when the owner chose nothing; then v3:595's displayed default applies.
+export function freezePublication(assignment,{baseAdvance}={}) {
+  const publication=publicationIntent(assignment);
+  const baseRef=pinnedBaseRef(assignment);
+  const advance=baseAdvance??DEFAULT_BASE_ADVANCE;
+  if(!BASE_ADVANCE.includes(advance)) throw refuse('invalid_base_advance','base_advance must be allow_same_ref, archive_only or refuse.');
+  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),base_advance:advance};
+}
+export function recordFrozenPublication(db, requestId, frozen) {
+  if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
+  db.prepare('INSERT INTO frozen_publication(request_id,fields) VALUES(?,?)').run(requestId, JSON.stringify(frozen));
+}
+export function readFrozenPublication(db, requestId) {
+  const row = db.prepare('SELECT fields FROM frozen_publication WHERE request_id=?').get(requestId);
+  return row ? JSON.parse(row.fields) : null;
 }
 
 /**
@@ -86,7 +126,6 @@ function normalizedDefinition(catalog, checkId) {
 }
 export function freezeRequirements(assignment, ownerConfig) {
   const acceptance=acceptanceList(assignment);
-  const publication=publicationIntent(assignment);
   const repo=pinnedImplementationRepo(assignment);
   const entry=repo===null?null:own(ownerConfig,repo);
   const configured=own(entry,'verification_plan');
@@ -120,8 +159,7 @@ export function freezeRequirements(assignment, ownerConfig) {
     ...(Object.keys(minEvidence).length ? {min_evidence:minEvidence} : {}),
     ...(own(configured,'allow_partial')===true?{allow_partial:true}:{})},
     acceptance:[...acceptance],checkDigests,
-    ...(setup.length?{setup_checks:setup}:{}),
-    ...(publication!==undefined?{publication}:{})};
+    ...(setup.length?{setup_checks:setup}:{})};
 }
 
 /** Both preview and commit use this gate; optional plan problems do not reject old jobs. */
@@ -161,9 +199,18 @@ export function readFrozenRequirements(db, requestId) {
   return row ? JSON.parse(row.fields) : null;
 }
 
-export function publicFrozenRequirements(frozen) {
-  return frozen ? { plan:frozen.plan, acceptance:frozen.acceptance,
-    ...(frozen.publication!==undefined?{publication:frozen.publication}:{}) } : null;
+// What a reader of the job sees of the frozen record: the owner plan (when there is one) and what publication needs. A job admitted
+// before frozen_publication existed has no such record: its intent is the one its plan froze, it has no recorded base branch and no
+// base_advance, which publishes as `refuse` (v3:595, unbound legacy intent gets no automatic widening).
+export function publicFrozenRequirements(frozen, publication=null) {
+  const intent=publication ? publication.publication : frozen?.publication;
+  const parts={
+    ...(intent!==undefined?{publication:intent}:{}),
+    ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
+    ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),
+  };
+  if(!frozen&&!publication) return null;
+  return {...(frozen?{plan:frozen.plan,acceptance:frozen.acceptance}:{}),...parts};
 }
 
 // The receipt must name the frozen plan version. Current policy can keep

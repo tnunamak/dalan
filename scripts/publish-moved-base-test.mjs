@@ -45,18 +45,19 @@ try {
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
-      const name=created[created.indexOf('--head')+1];
+      const name=created[created.indexOf('--head')+1], into=created[created.indexOf('--base')+1];
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+name],{encoding:'utf8'}).stdout.trim();
-      console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
+      console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo',into,'open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = (id, publication = 'draft') => ({ request_id: id, status: 'finished', publication_authority: authority,
+  // requirements are what admission froze with the job (W3-09, W3-11, W3-37): the declared intent, the branch the work was made on, base_advance.
+  const makeRow = (id, publication = 'draft', base_advance = 'allow_same_ref', pr_base) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
-    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication }, verification: bridgeVerified },
+    report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication, ...(base_advance === null ? {} : { base_advance }), ...(pr_base === undefined ? {} : { pr_base }) }, verification: bridgeVerified },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
@@ -113,23 +114,41 @@ try {
   assert.equal(git(work, 'worktree', 'list', '--porcelain').split('\n').filter(l => l.startsWith('worktree ')).length, 1, 'the private worktree is gone');
 
   // 4. archive_only: the branch only, never a draft, recorded stale; a request that needs a draft is refused before any write.
-  const archive = { ...qualified, baseAdvanceFor: () => 'archive_only' };
+  const archive = qualified;
   const draftsBefore = drafts().length;
-  const archived = await publish(makeRow('moved_archive_1', 'branch'), archive);
+  const archived = await publish(makeRow('moved_archive_1', 'branch', 'archive_only'), archive);
   assert.equal(archived.published, true); assert.equal(archived.stale, true); assert.ok(!archived.pr_url, 'no pull request');
   assert.equal(drafts().length, draftsBefore, 'archive_only opens no draft');
   const logged = fs.readFileSync(path.join(path.dirname(grantFile), 'materialize-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(r => r.request_id === 'moved_archive_1');
   assert.equal(logged.at(-1).stale, true, 'the record marks the archived branch stale');
-  await nothingPushed(assert.rejects(publish(makeRow('moved_archive_draft_1'), { ...archive, requireDraft: true }),
+  await nothingPushed(assert.rejects(publish(makeRow('moved_archive_draft_1', 'draft', 'archive_only'), { ...archive, requireDraft: true }),
     error => error.local_code === 'base_moved_archive_only'), 'archive_only with a required draft');
 
   // 5. The owner chose to refuse a moved base: refused before any push, with the choice named.
-  await nothingPushed(assert.rejects(publish(makeRow('moved_refuse_1'), { ...qualified, baseAdvanceFor: repo => (repo === 'example-owner/example-repo' ? 'refuse' : undefined) }),
+  await nothingPushed(assert.rejects(publish(makeRow('moved_refuse_1', 'draft', 'refuse'), qualified),
     error => error.local_code === 'base_moved_refused' && error.base_moved.commits_behind === 2 && /base_advance is "refuse"/.test(error.message)), 'refuse policy');
-  await assert.rejects(publish(makeRow('moved_policy_bad_1'), { baseAdvanceFor: () => 'rebase_always' }), /base_advance must be/);
-  // No choice made means the default, allow_same_ref: published as the original commit, not refused.
-  const byDefault = await publish(makeRow('moved_default_1'), { ...qualified, baseAdvanceFor: () => undefined });
-  assert.equal(byDefault.published, true); assert.equal(git(bare, 'rev-parse', byDefault.branch + '^'), base);
+  await assert.rejects(publish(makeRow('moved_policy_bad_1', 'draft', 'rebase_always'), qualified), /base_advance must be/);
+  // W3-37: base_advance is the value frozen with the job, and nothing else. An option an entry point might still pass, or an edit of
+  // steward.json after admission, has no effect on a job admitted with allow_same_ref; a job with none (admitted before it was
+  // frozen) takes the conservative `refuse`.
+  const byFrozen = await publish(makeRow('moved_default_1'), { ...qualified, baseAdvanceFor: () => 'refuse' });
+  assert.equal(byFrozen.published, true); assert.equal(git(bare, 'rev-parse', byFrozen.branch + '^'), base);
+  await nothingPushed(assert.rejects(publish(makeRow('moved_legacy_unbound_1', 'draft', null), { ...qualified, baseAdvanceFor: () => 'allow_same_ref' }),
+    error => error.local_code === 'base_moved_refused'), 'a job with no frozen base_advance');
+  // W3-11: the pull request goes into the branch the requester named at submit (frozen as pr_base); --base overrides it on the CLI
+  // only, the steward's pr_base is the default for a job that names none, and the pinned base must still be part of the branch.
+  git(other, 'push', 'origin', 'HEAD:refs/heads/release');
+  const intoRelease = await publish(makeRow('moved_named_1', 'draft', 'allow_same_ref', 'release'), { ...qualified, defaultPrBase: 'main' });
+  assert.equal(intoRelease.target_base, 'release'); assert.equal(drafts().at(-1)[drafts().at(-1).indexOf('--base') + 1], 'release');
+  const overridden = await publish(makeRow('moved_named_2', 'draft', 'allow_same_ref', 'release'), { ...qualified, prBase: 'main' });
+  assert.equal(overridden.target_base, 'main');
+  const stewardDefault = await publish(makeRow('moved_named_3'), { ...qualified, defaultPrBase: 'release' });
+  assert.equal(stewardDefault.target_base, 'release');
+  const noneNamed = await publish(makeRow('moved_named_4'), qualified);
+  assert.equal(noneNamed.target_base, 'main', 'no branch named anywhere: the repository default branch');
+  git(other, 'push', 'origin', base + ':refs/heads/older'); git(other, 'checkout', '-q', '--orphan', 'unrelated'); git(other, 'rm', '-rfq', '.');
+  fs.writeFileSync(path.join(other, 'a.txt'), 'x\n'); git(other, 'add', '.'); git(other, 'commit', '-m', 'unrelated root'); git(other, 'push', 'origin', 'unrelated:refs/heads/unrelated'); git(other, 'checkout', '-q', 'main');
+  await nothingPushed(assert.rejects(publish(makeRow('moved_named_5', 'draft', 'allow_same_ref', 'unrelated'), qualified), error => error.local_code === 'base_not_on_pr_base'), 'a named branch that does not hold the base');
   const branchesBefore = remoteBranches();
 
   // 6. The base is no longer on the branch (it was rewritten): refused, never published on unrelated history.

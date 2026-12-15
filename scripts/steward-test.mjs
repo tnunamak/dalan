@@ -1573,7 +1573,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     else process.exit(1);`);
   const grantFile = path.join(dir, 'materialize.json');
   installFixturePublisher(grantFile, [REPO]);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: [`repo:${REPO}`] }), { mode: 0o600 });
   const job = (id, base, patch) => ({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, summary: 'Added a file.',

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
-import { evaluateFrozenAdmission, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -21,15 +21,17 @@ import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, read
   const job = extra => ({ execution_scope: 'implementation', inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40) }], ...extra });
   const admit = (assignment, config = owner, execution = 'host') => evaluateFrozenAdmission(assignment, { execution, readConfig: () => config });
   for (const publication of ['patch_only', 'branch', 'draft']) {
-    assert.equal(admit(job({ publication })).publication, publication, publication + ' is frozen');
-    assert.equal(publicFrozenRequirements(admit(job({ publication }))).publication, publication, publication + ' is shown with the plan');
+    assert.equal(freezePublication(job({ publication })).publication, publication, publication + ' is frozen');
+    assert.equal(publicFrozenRequirements(admit(job({ publication })), freezePublication(job({ publication }))).publication, publication, publication + ' is shown with the plan');
   }
-  const silent = admit(job({}));
+  const silent = freezePublication(job({}));
   assert.equal(Object.hasOwn(silent, 'publication'), false, 'nothing declared stays absent, never a default');
-  assert.equal(Object.hasOwn(publicFrozenRequirements(silent), 'publication'), false);
+  assert.equal(Object.hasOwn(publicFrozenRequirements(admit(job({})), silent), 'publication'), false);
   assert.throws(() => admit(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
+  assert.throws(() => freezePublication(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication');
   assert.equal(reasonsFromError(Object.assign(new Error('x'), { code: 'invalid_publication' }))[0].field, 'publication');
-  // Without a plan nothing commits a branch or a draft: the work is still admitted, and publication later refuses check_receipt_absent.
+  // Without a plan there is no check receipt to commit: the work is still admitted (the intent is frozen apart from the plan, W3-09),
+  // and publication later refuses check_receipt_absent.
   for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
     for (const publication of ['patch_only', 'branch', 'draft']) assert.equal(admit(job({ publication }), config, execution), null, publication + ' without a plan is admitted, not committed');
   }
@@ -72,7 +74,7 @@ try {
     if(a[0]==='repo') console.log('main'); else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const passed = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
   const makeRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
@@ -101,11 +103,11 @@ try {
   // W3-13: a result the worker did not complete is never published, on the standing path or with the owner's --approve.
   await returned(makeRow('refuse_blocked_1', regular, { outcome: 'blocked' }), regular, 'report_not_completed');
   await returned(makeRow('refuse_blocked_2', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { standingOnly: true });
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
   await returned(makeRow('refuse_blocked_3', regular, { outcome: 'blocked' }), regular, 'report_not_completed', { approve: true });
   // The preview of a per_pr job names the missing owner check before the owner approves, not after.
   await returned(makeRow('refuse_check_preview_1', regular, { verification: null }), regular, 'check_receipt_absent');
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   // A failed owner check is the reason given even when a draft was required and none is allowed: the real blocker comes first.
   await returned(makeRow('refuse_check_order_1', regular, { verification: { state: 'failed' } }), regular, 'check_failed', { requireDraft: true });
   // W3-12/-41: no passed owner check, a failed one, and a change outside the job's scope all return the same refusal shape.
@@ -132,13 +134,13 @@ try {
   // W3-07: a request that needs a draft, on a grant without drafts, is refused before any write.
   await thrown(makeRow('refuse_draft_1', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/, { requireDraft: true });
   // --branch-only on a grant that allows drafts publishes the branch and opens no draft; it cannot be combined with --require-draft.
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
     const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true });
     assert.equal(branchOnly.published, true); assert.ok(!branchOnly.pr_url); assert.equal(drafts(), before, '--branch-only opens no draft');
   }
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const cli = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'dalan.mjs'), 'materialize', 'refuse_cli_flags_1', '--require-draft', '--branch-only'], { encoding: 'utf8', env: { ...process.env, DALAN_URL: 'http://127.0.0.1:9' } });
     assert.notEqual(cli.status, 0); assert.match(cli.stderr + cli.stdout, /\[--require-draft \| --branch-only\]/, 'the two flags are one choice');
@@ -152,13 +154,13 @@ try {
   // A declared draft is a required draft: on a grant without drafts it is refused, not turned into a branch.
   await thrown(makeRow('refuse_intent_5', regular, { publication: 'draft' }), regular, 'draft_not_allowed', /needs a draft pull request/);
   // A declared branch never opens a pull request, even on a grant that allows drafts.
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
     const branch = await publish(makeRow('refuse_intent_6', regular, { publication: 'branch' }), regular, { routeQualified: () => true });
     assert.equal(branch.published, true); assert.ok(!branch.pr_url); assert.equal(drafts(), before, 'a declared branch opens no pull request');
   }
-  fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   // v3:571, Amendment 8: publication uses only the dedicated publisher login, in single custody, and only for the repositories it names.
   {
     const dir = publisherCredentialDir(grantFile), attestation = publisherAttestationFile(grantFile), kept = fs.readFileSync(attestation);

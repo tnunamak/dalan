@@ -150,9 +150,10 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
-    () => gates ? gates.policy : ({}),
+    () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
     gates ? materializeDecision : (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
     () => ({ read: fn => fn() }), 64 * 1024 * 1024,
     {
@@ -172,6 +173,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => ({ dir: '/fixture-publisher', covers: () => true }),
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true,
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -188,8 +190,8 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const perJob = { mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
-  for (const policy of [perJob, { ...perJob, mode: 'standing' }]) {
+  const perJob = { policy_revision: 'fixture-1', mode: 'per_pr', draft: true, grant: ['repo:fixture/repo'] };
+  for (const policy of [perJob, { ...perJob, policy_revision: 'fixture-1', mode: 'standing' }]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
     const preview = await probe.run({ dryRun: true });
     assert.equal(preview.reason, policy.mode === 'standing' ? 'standing_grant' : 'per_pr_approval_required');
@@ -223,7 +225,7 @@ test('a publication preview never writes, and a per-job approval cannot replace 
 
 test('publication needs the job\'s own passed owner check receipt, and refuses before any write without it (W3-12)', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
-  const policy = { mode: 'standing', grant: ['repo:fixture/repo'] };
+  const policy = { policy_revision: 'fixture-1', mode: 'standing', grant: ['repo:fixture/repo'] };
   for (const [verification, reason] of [[undefined, 'check_receipt_absent'], [{ state: 'not_run', reason: 'owner_plan_not_recorded' }, 'check_receipt_absent'],
     [{ state: 'failed', checks: [{ check_id: 'unit', state: 'failed' }] }, 'check_failed']]) {
     const probe = materializeFenceProbe([], { publication_authority: covering }, { policy });
@@ -501,7 +503,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       if (args[0] === 'api') {
         const jq = args[args.indexOf('--jq') + 1];
         if (args[1] === 'user') return row('fixture');
-        if (jq === '.visibility') return row('public');
+        if (jq.startsWith('.visibility')) return row('public 1001 2002');
         if (jq === 'length') return row('0');
         if (jq === '.user.login') return row('fixture');
       }
@@ -526,7 +528,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    repo: 'fixture/repo', branch: 'dalan/fixture-request', title, buildDescription: () => description, generationFor: () => 1, draft: true,
+    repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, generationFor: () => 1, draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);

@@ -53,6 +53,17 @@ export function stateProblems(record) {
   return record.state === expected ? [] : [`${record.route_id}: state is ${record.state}, but its receipts decide ${expected}${decision.reasons.length ? ` (${decision.reasons.join('; ')})` : ''}`];
 }
 
+/** {state, receipt_id} for the binding record: the state the record's receipts earn, and the first usable receipt that earns it (null if none). */
+export function publicationRouteReceipt(repo, {recordFile = PUBLICATION_ROUTE_FILE} = {}) {
+  const decision = publicationRouteQualified(repo, {recordFile});
+  if (!decision.qualified) return {state: 'not_run', receipt_id: null};
+  let record;
+  try { record = JSON.parse(fs.readFileSync(recordFile, 'utf8')); } catch { return {state: 'not_run', receipt_id: null}; }
+  const usable = (Array.isArray(record?.receipts) ? record.receipts : []).filter(r => !receiptProblems(record, r).length);
+  const earning = (decision.fenced ? usable.find(r => r.kind === 'amendment' && FENCE_AMENDMENT.test(r.evidence_ref)) : null) ?? usable[0];
+  return {state: stateFor(decision), receipt_id: earning?.receipt_id ?? null};
+}
+
 /**
  * The decision for one repository. Reads the record read-only. Only a github.com owner/name repository is on this route; anything else,
  * and a record that cannot be read or whose state disagrees with its receipts, is not qualified.

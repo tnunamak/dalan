@@ -288,7 +288,7 @@ test('worker MCP fetch sends exact scoped artifact bytes only after authorizatio
     assert.deepEqual(restrictedManifest.files.map(file=>file.path).sort(),[unicodeFile,'src/safe.txt'].sort());
     assert.equal(restrictedManifest.scope_complete,true);
     const installGrantFile = join(config, 'materialize.json');
-    const installGrant = JSON.stringify({mode:'standing',draft:true,grant:['repo:'+repoName]});
+    const installGrant = JSON.stringify({policy_revision: 'fixture-1', mode: 'standing',draft:true,grant:['repo:'+repoName]});
     fs.writeFileSync(installGrantFile,installGrant,{mode:0o600});
     assert.equal((await publishGrant(null)).status, 200);
     assert.equal(fs.readFileSync(installGrantFile,'utf8'),installGrant);

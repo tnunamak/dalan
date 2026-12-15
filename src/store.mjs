@@ -83,7 +83,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, migrateFrozenRequirements, publicFrozenRequirements, readFrozenRequirements, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -225,7 +225,7 @@ import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
-import { createPublicationOperations, migratePublicationOperations } from './publication-operations.mjs';
+import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
 const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND v.kind='verification' AND v.state='open' WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
@@ -604,6 +604,8 @@ export class Store {
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
     this.destinationProfile=options.destinationProfile??null;
     this.readOwnerVerificationConfig=options.readOwnerVerificationConfig??(()=>({}));
+    // The owner's base_advance choice for one repository, read once at admission and frozen with the job (W3-37). undefined: no choice.
+    this.readBaseAdvance=options.readBaseAdvance??(()=>undefined);
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -1553,6 +1555,8 @@ export class Store {
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
+      migrateFrozenPublication(this.db);
+      migratePublicationBinding(this.db);
       migrateLentSnapshotRetention(this.db);
       migrateLocalAttachmentRoute(this.db);
       migrateLocalAttachmentVerifications(this.db);
@@ -2651,6 +2655,12 @@ export class Store {
     if(!this.repositoryReady(assignment,worker))
       throw Object.assign(new Error('pinned_source_unavailable: the exact revision is not materialized for this worker'),{code:'DOT_BRIDGE_INFRASTRUCTURE',pinnedSourceUnavailable:true});
   }
+  baseAdvanceAtAdmission(payload) {
+    const repo=(payload.inputs??[]).find(input=>typeof input?.github_repo==='string')?.github_repo;
+    if(repo===undefined) return undefined;
+    // An owner file that cannot be read is not "no choice": the job takes the conservative value, never the wider default.
+    try { return this.readBaseAdvance(repo); } catch { return 'refuse'; }
+  }
   verificationRequirements(payload,execution,{warn=true}={}) {
     return evaluateFrozenAdmission(payload,{execution,readConfig:this.readOwnerVerificationConfig,
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
@@ -2741,6 +2751,9 @@ export class Store {
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
     consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
+    // What publication needs from this job is frozen here whether or not it has an owner plan: the requester's declared intent,
+    // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
+    recordFrozenPublication(this.db,id,freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload)}));
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
     recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
     if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
@@ -4358,7 +4371,7 @@ export class Store {
     if(report) {
       const delegated = readDelegatedResult(this.db,report.receipt_id);
       if(delegated) {
-        const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id));
+        const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id),readFrozenPublication(this.db,id));
         report.delegated_result=requirements?{...delegated,requirements}:delegated;
         // Keep factual timings/exits, but mark their scope where raw evidence is returned.
         report.check_evidence_scope=HOST_CHECK_EVIDENCE_SCOPE;
