@@ -103,7 +103,7 @@ if (help) {
   }
   // Keep the caller's own HOME: a Claude Code session started without CLAUDE_CONFIG_DIR keeps its transcripts under it,
   // and the session record must name that folder, not the bridge home.
-  if (process.env.DALAN_HOME) { process.env.DALAN_CALLER_HOME ??= process.env.HOME; process.env.HOME = path.resolve(process.env.DALAN_HOME); }
+  if (process.env.DALAN_HOME) { if (process.env.HOME) process.env.DALAN_CALLER_HOME ??= process.env.HOME; process.env.HOME = path.resolve(process.env.DALAN_HOME); }
   if (command === 'forecast') {
     process.argv.splice(2, 1, 'submit', '--dry-run');
   } else if (command === 'correct') {

@@ -107,8 +107,30 @@ test('a session started without CLAUDE_CONFIG_DIR is recorded under its own HOME
   const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
   assert.equal(record.config_dir,path.join(callerHome,'.claude'));
   assert.equal(record.transcript_path,path.join(dir,`${id}.jsonl`)); assert.equal(record.transcript_seen,true);
+  assert.equal(record.config_explicit,false); assert.equal(record.home,callerHome);
   await s.end();
   assert.equal(wake.inspectClaudeSession({dataDir,sessionId:id}).state,'active');
+  // The resumed turn starts as the session did: the caller's HOME and no CLAUDE_CONFIG_DIR (an explicit value would move the
+  // login lookup), even though the bridge's own environment names one.
+  resetCalls();
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  const out=await resumeRun(['claude',id,'eff_home','continue'],{dataDir,env:{...process.env,HOME:home,CLAUDE_CONFIG_DIR:claudeConfig}});
+  assert.equal(out.state,'delivered');
+  const [call]=calls(); assert.equal(call.config_env,null); assert.equal(call.home,callerHome); assert.equal(call.config,path.join(callerHome,'.claude'));
+});
+
+test('a session started with CLAUDE_CONFIG_DIR is resumed with it, and a stale caller home never wins',async()=>{
+  const id='8d2b6e41-0c3f-4a7e-b5d9-71e0c4f2a8b3';
+  const s=await session(id,[{transcript:id},{hook:id}],{DALAN_CALLER_HOME:path.join(root,'stale-home')});
+  const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
+  assert.equal(record.config_dir,claudeConfig); assert.equal(record.config_explicit,true);
+  await s.end(); resetCalls();
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  assert.equal((await resumeRun(['claude',id,'eff_named','continue'],{dataDir,env:{...process.env,CLAUDE_CONFIG_DIR:''}})).state,'delivered');
+  assert.equal(calls()[0].config_env,claudeConfig);
+  // HOME is not the bridge home here, so an inherited DALAN_CALLER_HOME is ignored.
+  assert.equal(wake.callerHome({HOME:'/h/real',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/stale'}),'/h/real');
+  assert.equal(wake.callerHome({HOME:'/h/bridge',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/real'}),'/h/real');
 });
 
 test('(a) a job from a session that then exits wakes it once, with the effect id, and the receipt is recorded',async()=>{

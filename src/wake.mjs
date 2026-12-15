@@ -54,9 +54,12 @@ export function processAlive(pid,start) {
 }
 
 // --- session records -------------------------------------------------------------------------------------------------
-// The config folder of the Claude Code process that called us. The CLI swaps HOME for the bridge home, so the caller's own HOME
-// comes from DALAN_CALLER_HOME, set by bin/dalan.mjs just before the swap.
-export const claudeHome=env=>env.CLAUDE_CONFIG_DIR||path.join(env.DALAN_CALLER_HOME||env.HOME||os.homedir(),'.claude');
+// The HOME of the Claude Code process that called us. bin/dalan.mjs swaps HOME for the bridge home and keeps the caller's in
+// DALAN_CALLER_HOME; that value counts only while HOME is the swapped one, so a stale inherited value never wins.
+export const callerHome=env=>env.DALAN_CALLER_HOME&&env.DALAN_HOME&&env.HOME&&path.resolve(env.HOME)===path.resolve(env.DALAN_HOME)?
+  env.DALAN_CALLER_HOME:env.HOME||os.homedir();
+// Its config folder. A session started without CLAUDE_CONFIG_DIR keeps its transcripts under the caller's ~/.claude.
+const claudeHome=env=>env.CLAUDE_CONFIG_DIR||path.join(callerHome(env),'.claude');
 /** Find the transcript of a session under a Claude Code config folder. Returns {file,compressed} or null. */
 export function locateTranscript(configDir,sessionId) {
   try {
@@ -92,7 +95,7 @@ export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
 /** Called by the SessionStart hook (through `dalan wake record`): the session this Claude Code process now runs. */
 export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=null,configDir=null,env=process.env,now=Date.now()}) {
   if(!Number.isSafeInteger(pid)||!claudeSession(sessionId)) throw new Error('invalid session record');
-  const config=configDir||claudeHome(env);
+  const config=configDir||claudeHome(env), explicit=!!configDir;
   const absolute=value=>typeof value==='string'&&path.isAbsolute(value)&&value.length<4096?value:null;
   const found=config&&locateTranscript(config,sessionId);
   // A caller may only name a transcript that Claude Code itself would write: <config>/projects/**/<session>.jsonl. A cwd must exist.
@@ -101,8 +104,8 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
   const isDir=value=>{ try { return fs.statSync(value).isDirectory(); } catch { return false; } };
   const transcript=(insideProjects?named:null)??found?.file??null;
   return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:absolute(cwd)&&isDir(cwd)?cwd:null,
-    config_dir:absolute(config),transcript_path:transcript,transcript_seen:!!(transcript&&fs.existsSync(transcript)),
-    source:'hook',written_at:now});
+    config_dir:absolute(config),config_explicit:explicit,home:absolute(callerHome(env)),
+    transcript_path:transcript,transcript_seen:!!(transcript&&fs.existsSync(transcript)),source:'hook',written_at:now});
 }
 
 /** The session this MCP server runs under, or null. CLAUDE_CODE_SESSION_ID comes first (the sibling consumer uses the same
@@ -116,10 +119,14 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   const sessionId=fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
   const same=hook&&hook.session_id===sessionId?hook:null;
-  const config=same?.config_dir||claudeHome(env);
+  // A config folder named by CLAUDE_CONFIG_DIR, here or in the hook's record, wins. Otherwise it is the caller's ~/.claude, which
+  // also repairs a record written before the caller's HOME was kept.
+  const explicit=!!env.CLAUDE_CONFIG_DIR||same?.config_explicit===true;
+  const config=env.CLAUDE_CONFIG_DIR||(same?.config_explicit===true?same.config_dir:claudeHome(env));
   const found=locateTranscript(config,sessionId);
   return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:same?.cwd||cwd,
-    config_dir:config,transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
+    config_dir:config,config_explicit:explicit,home:callerHome(env),
+    transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
 }
 
@@ -198,7 +205,7 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   }
   if(found.compressed) return {state:'unknown'};
   const createdAt=firstRecordTime(found.file);
-  return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,transcript_path:found.file}};
+  return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
 }
 
 // The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the

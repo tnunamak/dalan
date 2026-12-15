@@ -11,8 +11,9 @@ import { spawnSync } from 'node:child_process';
 const repo=path.resolve(new URL('../..',import.meta.url).pathname);
 if(process.argv[2]?.startsWith('--resume=')) {
   const id=process.argv[2].slice('--resume='.length), prompt=process.argv[4];
-  const config=process.env.CLAUDE_CONFIG_DIR, log=process.env.FAKE_CLAUDE_LOG;
-  if(log) fs.appendFileSync(log,JSON.stringify({id,prompt,cwd:process.cwd(),config,arg:process.argv[2]})+'\n');
+  // Like Claude Code: CLAUDE_CONFIG_DIR if set, else $HOME/.claude. The log keeps whether the variable was set at all.
+  const config=process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'), log=process.env.FAKE_CLAUDE_LOG;
+  if(log) fs.appendFileSync(log,JSON.stringify({id,prompt,cwd:process.cwd(),config,config_env:process.env.CLAUDE_CONFIG_DIR??null,home:process.env.HOME,arg:process.argv[2]})+'\n');
   if(process.env.FAKE_CLAUDE_PIDFILE) fs.writeFileSync(process.env.FAKE_CLAUDE_PIDFILE,String(process.pid));
   if(process.env.FAKE_CLAUDE_MODE==='hang') await new Promise(()=>setInterval(()=>{},1000)); // a claude that never answers
   if(process.env.FAKE_CLAUDE_MODE==='silent') process.exit(0);
