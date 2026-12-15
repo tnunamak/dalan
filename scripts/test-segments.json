@@ -767,5 +767,6 @@
   "node scripts/batch-claim-question-test.mjs",
   "node --test scripts/plain-recover-wake-test.mjs",
   "node scripts/advice-not-authority-test.mjs",
-  "node scripts/pull-width-unchanged-test.mjs"
+  "node scripts/pull-width-unchanged-test.mjs",
+  "node --test scripts/w5-worker-check-not-verification-test.mjs"
 ]
