@@ -109,8 +109,10 @@ function capture(store,notice) {
     console.log('PASS terminal delivery release retains lease expiry, takeover epoch fencing and completion idempotency');
   } finally {s.db.close();}
 }
-// W2b-49 (v3 W6 P1-6): once a delivery attempt ends unknown, nothing sends that result, or anything else for the job, by another
-// route: not the same notice again, not a worker wake, not a new notice. Only a matching positive receipt settles it.
+// W2b-49 (v3 W6 P1-6): once a delivery attempt ends unknown, that notice is never sent again or moved to another route:
+// not retried, not replaced by a worker wake, and the age policy adds no notice for it. Only a matching positive receipt
+// settles it. Scope: this fences the unknown notice itself. A later, different event for the same job (a new blocker or
+// the result when the job finishes) is its own notice on the owner's route and is not held by this one.
 for(const state of ['uncertain','uncertain_terminal']) {
   const {store:s,advance}=fixture();
   try {
@@ -140,6 +142,9 @@ for(const state of ['uncertain','uncertain_terminal']) {
     assert.deepEqual(after.map(n=>n.id),JSON.parse(settled).map(n=>n.id),`${state}: the age policy created a notice`);
     assert.equal(after.some(n=>['pending','failed','sending'].includes(n.state)),false,`${state}: a notice became sendable`);
     assert.equal(s.due().some(n=>n.request_id===id),false);
-    console.log(`PASS ${state} result delivery is never re-sent, re-woken or moved to another route`);
+    // The owner hears about it once, as an alert row that carries no result and is not a notice.
+    const alert=s.db.prepare('SELECT request_id,reason FROM uncertain_delivery_alerts WHERE notification_id=?').get(notice);
+    assert.equal(alert?.request_id,id,`${state}: the age policy wrote no owner alert`);
+    console.log(`PASS ${state} delivery of an unknown notice is never re-sent, re-woken or moved to another route`);
   } finally {s.db.close();}
 }
