@@ -244,6 +244,13 @@ async function checkAlertsNow(store,log,ownerAttention) {
     const message=`settlement_fault: ${faults.length} job(s) could not be ended cleanly and are held for repair: ${faults.map(f=>`${f.request_id??`${f.kind} ${f.obligation_id}`} (${f.repair_class}, ${f.incident_id})`).join(', ')}. Other jobs are not affected.`;
     if(await send('Dalan attention',message,`alert:settlement_fault:${faults[0].incident_id}`)) store.settlement.markFaultsAlerted(faults.map(f=>f.incident_id));
   }
+  // W1-20 (v3 W1.2): a job held because its stop is unproved keeps a lane charged; tell the owner once per hold episode.
+  // Ids and reasons only (no job content). The mark is set only when the notice was delivered.
+  for(const h of store.unalertedStopUnprovedHolds()) {
+    const why=[h.reason,h.fence_refused].filter(Boolean).join(': ');
+    const message=`held_stop_unproved: job ${h.request_id} (worker ${h.worker}, epoch ${h.epoch}) is held and keeps its lane: ${why}. It is freed when the host shows the run stopped, or when you retire the charge${h.review_id?` (review ${h.review_id}; dalan retire list, then dalan retire decide ${h.review_id} --generation N)`:' (dalan retire list)'}.`;
+    if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}`)) store.markStopUnprovedHoldsAlerted([h]);
+  }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
     if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);
