@@ -27,6 +27,8 @@ const COLUMNS = [
   'ineligible_since TEXT',
   'episode_no INTEGER NOT NULL DEFAULT 1',
   'episode_base_ms INTEGER NOT NULL DEFAULT 0',
+  // W1-38/39: eligible wait carried from an earlier row of the same job that closed only because the job became ineligible.
+  'carried_wait_ms INTEGER NOT NULL DEFAULT 0',
 ];
 // Additive and idempotent: safe on a fresh database, on schema 82/83 databases, and on every reopen.
 export function migratePickupEvidence(db) {
@@ -56,7 +58,7 @@ const ms=text=>{const n=Date.parse(text);return Number.isFinite(n)?n:null;};
 // Eligible wait A at `now`.
 export function eligibleWaitMs(row,now) {
   const open=ms(row.ineligible_since);
-  return Math.max(0,pickupAge(row,now)-(row.ineligible_ms??0)-(open===null||row.paused_since?0:Math.max(0,now-open)));
+  return (row.carried_wait_ms??0)+Math.max(0,pickupAge(row,now)-(row.ineligible_ms??0)-(open===null||row.paused_since?0:Math.max(0,now-open)));
 }
 // Confirmed capacity wait B at `now`: banked time plus the still-fresh part of the last positive poll.
 export function confirmedCapacityMs(row,now) {
@@ -86,6 +88,20 @@ export class PickupEvidence {
     const open=this.db.prepare('SELECT * FROM pickup_deadlines WHERE id=? AND closed_at IS NULL').get(row.id);
     if(open) this.db.prepare('UPDATE pickup_deadlines SET episode_no=episode_no+1,episode_base_ms=? WHERE id=?')
       .run(eligibleWaitMs(open,ms(at)),row.id);
+  }
+  // v3 W1.3: ineligibility pauses A and B, it does not reset them. A job whose pickup row closed as 'not_eligible' (and was never
+  // granted) and is woken again continues the same stall: the new row inherits A, B, the episode number and the open episodes,
+  // with their sent marks, so one stall makes one notice per stage however often the job flaps in and out of eligibility.
+  resume(requestId,worker,newId) {
+    const prev=this.db.prepare(`SELECT * FROM pickup_deadlines WHERE request_id=? AND worker=? AND id<? AND closed_reason='not_eligible'
+      AND claim_id IS NULL ORDER BY id DESC LIMIT 1`).get(requestId,worker,newId);
+    if(!prev) return false;
+    const closedAt=ms(prev.closed_at);
+    this.db.prepare('UPDATE pickup_deadlines SET carried_wait_ms=?,confirmed_capacity_ms=?,episode_no=?,episode_base_ms=? WHERE id=?')
+      .run(eligibleWaitMs(prev,closedAt),confirmedCapacityMs(prev,closedAt),prev.episode_no,prev.episode_base_ms,newId);
+    // The new row takes the earlier row's open episodes (the earlier row is closed for good: its claim never came).
+    this.db.prepare('UPDATE pickup_notice_episodes SET pickup_id=? WHERE pickup_id=? AND closed_at IS NULL').run(newId,prev.id);
+    return true;
   }
   // Terminal, non-health closure of every open episode of this job.
   closeTerminal(requestId,reason,at) {
@@ -149,6 +165,9 @@ export class PickupEvidence {
     }
     this.db.prepare('DELETE FROM pickup_notice_episodes WHERE closed_at IS NOT NULL AND closed_at<?')
       .run(new Date(now-CLOSED_EPISODE_RETENTION_MS).toISOString());
+    // An episode left open on a row that closed as not_eligible and never came back is not a stall any more.
+    this.db.prepare(`DELETE FROM pickup_notice_episodes WHERE closed_at IS NULL AND pickup_id IN
+      (SELECT id FROM pickup_deadlines WHERE closed_at IS NOT NULL AND closed_at<?)`).run(new Date(now-CLOSED_EPISODE_RETENTION_MS).toISOString());
   }
   #notices(row,now,at) {
     // Only a currently eligible, unstarted job can miss pickup. Stale/unknown/full/held/blocked are shown, never claimed as a miss.
@@ -177,8 +196,8 @@ export class PickupEvidence {
   }
   // Open episodes the owner alert path has not yet sent.
   unsent(limit=20) {
-    return this.db.prepare(`SELECT * FROM pickup_notice_episodes WHERE closed_at IS NULL AND alerted_at IS NULL
-      ORDER BY opened_at,pickup_id,stage LIMIT ?`).all(limit);
+    return this.db.prepare(`SELECT e.* FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id AND p.closed_at IS NULL
+      WHERE e.closed_at IS NULL AND e.alerted_at IS NULL ORDER BY e.opened_at,e.pickup_id,e.stage LIMIT ?`).all(limit);
   }
   markSent(row,at) {
     return this.db.prepare(`UPDATE pickup_notice_episodes SET alerted_at=? WHERE pickup_id=? AND audience=? AND family=? AND stage=?
