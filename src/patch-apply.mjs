@@ -401,9 +401,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // override on the CLI only; the steward's pr_base is the default for a job that names none. Last, the repository's default branch.
       const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
       const effectiveBase=prBase??jobBase??defaultPrBase;
+      // W3.3: the route is read again at the dispatch cut and must still be the one the job started on.
+      const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:publicationRouteReceipt(repo,{recordFile:routeRecordFile}),
+        qualification:startRoute,
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
@@ -421,6 +423,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
           const currentlyWritable=current.assignment.execution_scope?writableScope(current.assignment):null;
           if(currentlyWritable && result.files.some(file=>!currentlyWritable(file,patchEditedFiles(body.toString('utf8'))))) {
             throw publicationError('selection','materialize scope changed before publication; '+after);
+          }
+          const nowRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
+          if(!publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified||nowRoute.state!==startRoute.state||nowRoute.receipt_id!==startRoute.receipt_id) {
+            const stopped=publicationError('authority','route_unqualified: the publication route is no longer the qualified one it started on; '+after);
+            throw phase==='pr'?stopped:refusedBeforeWrite(stopped,'route_unqualified');
           }
           const currentGrant=readMaterializeGrant(grantFile);
           const currentDecision=materializeDecision(currentGrant,repo,id,current.publication_authority,draftRoute);
