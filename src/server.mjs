@@ -123,7 +123,7 @@ import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
-import { WORKER_QUESTION_GUIDANCE, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
+import { WORKER_QUESTION_GUIDANCE, WORKER_QUESTION_GUIDANCE_DIRECT, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
@@ -690,8 +690,8 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
   const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
-  const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&toolNames.has('list_tools')
-    ? {guidance:[response.guidance,WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
+  const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&(toolNames.has('ask_question')||toolNames.has('list_tools'))
+    ? {guidance:[response.guidance,toolNames.has('ask_question')?WORKER_QUESTION_GUIDANCE_DIRECT:WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
@@ -892,10 +892,12 @@ const tools = [
   { name:'list_tools',description:'Call this first to learn which tools you can use. Returns registry_version and each available tool with its description, input schema, class (read or write) and schema_hash.',inputSchema:schema({}) },
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
-].filter(tool=>((catalogProfile!=='stable'&&!batchClaimProfile)||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
+].filter(tool=>(catalogProfile!=='stable'||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
 if(batchClaimProfile) {
   const claim=tools.find(item=>item.name==='claim');
   claim.description+=' Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.';
+  const progress=tools.find(item=>item.name==='progress');
+  progress.description='Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim.';
   const list=tools.find(item=>item.name==='list_pending');
   list.description+=' Declare free_slots reserved by your local executor, including zero if it cannot start work.';
   list.inputSchema.properties.free_slots={type:'integer',minimum:0,maximum:maxBatchPull};
@@ -979,6 +981,8 @@ if(catalogProfile!=='legacy-v46') for(const item of tools) {
 const toolNames=new Set(tools.map(item=>item.name));
 // Every reply that hands a worker an ordinary job tells it to checkpoint, where the tool is offered.
 const checkpointHint=protocol=>!protocol&&toolNames.has('checkpoint')?' '+CHECKPOINT_GUIDANCE:'';
+// Where ask_question is a direct tool, the holder's get names it, so a worker does not ask with a progress note.
+const questionHint=protocol=>!protocol&&toolNames.has('ask_question')?' '+WORKER_QUESTION_GUIDANCE_DIRECT:'';
 const disabled=new Set(['list_files','read_file','apply_patch','run_check','workspace_result','artifact_chunk']);
 const readTools=new Set(['list_pending','get','list_files','read_file','workspace_result','list_tools','call_tool_read']);
 const t3ReadTools=new Set(['t3_thread_list','t3_thread_read','t3_thread_wait']);
@@ -2262,7 +2266,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+(pendingCheck?
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
           ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
