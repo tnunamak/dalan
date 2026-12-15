@@ -39,6 +39,11 @@ export const KNOWN_V3_DIVERGENCES = Object.freeze({
   T20: { step: 4, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry; 06f5e6c1 W2b-17 stale_question text mapped' },
   T26: { step: 5, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
 });
+// The observer journals before expiry changes the job to queued; the
+// store projects the still-held claim's native state at that instant.
+const STOP_STATE_BEFORE_EXPIRY = Object.freeze({
+  T08: 'leased', T20: 'awaiting_input', T26: 'result_staged',
+});
 export function knownV3Divergence(r) {
   const known = KNOWN_V3_DIVERGENCES[r.id];
   if (!known || r.status !== 'FAIL' || (r.invariantViolations ?? 0) !== 0) return false;
@@ -46,13 +51,21 @@ export function knownV3Divergence(r) {
   // Every other step ran: none unsupported and every control step passed (control steps never count as semantic divergences).
   if ((r.unsupportedSteps ?? 0) !== 0 || r.steps?.some(s => s.status === 'UNSUPPORTED' || (s.kind === 'control' && s.status !== 'PASS'))) return false;
   const step = r.steps?.find(s => s.index === known.step);
-  if (step?.input?.command?.op !== 'expire' || step.actual?.reply?.ok !== true) return false;
-  const [stop, expired, ...rest] = step.actual.events ?? [];
-  const [want] = step.expected?.events ?? [];
-  // Exactly [stop_observed, expired]; the expiry matches the fixture's (same job, epoch and state) and lands one revision later.
-  return !rest.length && stop?.type === 'stop_observed' && expired?.type === 'expired' && step.expected.events.length === 1
-    && same(semEvents([want], false), semEvents([expired], false)) && stop.job === want.job && stop.epoch === want.epoch
-    && same(stripNum(step.expected.reply), stripNum(step.actual.reply)) && step.actual.reply.value?.revision === step.expected.reply.value?.revision + 1;
+  if (step?.input?.command?.op !== 'expire' || step.actual?.reply?.ok !== true ||
+      !Array.isArray(step.expected?.events) || step.expected.events.length !== 1 ||
+      !Array.isArray(step.actual.events) || step.actual.events.length !== 2) return false;
+  const [stop, expired] = step.actual.events;
+  const [want] = step.expected.events;
+  if (want?.type !== 'expired' || stop?.type !== 'stop_observed' || expired?.type !== 'expired' ||
+      !Number.isSafeInteger(want.seq) || !Number.isSafeInteger(want.revision) ||
+      !Number.isSafeInteger(step.expected.reply?.value?.revision)) return false;
+  return stop.seq === want.seq && stop.revision === want.revision &&
+    expired.seq === want.seq + 1 && expired.revision === want.revision + 1 &&
+    stop.v === want.v && stop.source === want.source && stop.job === want.job && stop.epoch === want.epoch &&
+    stop.state === STOP_STATE_BEFORE_EXPIRY[r.id] &&
+    same(semEvents([want], false), semEvents([expired], false)) &&
+    same(stripNum(step.expected.reply), stripNum(step.actual.reply)) &&
+    step.actual.reply.value?.revision === step.expected.reply.value.revision + 1;
 }
 export function evaluateGate({ manifestTraceCount, manifestIds, loadedIds, selectedIds, results, variants }) {
   const errors = [];
