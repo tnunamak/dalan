@@ -677,9 +677,16 @@ try {
       // This check ran the bridge on a test wall clock up to days ahead, and the bridge kept that time as its protected
       // trusted-time high-water (it never moves trusted time back, v3 W1.3/W4.1). Returning to the real clock is a
       // deliberate step back by the fixture, so the fixture forgets that high-water; the product refusal stays intact.
+      // The settlement clock row is retained history that the bridge never deletes, so the fixture lifts that guard for
+      // its own step back only; the bridge installs the guard again when it starts, and the check below proves it.
       main.bridgeDb("DELETE FROM bridge_state WHERE key='w1_trusted_time_high_water'");
-      if (main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length) main.bridgeDb('DELETE FROM settlement_clock');
+      const clockTable = main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length > 0;
+      if (clockTable) {
+        main.bridgeDb('DROP TRIGGER IF EXISTS w1_witness_settlement_clock_delete');
+        main.bridgeDb('DELETE FROM settlement_clock');
+      }
       assert.equal(await main.start(), true, main.stderr);
+      if (clockTable) assert.equal(main.bridgeDb("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='w1_witness_settlement_clock_delete'").length, 1, 'the bridge did not restore the settlement clock delete guard');
     }
   });
   await check('9e', 'simultaneous bridge starters have one owner; loser and live rotation touch no files; both termination signals permit restart', async () => {
