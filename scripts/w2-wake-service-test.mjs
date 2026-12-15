@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash,createPrivateKey,sign} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import {test} from 'node:test';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
-import {migrateW2Installation} from '../src/w2-installation.mjs';
+import {KEY_OVERLAP_MS,migrateW2Installation,verifyReceiptSignature} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
@@ -442,6 +442,40 @@ test('W2a-40: an unknown acceptance is never retried', async t => {
   h.w.clock.now+=600_000;
   const again=await h.send();
   assert.equal(again.state,'uncertain'); assert.equal(h.runner.calls.ownerTurns,1,'no second turn'); assert.equal(h.attempts(),1);
+});
+
+// v3:374 (W2a-50, audit ruling): one declared verification-overlap window (max 15 minutes) for a re-pair, never after a revocation.
+test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overlap; de-pair and a lost machine get none', async t => {
+  const {wake,db,w,store}=bridge(t);
+  const payload=Buffer.from('a receipt payload');
+  const accepts=(old,at=w.clock.now)=>store.inTransaction(()=>verifyReceiptSignature(db,{installationId:old.installation.installationId,
+    incarnation:old.installation.incarnation,kid:old.installation.kid,payload,
+    signature:sign(null,payload,createPrivateKey(old.keys.privateKeyPem)).toString('base64url'),now:at}));
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const first={installation:{...w.installation},keys:w.keys};
+  assert.equal(accepts(first).ok,true,'the first key verifies');
+  w.clock.now+=1000;
+  const repaired=await wake.pair({isolation:'isolated-account'});
+  assert.equal(repaired.ok,true);
+  assert.equal(w.installation.installationId,first.installation.installationId,'the same installation');
+  assert.equal(w.installation.incarnation,first.installation.incarnation,'a re-pair does not fence the predecessor');
+  assert.notEqual(w.installation.kid,first.installation.kid);
+  const second={installation:{...w.installation},keys:w.keys};
+  assert.equal(accepts(second).ok,true,'the new key verifies at once');
+  assert.equal(accepts(first).ok,true,'the old key still verifies inside the overlap');
+  assert.equal(accepts(first,w.clock.now+KEY_OVERLAP_MS-1).ok,true);
+  assert.equal(accepts(first,w.clock.now+KEY_OVERLAP_MS).reason,'receipt_key_retired','and stops at the end of it');
+  assert.equal(accepts(second,w.clock.now+KEY_OVERLAP_MS).ok,true);
+  // De-pair: the old key is refused at once, overlap or not.
+  assert.equal(wake.depair().ok,true);
+  assert.equal(accepts(first).reason,'installation_revoked');
+  assert.equal(accepts(second).reason,'installation_revoked');
+  // A lost machine is a de-pair then a fresh pair: the earlier installation's keys never come back.
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.notEqual(w.installation.installationId,second.installation.installationId);
+  assert.equal(accepts(first).reason,'installation_revoked');
+  assert.equal(accepts(second).reason,'installation_revoked');
 });
 
 // v3:434: a continuation only for an explicitly enabled exact requester binding. A job submitted before the first `wake on`
