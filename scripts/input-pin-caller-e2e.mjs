@@ -92,6 +92,22 @@ try {
   assert.equal(offered.status, 'queued', JSON.stringify(offered));
   assert.deepEqual(stored('mcp_alias_branch')?.inputs, [pinned]);
   assert.ok(offered.filled_in?.some(line => line.includes(featureSha)), JSON.stringify(offered.filled_in));
+  const offer = async (request_id, inputs, extra = {}) => (await client.callTool({ name: 'dalan_work_offer', arguments: { worker: 'dot', execution: 'none',
+    assignment: { ...job(request_id, inputs), ...extra } } }, undefined, { timeout: 60000 })).structuredContent;
+  // The older entry with scope_paths is a repository job too: it is pinned and sent, not refused as having no repository.
+  const scoped = await offer('mcp_alias_scoped', [{ kind: 'repo', repo: 'test/fixture', ref: 'feature' }], { scope_paths: ['README.md'] });
+  assert.equal(scoped.status, 'queued', JSON.stringify(scoped));
+  assert.deepEqual(stored('mcp_alias_scoped')?.inputs, [pinned]);
+  // An older entry whose branch cannot be resolved sends nothing, scoped or not.
+  for (const [id, extra] of [['mcp_alias_unknown', {}], ['mcp_alias_unknown_scoped', { scope_paths: ['README.md'] }]]) {
+    const refused = await offer(id, [{ kind: 'repo', repo: 'test/fixture', ref: 'no-such-branch' }], extra);
+    assert.notEqual(refused.status, 'queued', JSON.stringify(refused));
+    assert.equal(stored(id), null);
+  }
+  // A full SHA in uppercase arrives in the lowercase form the bridge carries.
+  const upper = await offer('mcp_upper_sha', [{ github_repo: 'test/fixture', base_sha: featureSha.toUpperCase(), head_sha: featureSha.toUpperCase() }]);
+  assert.equal(upper.status, 'queued', JSON.stringify(upper));
+  assert.deepEqual(stored('mcp_upper_sha')?.inputs, [{ ...pinned, head_sha: featureSha }]);
 
   // 4. A raw caller of the bridge that sends the branch is refused with the fix, and nothing is stored.
   const raw = await adminRequest(adminSocketPath(dataDir), '/submit', { method: 'POST', token: 'raw-caller-token',

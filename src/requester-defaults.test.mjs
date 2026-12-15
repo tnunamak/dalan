@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
-import { createRequesterWorkRoute } from './mcp-stdio.mjs';
+import { createRequesterWorkRoute, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
+import { isCommitSha } from './assignment-input.mjs';
 
 const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
@@ -13,7 +14,9 @@ const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref ===
 function fallbackFixture(gitRows, ghReply = null) {
   const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8');
   const importLine = "import { execFile } from 'node:child_process';";
+  const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
   assert.equal(source.split(importLine).length, 2);
+  assert.equal(source.split(shaImport).length, 2);
   const calls = [];
   const execFile = (file, args, _options, callback) => {
     calls.push([file, ...args]);
@@ -22,8 +25,8 @@ function fallbackFixture(gitRows, ghReply = null) {
     callback(reply === null ? new Error('fixture command unavailable') : null, reply);
   };
   const resolve = runInNewContext(
-    source.replace(importLine, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
-    { execFile, process: { env: {} } },
+    source.replace(importLine, '').replace(shaImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
+    { execFile, isCommitSha, process: { env: {} } },
   );
   return { calls, resolve };
 }
@@ -240,4 +243,42 @@ test('a repository named by a branch is pinned to its commit before it is sent',
   assert.deepEqual(seen, [['o/r', 'main'], ['o/r', 'main'], ['o/r', 'feature']]);
   assert.equal(filled.length, 3);
   await assert.rejects(pinRepositoryInputs([{ kind: 'repo', repo: 'o/r', ref: 'gone' }], { resolve: pin }), { code: 'base_unresolved' });
+});
+
+test('a full SHA in uppercase is lowercased; a pin that is not a string is left for the bridge to refuse', async () => {
+  const pin = async () => { throw new Error('a full SHA must not be resolved'); };
+  const upper = SHA.toUpperCase();
+  const { inputs, filled } = await pinRepositoryInputs([
+    { github_repo: 'o/r', base_sha: upper },
+    { github_repo: 'o/r', base_sha: upper, head_sha: upper },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: upper },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: null },
+    { github_repo: 'o/r', base_sha: 7 },
+  ], { resolve: pin });
+  assert.deepEqual(inputs, [
+    { github_repo: 'o/r', base_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: null },
+    { github_repo: 'o/r', base_sha: 7 },
+  ]);
+  assert.equal(filled.length, 0);
+  // Mixed: one resolved, one already pinned; an unresolvable one fails the whole list, so nothing partial is sent.
+  const mixed = await pinRepositoryInputs([{ github_repo: 'o/r', base_sha: 'main' }, { github_repo: 'o/r', base_sha: upper }], { resolve: async () => SHA });
+  assert.deepEqual(mixed.inputs, [{ github_repo: 'o/r', base_sha: SHA }, { github_repo: 'o/r', base_sha: SHA }]);
+  await assert.rejects(pinRepositoryInputs([{ github_repo: 'o/r', base_sha: upper }, { kind: 'repo', repo: 'o/r', ref: 'gone' }],
+    { resolve: async () => { throw Object.assign(new Error('nope'), { code: 'base_unresolved' }); } }), { code: 'base_unresolved' });
+  const top = await completeRequest({ repo: 'o/r', base: upper }, { resolve: pin });
+  assert.equal(top.args.base, SHA);
+});
+
+test('the offer preflight treats the older repository entry as a repository', () => {
+  const alias = { kind: 'repo', repo: 'o/r', ref: 'main' };
+  const offer = (inputs, extra = {}) => workOfferRepositoryRefusal({ assignment: { inputs, ...extra } });
+  assert.equal(offer([alias], { scope_paths: ['src'] }), null);
+  assert.equal(offer([{ repo: 'o/r' }], { read_paths: ['README.md'] }), null);
+  assert.equal(offer([alias, { github_repo: 'o/r', base_sha: SHA }])?.code, 'multiple_repository_inputs');
+  assert.equal(workOfferRepositoryRefusal({ repo: 'o/r', assignment: { inputs: [alias] } })?.code, 'invalid_repository_inputs');
+  // An entry that is not the older shape still needs a repository before scoped work is sent.
+  assert.equal(offer([{ kind: 'repo', repo: 'o/r', ref: 'main', note: 'x' }], { scope_paths: ['src'] })?.code, 'invalid_repository_inputs');
 });

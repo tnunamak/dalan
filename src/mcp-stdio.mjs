@@ -18,7 +18,7 @@ import { safeDiagnostic } from './diagnostic.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
-import { completeRequest } from './requester-defaults.mjs';
+import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
@@ -716,7 +716,9 @@ export function workOfferRepositoryRefusal(args) {
     return refused('invalid_repository_inputs','repo and base are top-level arguments of this tool, not assignment fields.','Move repo (and base, if any) out of assignment to the top level and keep assignment.inputs [].');
   const inputs = assignment.inputs;
   const hasAlias = args.repo !== undefined || args.base !== undefined;
-  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
+  // The older {kind:'repo', repo, ref} entry names a repository too: the requester defaults pin it (repositoryAlias), so the
+  // one-repository and no-mixing rules apply to it exactly as to a github_repo pin.
+  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined || repositoryAlias(input) !== null);
   const hasPinParts = Array.isArray(inputs) && inputs.some(input=>input?.base_sha !== undefined || input?.head_sha !== undefined);
   const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
   if (hasRepo && inputs.length > 1)

@@ -109,6 +109,13 @@ test('UntypedInputRefused: an input the bridge cannot carry is refused with its 
       ['pin_branch', [{ github_repo: repo, base_sha: 'main' }], 'mutable_ref', /send the commit SHA: set base_sha to the full 40-character commit SHA that "main" names now/],
       ['pin_head_tag', [{ github_repo: repo, base_sha: sha, head_sha: 'v1.2' }], 'mutable_ref', /set head_sha/],
       ['pin_no_commit', [{ github_repo: repo }], 'mutable_ref', /set base_sha to the full 40-character commit SHA\. dalan submit and the MCP offer tools pin the default branch/],
+      // A pin is a string: a null or 0 head is refused, not read as "no head".
+      ['pin_head_null', [{ github_repo: repo, base_sha: sha, head_sha: null }], 'input_untyped', /send head_sha as the full 40-character commit SHA in a string, or leave head_sha out/],
+      ['pin_head_zero', [{ github_repo: repo, base_sha: sha, head_sha: 0 }], 'input_untyped', /send head_sha as the full 40-character commit SHA in a string/],
+      ['pin_base_number', [{ github_repo: repo, base_sha: 123 }], 'input_untyped', /send base_sha as the full 40-character commit SHA in a string\./],
+      ['pin_upper', [{ github_repo: repo, base_sha: sha.toUpperCase() }], 'input_untyped', new RegExp(`set base_sha to "${sha}"`)],
+      // The bridge carries the commit ids the workspace checks out (40-hex SHA-1); a 64-hex id names nothing GitHub serves.
+      ['pin_sha256', [{ github_repo: repo, base_sha: 'a'.repeat(64) }], 'mutable_ref', /set base_sha to the full 40-character commit SHA/],
     ];
     for (const [id, inputs, reason, fix] of cases) {
       let error;

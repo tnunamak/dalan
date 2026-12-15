@@ -15,6 +15,7 @@
 // is not a repository pin) or mutable_ref (a pin with no commit, or whose commit is a branch, tag or short name).
 
 import { hasSecretContent, redactOutput } from './redaction.mjs';
+import { isCommitSha } from './assignment-input.mjs';
 
 export const SUPPORTED_SCOPES = Object.freeze(['read-only', 'implementation']);
 
@@ -34,7 +35,6 @@ export function admitWholeRoute(payload, { execution, requirements = null } = {}
     'only execution host runs owner checks. Send the patch without acceptance checks, or ask for the checks in a job with execution host.');
 }
 
-const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 export const PIN_SHAPE = '{"github_repo": "owner/name", "base_sha": "<full 40-character commit SHA>"}';
 const inputRefusal = (reason, subject, detail, fix) => Object.assign(
   new Error(`immutable_input_unsupported: ${reason}: ${subject} ${detail} Fix: ${fix}`),
@@ -58,7 +58,7 @@ export function admitInputKinds(payload) {
         const shownRepo = named(repo) ?? '"owner/name"', shownRef = named(ref);
         throw inputRefusal('input_untyped', `inputs[${i}]`,
           `names a repository in a shape the bridge does not carry (it reads github_repo and base_sha), so the job would run with no repository.`,
-          typeof ref === 'string' && COMMIT.test(ref) ? `send {"github_repo": ${shownRepo}, "base_sha": "${ref.toLowerCase()}"}.`
+          typeof ref === 'string' && isCommitSha(ref.toLowerCase()) ? `send {"github_repo": ${shownRepo}, "base_sha": "${ref.toLowerCase()}"}.`
             : `send {"github_repo": ${shownRepo}, "base_sha": "<full commit SHA>"}${shownRef ? ` with the commit that ${shownRef} names now` : ''}: send the commit SHA, not a branch or tag name. dalan submit and the MCP offer tools resolve a branch name to its commit SHA for you.`);
       }
       throw inputRefusal('input_untyped', `inputs[${i}]`, 'is not a typed input: it has no github_repo.',
@@ -70,7 +70,14 @@ export function admitInputKinds(payload) {
       `send the commit SHA: set base_sha to the full 40-character commit SHA. dalan submit and the MCP offer tools pin the default branch's commit for you.`);
     for (const field of ['base_sha', 'head_sha']) {
       const value = entry[field];
-      if (typeof value === 'string' && !COMMIT.test(value)) throw inputRefusal('mutable_ref', `inputs[${i}]`,
+      if (value === undefined) continue;
+      // A pin is a string; null, 0 or false does not mean "no head" here (v3:385 typed immutable inputs).
+      if (typeof value !== 'string') throw inputRefusal('input_untyped', `inputs[${i}]`, `${field} is not a string.`,
+        `send ${field} as the full 40-character commit SHA in a string${field === 'head_sha' ? ', or leave head_sha out when the base is the commit to read' : ''}.`);
+      if (isCommitSha(value.toLowerCase()) && !isCommitSha(value)) throw inputRefusal('input_untyped', `inputs[${i}]`,
+        `${field} is a commit SHA in uppercase; the bridge carries commit SHAs in lowercase only.`,
+        `set ${field} to "${value.toLowerCase()}". dalan submit and the MCP offer tools lowercase it for you.`);
+      if (!isCommitSha(value)) throw inputRefusal('mutable_ref', `inputs[${i}]`,
         `${field}${named(value) ? ` ${named(value)}` : ''} is not a full commit SHA; a branch, tag or short name can move or be ambiguous.`,
         `send the commit SHA: set ${field} to the full 40-character commit SHA${named(value) && !/^[a-f0-9]{4,39}$/i.test(value) ? ` that ${named(value)} names now` : ''}. dalan submit and the MCP offer tools resolve a branch name to its commit SHA for you.`);
     }
