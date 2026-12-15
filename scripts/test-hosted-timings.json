@@ -351,6 +351,7 @@
   "node scripts/fixture-service-test.mjs": 5.1,
   "node scripts/follow-current-test.mjs": 0.1,
   "node scripts/full-lanes-server-test.mjs": 1.5,
+  "node scripts/pull-width-unchanged-test.mjs": 2.0,
   "node scripts/gate-fairness-test.mjs": 2.9,
   "node scripts/generic-client-journey-e2e.mjs": 9.9,
   "node scripts/generic-profile-test.mjs": 2.8,
