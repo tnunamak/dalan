@@ -527,9 +527,18 @@ try {
 
       // Seed the durable legacy shapes before any terminal events exist.
       // The event journal is append-only; never erase a real completion to fake one.
-      const legacyStatus=(id,status)=>record.db.prepare(
-        'UPDATE assignments SET status=?, cancelled_at=NULL WHERE request_id=?'
-      ).run(status,id);
+      // A real pre-W2 row has no W2 return binding, so the W2 journal skips it (a65d86e4, recordW2Lifecycle returns early);
+      // add() runs today's submit, which binds every row. Remove the binding so these rows look like real legacy rows. The
+      // no-delete guard is lifted for that one statement only and put back as it was.
+      const unbind=id=>{
+        const guard=record.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='w2_return_binding_no_direct_delete'").get().sql;
+        record.db.exec('DROP TRIGGER w2_return_binding_no_direct_delete');
+        try { record.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id); } finally { record.db.exec(guard); }
+      };
+      const legacyStatus=(id,status)=>{
+        unbind(id);
+        record.db.prepare('UPDATE assignments SET status=?, cancelled_at=NULL WHERE request_id=?').run(status,id);
+      };
       const legacyFinish=id=>legacyStatus(id,'finished');
       const legacyCancel=id=>legacyStatus(id,'cancelled');
       const measure=()=>record.trackRecord('dot','review');
@@ -546,7 +555,8 @@ try {
       nowTrack=latest;
       present(1); // exact boundary uses assignment time; one just outside does not
       record.lifecycle(wrongEvent,'completed','system','unrelated event for cancelled fixture');
-      record.lifecycle(durable,'completed','system','later lifecycle than durable report');
+      // durable is a W2-bound row, so its journal entry joins a transaction, as Store.lifecycle's callers must provide.
+      record.inTransaction(()=>record.lifecycle(durable,'completed','system','later lifecycle than durable report'));
       present(1); // an unrelated or lower-precedence timestamp cannot admit an outcome
       record.lifecycle(completed,'completed','system','most recent outcome');
       record.lifecycle(wrongEvent,'cancelled','system','matching cancellation event');
