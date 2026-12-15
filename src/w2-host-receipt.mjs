@@ -5,6 +5,7 @@
 // is only ever a Store transaction, so nothing can accept it later.
 import {createHash,randomBytes} from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {authenticateInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
@@ -163,11 +164,12 @@ export function takeDeliveryAttempt(db,{effectKey,now}) {
 
 /** Where and how the runner runs. Isolated: the root-owned copy under the `dalan-wake` account, which starts the owner turn
  *  through the root-owned sudo helper. Same-UID: this bridge's own copy, visibly unqualified (v3:374). */
-export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath,home=process.env.DALAN_HOME}) {
+export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath,home=os.homedir()}) {
   if(isolation==='isolated-account') return {argv:['sudo','-n','-u','dalan-wake','/opt/dalan-wake/bin/node','/opt/dalan-wake/w2-wake-runner.mjs'],
     tail:['--state-dir','/var/lib/dalan-wake'],ownerExec:'sudo',env:{}};
   // The runner gets no other environment, so name this bridge's home: without it the woken turn reads the recorded default
-  // home, which is a different bridge whenever this one runs from another home, and finds no such session.
+  // home, which is a different bridge whenever this one runs from another home, and finds no such session. The bridge's home
+  // is its HOME (src/server.mjs): the service unit sets HOME, and `dalan` sets HOME to DALAN_HOME before it starts a bridge.
   return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',
     env:{DALAN_RESUME_RUN_CLI:resumeCli,...(home?{DALAN_HOME:home}:{})}};
 }

@@ -196,6 +196,12 @@ test('a same-UID runner passes the bridge home on to the turn it starts',async()
   await talkToRunner(command,['start'],()=>null,{spawnImpl});
   assert.equal(spawnedEnv.DALAN_HOME,'/home/owner/.tmp/second-bridge');
   assert.equal(spawnedEnv.DALAN_RESUME_RUN_CLI,'/b/bin/dalan.mjs');
+  // As createW2Wake builds it (no home given), under a service unit that sets only HOME: the bridge home is that HOME.
+  const saved={HOME:process.env.HOME,DALAN_HOME:process.env.DALAN_HOME};
+  try {
+    process.env.HOME='/home/owner/.local/share/service-bridge'; delete process.env.DALAN_HOME;
+    assert.equal(runnerCommand({isolation:'same-uid',runnerFile:'r',stateDir:'s',resumeCli:'c'}).env.DALAN_HOME,'/home/owner/.local/share/service-bridge');
+  } finally { for(const [k,v] of Object.entries(saved)) { if(v===undefined) delete process.env[k]; else process.env[k]=v; } }
   // The isolated runner's root-owned helper sets its own home; nothing from this bridge reaches it.
   assert.deepEqual(runnerCommand({isolation:'isolated-account',home:'/anything'}).env,{});
 });
