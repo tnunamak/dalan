@@ -32,11 +32,18 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
     .all(claim.request_id, claim.claim_id, claim.epoch) : [];
   // W1-22: the tools the epoch was exposed to are the live ones plus the ones the Store marked when it disclosed them (a grant
-  // revoked or expired since is still an authority the epoch used). A marked tool no longer registered has no kind and keeps the hold.
+  // revoked or expired since is still an authority the epoch used). A tool counts as a host command only on evidence: the kind the
+  // mark recorded when it marked the tool and the kind it has in the registry now must both be 'command' for every one that exists.
+  // A tool removed since the mark is judged by the recorded kind alone; one with no recorded kind and no registry entry (an older mark,
+  // or an unreadable handler) has no kind, and keeps the hold. A recorded 'mixed' is never a command.
   const onlyHostCommands = claim => {
-    const tools = [...new Set([...store.outsideEffectTools(claim), ...(store.exposureMark(claim)?.basis.tools ?? [])])];
+    const mark = store.exposureMark(claim);
+    const tools = [...new Set([...store.outsideEffectTools(claim), ...(mark?.basis.tools ?? [])])];
     if (!tools.length) return false;
-    return tools.every(name => JSON.parse(db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name)?.handler ?? '{}').kind === HOST_STOP_TOOL_KIND);
+    return tools.every(name => {
+      const known = [mark?.basis.kinds[name], store.registeredToolKind(name)].filter(kind => kind !== undefined && kind !== null);
+      return known.length > 0 && known.every(kind => kind === HOST_STOP_TOOL_KIND);
+    });
   };
   const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
   // Whether the hold may be resolved from these runs and these unit readings. Pure: no write, so it can run twice.

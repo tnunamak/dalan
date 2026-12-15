@@ -197,3 +197,49 @@ test('a grant revoked after the run started still holds the epoch, and only the 
   assert.deepEqual([...f.store.sweepStaleLeases()], [requestId]);
   assert.equal(f.lane(), 2);
 });
+
+// Review P2-4 (W1-22): the mark records each marked tool's handler kind, so a command tool the owner removes afterwards can still be
+// proved stopped. Before this, the observer looked the kind up in the live registry, found nothing, and held the lane forever.
+const removeTool = (f, name) => {
+  f.store.db.prepare('DELETE FROM tool_grants WHERE tool=?').run(name);
+  f.store.db.prepare('DELETE FROM registered_tools WHERE name=?').run(name);
+};
+
+test('a marked command tool removed from the registry afterwards can still be proved stopped from the recorded kind', async t => {
+  const f = await fixture(t);
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1);
+  removeTool(f, 'run_fixture');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM registered_tools WHERE name='run_fixture'").get().n, 0, 'the tool is gone from the registry');
+  f.expire();
+  assert.match(f.hold().fence_refused, /^exposed_unproven: call_tool_write at \S+ \(run_fixture\)$/);
+  f.tick(60_000);
+  assert.deepEqual(await f.observer.sweep(), [], 'the run is still working: no evidence, the hold stays');
+  await f.endRun();
+  f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), [requestId], 'every run of the epoch has ended, so the stop is proved from the recorded kind');
+  assert.equal(f.hold().resolution, 'stop_proved');
+  const claimRow = f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+  assert.deepEqual(f.store.exposureMark(claimRow).basis.kinds, { run_fixture: 'command' }, 'the mark recorded the kind at mark time');
+});
+
+test('fails closed: a marked tool whose kind was never recorded, or whose kind changed, keeps the hold when the registry no longer shows a command', async t => {
+  // An older mark (written before kinds were recorded) names the tool only; once the tool is gone nothing says it was a command.
+  const old = await fixture(t);
+  old.store.markWorkerExposure(worker, 'call_tool_write');
+  old.store.db.prepare('UPDATE claims SET effect_exposed_basis=? WHERE request_id=?').run(JSON.stringify({ edge: 'call_tool_write', tools: ['run_fixture'] }), requestId);
+  removeTool(old, 'run_fixture');
+  old.expire(); await old.endRun(); old.tick(1_000);
+  assert.deepEqual(await old.observer.sweep(), [], 'an unknown kind keeps the hold');
+  assert.equal(old.hold().resolved_at, null);
+  // The name was re-registered as another kind and marked again: not only a command, so the hold stays.
+  const swapped = await fixture(t);
+  swapped.store.markWorkerExposure(worker, 'call_tool_write');
+  removeTool(swapped, 'run_fixture');
+  swapped.store.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('run_fixture','x','{}','write',?,?,1,?)")
+    .run(JSON.stringify({ kind: 'tool_post' }), '0'.repeat(64), swapped.store.stamp());
+  swapped.store.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,NULL)').run('run_fixture', worker, swapped.store.stamp());
+  assert.equal(swapped.store.markWorkerExposure(worker, 'call_tool_write'), 1, 'a changed kind updates the mark');
+  swapped.expire(); await swapped.endRun(); swapped.tick(1_000);
+  assert.deepEqual(await swapped.observer.sweep(), [], 'a name that was a command and is now another kind is not provable');
+  assert.equal(swapped.hold().resolved_at, null);
+});
