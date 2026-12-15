@@ -56,6 +56,10 @@ function write(db,work) {
  *  release by passing live receipts. It does not say a wake was observed. */
 export const ROUTE_CERT_MEANING='this T3 child route is proven for this worker on this release by its route record; no wake was observed';
 
+/** What a session certificate says: the host receipt of this paired installation, at the host values recorded when it was issued. */
+export const SESSION_CERT_MEANING='this session binding is certified by its paired installation\'s host receipt at the recorded host version; no route record is involved';
+export const SESSION_PAIRED_ROUTE='host-receipt';
+
 // The route-record decision is built by the route records owner (qualification/route-decision.mjs). Loaded once; a missing or
 // broken module reads as unavailable and can only make a route unqualified.
 let loadedDecision=null;
@@ -115,6 +119,33 @@ export function qualifyRoute(db,{route,installation,paired_route,serving_release
   if(prior&&prior.evidence_receipt_id==='decision:'+refsDigest(decision.receipt_refs||[])) return first;
   const certified=certifyRoute(db,{route,installation,paired_route,serving_release_id,fingerprint,decision,now,timeSource});
   return certified.ok?routeQualification(db,{route,installation,paired_route,fingerprint,now}):certified;
+}
+
+/** A requester's own session wake (ruling 12-15): no route record, no routeDecision. The certificate comes from the binding's host
+ *  receipt: the paired installation (id, incarnation) and the host values observed now (`fingerprint`, from the host-receipt protocol
+ *  and the installation). It is issued once for an installation incarnation; a later change of any host value voids it with the
+ *  same `<field>_drift` reason as any route (v3:413), and drift is never re-certified, even after expiry. */
+export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeSource='settlement.clock'}={}) {
+  const input={route,installation,paired_route:SESSION_PAIRED_ROUTE,fingerprint,now};
+  const first=routeQualification(db,input);
+  if(first.ok||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
+  const missing=fields.find(field=>!observed(fingerprint?.[field]));
+  if(missing) return refuse(missing+'_drift');
+  return write(db,()=>{
+    const prior=current(db,route,installation);
+    if(prior) {
+      if(prior.paired_route!==SESSION_PAIRED_ROUTE||prior.expires_at_ms>now.U) return first;
+      const drift=firstDrift(normalize(fingerprint),readJson(prior.fingerprint_json));
+      if(drift) return refuse(drift+'_drift');
+      if(prior.certified_at_ms>now.L) return refuse('time_unknown');
+    }
+    const id=randomUUID(), expiry=now.L+ROUTE_CERT_MAX_MS;
+    if(prior) db.prepare('UPDATE w2_route_certificates SET superseded_by=? WHERE certificate_id=?').run(id,prior.certificate_id);
+    db.prepare('INSERT INTO w2_route_certificates(certificate_id,route,installation_id,incarnation,fingerprint_json,evidence_receipt_id,certified_at_ms,expires_at_ms,time_source,superseded_by,paired_route) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)')
+      .run(id,route,installation.installationId,installation.incarnation,JSON.stringify(normalize(fingerprint)),
+        `host-receipt:${installation.installationId}:${installation.incarnation}`,now.L,expiry,timeSource,SESSION_PAIRED_ROUTE);
+    return routeQualification(db,input);
+  });
 }
 
 export function routeQualification(db,{route,installation,paired_route,fingerprint,now}={}) {
