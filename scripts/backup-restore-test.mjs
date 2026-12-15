@@ -285,6 +285,25 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   assert.notEqual(nokey.status, 0);
   assert.match(nokey.stderr, /owner_key_required: .*storage key .* is missing\. A backup is encrypted/);
   assert.equal(fs.existsSync(path.join(other, 'no-key.bak')), false);
+  // The sealed header carries the schema, so the list can say this Dalan opens it.
+  const listed = JSON.parse((await cli(home, 'restore', '--list', '--dir', other, '--json')).stdout).copies.find(copy => copy.path === out);
+  assert.equal(listed.encrypted, true);
+  assert.equal(listed.schema, SUPPORTED_SCHEMA_VERSION);
+  assert.equal(listed.openable, true);
+  // A sealed backup opens as a read-only archive.
+  const archive = path.join(other, 'read.db');
+  const archived = await cli(home, 'restore', out, '--archive', archive);
+  assert.equal(archived.status, 0, archived.stderr + archived.stdout);
+  assert.deepEqual(jobIds(archive), ['live-1', 'live-2']);
+  // Its witness matches what restore hashes after opening it: the newest backup restores, and once a newer job exists it is refused.
+  const latest = path.join(other, 'latest.bak');
+  assert.equal((await cli(home, 'backup', '--out', latest)).status, 0);
+  const restored = await cli(home, 'restore', latest, '--yes');
+  assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+  assert.deepEqual(jobIds(db), ['live-1', 'live-2']);
+  addJobs(db, ['after-backup']);
+  await restoreFail(home, latest, 'rollback_past_new_commit');
+  assert.deepEqual(jobIds(db), ['after-backup', 'live-1', 'live-2']);
   void data;
 });
 
