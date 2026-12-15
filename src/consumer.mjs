@@ -58,7 +58,10 @@ export const invalidConsumerError = () => Object.assign(
   { code: INVALID_CONSUMER, fix: ['omit consumer to use the current agent session, or pass a real id: session:claude:<session id>, session:codex:<thread id>, t3:<thread id>, steward, owner-digest or subagent:<handle>'] });
 /** The consumer an MCP or CLI caller's explicit choice stands for: undefined when none was given, the explicit name when real,
  *  the detected session when the choice is a placeholder or names another session of the same kind, else a typed refusal. */
-export function resolveExplicitConsumer(explicit, env = process.env) {
+// otherSession: false keeps an explicit session name that differs from this process's own. Recovery uses it: the reader
+// name there only picks which of the job's stored readers the read counts for, and the bridge records nothing for any
+// other name, so a session woken under a different id can still count the read for the session that asked.
+export function resolveExplicitConsumer(explicit, env = process.env, { otherSession = 'replace' } = {}) {
   if (explicit === undefined || explicit === null || explicit === '') return undefined;
   const session = typeof explicit === 'string' ? /^session:(claude|codex):/.exec(explicit) : null;
   if (!isConsumerName(explicit) || consumerPlaceholder(explicit)) {
@@ -66,7 +69,7 @@ export function resolveExplicitConsumer(explicit, env = process.env) {
     if (detected) return detected;
     throw invalidConsumerError();
   }
-  if (session) {
+  if (session && otherSession === 'replace') {
     const own = consumerCandidates({ env }).find(name => name.startsWith(`session:${session[1]}:`));
     if (own) return own;
   }

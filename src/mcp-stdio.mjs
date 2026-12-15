@@ -493,9 +493,9 @@ export function wakeRoute(returnTo) {
   catch (error) { if (returnTo !== undefined) throw error; return 'none'; }
 }
 // An explicit consumer is the caller's claim, not proof: a placeholder or another session's name is replaced by the detected session or refused.
-function withResolvedConsumer(args) {
+function withResolvedConsumer(args, options) {
   if (!args || typeof args !== 'object' || args.consumer === undefined) return args;
-  const { consumer, ...rest } = args, resolved = resolveExplicitConsumer(consumer, process.env);
+  const { consumer, ...rest } = args, resolved = resolveExplicitConsumer(consumer, process.env, options);
   return resolved === undefined ? rest : { ...rest, consumer: resolved };
 }
 // Why a job has no return binding, when the route is none: the caller said none, or no session was found.
@@ -869,7 +869,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
-      try { rawArgs=args=withResolvedConsumer(rawArgs); }
+      try { rawArgs=args=withResolvedConsumer(rawArgs,name==='dalan_work_recover'?{otherSession:'keep'}:undefined); }
       catch(e) { throw unavailable(e.code??'invalid_consumer',e.message,{fix:e.fix}); }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);

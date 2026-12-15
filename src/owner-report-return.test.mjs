@@ -122,7 +122,12 @@ test('plain recovery uses the saved owner receipt and records receipt for the ex
     });
     const invoke=(requesterWork,arguments_)=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',
       params:{name:'dalan_work_recover',arguments:arguments_}},{requesterWork});
-    const result=await invoke(route(owner),{request_id:id,consumer:reader});
+    // The woken turn may run under a different session id from the one that asked; its explicit reader still counts.
+    const sessionBefore=process.env.CLAUDE_CODE_SESSION_ID;
+    process.env.CLAUDE_CODE_SESSION_ID='woken-under-another-session-id';
+    let result;
+    try { result=await invoke(route(owner),{request_id:id,consumer:reader}); }
+    finally { if(sessionBefore===undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID=sessionBefore; }
     assert.equal(result.result?.structuredContent?.report?.receipt_id,done.receipt_id,JSON.stringify(result));
     assert.equal(result.result.structuredContent.report.result,'saved prose');
     assert.deepEqual(store.consumptionFor(id).map(r=>r.consumer),[reader],'exactly one receipt, for the stored consumer');
