@@ -95,7 +95,8 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
   if (!T_ID.test(receipt.scenario_id ?? '') || (tId && receipt.scenario_id !== tId))
     out.push(`${tag}: scenario_id must be ${tId ?? 'a T-ID'} for ${receipt.scenario}, not ${receipt.scenario_id ?? 'missing'}`);
   const red = receipt.red_mutation;
-  if (red != null || receipt.outcome_kind === 'live') {
+  // A result that did not pass has no red run to show: it records a gap, and it still blocks qualification.
+  if (red != null || (receipt.outcome_kind === 'live' && receipt.outcome === 'passed')) {
     if (!red || typeof red.description !== 'string' || !red.description.trim() || typeof red.evidence_ref !== 'string' || !red.evidence_ref.trim())
       out.push(`${tag}: ${receipt.outcome_kind} receipt needs a red mutation with a description and the evidence_ref of its red run`);
     else if (red.evidence_ref === receipt.evidence_ref)
@@ -112,7 +113,7 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
     else {
       if (receipt.attempt_id != null && !facts.attempts.has(receipt.attempt_id))
         out.push(`${tag}: attempt id ${receipt.attempt_id} does not belong to work ${receipt.work_id}`);
-      if (receipt.outcome_kind === 'live' && receipt.scenario === 'clarification' &&
+      if (receipt.outcome_kind === 'live' && receipt.outcome === 'passed' && receipt.scenario === 'clarification' &&
           !db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NOT NULL').get(receipt.work_id))
         out.push(`${tag}: work ${receipt.work_id} has no answered question in the bridge database`);
       if (receipt.outcome_kind === 'live') {

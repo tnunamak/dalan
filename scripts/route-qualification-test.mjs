@@ -171,6 +171,11 @@ test('every receipt carries its scenario T-ID, and a live receipt carries a red 
   assert.equal(validate(badId), false);
   // The ingest refuses a run that names no red mutation, and carries a named one into the receipt.
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: undefined}]}), dbFile}), /lacks red_mutation/);
+  // A result that did not pass records a gap without a red run or an answered question, and it keeps the route unqualified.
+  const blocked = runs.map(r => r.scenario === 'clarification' && r.worker === 'muse-hosted' ? {...r, outcome: 'blocked', red_mutation: undefined} : r);
+  const gap = ingest({observation: observation({runs: blocked}), dbFile});
+  assert.equal(gap.records.find(r => r.route.route_id === 'muse-hosted').route.outcomes.live, 'blocked');
+  assert(!gap.decisions.find(d => d.route === 'muse-hosted').qualified);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], red_mutation: {description: 'x', evidence_ref: runs[0].evidence_ref}}]}), dbFile}), /red run must be recorded apart/);
   assert.throws(() => ingest({observation: observation({runs: [{...runs[0], scenario_id: 'T5'}]}), dbFile}), /scenario_id must be T1 for submit/);
   assert.deepEqual(byId(live, 'claude-code-terminal').receipts.find(x => x.work_id === runs[0].work_id).red_mutation, runs[0].red_mutation);

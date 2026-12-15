@@ -121,7 +121,7 @@ export function fixtureReceipts(records, evidences, date = today()) {
   return out;
 }
 
-const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref', 'red_mutation'];
+const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref'];
 /** Live receipts from the observations of the sanctioned wave, each re-read from the bridge database. */
 export function liveReceipts(records, observation, db) {
   for (const key of ['wave_id', 'issuer', 'observed_on', 'serving_release_id', 'runs'])
@@ -129,7 +129,7 @@ export function liveReceipts(records, observation, db) {
   if (/^fixture/i.test(observation.issuer)) throw new Error('a fixture issuer cannot issue live receipts');
   const out = new Map(records.map(r => [r.route.route_id, []]));
   for (const [i, run] of observation.runs.entries()) {
-    for (const key of REQUIRED_RUN) if (run[key] == null) throw new Error(`run ${i} lacks ${key}`);
+    for (const key of run.outcome === 'passed' ? [...REQUIRED_RUN, 'red_mutation'] : REQUIRED_RUN) if (run[key] == null) throw new Error(`run ${i} lacks ${key}`);
     if (!PACKET.includes(run.scenario) && run.scenario !== 'activation') throw new Error(`run ${i}: unknown scenario ${run.scenario}`);
     const sides = [[run.requester, run.worker], [run.worker, run.requester]].map(([self, partner]) => {
       const record = records.find(r => r.route.route_id === self);
@@ -145,7 +145,7 @@ export function liveReceipts(records, observation, db) {
         outcome_kind: 'live', outcome: run.outcome, issuer: observation.issuer, issued_on: observation.observed_on,
         evidence_ref: run.evidence_ref, work_id: run.work_id, attempt_id: run.attempt_id ?? null, paired_route: partner,
         wake_enabled: run.wake_enabled === true, activated_run: run.activated_run ?? null,
-        scenario_id: run.scenario_id ?? SCENARIO_T_IDS[run.scenario], red_mutation: run.red_mutation, adapter_case: run.adapter_case ?? null,
+        scenario_id: run.scenario_id ?? SCENARIO_T_IDS[run.scenario], red_mutation: run.red_mutation ?? null, adapter_case: run.adapter_case ?? null,
         store_binding: {method: LIVE_STORE_METHOD, verified_on: today()},
       };
       const problems = receiptProblems(record, receipt, {db, records});
