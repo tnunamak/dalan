@@ -4033,9 +4033,10 @@ export class Store {
     const counts=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
       WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
+    const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
-      const pushLanes=this.heldWorkerPushLanes().filter(lane=>lane.worker===worker);
+      const pushLanes=allPushLanes.filter(lane=>lane.worker===worker);
       return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
           note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
@@ -5263,11 +5264,18 @@ export class Store {
   }
   // Held lanes of jobs whose guidance let the worker push (open holds only), each with whether the lane has been held past the
   // W1 cooling floor of its pool. Ids and times only.
-  heldWorkerPushLanes() {
+  // claimedOnly (the /status read): start from claimed jobs, so the read walks open jobs, not the hold history; a held job stays
+  // claimed (no other run gets it), so only a job cancelled while held is left out there. The alert timer reads every open hold.
+  heldWorkerPushLanes({claimedOnly=false}={}) {
     const now=this.nowMs();
-    return this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+    const rows=claimedOnly
+      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM assignments a CROSS JOIN stop_unproved_holds h ON h.request_id=a.request_id CROSS JOIN worker_push_jobs p ON p.request_id=a.request_id
+        WHERE a.status='claimed' AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON)
+      :this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
         FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
-        WHERE h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON).map(row=>{
+        WHERE h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON);
+    return rows.map(row=>{
       const coolingMs=retirementPolicy(this,row.worker).cooling_ms;
       const until=Date.parse(row.held_at)+coolingMs;
       return {...row,cooling_ms:coolingMs,cooling_until:new Date(until).toISOString(),past_cooling:now>=until,
