@@ -865,13 +865,15 @@ registerCase(31, async () => fixture(async f => {
     store.submit(...waitingArgs('older_backlog', false));
     store.submit(...waitingArgs('background_last', true, 'background'));
     store.submit(...waitingArgs('later_waiting'));
-    const expected = ['later_waiting', 'older_backlog', 'background_last'];
+    // v3 W1-10 (Amendment 1): H is first in first out and caller_waiting orders no job; background (L) is served last.
+    const expected = ['older_backlog', 'later_waiting', 'background_last'];
     assert.deepEqual(store.listPending().map(x => x.request_id), expected);
     assert.deepEqual(store.queuedRows().map(x => x.request_id), expected);
-    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 0);
+    assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 1, 'the older normal job is ahead of the waiting one');
     const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
       (id, acquisitionId, mode) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId, undefined, undefined, null, mode));
-    assert.deepEqual(claimed.claims.map(x => x.request_id), expected);
+    // v3 W1-03: an unqualified route starts one new job per poll, and it is the first in order.
+    assert.deepEqual(claimed.claims.map(x => x.request_id), expected.slice(0, 1));
   } finally { store.db.close(); }
 }));
 registerCase(32, async () => {
@@ -897,7 +899,8 @@ registerCase(34, async () => fixture(async f => {
     assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
     assert.equal(store.status().by_worker.dot.queued_waiting, 0);
     assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
-    assert.equal(store.listPending()[0].request_id, 'migrated_waiting');
+    // v3 W1-10: caller_waiting orders no job, so the migrated older row stays first.
+    assert.deepEqual(store.listPending().map(x => x.request_id), ['old_row', 'migrated_waiting']);
   } finally { store.db.close(); }
 }));
 // A client without this optional request may answer with JSON-RPC method-not-found.
