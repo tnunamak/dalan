@@ -129,6 +129,21 @@ test('W3-15 one durable intent per publication and one dispatch per stage', asyn
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('W3-35 the published branch is dalan/v1/<40 hex> from the stored intent fields, and no other name reaches the remote', async () => {
+  const root = tmp('w3-35-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const result = await f.publish(f.makeRow('ledger_ref_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    const [op] = store.publication.forRequest('ledger_ref_1');
+    const encoded = encodePublicationRef(op.intent_fields);
+    assert.match(encoded.ref, /^refs\/heads\/dalan\/v1\/[a-f0-9]{40}$/);
+    assert.equal(result.branch, encoded.ref.slice('refs/heads/'.length), 'the result names the derived branch');
+    assert.deepEqual(f.remoteBranches(), [encoded.ref], 'the only ref on the remote is the derived one, never dalan/<request id>');
+    assert.deepEqual(op.intent_fields.slice(0, 2), ['example-owner', 'github.com']);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 const steps = f => f.calls(/./).map(c => c[0] === 'ledger' ? 'ledger:' + c[1] + ':' + c[2] : c[0] === 'git' ? (c.includes('push') ? 'git:push' : null) : (c[1] === 'pr' && c[2] === 'create' ? 'gh:create' : null)).filter(Boolean);
 const refused = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected the publication to be refused'); };
 const ledgerLines = f => f.calls(/^\["ledger"/);
