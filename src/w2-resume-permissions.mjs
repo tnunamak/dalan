@@ -73,10 +73,11 @@ function loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}) {
   const claudeJsonFile=configExplicit?path.join(configDir,'.claude.json'):path.join(home,'.claude.json');
   const claudeJson=readJson(claudeJsonFile)??{};
   const local=cwd?claudeJson.projects?.[cwd]??null:null;
-  const trusted=local?.hasTrustDialogAccepted===true;
+  // The woken turn runs `claude --resume=<id> -p` (src/wake-cli.mjs). Print mode skips the workspace trust dialog and applies
+  // the project's settings and approved .mcp.json servers whether or not the folder was ever trusted, so they always count.
   const project=cwd?['settings.json','settings.local.json'].map(name=>{ const file=path.join(cwd,'.claude',name); return {file,value:readJson(file)}; }).filter(s=>s.value):[];
-  const mcpJson=cwd&&trusted?readJson(path.join(cwd,'.mcp.json')):null;
-  return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,trusted,project,mcpJson};
+  const mcpJson=cwd?readJson(path.join(cwd,'.mcp.json')):null;
+  return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,project,mcpJson};
 }
 
 // Managed keys that restrict which MCP servers load. This check does not model them, so their presence fails closed.
@@ -91,8 +92,8 @@ function dalanServers(src) {
   const add=servers=>{ for(const [name,entry] of Object.entries(servers&&typeof servers==='object'?servers:{})) if(isDalanServer(entry)) names.add(name); };
   // managed-mcp.json takes exclusive control: only its servers load.
   if(src.managedMcp.length) { for(const s of src.managedMcp) add(s.value.mcpServers); return [...names].sort(); }
-  // Precedence low to high: user, shared project, local project, managed. Project settings count only in a trusted folder.
-  const scopes=[src.user,...(src.trusted?src.project:[]),...src.managed].filter(Boolean).map(s=>s.value);
+  // Precedence low to high: user, shared project, local project, managed.
+  const scopes=[src.user,...src.project,...src.managed].filter(Boolean).map(s=>s.value);
   const plugins={}; for(const s of scopes) Object.assign(plugins,s.enabledPlugins&&typeof s.enabledPlugins==='object'?s.enabledPlugins:{});
   if(Object.entries(plugins).some(([key,on])=>on===true&&/^dalan@/.test(key))) names.add(PLUGIN_SERVER);
   add(src.claudeJson.mcpServers); add(src.local?.mcpServers);
@@ -125,19 +126,18 @@ export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,p
     fix:`Install the Dalan plugin, or run: claude mcp add --scope user dalan -- "$(command -v dalan)" mcp`};
   const managedOnly=src.managed.some(s=>s.value.allowManagedPermissionRulesOnly===true);
   const bypassDisabled=[...src.managed,src.user,...src.project].some(s=>permissionsOf(s).disableBypassPermissionsMode==='disable');
-  const projects=src.project.map(s=>({...s,trusted:src.trusted}));
-  const ruleSources=[...src.managed.map(s=>({...s,managed:true,trusted:true})),...(src.user?[{...src.user,trusted:true}]:[]),...projects];
+  const ruleSources=[...src.managed.map(s=>({...s,managed:true})),...(src.user?[src.user]:[]),...src.project];
   // Deny and ask hold from every readable source (an ask cannot be answered without a terminal); allow only where Claude Code
-  // would honor it: managed always, user and trusted project unless managed rules are the only ones.
+  // would honor it: managed always, user and project unless managed rules are the only ones.
   const stop=[], allow=[];
   for(const s of ruleSources) {
     const p=permissionsOf(s);
     for(const rule of [...strings(p.deny),...strings(p.ask)]) stop.push({rule,file:s.file});
-    if(s.trusted&&(s.managed||!managedOnly)) for(const rule of strings(p.allow)) allow.push({rule,file:s.file});
+    if(s.managed||!managedOnly) for(const rule of strings(p.allow)) allow.push({rule,file:s.file});
   }
   // defaultMode precedence: managed over project over user; bypassPermissions counts only from an honored source.
   const modeSource=[...src.managed].reverse().find(s=>permissionsOf(s).defaultMode)??
-    [...(src.trusted&&!managedOnly?src.project:[])].reverse().find(s=>permissionsOf(s).defaultMode)??
+    [...(!managedOnly?src.project:[])].reverse().find(s=>permissionsOf(s).defaultMode)??
     (!managedOnly&&permissionsOf(src.user).defaultMode?src.user:null);
   const bypass=!bypassDisabled&&permissionsOf(modeSource).defaultMode==='bypassPermissions';
   const missing=[];

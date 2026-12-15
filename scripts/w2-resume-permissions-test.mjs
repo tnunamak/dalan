@@ -60,12 +60,16 @@ test('a deny or ask rule anywhere wins over an allow, including a broad deny', t
   }
 });
 
-test('a project allow counts only in a folder the owner trusted', t => {
+// The woken turn runs with -p, which skips the trust dialog and applies project settings (src/wake-cli.mjs resumeRun).
+test('project settings count in a folder never trusted, as they do for the -p turn the wake starts', t => {
   const o=owner(t); o.user(plugin); o.project({permissions:{allow:[RULE]}});
-  assert.equal(o.check().ok,false,'untrusted folder');
-  o.claudeJson({projects:{[o.cwd]:{hasTrustDialogAccepted:true}}});
-  assert.equal(o.check().ok,true,'trusted folder');
+  assert.equal(o.check().ok,true,'untrusted folder: the -p turn applies the project allow');
   assert.equal(o.check({cwd:null}).ok,false,'the user scope alone has no allow rule');
+  // The common headless setup: the user enables the Dalan plugin, the project turns it off and uses its own approved server.
+  const h=owner(t); h.user(plugin);
+  h.mcpJson({mcpServers:{'dalan-p':{command:'dalan',args:['mcp']}}});
+  h.project({enabledPlugins:{'dalan@dalan-local':false},enabledMcpjsonServers:['dalan-p'],permissions:{allow:['mcp__dalan-p__dalan_work_recover']}});
+  const out=h.check(); assert.equal(out.ok,true,JSON.stringify(out)); assert.deepEqual(out.servers,['dalan-p']);
 });
 
 test('allowManagedPermissionRulesOnly ignores user and project allow rules', t => {
@@ -89,9 +93,8 @@ test('a dalan mcp server is found by its name in ~/.claude.json, local project c
   o=owner(t); o.claudeJson({projects:{[o.cwd]:{mcpServers:{'dalan-requester':entry}}}}); o.user({permissions:{allow:['mcp__dalan-requester']}});
   assert.deepEqual(o.check().servers,['dalan-requester']);
   o=owner(t); o.mcpJson({mcpServers:{dl:entry}}); o.user({permissions:{allow:['mcp__dl__*']}});
-  o.claudeJson({projects:{[o.cwd]:{hasTrustDialogAccepted:true}}});
   assert.equal(o.check().reason,SERVER_UNKNOWN,'an .mcp.json server the owner never approved is not loaded');
-  o.claudeJson({projects:{[o.cwd]:{hasTrustDialogAccepted:true,enabledMcpjsonServers:['dl']}}});
+  o.claudeJson({projects:{[o.cwd]:{enabledMcpjsonServers:['dl']}}});
   assert.deepEqual(o.check().servers,['dl']);
 });
 
