@@ -2,6 +2,12 @@
 // whole statement (optional: true marks a read that only some requests make, so its absence is not stale). They are known costs, not approvals: the live row count is in each reason so a reader can see what
 // the read costs today. A read that is fixed loses its entry here (a stale entry fails the test).
 export const KNOWN_READS = [
+  { table: 'pickup_digest_attempts', cache: null, sql: "SELECT DISTINCT stage FROM pickup_digest_attempts WHERE worker=?",
+    reason: "stall-digest attempts of one worker (per-worker status pickup_digest readback): settled attempts are deleted after 7 days and a (worker, stage) group makes at most one attempt per 10 minutes plus page splits; new 2026-12-15, 0 rows live; a known cost kept visible here until it is bounded" },
+  { table: 'pickup_notice_episodes', cache: null, sql: "SELECT DISTINCT e.stage FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id WHERE e.audience='owner' AND e.family='pickup' AND e.closed_at IS NULL AND e.alerted_at IS NULL AND p.worker=?",
+    reason: "open unpaged pickup notices of one worker (pickup_digest readback): walks the partial index pickup_notice_unsent, which holds only open rows not yet paged; new 2026-12-15; a known cost kept visible here until it is bounded" },
+  { table: 'pickup_notice_episodes', cache: null, sql: "SELECT count(*) n FROM pickup_notice_episodes e WHERE e.audience=? AND e.family=? AND e.closed_at IS NULL AND e.alerted_at IS NULL AND NOT EXISTS(SELECT 1 FROM pickup_deadlines p WHERE p.id=e.pickup_id)",
+    reason: "open unpaged pickup notices whose pickup row is gone (pickup_digest orphan_unsent): walks the partial index pickup_notice_unsent, which holds only open rows not yet paged; new 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'w2_effects', cache: null, sql: "SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.action_kind='attention' ORDER BY e.updated_ms DESC,e.effect_key LIMIT 20",
     reason: "W2 effects ledger read by owner window or attention kind (src/w2-*); one row per effect, indexed by owner; 43 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: 'w2_effects', cache: null, sql: "SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.action_kind='attention' AND e.state IN ('reserved','sending','uncertain','rejected_before_accept') ORDER BY e.updated_ms DESC,e.effect_key LIMIT 1",

@@ -21,6 +21,7 @@ export const BOUNDED_TABLES = new Map([
   ['w1_domain_pointer', 'one row per chooser domain (primary key domain, next_index 0 to 3), 0 rows live 2026-12-15'],
   ['w1_scan', 'one row per chooser domain (primary key domain), 0 rows live 2026-12-15'],
   ['w2_bindings', 'one row per owner route binding, set by configuration, 1 row live 2026-12-15'],
+  ['pickup_digest', 'one row per (worker, stage) pair (primary key worker,stage; two pickup stages), new 2026-12-15, 0 rows live'],
 ]);
 // Columns that split a table into a few large groups. An index lookup on these alone still reads a growing slice.
 export const LOW_CARDINALITY = new Set(['status', 'state', 'type', 'kind', 'worker', 'target_worker', 'consumer', 'held_kind',
