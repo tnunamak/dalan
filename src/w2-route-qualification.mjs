@@ -1,3 +1,5 @@
+import {fileURLToPath} from 'node:url';
+import fs from 'node:fs';
 // W2.6 records evidence about a route, not authority to start a requester.
 // The caller must still apply the release, policy and effect fences.
 import {createHash,randomUUID} from 'node:crypto';
@@ -63,7 +65,9 @@ export const SESSION_PAIRED_ROUTE='host-receipt';
 // The route-record decision is built by the route records owner (qualification/route-decision.mjs). Loaded once; a missing or
 // broken module reads as unavailable and can only make a route unqualified.
 let loadedDecision=null;
-try { loadedDecision=(await import('../qualification/route-decision.mjs')).routeDecision??null; } catch { loadedDecision=null; }
+// The module may not be installed yet, so it is looked up by URL and imported only when the file is present.
+const ROUTE_DECISION_URL=new URL('../qualification/route-decision.mjs',import.meta.url);
+try { loadedDecision=fs.existsSync(fileURLToPath(ROUTE_DECISION_URL))?(await import(ROUTE_DECISION_URL.href)).routeDecision??null:null; } catch { loadedDecision=null; }
 export const DECISION_UNAVAILABLE=Object.freeze({qualified:false,reasons:['route_decision_unavailable'],receipt_refs:[]});
 /** The decision for one route and pairing on one serving release. Never throws. */
 export function decideRoute(input,decide=loadedDecision) {
