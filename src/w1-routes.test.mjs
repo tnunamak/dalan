@@ -13,11 +13,17 @@ import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { routingPolicy } from './pull-queue.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
-process.env.DALAN_W1_LIVE = '1'; // asserts W1 order (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 
 const start = Date.parse('2026-12-15T00:00:00Z');
 const subject = 'local-principal', worker = 'dot';
+// The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
+// An off test is off whatever the process was started with, and an on test is on.
+function withW1(t, on) {
+  const before = process.env.DALAN_W1_LIVE;
+  if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+}
 const code = fn => { try { fn(); return 'granted'; } catch (error) { try { return JSON.parse(error.message).error ?? error.message; } catch { return error.message; } } };
 const base = path.join(os.homedir(), '.tmp');
 mkdirSync(base, { recursive: true });
@@ -38,6 +44,7 @@ function ordinary(t, more = {}, jobs = 3) {
 
 // ---- D / W1-13: a lost write race ----------------------------------------------------------------------------------
 test('W1-13: a claim that loses the write race gets allocation_contended and keeps its place', t => {
+  withW1(t, true);
   const f = ordinary(t);
   const loser = f.second();
   loser.db.exec('PRAGMA busy_timeout=20');
@@ -71,6 +78,7 @@ function pulls(t) {
 }
 
 test('W1-13: a pull acquisition that loses the write race gets allocation_contended and creates no child', t => {
+  withW1(t, true);
   const f = pulls(t);
   f.order('req_pull_race');
   const loser = f.second();
@@ -85,6 +93,7 @@ test('W1-13: a pull acquisition that loses the write race gets allocation_conten
 
 // ---- A / W1-08: a takeover of a pull child --------------------------------------------------------------------------------
 test('W1-08: a takeover of a pull-queue child takes a new tail sequence and waits behind older queued orders', t => {
+  withW1(t, true);
   const f = pulls(t);
   f.order('req_first');
   assert.ok(f.acquire(f.store, 'req_first').claim_id);
@@ -104,6 +113,7 @@ test('W1-08: a takeover of a pull-queue child takes a new tail sequence and wait
 
 // ---- B / W1-08: a native child's scan answer is not a grant -------------------------------------------------------------
 test('W1-08: a native child whose discovery is still in progress keeps no receipt and its retry with the same key is granted', t => {
+  withW1(t, true);
   const f = ordinary(t, { w1Discovery: { window: 1, slicesPerCall: 1 } }, 0);
   const protocol = id => f.submit(id, { protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } });
   for (const id of ['proto-1', 'proto-2', 'proto-3']) { protocol(id); f.tick(1000); }
@@ -120,6 +130,7 @@ test('W1-08: a native child whose discovery is still in progress keeps no receip
 
 // ---- C / W1-08: Store.resume of an expired, stop-proved claim ----------------------------------------------------------------
 test('W1-08: Store.resume of an expired claim takes a new tail sequence and passes the chooser', t => {
+  withW1(t, true);
   const f = ordinary(t, { resumeIdleMs: 1 }, 3);
   f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-held', 60000);
   f.tick(60000 + 1000);
@@ -131,4 +142,59 @@ test('W1-08: Store.resume of an expired claim takes a new tail sequence and pass
   f.store.cancel('job-2'); f.store.cancel('job-3');
   assert.equal(code(resume), 'granted');
   assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 2);
+});
+
+// ---- Review 3 P2-3: with the go-live switch off every new gate is inert (today's behaviour holds) ---------------------------------
+test('W1 off, W1-08: Store.resume of an expired claim keeps its sequence and is granted at once, as before W1', t => {
+  withW1(t, false);
+  const f = ordinary(t, { resumeIdleMs: 1 }, 3);
+  f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-held', 60000);
+  const sequence = () => f.store.db.prepare("SELECT service_sequence s FROM assignments WHERE request_id='job-1'").get().s;
+  const before = sequence();
+  f.tick(60000 + 1000);
+  f.store.listPending(worker, { generation: pollGeneration({ subject }) });
+  assert.equal(code(() => f.store.resume('job-1', subject)), 'granted', 'older queued jobs do not make the resume wait (no allocation_order)');
+  assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 2);
+  assert.equal(sequence(), before, 'the resumed job takes no new tail sequence');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM w1_domain_pointer').get().n, 0, 'the pointer did not move');
+});
+
+test('W1 off, W1-08: a takeover of a pull-queue child is granted though an older order waits (no pull-domain order)', t => {
+  withW1(t, false);
+  const f = pulls(t);
+  f.order('req_first');
+  assert.ok(f.acquire(f.store, 'req_first').claim_id);
+  f.order('req_second');
+  f.tick(3600000 + 60000);
+  assert.equal(code(() => f.store.claim('req_first', 'alpha-second-run', 'alpha', 10, null, 'alpha', 'acq-takeover', 60000)), 'granted');
+  assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='req_first'").get().epoch, 2);
+  assert.equal(f.store.db.prepare("SELECT state FROM policy_work_orders WHERE request_id='req_second'").get().state, 'queued', 'the older order still waits');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM w1_domain_pointer').get().n, 0);
+});
+
+test('W1 off, W1-08/W1-11: a native child is granted on the first call; there is no discovery pass to answer scan_in_progress', t => {
+  withW1(t, false);
+  const f = ordinary(t, { w1Discovery: { window: 1, slicesPerCall: 1 } }, 0);
+  const protocol = id => f.submit(id, { protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } });
+  for (const id of ['proto-1', 'proto-2', 'proto-3']) { protocol(id); f.tick(1000); }
+  f.store.destinationBlockRecheck = () => id => id === 'proto-1' || id === 'proto-2';
+  assert.equal(code(() => f.store.claim('proto-3', 'native', subject, 8, null, worker, 'acq-native', 3600000, { key: 'claim-key-1', revision: 1 })), 'granted');
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM w1_scan').get().n, 0, 'no discovery pass was stored');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims").get().n, 1);
+});
+
+// The claim route's allocation_contended wrap is older than A's change and applies whatever the switch says; only the pull
+// acquisition's wrap (PullQueue.contended) is new, and it is behind the switch.
+test('W1 off, W1-13: a pull acquisition that loses the write race gets the plain database error, not allocation_contended', t => {
+  withW1(t, false);
+  const f = pulls(t);
+  f.order('req_pull_race');
+  const loser = f.second();
+  loser.db.exec('PRAGMA busy_timeout=20');
+  f.store.db.exec('BEGIN IMMEDIATE');
+  let result;
+  try { result = code(() => f.acquire(loser, 'req_pull_race')); } finally { f.store.db.exec('ROLLBACK'); }
+  assert.notEqual(result, 'allocation_contended');
+  assert.match(result, /locked|busy/i);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='req_pull_race'").get().n, 0, 'no child');
 });
