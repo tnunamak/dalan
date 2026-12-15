@@ -26,8 +26,12 @@ export function withConsumer(Store, args, consumer) {
 }
 
 export function nameFixtureConsumer(Store) {
-  const original = Store.prototype.submitInTransaction;
-  if (original.unwrapped) return;
+  const original = Store?.prototype?.submitInTransaction;
+  // An older release's store.mjs (upgrade and migration tests load one) predates named consumers: it has no
+  // submitInTransaction, or one without consumer and action. It cannot record a consumer, so leave it unchanged.
+  if (typeof original !== 'function' || original.unwrapped) return;
+  const head = original.toString().split(') {')[0];
+  if (!/\bconsumer\b/.test(head) || !/\baction\b/.test(head)) return;
   const { consumerAt, actionAt } = consumerArgs(Store);
   const named = function submitInTransaction(...args) {
     // A retry of an admitted request keeps what it was admitted with (consumer_changed otherwise).

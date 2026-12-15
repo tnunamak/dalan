@@ -34,9 +34,11 @@ if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
 }
 // Test fixtures name a consumer for the jobs they submit (src/test-support/fixture-consumer.mjs): a product submit always
 // does, and from the W1 legacy cutover release a job with none gets no claim.
-const fixtureConsumerFlag = `--import=${path.join(root, 'src/test-support/fixture-consumer-preload.mjs')}`;
+const fixtureConsumerPath = path.join(root, 'src/test-support/fixture-consumer-preload.mjs');
+// Quoted so a checkout path with a space survives NODE_OPTIONS parsing.
+const fixtureConsumerFlag = `--import=${JSON.stringify(fixtureConsumerPath)}`;
 // A fixture checkout made by a runner test may not carry the preload; its runner then adds nothing.
-if (invoked && existsSync(fixtureConsumerFlag.slice('--import='.length)) && !process.env.NODE_OPTIONS?.includes(fixtureConsumerFlag)) {
+if (invoked && existsSync(fixtureConsumerPath) && !process.env.NODE_OPTIONS?.includes(fixtureConsumerFlag)) {
   process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, fixtureConsumerFlag].filter(Boolean).join(' ');
 }
 // A suite started from a git hook or `git rebase --exec` inherits GIT_DIR (with GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS)
