@@ -20,7 +20,7 @@ try {
 
   const yes = ask();
   assert.equal(yes.qualified, true, JSON.stringify(yes));
-  assert.deepEqual(yes.receipt_refs.map(r => r.scenario).sort(), [...PACKET].sort(), 'one receipt ref per packet scenario');
+  assert.deepEqual(yes.receipt_refs.map(r => r.scenario).sort(), [...PACKET, 'activation'].sort(), 'one receipt ref per packet scenario, plus the activation receipt Dots claims');
   for (const r of yes.receipt_refs) for (const key of ['receipt_id', 'work_id', 'evidence_ref']) assert.ok(r[key], `${key} on ${r.scenario}`);
   pass('a qualified pairing on its exact release says yes and names its receipts');
 
