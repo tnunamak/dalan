@@ -56,6 +56,20 @@ try {
   // A replay is not an error, and a non-owner still cannot read the tombstone.
   assert.equal((await h.admin('/delete', { id: f.id }, auth(f))).body.replayed, true);
   assert.notEqual((await h.admin('/get?id=' + f.id + '&peek=1', null, auth(other))).status, 200);
+
+  // W2a-61 review 1: a cancelled job's late evidence is result text too. The delete removes it, and a late finish after the
+  // delete stores nothing.
+  const late = h.fixture(); await h.submit(late);
+  const lateClaim = h.inspect(s => s.claim(late.id, 'dot'));
+  assert.equal((await h.cancel(late)).status, 200);
+  const lateFinish = (a, b) => h.inspect(s => { try { s.finish(late.id, lateClaim.claim_id, 'completed', a, b); } catch (e) { assert.match(e.message, /assignment_cancelled|was deleted by its owner/); } });
+  lateFinish('late summary text', 'late result text');
+  assert.equal(row('SELECT count(*) n FROM late_evidence WHERE request_id=?', late.id).n, 1, 'the late finish is kept as evidence');
+  assert.equal((await h.admin('/delete', { id: late.id }, auth(late))).status, 200);
+  assert.equal(row('SELECT count(*) n FROM late_evidence WHERE request_id=?', late.id).n, 0, 'no late evidence text remains');
+  lateFinish('later summary text', 'later result text');
+  assert.equal(row('SELECT count(*) n FROM late_evidence WHERE request_id=?', late.id).n, 0, 'a finish after the delete stores nothing');
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');
 } finally { await h.close(); }
