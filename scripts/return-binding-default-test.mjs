@@ -108,7 +108,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.equal((await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4', 'an explicit route is kept');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
-    // No session and no consumer: before the 0.9.82 cutover a version 1 submit is still sent (ruling g, e192d19d; the refusal
+    // No session and no consumer: before the 0.9.83 cutover a version 1 submit is still sent (ruling g, e192d19d; the refusal
     // side is in consumer-named-test). Its return says why nothing is bound.
     assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
   } finally { await b.close(); }
