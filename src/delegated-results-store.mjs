@@ -1,5 +1,6 @@
 import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
 import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { blockedReportReason } from './finish-result.mjs';
 
 // A finish names an unordered set of artifact IDs. The finalized patch digest
 // is already bound in delegated receipts.
@@ -11,8 +12,10 @@ export function canonicalFinishAttachments(ids) {
 // The one replay identity for a repeated finish (v3 W5.3 item 2): outcome,
 // exact result bytes and the canonical attachment set. The display summary,
 // runs and session are not part of it. null means the finish cannot replay.
-export function finishReplayIdentity({outcome,result,attachmentSet}) {
-  return typeof attachmentSet==='string'?JSON.stringify([outcome,result,attachmentSet]):null;
+// The typed blocked reason is a hash input; the display summary is not.
+export function finishReplayIdentity({outcome,summary,result,attachmentSet}) {
+  const reason=outcome==='blocked'?blockedReportReason(summary):null;
+  return typeof attachmentSet==='string'?JSON.stringify([outcome,reason,result,attachmentSet]):null;
 }
 
 // Each report keeps its submitted outcome and attachment set at first

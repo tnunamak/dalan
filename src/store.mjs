@@ -6618,16 +6618,16 @@ export class Store {
     this.assertMutationConnection(id,claim,connectionId);
     // A bound job finishes only through the bridge-built envelope below (localAttachmentResults is wired by the server).
     if(!this.localAttachmentResults)assertOrdinaryLocalAttachmentBoundary(this.db,id);
-    const submittedOutcome=outcome;
+    const submittedOutcome=outcome,submittedSummary=summary;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
     const old=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
     if(old) {
       // A changed display summary replays; the first accepted summary stays. A report stored
       // before its attachment set was kept compares its stored outcome and exact result only.
       const replay=readPrivateFinishReplay(this.db,id,old.receipt_id), attachmentSet=canonicalFinishAttachments(replayArtifactIds);
-      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,result:old.result,attachmentSet}):
-        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,result:old.result,attachmentSet:replay.attachment_set}):null;
-      const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,result,attachmentSet});
+      const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,summary:old.summary,result:old.result,attachmentSet}):
+        replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,summary:old.summary,result:old.result,attachmentSet:replay.attachment_set}):null;
+      const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,summary:replay===undefined?summary:submittedSummary,result,attachmentSet});
       if(submitted===null||stored!==submitted) throw new Error(JSON.stringify({error:'already_accepted',
         message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
         request_id:id,receipt_id:old.receipt_id}));
