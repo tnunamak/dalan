@@ -186,7 +186,7 @@ test('a job granted between its ineligible closure and its next wake does not in
   assert.equal(row.carried_wait_ms,0,'a granted job carries no earlier wait');
   assert.equal(row.episode_no,1);
   assert.equal(h.A(),0,'queued 0 s ago: no wait');
-  assert.equal(h.d.evidence.unsent().length,0,'the old 180 s notice is not moved onto the new attempt');
+  assert.equal(openUnsentEpisodes(h.db).length,0,'the old 180 s notice is not moved onto the new attempt');
   h.scan();
   assert.equal(h.episodes().filter(e=>e.pickup_id===row.id).length,0,'and no episode is open for a job queued 0 s ago');
 });
