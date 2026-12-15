@@ -60,7 +60,7 @@ import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
-import {assertSameConsumer,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
+import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
@@ -2695,6 +2695,11 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
+    // W1-19 (Amendment 5, v3 lines 35 and 178): from the legacy cutover a new job must name its consumer. The server already
+    // refuses one with none (admissionConsumer); a direct Store caller is refused the same way instead of storing the job as
+    // unnamed-legacy, which no claim would ever grant. A pull child carries its order's consumer; an order admitted before the
+    // contract has none and keeps legacy_admission_closed at claim, so policy work (inheritedOwnerHash) is not refused here.
+    if(consumer==null&&!inheritedOwnerHash&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
     admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
@@ -5681,6 +5686,8 @@ export class Store {
     const stream=batchReadyLimit!==null;
     const query=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}${batch&&this.workers.legacy?' AND skipped_at IS NULL':''}${signalCount||stream?' AND target_worker=?':''} ORDER BY ${stream?'CASE WHEN request_id=? THEN 0 ELSE 1 END,':''}${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`);
     const bindings=[...(signalCount||stream?[worker]:[]),...(stream?[reservedId??null]:[])];
+    // W1-19: after the legacy cutover a queued legacy job gets no fresh grant in either W1 mode, so it is not offered either
+    // (with the switch off nothing else filtered it: it was listed, then refused with legacy_admission_closed on every poll).
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
