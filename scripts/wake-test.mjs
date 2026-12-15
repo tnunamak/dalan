@@ -8,7 +8,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../src/store.mjs';
+import { Store, RECENT_NAMED_WAKES_SQL } from '../src/store.mjs';
 import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 
@@ -432,9 +432,20 @@ try {
     const scans=[...statements].filter(sql=>/^\s*SELECT/i.test(sql)&&/notifications/.test(sql)).map(sql=>[sql,prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail)]).filter(([,plan])=>plan.some(d=>/^SCAN notifications\b/.test(d)));
     assert(scans.length===0,'re-wake statements scan notifications: '+JSON.stringify(scans));
     console.log(`  timings: not-due tick ${worst.toFixed(1)} ms, due tick ${due.ms.toFixed(1)} ms, re-wake send check ${send.ms.toFixed(1)} ms (100 queued, 100k notifications)`);
+    // A named route counts recent delivered wakes on every drain tick, which the tick above does not reach.
+    // Its plan must bound the index range by time, not walk every delivered wake of the subscription (a SEARCH on
+    // subscription_id and state alone read 100k rows, about 80 ms, twice a second on the live store).
+    const timeBounded=sql=>prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail).some(d=>/^SEARCH n USING INDEX notifications_wake_time \(subscription_id=\? AND state=\? AND <expr>>\?\)/.test(d));
+    assert(timeBounded(RECENT_NAMED_WAKES_SQL),'recent named wakes walk the subscription history: '+JSON.stringify(prepare('EXPLAIN QUERY PLAN '+RECENT_NAMED_WAKES_SQL).all().map(r=>r.detail)));
+    assert(!timeBounded(RECENT_NAMED_WAKES_SQL.replace(/\n\s*AND n\.wake_kind IN \('submit','rewake','owner_note'\)/,'')),'plan check cannot tell the unbounded query apart');
+    const since=new Date(now-48*HOUR).toISOString(),recent=prepare(RECENT_NAMED_WAKES_SQL).get('sub_a',since).n;
+    const expected=prepare(`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id) WHERE n.subscription_id='sub_a'
+      AND n.state='delivered' AND n.wake_kind IN ('submit','rewake') AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`).get(since).n;
+    assert(recent===expected&&recent>0,`recent named wakes count ${recent}, expected ${expected}`);
     s.db.close();
   }
   log('100 queued items and 100k notification rows: due and not-due ticks and the send-time check each stay under 50 ms, and none scans notifications');
+  log('the named-route recent-wake count reads only its cadence window by index (plan bounded by time, same count)');
   log('wake test');
 } catch(error) {console.error(`FAIL ${error.stack||error}`);process.exitCode=1;}
 finally {if(ntfy)await new Promise(r=>ntfy.close(r));await rm(home,{recursive:true,force:true});}
