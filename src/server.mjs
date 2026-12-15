@@ -3363,6 +3363,16 @@ const adminServer=http.createServer(async(req,res)=>{
       const ids=[...new Set(page.events.map(e=>e.requestId))];
       return json(res,200,{page,states:ids.map(ownerStateRow)});
     }
+    // The whole-owner inbox without proving every saved receipt: the jobs that can give an item (see Store.ownerInboxCandidates),
+    // in request_id order, as the same state rows /owner-states returns. Reads only; records no owner read, acknowledges nothing.
+    if(url.pathname==='/owner-unread'&&req.method==='GET') {
+      adminOperator(req); res.setHeader('Cache-Control','no-store');
+      const since=url.searchParams.get('since')??'all', limit=url.searchParams.get('limit');
+      let cutoff=null;
+      if(since!=='all') { cutoff=Date.parse(since); if(!Number.isFinite(cutoff)) throw new Error('invalid since: use an RFC3339 time or all'); }
+      const found=store.ownerInboxCandidates({cutoff,after:url.searchParams.get('after')??'',limit:limit===null?500:Number(limit)});
+      return json(res,200,{states:found.ids.map(ownerStateRow),next:found.next,hidden_older:found.hidden_older});
+    }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
       return json(res,200,store.acknowledgeOwnerInboxPage(body.receipt));

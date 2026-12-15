@@ -527,7 +527,7 @@
   },
   "src/store.mjs": {
     "imports": [],
-    "tokens": 39
+    "tokens": 40
   },
   "src/submission-policy.mjs": {
     "imports": [],

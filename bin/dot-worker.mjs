@@ -585,6 +585,21 @@ async function readOwnerInboxStream() {
   } catch(error) { if(error.http_status!==404) out.error=String(error?.message??error); }
   return out;
 }
+// The whole-owner view asks the bridge for the jobs that can give an inbox item (GET /owner-unread), a page at a time with no
+// time budget: each page is bounded by its limit. null: the bridge predates the route, so the receipt path below stays in force.
+async function readOwnerUnread(cutoff) {
+  const headers={'x-operator-key':operator()}, since=cutoff===null?'all':new Date(cutoff).toISOString();
+  const out={states:[],hidden_older:0};
+  for(let after='';;) {
+    let got;
+    try { got=await request(`/owner-unread?since=${encodeURIComponent(since)}&limit=500${after?`&after=${encodeURIComponent(after)}`:''}`,'GET',null,headers); }
+    catch(error) { if(error.http_status===404) return null; throw error; }
+    out.states.push(...got.states);
+    if(typeof got.hidden_older==='number') out.hidden_older=got.hidden_older;
+    if(!got.next) return out;
+    after=got.next;
+  }
+}
 async function acknowledgeOwnerInboxPage(page,headers) {
   try { await request('/owner-inbox/ack','POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness}},headers); return true; }
   catch { return false; }
@@ -626,9 +641,10 @@ async function inbox() {
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
   if(!markRead) {
-    const owned=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
-    for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
-    const read=await readInboxPages([...owned.values()],peekInboxPage);
+    const unread=scopeAll?await readOwnerUnread(cutoff):null;
+    const owned=new Map(unread?[]:nativeInboxReceipts(producer).map(r=>[r.id,r]));
+    if(!unread) for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
+    const read=unread?{states:unread.states}:await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
     if(read.error) throw read.error;
     if(read.partial_read) process.exitCode=1;
@@ -637,7 +653,7 @@ async function inbox() {
     const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[]};
     const have=new Set(read.states.map(x=>x.request_id));
     const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
-    const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
+    const box=buildInbox(states,scopeAll?'all':producer,{cutoff,...(unread?{hiddenOlder:unread.hidden_older}:{})});
     // A job the owner has seen listed is not announced again at a later session start.
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.

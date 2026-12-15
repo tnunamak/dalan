@@ -61,12 +61,13 @@ export function parseWhen(text,now=Date.now()) {
   if(Number.isNaN(ms)) throw new Error(`invalid time '${text}': use Nh, Nd, an RFC3339 time (--since also takes all)`);
   return ms;
 }
-const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
+export const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
 
 // Unread finished results older than the window are counted, not listed. Unanswered questions are always listed.
-export function buildInbox(states,scope,{cutoff=null}={}) {
+export function buildInbox(states,scope,{cutoff=null,hiddenOlder=null}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
-  const items=all.filter(i=>!stale(i,cutoff)), hidden_older=all.length-items.length;
+  // The bridge counts the older items it never sent; its count replaces the one over the states given.
+  const items=all.filter(i=>!stale(i,cutoff)), hidden_older=hiddenOlder??all.length-items.length;
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
