@@ -581,9 +581,21 @@ function buildRepositoryPolicy(repo, env) {
   try { cfg = JSON.parse(fs.readFileSync(env.DALAN_ACP_REPO_CONFIG || env.DOT_ACP_REPO_CONFIG || defaultPath(os.homedir(),'.config/dot-bridge/producer.json'), 'utf8')); }
   catch { return {reason:'[dot-build] refused: the repo exclusion config is unreadable'}; }
   const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
-  if (!Array.isArray(exclude) || !Array.isArray(terms) || ![...exclude, ...terms].every(x => typeof x === 'string' && x)) return {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  const malformed = {reason:'[dot-build] refused: the repo exclusion config is malformed'};
+  const validTerms = value => Array.isArray(value) && value.every(x => typeof x === 'string' && x);
+  if (!validTerms(exclude) || !validTerms(terms)) return malformed;
+  const byRepo = new Map();
+  if (Object.hasOwn(cfg, 'deny_path_terms_by_repo')) {
+    const configured = cfg.deny_path_terms_by_repo;
+    if (configured === null || typeof configured !== 'object' || Array.isArray(configured)) return malformed;
+    for (const [key, value] of Object.entries(configured)) {
+      const normalized = key.toLowerCase();
+      if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(normalized) || !validTerms(value) || byRepo.has(normalized)) return malformed;
+      byRepo.set(normalized, value);
+    }
+  }
   if (exclude.some(g => glob(g).test(name))) return {reason:`[dot-build] refused: ${repo} is excluded by the repo exclusion config`};
-  return {terms};
+  return {terms: byRepo.get(name) ?? terms};
 }
 export function buildIneligible(repo, files, env = process.env) {
   const {reason, terms} = buildRepositoryPolicy(repo, env);
