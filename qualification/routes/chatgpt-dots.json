@@ -271,7 +271,7 @@
     },
     "unresolved_assumptions": [
       "Hosted client version and negotiated MCP revision are not recorded: the connector does not report them. Record what the wave observes.",
-      "A verified, unexpired Events subscription can wake Dot. This route stays unqualified until a live T14 receipt binds the activated run to the original work and dot target. Polling and fixture evidence give no activation credit."
+      "A verified, unexpired Events subscription can wake the `dot` worker. This route stays unqualified until a live T14 receipt binds the activated run to the original work and dot target. Polling and fixture evidence give no activation credit."
     ]
   },
   "receipts": []

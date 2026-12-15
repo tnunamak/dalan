@@ -5,7 +5,7 @@
 // Anything not listed (unlabelled, unrecorded, work_offer, a legacy NULL row, an unknown string) is unpaired and gets no
 // successor. claude-code-terminal is not here on purpose: it reaches the bridge through the same MCP stdio entry as every
 // other stdio client, so the entry path cannot tell it apart; it stays unpaired until a separate authenticated proof exists.
-const T3_CHILD_BY_WORKER = Object.freeze({dot: 't3-child-worker-a', muse: 't3-child-worker-b'});
+const T3_CHILD_BY_WORKER = Object.freeze({'dot': 't3-child-worker-a', 'muse': 't3-child-worker-b'});
 export const CALLER_BY_ENTRY_ROUTE = Object.freeze({cli: 'cli', mcp_stdio: 'mcp-stdio'});
 
 export function callerRouteFor(entryRoute, targetWorker) {

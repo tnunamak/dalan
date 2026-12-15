@@ -35,8 +35,8 @@ export function routeDecision(input) {
 // The T3 thread route is two pairings (Amendment 10): a job for worker `dot` rides t3-child-worker-a paired with
 // chatgpt-dots, a job for `muse` rides t3-child-worker-b paired with muse-hosted. Any other worker has no T3 route record.
 export const T3_PAIRINGS = Object.freeze({
-  dot: Object.freeze({route_id: 't3-child-worker-a', paired_route: 'chatgpt-dots'}),
-  muse: Object.freeze({route_id: 't3-child-worker-b', paired_route: 'muse-hosted'}),
+  'dot': Object.freeze({route_id: 't3-child-worker-a', paired_route: 'chatgpt-dots'}),
+  'muse': Object.freeze({route_id: 't3-child-worker-b', paired_route: 'muse-hosted'}),
 });
 
 /**

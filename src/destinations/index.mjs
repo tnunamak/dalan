@@ -37,7 +37,7 @@ export function registerDestination(name,{parse,load,version='1',qualification,r
 const routeSummary={none:'inbox only: the result waits in your inbox, nothing is sent',
   transport:'notification only: shows the message was sent, never that a turn started',
   turn:'turn readback: shows the receiving turn started'};
-// The t3 route is two pairings (Dot with t3-child-worker-a, Muse with t3-child-worker-b). It reads qualified only when both
+// The t3 route is two pairings (worker `dot` with t3-child-worker-a, worker `muse` with t3-child-worker-b). It reads qualified only when both
 // are proven on the serving release the caller names in `evidence` ({serving_release_id, db, records}); otherwise it stays
 // the visible compatibility route, with each pairing's state listed.
 const qualificationRecord=(name,adapter,evidence)=>{
