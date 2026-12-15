@@ -76,6 +76,12 @@ try {
   assert(!writable('notes/token.txt',patchEditedFiles(copied)),'a copy section is a creation, not an in-place edit');
   assert(!writable('notes/token.txt',patchEditedFiles(copied.replace(/copy/g,'rename'))),'a rename section is a creation, not an in-place edit');
   assert.deepEqual([...patchEditedFiles(edit)],['src/session-store.js'],'a plain hunk edit still counts');
+  const renamedThenEdited='diff --git a/src/plain.js b/notes/token.txt\nsimilarity index 100%\nrename from src/plain.js\nrename to notes/token.txt\n'+
+    'diff --git a/notes/token.txt b/notes/token.txt\n--- a/notes/token.txt\n+++ b/notes/token.txt\n@@ -1 +1 @@\n-export const c=3;\n+export const c=4;\n';
+  assert(!writable('notes/token.txt',patchEditedFiles(renamedThenEdited)),'rename-then-edit is a creation');
+  assert(!writable('notes/token.txt',patchEditedFiles(renamedThenEdited.replace(/rename/g,'copy'))),'copy-then-edit is a creation');
+  assert.equal(patchEditedFiles('diff --git "a/notes/tok\\145n.txt" "b/notes/tok\\145n.txt"\nnew file mode 100644\n'+renamedThenEdited.split('\n').slice(4).join('\n')).size,0,'a quoted header proves nothing');
+  assert.deepEqual([...patchEditedFiles(edit+madeSession)],['src/session-store.js'],'an edit beside a plain new file still counts');
 
   // An unreadable tree withholds a term-named file rather than exposing it.
   fs.renameSync(path.join(dir,'.git'),path.join(dir,'.git-away'));

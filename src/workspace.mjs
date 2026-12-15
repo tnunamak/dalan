@@ -599,16 +599,22 @@ export function writableScope(assignment) {
 }
 // The files a patch edits or deletes in place: they exist at the base, since the patch must apply there. New files are not in it.
 export function patchEditedFiles(patch) {
-  // A path any section creates is never "edited in place", even if another section then edits it: git applies both.
-  const edited=new Set(),created=new Set();
-  for(const section of String(patch).split(/^(?=diff --git )/m)) {
-    const match=/^diff --git a\/(.+) b\/\1$/.exec(section.split('\n',1)[0]);
+  // Which paths a patch edits in place, as proof they exist at base (the requester-side apply has no tree). Conservative:
+  // any header git could read as two paths (a rename or copy), a quoted path, or text before the first header means no
+  // path in this patch is proven, since a later section can edit what an earlier one created. A path any section creates
+  // or deletes is never "edited in place".
+  const text=String(patch),edited=new Set(),created=new Set();
+  const sections=text.split(/^(?=diff --git )/m);
+  if(sections[0]&&!sections[0].startsWith('diff --git ')&&sections[0].trim()) return new Set();
+  for(const section of sections) {
+    if(!section.startsWith('diff --git ')) continue;
+    const first=section.split('\n',1)[0];
+    const match=/^diff --git a\/([^"\s][^"]*) b\/\1$/.exec(first);
+    if(!match) return new Set();
     const body=section.search(/^(?:@@ |GIT binary patch)/m);
-    if(!match) continue;
-    const head=body<0?section:section.slice(0,body),file=match[1];
-    // Edited in place only with both "--- a/P" and "+++ b/P" and no creation, copy or rename line; anything else is not proof P exists.
-    if(/^(?:new file mode|--- \/dev\/null|copy (?:from|to) |rename (?:from|to) )/m.test(head)) created.add(file);
-    else if(head.split('\n').includes(`--- a/${file}`)&&head.split('\n').includes(`+++ b/${file}`)) edited.add(file);
+    const head=body<0?section:section.slice(0,body),file=match[1],lines=head.split('\n');
+    if(/^(?:new file mode|deleted file mode|--- \/dev\/null|\+\+\+ \/dev\/null|copy (?:from|to) |rename (?:from|to) |similarity index)/m.test(head)) created.add(file);
+    else if(lines.includes(`--- a/${file}`)&&lines.includes(`+++ b/${file}`)) edited.add(file);
   }
   for(const file of created) edited.delete(file);
   return edited;
