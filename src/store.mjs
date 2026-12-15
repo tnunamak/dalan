@@ -606,6 +606,8 @@ export class Store {
       this.monotonicForWallDeadline=deadline=>Number(elapsed+BigInt(deadline-epoch)*1000000n)/1e6;
     }
     this.capacity=options.capacity??6;
+    // Status-only counts over every finished job: computed at most once per window, on this Store's clock (see cachedStatusRead).
+    this.statusCacheMs=options.statusCacheMs??60000; this.statusReads=new Map();
     this.onRepeatedExpiry=null;
     this.callsInFlight=new Map();
     this.reserveIdleMinutesCache=new Map();
@@ -6003,11 +6005,12 @@ export class Store {
   // A cancel is a stop request, never stop proof (v3 Amendment 6 item 3). Each keeps its lane until stop proof or retirement.
   chargesWithoutStopProof(worker) {
     // The same sparse persisted stop evidence applies to both existing caps.
+    // CROSS JOIN keeps SQLite's join order (it is still an inner join): start from the few open holds, not from every cancelled job.
     return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key FROM check_jobs j JOIN claims c
       ON c.request_id=j.request_id AND c.claim_id=j.claim_id
       WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?
-      UNION SELECT c.request_id,c.lane_scope,c.lane_key FROM stop_unproved_holds h JOIN claims c
-      ON c.request_id=h.request_id AND c.claim_id=h.claim_id JOIN assignments a ON a.request_id=h.request_id
+      UNION SELECT c.request_id,c.lane_scope,c.lane_key FROM stop_unproved_holds h CROSS JOIN claims c
+      ON c.request_id=h.request_id AND c.claim_id=h.claim_id CROSS JOIN assignments a ON a.request_id=h.request_id
       WHERE h.resolved_at IS NULL AND a.status='cancelled' AND c.worker=?`).all(worker,worker);
   }
   // A job the W4 deadline ended while its epoch was held (heldJobDeadline). Its claim row stays active and fenced.
@@ -6995,6 +6998,21 @@ export class Store {
   // is accepted by rule (DD5) unless someone already decided it. A patch is never decided here: apply, merge and close decide it.
   receiveResult(id,readers,path) { return this.transaction(() => this.receiveInTransaction(id,readers,path)); }
   unreceiptedResults(now=Date.now()) { return unreceiptedResults(this.db,now); }
+  // /status reads these counts through the window; the plain call above stays exact for every other caller.
+  statusUnreceiptedResults() {
+    const read=this.cachedStatusRead('unconsumed_results',at=>unreceiptedResults(this.db,at));
+    return {unconsumed_results:read.value,unconsumed_results_computed_at:read.computed_at};
+  }
+  // Every client polls /status, and the owner-facing counts over all finished jobs (use states, unreceipted results) cost about a
+  // second per read on a large home. They never feed a grant or a claim, so status computes each at most once per statusCacheMs
+  // (this Store's clock) and says when: computed_at. A clock that steps back reads afresh.
+  cachedStatusRead(key,compute) {
+    const at=this.nowMs(),kept=this.statusReads.get(key);
+    if(kept&&at>=kept.at&&at-kept.at<this.statusCacheMs) return kept;
+    const read={at,value:compute(at),computed_at:new Date(at).toISOString()};
+    this.statusReads.set(key,read);
+    return read;
+  }
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length) return null;
@@ -7583,7 +7601,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {lease_recovery:this.leaseRecoveryStatus(),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:useStateCounts(this.db,this.nowMs()),...this.allocatorStatus(),...statusEvidence(this)};
+    return {lease_recovery:this.leaseRecoveryStatus(),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

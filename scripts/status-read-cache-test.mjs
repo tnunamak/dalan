@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// Status reads its counts over every finished job (use states, unreceipted results) at most once per window, on the Store's
+// clock, and says when it computed them. Real Store with a fake clock; a spy on prepare counts the queries that run.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../src/store.mjs';
+
+const MIN=60000, dir=mkdtempSync(join(tmpdir(),'dalan-status-read-cache-'));
+let now=Date.parse('2026-12-01T00:00:00.000Z');
+const s=new Store(join(dir,'cache.db'),{now:()=>now,random:()=>0.5,capacity:2,limits:{intervalMs:10*60000,maxCount:3,silenceMs:20*60000,leaseMs:3600000,laneCapacity:2}});
+const pass=message=>console.log(`PASS ${message}`);
+const runs={use:0,unread:0};
+const prepare=s.db.prepare.bind(s.db);
+s.db.prepare=sql=>{ if(sql.includes('used_revision_unknown')) runs.use++; if(sql.includes('consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer')) runs.unread++; return prepare(sql); };
+let n=0;
+const finished=()=>{
+  const id=`req_cache_${++n}`;
+  s.submit({schema_version:1,request_id:id,brief:`cache ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  const claim=s.claim(id,'dot','subject_a',6);
+  s.finish(id,claim.claim_id,'completed','done','result','subject_a');
+  return id;
+};
+try {
+  finished();
+  assert.equal(s.statusCacheMs,MIN,'the default window is one minute');
+  const first=s.status().use_states, firstUnread=s.statusUnreceiptedResults();
+  assert.equal(first.finished,1);
+  assert.equal(first.computed_at,new Date(now).toISOString());
+  assert.equal(firstUnread.unconsumed_results_computed_at,new Date(now).toISOString());
+  assert.deepEqual(runs,{use:1,unread:1});
+
+  finished();
+  now+=MIN-1;
+  const again=s.status().use_states, againUnread=s.statusUnreceiptedResults();
+  assert.deepEqual(runs,{use:1,unread:1},'a second status inside the window ran the counts again');
+  assert.equal(again.finished,1,'inside the window status shows the counts it computed');
+  assert.equal(again.computed_at,first.computed_at);
+  assert.deepEqual(againUnread,firstUnread);
+  assert.equal(Object.values(s.unreceiptedResults(now)).reduce((x,v)=>x+v.count,0),2,'the plain call stays exact');
+  runs.unread--;
+  pass('two status reads inside the window run each count once and carry the same computed_at');
+
+  now+=1;
+  const later=s.status().use_states, laterUnread=s.statusUnreceiptedResults();
+  assert.deepEqual(runs,{use:2,unread:2});
+  assert.equal(later.finished,2,'after the window status shows the new finished job');
+  assert.equal(later.computed_at,new Date(now).toISOString());
+  assert.equal(Object.values(laterUnread.unconsumed_results).reduce((x,v)=>x+v.count,0),2);
+  pass('after the window status computes afresh and moves computed_at');
+
+  now-=10*MIN;
+  assert.equal(s.status().use_states.computed_at,new Date(now).toISOString(),'a clock that stepped back reads afresh');
+  assert.equal(runs.use,3);
+  pass('a clock that steps back does not serve a count from the future');
+} finally { s.db.close(); rmSync(dir,{recursive:true,force:true}); }
