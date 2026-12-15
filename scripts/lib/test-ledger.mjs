@@ -3,11 +3,12 @@
 // as the bridge's Store, reached through a JSON round trip like the owner routes, so a test that publishes twice behaves as it
 // did before the ledger became mandatory. Tests about the ledger build their own over a real Store (publication-operations-test).
 import { DatabaseSync } from 'node:sqlite';
-import { createPublicationOperations, migratePublicationOperations } from '../../src/publication-operations.mjs';
+import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from '../../src/publication-operations.mjs';
 
 export function testLedger({ clock = () => Date.now() } = {}) {
   const db = new DatabaseSync(':memory:');
   migratePublicationOperations(db);
+  migratePublicationBinding(db);
   const transaction = fn => {
     db.exec('BEGIN IMMEDIATE');
     try { const out = fn(); db.exec('COMMIT'); return out; } catch (error) { db.exec('ROLLBACK'); throw error; }

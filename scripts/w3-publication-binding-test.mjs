@@ -83,8 +83,7 @@ function fixture(root) {
 }
 // The bridge's own Store, reached as the owner routes reach it: one JSON round trip per call.
 const ledgerOver = store => { const call = fn => async payload => JSON.parse(JSON.stringify(fn(payload)));
-  return { reserve: call(p => store.publication.reserve(p)), settle: call(p => store.publication.settle(p)), observe: call(p => store.publication.observe(p)),
-    complete: call(p => store.publication.complete(p)), peek: call(p => store.publication.peek(p)) }; };
+  return Object.fromEntries(Object.entries(store.publication).filter(([, fn]) => typeof fn === 'function').map(([name, fn]) => [name, call(fn)])); };
 const withFixture = (name, fn) => test(name, async () => {
   const root = tmp('w3-binding-'), store = new Store(path.join(root, 'bridge.db'));
   try { await fn({ ...fixture(root), store, ledger: ledgerOver(store), root }); }
