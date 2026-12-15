@@ -79,6 +79,12 @@ class Digests {
   constructor(store,send,log) { this.store=store;this.db=store.db;this.send=send;this.log=log; }
   now() { return this.store.nowMs(); }
   isDue(worker,stage) {
+    // A page the owner's policy will not deliver (held, suppressed, refused) still spaces the next try: without this a fresh
+    // attempt, and a new action-ledger row, would be written every tick for as long as the hold lasts.
+    const blocked=this.db.prepare(`SELECT settled_at FROM pickup_digest_attempts WHERE worker=? AND stage=? AND state='abandoned'
+      AND disposition!='closed_before_send' ORDER BY id DESC LIMIT 1`).get(worker,stage);
+    const tried=Date.parse(blocked?.settled_at??'');
+    if(Number.isFinite(tried)&&this.now()>=tried&&this.now()<tried+DIGEST_SPACING_MS) return false;
     const row=this.db.prepare('SELECT last_paged_at FROM pickup_digest WHERE worker=? AND stage=?').get(worker,stage);
     if(!row) return true;
     const last=Date.parse(row.last_paged_at);
