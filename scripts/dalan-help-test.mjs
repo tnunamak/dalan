@@ -236,7 +236,7 @@ test('submit help lists --brief with an example, and inbox help explains "produc
   const submit = dalan('submit', '--help').stdout;
   assert.match(submit, /^Usage: dalan submit \(--file PATH \| --stdin \| --brief TEXT\) \[options\]$/m);
   assert.match(submit, /^ {2}--file PATH \| --stdin \| --brief TEXT\n +where the job comes from \(exactly one\)/m);
-  assert.match(submit, /^ {2}dalan submit --worker local --brief "What does a database index do\?"$/m);
+  assert.match(submit, /^ {2}dalan submit --worker local --consumer owner-digest --wait --brief "What does a database index do\?"$/m);
   const inbox = dalan('inbox', '--help').stdout;
   assert.equal(inbox.split('the shell or agent session that submitted the job').length, 2, 'explained once');
   assert.match(inbox, /--producer ID/);
