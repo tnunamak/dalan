@@ -12,7 +12,7 @@ import {capacityClaimViolations} from './lib/release-capacity-claims.mjs';
 import {loadRouteRecords, routeClaimViolations, changelogSection, repoRoot} from '../qualification/route-records.mjs';
 
 const read = f => fs.readFileSync(path.resolve(repoRoot, f), 'utf8');
-export function checkRelease({files = [], version = JSON.parse(read('package.json')).version, dbFile = process.env.DALAN_BRIDGE_DB} = {}) {
+export function checkRelease({files = [], version = JSON.parse(read('package.json')).version, dbFile = process.env.DALAN_BRIDGE_DB, root = repoRoot} = {}) {
   const records = loadRouteRecords();
   const texts = files.length ? files.map(f => ({name: f, text: read(f)})) : (() => {
     const section = changelogSection(read('CHANGELOG.md'), version);
@@ -27,7 +27,7 @@ export function checkRelease({files = [], version = JSON.parse(read('package.jso
   try {
     return texts.flatMap(({name, text}) => [
       ...routeClaimViolations(text, records, {db}).map(v => ({file: name, ...v})),
-      ...capacityClaimViolations(text, {root: repoRoot}).map(v => ({file: name, route: '-', ...v})),
+      ...capacityClaimViolations(text, {root}).map(v => ({file: name, route: '-', ...v})),
     ]);
   } finally { db?.close(); }
 }
@@ -36,7 +36,7 @@ if (import.meta.url === new URL(process.argv[1], 'file:').href) {
   const violations = checkRelease({files: process.argv.slice(2)});
   for (const v of violations)
     console.error(v.message ? `${v.file}:${v.line}: ${v.message}: ${v.text}` : v.route === '-' ? `${v.file}: ${v.text}`
-      : `${v.file}:${v.line}: calls route ${v.route} supported or qualified without its receipts: ${v.text}`);
+      : `${v.file}:${v.line}: calls route ${v.route} supported or qualified without its receipts: ${v.text}${v.hint ? ` (${v.hint})` : ''}`);
   if (violations.length) process.exit(1);
   console.log('release notes make no route claim without receipts and no capacity claim without a passed comparison');
 }
