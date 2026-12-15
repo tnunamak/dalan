@@ -2871,7 +2871,11 @@ export class Store {
     const at=this.stamp();
     const paths=this.transaction(()=>{
       this.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(id,at,row.status);
-      return removeJobBytesInTransaction(this.db,id);
+      const removed=removeJobBytesInTransaction(this.db,id);
+      // Taken out of the owner's unread and undecided work: the inbox reads these two records, so it drops the job on its own.
+      this.consumeOnce(id,'deleted');
+      this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
+      return removed;
     });
     const failed=unlinkJobBytes(paths);
     return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
