@@ -4,15 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import childProcess from 'node:child_process';
-import { EventEmitter } from 'node:events';
-import { syncBuiltinESMExports } from 'node:module';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-npm-question-'));
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const { Store }=await import('../src/store.mjs');
 const { Workspace }=await import('../src/workspace.mjs');
-const originalSpawn=childProcess.spawn;
 const store=new Store(path.join(home,'db.sqlite'));
 try {
   const requestId='req_npm_question_fixture',ownerThread='fake-owner-thread';
@@ -39,52 +35,19 @@ try {
   assert.equal(store.get(requestId).thread_id,ownerThread);
   console.log('PASS anchored multiline blocker/question forwarding and deduplication (fake owner; no provider turn)');
 
-  // Inspect actual runConfined construction without requesting nested namespaces.
-  const calls=[];
-  childProcess.spawn=(command,argv,options)=>{
-    calls.push({command,argv,options});
-    const child=new EventEmitter();
-    child.stdout=new EventEmitter();child.stderr=new EventEmitter();
-    process.nextTick(()=>child.emit('close',0,null));
-    return child;
-  };
-  syncBuiltinESMExports();
+  // The sandbox writes its own npm and npx shims into /budget/bin (src/host-budget-storage.py) and runs the bridge's Node.js at
+  // /runtime. Run both through the real host-budget sandbox, without and with network, and check they start.
   const ws=new Workspace(store),dir=path.join(home,'fixture');
   fs.mkdirSync(dir);
-  for(const network of [true,false]) {
-    const result=await ws.runConfined(requestId,dir,['npm','--version'],{network,timeout_ms:5000,output_bytes:4096});
-    assert.equal(result.exit.code,0);
-    // Every confined run starts through the launcher that closes inherited fds, then execs pasta, or sh, which execs bwrap.
-    const call=calls.at(-1);
-    assert.equal(call.command,'/usr/bin/bash');
-    assert.equal(call.argv[0],'-c');assert.match(call.argv[1],/\/proc\/self\/fd\/\*.*exec "\$@"$/);
-    const [innerCommand,...innerArgs]=call.argv.slice(3),viaPasta=innerCommand.endsWith('/pasta');
-    const bwrapAt=innerArgs.indexOf('/usr/bin/bwrap'),argv=innerArgs.slice(bwrapAt+1);
-    assert.equal(innerArgs[bwrapAt],'/usr/bin/bwrap');
-    assert.equal(argv[argv.indexOf('--info-fd')+1],'3');
-    assert.equal(viaPasta,network&&fs.existsSync('/usr/bin/pasta'));
-    assert.equal(argv.includes('--share-net'),network&&!viaPasta);
-    const pathAt=argv.indexOf('PATH');
-    assert.equal(argv[pathAt-1],'--setenv');
-    assert.equal(argv[pathAt+1],'/runtime-bin:/runtime:/usr/bin:/bin');
-    const bindAt=argv.indexOf('/runtime-bin');
-    assert.equal(argv[bindAt-2],'--ro-bind');
-    const shimDir=argv[bindAt-1];
-    assert.equal(shimDir,path.join(home,'work','runtime-bin'));
-    assert.deepEqual(fs.readdirSync(shimDir).sort(),['npm','npx']);
-    for(const name of ['npm','npx']) {
-      const file=path.join(shimDir,name);
-      assert.equal(fs.statSync(file).mode&0o777,0o755);
-      assert.equal(fs.readFileSync(file,'utf8'),'#!/bin/sh\nexec /runtime/node /runtime/npm/bin/'+name+'-cli.js "$@"\n');
-    }
-    assert.deepEqual(argv.slice(-3),['--','npm','--version']);
+  const budget={cpu_ms:60000,wall_ms:60000,memory_bytes:1024**3,processes:64,disk_write_bytes:64*1024**2,output_bytes:65536};
+  for(const network of [false,true]) for(const tool of ['npm','npx']) {
+    const result=await ws.runConfined(requestId,dir,[tool,'--version'],{network,timeout_ms:60000,output_bytes:65536,host_budget:budget});
+    const out=Buffer.from(result.bytes??'').toString();
+    assert.equal(result.exit?.code,0,`${tool} --version (network ${network}) did not exit 0: ${JSON.stringify(result.exit)} ${out.slice(-400)}`);
+    assert.match(out,/\b\d+\.\d+\.\d+\b/,`${tool} --version printed no version`);
   }
-  assert.equal(calls.length,2);
-  console.log('PASS npm/npx executable shims, read-only bind and PATH in install/check phases (mocked bwrap)');
-  console.log('LIMITATION: real npm/npx sandbox execution is covered by workspace-e2e.mjs (npm test); test:sandbox does not run nested namespace integration tests.');
+  console.log('PASS npm and npx start through the sandbox shims in both network modes (real host-budget sandbox)');
 } finally {
-  childProcess.spawn=originalSpawn;
-  syncBuiltinESMExports();
   store.db.close();
   fs.rmSync(home,{recursive:true,force:true});
 }
