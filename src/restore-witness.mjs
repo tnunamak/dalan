@@ -83,6 +83,31 @@ function readRecord(dir, name, key) {
   return { record, text };
 }
 
+// The signed head: which checkpoint is the latest. The chain alone proves linkage, not that the tail is complete: deleting the newest
+// checkpoint would leave the previous one looking newest. A separate signed record naming the latest generation and that checkpoint's
+// sha survives deleting one checkpoint file. Written after the checkpoint (atomically, by rename): a crash between the two writes leaves
+// the head naming the previous generation while a newer valid checkpoint exists, which latestWitness accepts (the checkpoint chains from
+// the head's), so a crash never locks the owner out. No head at all is a folder written before heads existed (0.9.83) and is accepted as
+// before; the next writeWitness adds one. Deleting the head itself is therefore only as strong as the legacy case, by design for upgrade.
+const HEAD = 'head.json';
+function readHead(dir, key) {
+  let parsed;
+  try { parsed = JSON.parse(fs.readFileSync(path.join(dir, HEAD), 'utf8')); } catch (error) { return error.code === 'ENOENT' ? null : 'invalid'; }
+  const { mac, ...record } = parsed ?? {};
+  if (typeof mac !== 'string' || record.v !== 1 || !Number.isInteger(record.witness_generation) || typeof record.checkpoint_sha !== 'string') return 'invalid';
+  const want = Buffer.from(sign(key, record)), have = Buffer.from(mac);
+  return want.length === have.length && timingSafeEqual(want, have) ? record : 'invalid';
+}
+function writeHead(dir, key, record, checkpointText) {
+  const head = { v: 1, home_id: record.home_id, witness_generation: record.witness_generation, checkpoint_sha: sha(checkpointText) };
+  const file = path.join(dir, HEAD), temp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(temp, JSON.stringify({ ...head, mac: sign(key, head) }), { flag: 'wx', mode: 0o600 });
+  const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, file);
+  const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+}
+const repairHint = 'A fresh `dalan backup` while the live database is healthy writes a new checkpoint chained from the newest valid one; in the disaster case use `--archive`.';
+
 // Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made. Throws `witness_unavailable` when the
 // folder cannot be used; the caller must then discard the copy, because a copy without a checkpoint could never be restored.
 export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy }) {
@@ -100,6 +125,7 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temp, file);
     const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    writeHead(dir, key, record, fs.readFileSync(file, 'utf8'));
     for (const old of listNames(dir).slice(0, -KEEP)) fs.unlinkSync(path.join(dir, old));
     return record;
   } catch (error) {
@@ -113,11 +139,17 @@ export function latestWitness(witnessRoot, homeId) {
   if (!names.length) throw unverifiedRestore('restore_witness_missing', `there is no witness checkpoint for this home in ${dir}. Without one Dalan cannot show that this copy is the latest state, so it is archive-only: nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`, or take a new checkpoint with \`dalan backup\` while the database is healthy.`);
   const key = witnessKey(dir, false);
   const newest = key ? readRecord(dir, names.at(-1), key) : null;
-  if (!newest) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed.`);
+  if (!newest) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed. ${repairHint}`);
+  const head = readHead(dir, key);
+  if (head === 'invalid' || (head && head.home_id !== homeId)) throw unverifiedRestore('restore_witness_invalid', `the signed head record in ${dir} is damaged or not signed by the witness key; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
+  if (head && head.witness_generation > newest.record.witness_generation) throw unverifiedRestore('restore_witness_tail_missing', `the signed head in ${dir} names checkpoint generation ${head.witness_generation} as the latest, but the newest checkpoint present is generation ${newest.record.witness_generation}: the newest checkpoint has been removed or hidden, so an older copy cannot be shown to be the latest state. Nothing was changed. Open the copy read-only with \`dalan restore FILE --archive OUT\`, or take a fresh \`dalan backup\` while the database is healthy.`);
+  if (head && head.witness_generation === newest.record.witness_generation && head.checkpoint_sha !== sha(newest.text)) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is not the one the signed head names for generation ${head.witness_generation}; it is not trusted. Nothing was changed. ${repairHint}`);
+  // head generation behind the newest checkpoint: a crash after the checkpoint write and before the head write. The chain check below
+  // still binds the newest checkpoint to its predecessor, so accept it rather than lock the owner out.
   // A checkpoint with a predecessor is trusted only with that predecessor present, because writing keeps far more than two. Only the first one has none.
   if (newest.record.prev !== null) {
     const before = names.length > 1 ? readRecord(dir, names.at(-2), key) : null;
-    if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed.`);
+    if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed. ${repairHint}`);
   }
   return newest.record;
 }

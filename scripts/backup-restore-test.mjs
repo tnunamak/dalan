@@ -12,6 +12,7 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -453,4 +454,45 @@ test('an unfinished write beside a store (-journal) still stops a restore, and n
   assert.ok(before.equals(fs.readFileSync(db)));
   assert.deepEqual(asideFiles(data), []);
   fs.rmSync(copy, { force: true });
+});
+
+test('deleting or hiding the newest checkpoint refuses the older copy; a folder with no head still restores', () => {
+  const { home, data, db } = makeHome();
+  const witnessRoot = witnessDir(home);
+  const backup = name => backupDatabase(db, { out: path.join(data, name), witnessRoot }).path;
+  const restore = file => restoreDatabase(db, file, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot });
+  addJobs(db, ['tail-1']);
+  const first = backup('tail-first.bak');
+  addJobs(db, ['tail-2']);
+  const second = backup('tail-second.bak');
+  const dir = path.join(witnessRoot, fs.readdirSync(witnessRoot)[0]);
+  const newest = path.join(dir, 'checkpoint-0000000002.json'), newestText = fs.readFileSync(newest, 'utf8');
+  const live = fs.readFileSync(db);
+  const tailMissing = error => error.code === 'restore_unverified' && error.reason === 'restore_witness_tail_missing'
+    && /--archive/.test(error.message) && /dalan backup/.test(error.message) && /Nothing was changed/.test(error.message);
+  // Newest deleted: the older copy matches the older checkpoint, but the signed head says generation 2 was latest.
+  fs.rmSync(newest);
+  assert.throws(() => restore(first), tailMissing);
+  assert.ok(live.equals(fs.readFileSync(db)), 'nothing changed');
+  // Newest renamed to a name the listing skips: same refusal.
+  fs.writeFileSync(path.join(dir, '.checkpoint-0000000002.json'), newestText, { mode: 0o600 });
+  assert.throws(() => restore(first), tailMissing);
+  assert.ok(live.equals(fs.readFileSync(db)));
+  fs.rmSync(path.join(dir, '.checkpoint-0000000002.json'));
+  // A fresh backup while healthy repairs by re-chaining from the newest valid checkpoint, and the normal chain restores.
+  restore(backup('tail-repaired.bak'));
+  assert.deepEqual(jobIds(db), ['tail-1', 'tail-2']);
+  // 0.9.83-style folder: checkpoints but no head record at all still restores (upgrade case).
+  for (const name of fs.readdirSync(dir).filter(n => n.startsWith('head'))) fs.rmSync(path.join(dir, name));
+  restore(second);
+  assert.deepEqual(jobIds(db), ['tail-1', 'tail-2']);
+});
+
+test('pruning at 201 checkpoints never leaves the head pointing at a pruned file', () => {
+  const root = fs.mkdtempSync(path.join(scratch, 'witness-prune-'));
+  const state = { schema: 1, high_water: { assignments: 0 }, history_digest: 'a'.repeat(64) };
+  for (let i = 0; i < 201; i++) writeWitness(root, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  const names = fs.readdirSync(path.join(root, 'home1')).filter(n => n.startsWith('checkpoint-'));
+  assert.equal(names.length, 200);
+  assert.equal(latestWitness(root, 'home1').witness_generation, 201);
 });

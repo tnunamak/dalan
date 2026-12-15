@@ -4,6 +4,8 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- Restore now refuses an older copy when the newest backup record has been deleted or hidden from the witness folder: a signed head record names the latest checkpoint, and a missing tail is refused as `restore_witness_tail_missing` (archive-only) instead of letting the previous checkpoint look newest. Witness folders written by 0.9.83, which have no head record, still restore as before and gain one on the next backup.
+
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
 
 - When a protocol worker's final report reaches the bridge after its job's deadline, the report and its change are kept as a sealed patch, but nothing is applied or checked. The result now says so: verification is `not_run` with the new reason `grant_ended_before_finish`, and `dalan get` explains it. The outcome stays `completed`.
