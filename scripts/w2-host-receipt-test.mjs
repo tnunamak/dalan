@@ -247,3 +247,20 @@ test('an owner use recorded while the start was uncertain makes the turn used wh
   await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now});
   assert.equal(w.row(w.keyFor('req1')).state,'used');
 });
+
+// The host's wall clock jumps forward when it resumes from sleep; the effect ledger's clock does not. Whether a turn came
+// before the owner's latest off-then-on is read from the ledger alone (reserved_ms against the master's updated_ms).
+test('a missed fetch from a wake reserved before wake off then on does not hold again, even when the receipt time is far ahead', async t => {
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const {describeInstallation}=await import('../src/w2-installation.mjs');
+  const DAY=86_400_000, w=world(t);
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  // The receipt arrived after the host slept a day: the watch's wall-clock start and deadline are a day ahead.
+  w.db.prepare('UPDATE w2_resume_fetch_watch SET started_ms=started_ms+?,deadline_ms=deadline_ms+?').run(DAY,DAY);
+  w.clock.now+=1000; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:false,maxUnitCost:1}));
+  w.clock.now+=1000; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now:T0+DAY+RESUME_FETCH_WINDOW_MS})),1);
+  assert.equal(w.row(w.keyFor('req1')).reason,'resume_no_fetch');
+  assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold,undefined,'the owner switched wake on after that wake was reserved');
+});

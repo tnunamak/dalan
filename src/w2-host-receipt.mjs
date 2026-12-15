@@ -66,18 +66,20 @@ export function noteResumeFetch(db,{requestId,now}) {
 export const OWNER_SWITCH_ROUTE='harness:claude';
 
 /** Close every watch past its deadline with no fetch: the effect records the typed reason (its state stays turn_started) and
- *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. A watch that started before
- *  the latest off-to-on switch still records its reason but does not hold again: the owner already decided after it. `wake on`
- *  while wake is already on does not move that time, so a second turn that also read nothing holds again: new evidence,
- *  and holding fails closed. */
+ *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. A wake reserved before the
+ *  latest off-to-on switch still records its reason but does not hold again: the owner already decided after it. Both times
+ *  come from the effect ledger's clock (reserved_ms, the master binding's updated_ms), never the wall clock, which jumps when
+ *  the host resumes from sleep. `wake on` while wake is already on does not move that time, so a second turn that also read
+ *  nothing holds again: new evidence, and holding fails closed. */
 export function sweepResumeFetch(db,{now}) {
   requireTransaction(db);
-  const missed=db.prepare('SELECT * FROM w2_resume_fetch_watch WHERE fetched_ms IS NULL AND missed_ms IS NULL AND deadline_ms<=?').all(now);
+  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w JOIN w2_effects e ON e.effect_key=w.effect_key
+    WHERE w.fetched_ms IS NULL AND w.missed_ms IS NULL AND w.deadline_ms<=?`).all(now);
   const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
   for(const w of missed) {
     db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
     db.prepare("UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,now,w.effect_key);
-    if(w.started_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+    if(w.reserved_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
   }
   return missed.length;
 }
