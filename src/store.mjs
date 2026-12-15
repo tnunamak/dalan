@@ -3692,6 +3692,8 @@ export class Store {
     return `${kind}: ${a.tool_calls} call${a.tool_calls===1?'':'s'}${a.last_tool?`, last ${a.last_tool} at ${t(a.last_tool_at)}`:''}${a.first_workspace_tool_at?`, first workspace tool at ${t(a.first_workspace_tool_at)}`:', no workspace tool'}${a.last_tool_error?`, last error: ${a.last_tool_error.slice(0,80)}`:''}`;
   }
   // Do not automatically offer an unstarted handoff again; an ordinary claim from the queue clears this evidence.
+  /** The entry route the bridge stamped at admission and the job's target worker, for the successor gate. Read-only. */
+  jobRoute(id) { return this.db.prepare('SELECT requester_route, target_worker FROM assignments WHERE request_id=?').get(id); }
   handoffLapsed(id,worker) {
     return !!this.db.prepare(`SELECT 1 FROM claims c
       WHERE c.request_id=? AND c.worker=? AND c.state='abandoned' AND c.abandon_reason='handoff_start_expired'
