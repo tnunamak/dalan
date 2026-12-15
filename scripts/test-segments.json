@@ -608,6 +608,7 @@
   "node --test scripts/w4-r5-clock-watchdog.test.mjs",
   "node --test scripts/w4-r5-returning-poll.test.mjs",
   "node --test scripts/w4-settlement-live.test.mjs",
+  "node --test scripts/w4-cli-carry.test.mjs",
   "node --test scripts/w4-relationship-fairness.test.mjs",
   "node --test scripts/w4-settlement-alert.test.mjs",
   "node --test scripts/w4-settlement-limits.test.mjs",
