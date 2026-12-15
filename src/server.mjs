@@ -118,7 +118,7 @@ import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
-import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
@@ -3699,7 +3699,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
-    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths(),route_pending_starts:store.routePendingStarts()}); }
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths(),route_pending_starts:store.routePendingStarts(),w1_live:w1Live()}); }
     if(url.pathname==='/pool'&&req.method==='POST') {
       adminOperator(req);
       const pool=str(body.pool,'pool',128), generation=body.generation;

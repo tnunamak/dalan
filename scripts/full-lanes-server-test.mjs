@@ -45,6 +45,7 @@ try {
   assert.equal(poolShow.status,200);
   assert.deepEqual(poolShow.body.pools.find(p=>p.pool==='dot').charge_accounting.unaccounted,[]);
   assert.equal(poolShow.body.pools.find(p=>p.pool==='dot').charge_accounting.counts.unaccounted,0);
+  assert.equal(poolShow.body.w1_live,false,'pool show says the recorded route settings are not in force: the fixture server env does not carry the go-live switch');
   const submit=id=>admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',assignment:assignment(id)});
   assert.equal((await submit('req_collision')).status,200);
   // Independent acquisitions see the same ready work before either claims.
