@@ -628,14 +628,15 @@ test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the or
 test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, display text is not',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
   const blocked=summary=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary});
-  // A sealed patch turns the first blocked finish back once per claim; the second is stored.
-  assert.equal(blocked('reason: needs_decision, pick a fictional option').deferred,true);
-  const accepted=blocked('reason: needs_decision, pick a fictional option');
-  const replay=ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary:'reason: needs_decision, regenerated display wording'});
+  // A sealed patch turns the first blocked finish back once per claim; the second is stored. (needs_decision is not used here:
+  // while the worker can still ask, that ending is turned back into a question instead.)
+  assert.equal(blocked('reason: tests_not_runnable, pick a fictional option').deferred,true);
+  const accepted=blocked('reason: tests_not_runnable, pick a fictional option');
+  const replay=ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary:'reason: tests_not_runnable, regenerated display wording'});
   assert.equal(replay.duplicate,true);
   assert.equal(replay.receipt_id,accepted.receipt_id);
   assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary:'reason: scope_denied, pick a fictional option'}),alreadyAccepted(accepted.receipt_id));
-  assert.equal(f.store.get('fixture-finisher-b').report.summary,'reason: needs_decision, pick a fictional option');
+  assert.equal(f.store.get('fixture-finisher-b').report.summary,'reason: tests_not_runnable, pick a fictional option');
 });
 
 test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
