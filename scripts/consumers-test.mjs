@@ -76,7 +76,7 @@ try {
   let out = ''; service.stdout.on('data', b => out += b); service.stderr.on('data', b => process.stderr.write(b));
   for (let i = 0; i < 100 && !(out.includes('MCP listening') && out.includes('admin socket')); i++) await sleep(100);
   port = portFromListeningBanner(out); assert.ok(port && out.includes('admin socket'), 'server did not start or report its bound port'); env.DOT_BRIDGE_PORT = String(port);
-  const owner = 'o'.repeat(64), submit = (assignment, extra = {}) => admin('/submit', 'POST', { delivery: 'none', assignment, owner_token: owner, ...extra });
+  const owner = 'o'.repeat(64), submit = (assignment, extra = {}) => admin('/submit', 'POST', { delivery: 'none', consumer: 'owner-digest', assignment, owner_token: owner, ...extra });
 
   // declared fields: refused with the reason, in the assignment, the meta and the request body
   for (const [label, call] of [

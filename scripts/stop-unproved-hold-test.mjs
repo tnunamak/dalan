@@ -15,7 +15,8 @@ import { Store } from '../src/store.mjs';
 import { LEGACY_PROFILE } from '../src/workers.mjs';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
 
-const home=await mkdtemp(join(tmpdir(),'dalan-stop-unproved-'));
+import { scratchDir } from '../src/test-support/scratch.mjs';
+const home=scratchDir('dalan-stop-unproved-');
 const MIN=60000,HOUR=3600000;
 const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:2,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000};
 const payload=id=>({schema_version:1,request_id:id,brief:`stop proof ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only'});

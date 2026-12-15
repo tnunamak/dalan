@@ -32,6 +32,13 @@ const sqliteWarningFlag = '--disable-warning=ExperimentalWarning';
 if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
   process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, sqliteWarningFlag].filter(Boolean).join(' ');
 }
+// Test fixtures name a consumer for the jobs they submit (src/test-support/fixture-consumer.mjs): a product submit always
+// does, and from the W1 legacy cutover release a job with none gets no claim.
+const fixtureConsumerFlag = `--import=${path.join(root, 'src/test-support/fixture-consumer-preload.mjs')}`;
+// A fixture checkout made by a runner test may not carry the preload; its runner then adds nothing.
+if (invoked && existsSync(fixtureConsumerFlag.slice('--import='.length)) && !process.env.NODE_OPTIONS?.includes(fixtureConsumerFlag)) {
+  process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, fixtureConsumerFlag].filter(Boolean).join(' ');
+}
 // A suite started from a git hook or `git rebase --exec` inherits GIT_DIR (with GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS)
 // naming the caller's checkout. Git obeys GIT_DIR over a command's own directory, so each `git init --bare` or `git config user.name`
 // a test runs for its fixture repository then lands in the caller's shared config instead: 31 tests set core.bare=true or a fixture

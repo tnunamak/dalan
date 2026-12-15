@@ -201,7 +201,7 @@ const dump = (store, table) => JSON.stringify(store.db.prepare(`SELECT * FROM ${
 test('a job stores its consumer; a row stored with none (admitted before the cutover) reads as unnamed-legacy; get shows both', () => {
   const { store, submit } = makeStore('store-name');
   submit('req_name_00000001', 'session:claude:s1');
-  submit('req_name_00000002', null);
+  submit('req_name_00000002', UNNAMED_LEGACY); // stored as before the cutover (the fixture default names null ones)
   assert.equal(store.get('req_name_00000001').consumer, 'session:claude:s1');
   assert.equal(store.get('req_name_00000002').consumer, 'unnamed-legacy');
   assert.deepEqual(store.get('req_name_00000001').consumption, []);
@@ -554,7 +554,7 @@ test('status counts finished results with no receipt, per consumer kind, with th
   const b = submit('req_st_0000000002', 'session:codex:s2'); finish(b);
   const c = submit('req_st_0000000003', 't3:thread-1234567890'); finish(c);
   const d = submit('req_st_0000000004', 'steward'); finish(d);
-  const e = submit('req_st_0000000005', null); finish(e);
+  const e = submit('req_st_0000000005', UNNAMED_LEGACY); finish(e);
   const f = submit('req_st_0000000006', 'owner-digest'); finish(f);
   store.receiveResult(f, ['owner-digest'], 'get');
   submit('req_st_0000000007', 'steward');

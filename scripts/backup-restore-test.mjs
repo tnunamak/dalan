@@ -16,7 +16,9 @@ import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-
 import { latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
-const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
+import { scratchDir } from '../src/test-support/scratch.mjs';
+// Every folder this test makes sits in one scratch folder that is removed when the test exits.
+const scratch = scratchDir('dalan-backup-restore-');
 fs.mkdirSync(scratch, { recursive: true });
 
 function makeHome() {

@@ -20,7 +20,7 @@ try {
   const initial=body('req_routed_before');assert((await a.admin('POST','/submit',initial)).value);
   // Persist the exact pre-migration intent shape, which contains no relationships map.
   const legacy=body('req_routed_legacy'),identity=renderAssignment(legacy.assignment),routing=routingPolicy(legacy.routing,identity);
-  const options={delivery:{mode:'none',threadId:null},environmentId:'',execution:'worker',review:false,priority:'normal',meta:normalizeMeta(undefined)};
+  const options={delivery:{mode:'none',threadId:null},environmentId:'',execution:'worker',review:false,priority:'normal',meta:normalizeMeta(undefined),consumer:'owner-digest',action:'Read the fixture result.'};
   const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
   const digest=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
   const db=new DatabaseSync(a.dbFile);

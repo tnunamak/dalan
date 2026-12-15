@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
+import { w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import * as wake from '../src/wake.mjs';
 import { createDestinations, parseDelivery } from '../src/destinations/index.mjs';
 import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mjs';
@@ -108,9 +109,14 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.equal((await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4', 'an explicit route is kept');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
-    // No session and no consumer: before the 0.9.84 cutover a version 1 submit is still sent (ruling g, e192d19d; the refusal
-    // side is in consumer-named-test). Its return says why nothing is bound.
-    assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
+    // No session and no consumer: before the W1 legacy cutover a version 1 submit is still sent (ruling g, e192d19d), and its
+    // return says why nothing is bound. From the cutover the CLI refuses it (consumer-named-test covers both sides).
+    if (!w1LegacyAdmissionClosed()) assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
+    else {
+      const refused = await run(submitArgs(), fresh('real'), { DALAN_HOME: home });
+      assert.notEqual(refused.code, 0);
+      assert.match(refused.stderr, /consumer_required/);
+    }
   } finally { await b.close(); }
 });
 
