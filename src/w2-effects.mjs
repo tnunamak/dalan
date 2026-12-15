@@ -193,6 +193,8 @@ export const w2Gates=Object.freeze({
 /** Called by pairInstallation/depairInstallation inside their transaction. Nothing live calls those yet; the first caller passes
  *  `fence: w2EffectFence` (the installation owner wires it). Unstarted work is held; an effect already `sending` may have been
  *  accepted, so it stays counted as uncertain. */
+// A row that was ever fenced stays fenced: a retry holds this marker (plus random hex, so no caller can name it) until its own claim.
+const RETRY_PENDING='pending:';
 export function w2EffectFence(db,{installationId,incarnation,reason='installation_fenced',now=Date.now()}) {
   requireTransaction(db);
   const typed=`inbox_only:${reason==='incarnation_superseded'||reason==='depaired'?'installation_fenced':reason}`;
@@ -296,11 +298,12 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
       if(binding&&binding.binding_id===existing.binding_id&&binding.generation===existing.generation&&existing.body_digest===bodyDigest) {
         // Native and receiver are two callers of one reserve: only the caller that acquired the reservation may replay it.
         if(existing.caller!==caller) return {state:'refused',reason:'occurrence_taken_by_other_caller',replayed:false};
-        // A retry scheduled after a pre-accept refusal cleared the old fence (the first claimant is done with it). The next claim of
-        // the same caller, binding and digest gets a fresh one, once; any later replay gets none and cannot start.
-        if(fenced&&existing.state==='reserved'&&existing.fence_token===null&&existing.next_attempt_ms!==null) {
+        // A retry scheduled after a pre-accept refusal replaced the old fence with a pending marker nobody holds (the first claimant is
+        // done with it). The next claim of the same caller, binding and digest swaps it for a fresh token, once; any later replay gets
+        // none and cannot start.
+        if(fenced&&existing.state==='reserved'&&existing.fence_token?.startsWith(RETRY_PENDING)&&existing.next_attempt_ms!==null) {
           const fence=randomBytes(16).toString('hex');
-          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token IS NULL').run(fence,existing.effect_key);
+          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token=?').run(fence,existing.effect_key,existing.fence_token);
           return {...view(existing,true),fence};
         }
         return view(existing,true);
@@ -365,6 +368,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     const current=row(effectKey);
     if(!current||current.state!=='reserved') return 'not_reserved';
     if(current.fence_token) {
+      if(current.fence_token.startsWith(RETRY_PENDING)) return 'fence_required'; // a retry waits for its own claim; nobody holds a fence yet
       // v3:404: only the holder of the fence starts, and only under the binding generation it was reserved under.
       if(typeof fence!=='string') return 'fence_required';
       if(fence!==current.fence_token) return 'fence_mismatch';
@@ -414,8 +418,8 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     if(gated) return {ok:false,reason:gated.reason};
     const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
-    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,fence_token=NULL,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
-      .run(next,now,effectKey).changes===1;
+    const moved=db.prepare("UPDATE w2_effects SET state='reserved',reason=NULL,fence_token=CASE WHEN fence_token IS NULL THEN NULL ELSE ? END,next_attempt_ms=?,updated_ms=? WHERE effect_key=? AND state='rejected_before_accept'")
+      .run(RETRY_PENDING+randomBytes(8).toString('hex'),next,now,effectKey).changes===1;
     return moved?{ok:true,effectKey,attempt:attemptsOf(last)+1,nextAttemptMs:next}:{ok:false,reason:'retry_not_after_rejection'};
   }
 
