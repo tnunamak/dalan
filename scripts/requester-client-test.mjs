@@ -39,7 +39,7 @@ const EXPECTED = {
   zed: { tasks: 'off', file: ['.config', 'zed', 'settings.json'], key: ['context_servers'] },
   'claude-desktop': { tasks: 'off', file: ['.config', 'Claude', 'claude_desktop_config.json'], key: ['mcpServers'], shell: false },
   windsurf: { tasks: 'off', file: ['.codeium', 'windsurf', 'mcp_config.json'], key: ['mcpServers'], limit: 100 },
-  opencode: { tasks: 'off', file: ['.config', 'opencode', 'opencode.json'], key: ['mcp'] },
+  opencode: { tasks: 'off', file: ['.config', 'opencode', 'opencode.json'], key: ['mcp', 'servers'] },
 };
 
 test('the table has one row per client with the facts each quickstart verified', () => {
@@ -166,10 +166,9 @@ test('setup adds, preserves, previews and only explicitly replaces the dalan ent
     const env = fixtureEnv(home);
     const file = configFilePath(row, { env, platform: 'linux' });
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const [key] = row.config.key;
-    if (row.config.key.length !== 1) throw new Error('table has a nested key path; extend this fixture');
+    const nest = inner => row.config.key.reduceRight((value, name) => ({ [name]: value }), inner);
     const other = { command: 'fictional-other' };
-    const before = { theme: 'dark', [key]: { other } };
+    const before = { theme: 'dark', ...nest({ other }) };
     fs.writeFileSync(file, JSON.stringify(before, null, 2), { mode: 0o640 });
     // The host's umask can strip the group-read bit at creation.
     fs.chmodSync(file, 0o640);
@@ -183,7 +182,7 @@ test('setup adds, preserves, previews and only explicitly replaces the dalan ent
     assert.match(first.stdout, /Added the dalan entry to/);
     const written = JSON.parse(fs.readFileSync(file, 'utf8'));
     const oldEntry = serverEntry(row, { env: {}, home: originalHome, command: originalCommand });
-    assert.deepEqual(written, { theme: 'dark', [key]: { other, dalan: oldEntry } });
+    assert.deepEqual(written, { theme: 'dark', ...nest({ other, dalan: oldEntry }) });
     assert.equal(fs.statSync(file).mode & 0o777, 0o640, 'an existing file keeps its permissions');
 
     const bytes = `${JSON.stringify(written)}\n\n`;
@@ -208,13 +207,13 @@ test('setup adds, preserves, previews and only explicitly replaces the dalan ent
 
     const preview = cli(home, retarget, env);
     assert.equal(preview.status, 0, preview.stderr);
-    assert.deepEqual(JSON.parse(preview.stdout), { [key]: { dalan: desired } });
+    assert.deepEqual(JSON.parse(preview.stdout), nest({ dalan: desired }));
     assert.equal(fs.readFileSync(file, 'utf8'), bytes, 'preview is nonmutating');
 
     const moved = cli(home, [...retarget, '--write', '--path', file, '--replace-existing'], env);
     assert.equal(moved.status, 0, moved.stderr);
     assert.match(moved.stdout, /Replaced the dalan entry in/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { theme: 'dark', [key]: { other, dalan: desired } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { theme: 'dark', ...nest({ other, dalan: desired }) });
     assert.equal(fs.statSync(file).mode & 0o777, 0o640);
     for (const result of [second, conflict, preview, moved]) {
       assert(!(result.stdout + result.stderr).includes(originalHome), 'old environment stays private');
@@ -233,7 +232,7 @@ test('--write creates the file for a fresh home and honors --path', () => {
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const elsewhere = path.join(home, 'custom', 'mcp.json');
   assert.equal(cli(home, ['setup', '--client', 'opencode', '--write', '--path', elsewhere], fixtureEnv(home)).status, 0);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(elsewhere, 'utf8')).mcp), ['dalan']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(elsewhere, 'utf8')).mcp.servers), ['dalan']);
   assert.equal(fs.existsSync(path.join(home, '.config', 'opencode', 'opencode.json')), false, '--path replaces the default file');
 });
 
@@ -404,7 +403,7 @@ test('setup writes the bridge home it finds: a trial home or a recorded service 
   assert.match(gemini.stdout, /your trial bridge home /);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8')).mcpServers.dalan.env, { DALAN_HOME: trial });
   assert.equal(cli(home, ['setup', '--client', 'opencode', '--write'], env).status, 0);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp.dalan.environment, { DALAN_HOME: trial });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp.servers.dalan.environment, { DALAN_HOME: trial });
   const toml = cli(home, ['setup', '--client', 'codex-cli'], env).stdout;
   assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(trial).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
   // A home recorded by `dalan service install` is preferred over the trial home; --home beats both.
