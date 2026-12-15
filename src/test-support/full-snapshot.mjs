@@ -38,7 +38,7 @@ const unscopedCompared=new Set(['publication_observations','relationships','cont
   // the service counter or the discovery pass.
   'w1_domain_pointer','w1_service_counter','w1_scan',
   // W1 pool configuration changes only through the owner's witnessed writes, never through a claim or its refusal.
-  'w1_pools','w1_tenants','w1_pool_audit']);
+  'w1_pools','w1_tenants','w1_pool_audit','w1_route_widths','w1_route_width_audit']);
 
 // Only these attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);
