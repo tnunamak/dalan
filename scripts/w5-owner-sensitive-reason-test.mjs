@@ -24,7 +24,7 @@ const workspace = await import('../src/workspace.mjs');
 const { hostCheckRefusal } = await import('../src/host-execution-policy.mjs');
 const { isSensitiveRepoPath } = await import('../src/submission-policy.mjs');
 const { typedReasons } = await import('../src/delegated-verification-followup.mjs');
-const { notRunFix } = await import('../src/forge-verification.mjs');
+const { notRunFix, verificationEvidence } = await import('../src/forge-verification.mjs');
 
 const run = (args, cwd) => { const x = spawnSync('git', args, { cwd, encoding: 'utf8' }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); };
 function repoTracking(name, files) {
@@ -73,13 +73,32 @@ test('a scope that only excludes sensitive paths gets the new reason; a narrowed
 
 test('the reason settles the owner leg typed not run, and its fix covers both causes without a repository-wide read', () => {
   assert.ok(typedReasons.has(REASON));
-  const text = notRunFix(REASON, { id: 'req_x', repo: 'example-owner/fixture' }).join('\n');
-  assert.match(text, /files marked sensitive/);
-  assert.match(text, /remove them from the tree/);
-  assert.match(text, /remove them from your sensitive-paths policy if they aren't secret/);
-  assert.match(text, /rely on the worker's verified check/);
-  assert.doesNotMatch(text, /repository-wide read/);
+  for (const workerChecked of [false, true]) {
+    const text = notRunFix(REASON, { id: 'req_x', repo: 'example-owner/fixture', workerChecked }).join('\n');
+    assert.match(text, /files marked sensitive/);
+    assert.match(text, /remove them from the tree/);
+    assert.match(text, /remove them from your sensitive-paths policy if they aren't secret/);
+    assert.doesNotMatch(text, /repository-wide read/);
+  }
   assert.match(notRunFix('scope_paths_read_isolation_unavailable').join('\n'), /repository-wide read/, 'a real narrowed scope keeps its advice');
+});
+
+// The clause "or rely on the worker's verified check" is offered only when a worker check completed on the delivered change
+// (v3 Amendment 3 item 4). A patch-only result has no check to rely on.
+test('the fix names the worker check only when one completed on the delivered change', () => {
+  const patch = 'a'.repeat(64);
+  const job = checks => ({ request_id: 'req_x', status: 'finished', assignment: { inputs: [{ github_repo: 'example-owner/fixture' }] },
+    report: { workspace_evidence: { patch_artifact: { sha256: patch }, checks },
+      delegated_result: { verification: { state: 'not_run', reason: REASON } } } });
+  const fix = checks => verificationEvidence(job(checks)).reasons.find(entry => entry.reason === REASON).fix.join('\n');
+  const clause = /or rely on the worker's verified check/;
+  assert.doesNotMatch(fix(undefined), clause, 'patch-only result: no worker check');
+  assert.doesNotMatch(fix([]), clause);
+  assert.match(fix(undefined), /remove them from the tree, or remove them from your sensitive-paths policy if they aren't secret\./);
+  assert.match(fix([{ check_id: 'verify', status: 'completed', diff_sha256: patch }]), clause, 'a completed check on the delivered change');
+  assert.match(fix([{ check_id: 'verify', status: 'completed', diff_sha256: patch }]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or rely on the worker's verified check\./);
+  assert.doesNotMatch(fix([{ check_id: 'verify', status: 'completed', diff_sha256: 'b'.repeat(64) }]), clause, 'a check on an earlier change');
+  assert.doesNotMatch(fix([{ check_id: 'verify', status: 'failed', diff_sha256: patch }]), clause, 'a failed check');
 });
 
 test('the owner verification launch uses both decisions', () => {
