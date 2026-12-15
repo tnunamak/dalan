@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
@@ -131,19 +132,20 @@ function repairHeldBridge() {
   const opened = open({ capacity: 3, horizonMs: 10 * MIN });
   const { store, clock } = opened;
   submit(store, 'held'); submit(store, 'gone');
+  const original = store.db.prepare("SELECT payload FROM assignments WHERE request_id='held'").get().payload;
   store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
   clock.t = 11 * MIN;
   assert.equal(store.settlement.drain().status, 'verified');
   assert.equal(envelope(store, 'held').state, 'isolated');
   submit(store, 'after-1'); submit(store, 'after-2');
   assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity');
-  return opened;
+  return { ...opened, original };
 }
 const receipts = (s, id) => s.db.prepare('SELECT action,operator,at,disposition FROM settlement_repair_receipts WHERE request_id=? ORDER BY rowid').all(id);
 
 test('ReconcileRepairsTheExactOriginalAndReleasesItsChargeOnce', () => {
-  const { store } = repairHeldBridge();
-  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
   const receipt = store.settlement.reconcile('held', 'operator');
   assert.deepEqual([receipt.action, receipt.operator, receipt.disposition, receipt.state, receipt.outcome],
     ['reconcile', 'operator', 'capacity_timeout', 'settled', 'capacity_timeout'],
@@ -174,6 +176,49 @@ test('ReconcileWhileStillUnreadableRefusesAndKeepsTheCharge', () => {
   store.db.close();
 });
 
+test('ReconcileRefusesAStubThatOnlyCarriesTheRequestId', () => {
+  // v3 W4.1: the operator reconciles the exact original. A decodable stub with the right id is not the original.
+  const { store, original } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify({ request_id: 'held' }), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0, 'a refused reconcile links no receipt');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge is kept');
+  // Equal in meaning but not in bytes is still not the original.
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(JSON.parse(original), null, 1), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+  assert.equal(store.settlement.reconcile('held', 'operator').state, 'settled', 'the exact original reconciles');
+  assert.equal(envelope(store, 'held').payload_digest, createHash('sha256').update(original).digest('hex'));
+  store.db.close();
+});
+
+test('EnvelopeFromBeforeThePayloadDigestStillDrainsAndReconcilesUnderTheScopeRule', () => {
+  // An envelope written before payload_digest existed has none: it drains as before, and reconcile falls back to the
+  // scope check and says so in the receipt.
+  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = opened;
+  const oldRow = id => {
+    store.db.prepare('UPDATE settlement_envelopes SET payload_digest=NULL WHERE request_id=?').run(id);
+    const e = envelope(store, id);
+    const integrity = createHash('sha256').update(JSON.stringify([e.version, e.kind, e.obligation_id, e.request_id ?? null, e.tenant,
+      e.owner_hash, e.relationship, e.generation, e.due_ms, e.incarnation])).digest('hex');
+    store.db.prepare('UPDATE settlement_envelopes SET integrity=? WHERE request_id=?').run(integrity, id);
+  };
+  submit(store, 'held'); submit(store, 'gone');
+  oldRow('held'); oldRow('gone');
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(envelope(store, 'gone').state, 'settled', 'a pre-digest envelope drains normally');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  const receipt = store.settlement.reconcile('held', 'operator');
+  assert.deepEqual([receipt.state, receipt.disposition], ['settled', 'capacity_timeout']);
+  assert.equal(receipt.proof, 'scope', 'the receipt records that no payload digest was available');
+  store.db.close();
+});
+
 test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
   const { store } = repairHeldBridge();
   const receipt = store.settlement.attestUnable('held', 'operator');
@@ -191,9 +236,9 @@ test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
 });
 
 test('AttestUnableReplayAfterReconcileIsNoLongerANonResolution', () => {
-  const { store } = repairHeldBridge();
+  const { store, original } = repairHeldBridge();
   const attested = store.settlement.attestUnable('held', 'operator');
-  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
   store.settlement.reconcile('held', 'operator');
   const replay = store.settlement.attestUnable('held', 'operator');
   assert.equal(replay.at, attested.at, 'the replay returns the same attestation receipt');
