@@ -10,9 +10,9 @@ import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {fakeRunner} from './w2-fake-runner.mjs';
+import {fakeRunner,signed} from './w2-fake-runner.mjs';
 import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
-  reconcileAfterRestart,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
+  reconcileAfterRestart,recordReceipt,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
 
 const sha=v=>createHash('sha256').update(v).digest('hex');
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -121,6 +121,40 @@ test('a receipt signed by another key is refused; the signed query readback sett
   const out=await deliver(w,runner);
   assert.equal(runner.calls.queries,1); assert.equal(out.state,'delivered');
   assert.deepEqual(w.db.prepare('SELECT stage,source FROM w2_host_receipts').all().map(r=>({...r})),[{stage:'turn_started',source:'query'}]);
+});
+
+// v3:425 audience/key-usage separation on the one installation key: a signature made for one use (auth proof, start receipt,
+// readback answer) never verifies as another.
+test('a signature made for one use is refused in the others: auth proof, receipt and readback answer', async t => {
+  const w=world(t), runner=fakeRunner(w,{dieAt:'after-accept'});
+  await deliver(w,runner);
+  const key=w.keyFor('req1'), effect=w.row(key);
+  assert.equal(effect.state,'uncertain');
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,stage:'turn_started'};
+  const receipt=signed(w.keys,kid,{...facts,session_id:SESSION,observed_at_ms:w.clock.now,receipt_id:'rcpt-0000000001'});
+  const answer=signed(w.keys,kid,{...facts,query_id:'qid-0000000001'});
+  const nonce=randomBytes(32).toString('base64url');
+  const authBytes=authMessage({nonce,installationId,incarnation,kid});
+  const authProof={payload_b64:authBytes.toString('base64url'),signature:sign(null,authBytes,createPrivateKey(w.keys.privateKeyPem)).toString('base64url'),kid};
+  const asReceipt=s=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now}));
+  const asAnswer=(s,queryId)=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now,source:'query',queryId}));
+  const asAuth=signature=>w.tx(()=>authenticateInstallation(w.db,{installationId,incarnation,kid,nonce,signature,now:w.clock.now}));
+  // An auth proof is not a receipt or an answer.
+  assert.equal(asReceipt(authProof).reason,'receipt_malformed');
+  assert.equal(asAnswer(authProof,'qid-0000000001').reason,'receipt_malformed');
+  // A receipt or an answer is not an auth proof, even over the bridge's own nonce.
+  assert.equal(asAuth(receipt.signature).reason,'receipt_signature_invalid');
+  assert.equal(asAuth(answer.signature).reason,'receipt_signature_invalid');
+  // A receipt is not an answer to a query, and an answer is not a receipt, nor an answer to another query.
+  assert.equal(asAnswer(receipt,'qid-0000000001').reason,'query_id_mismatch');
+  assert.equal(asReceipt(answer).reason,'receipt_malformed');
+  assert.equal(asAnswer(answer,'qid-0000000002').reason,'query_id_mismatch');
+  assert.equal(w.row(key).state,'uncertain','no cross-use signature moved the effect');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+  // Each signature still works for its own use.
+  assert.ok(asAuth(authProof.signature).credential);
+  assert.equal(asAnswer(answer,'qid-0000000001').state,'turn_started');
 });
 
 test('an accepted start with no receipt and no readback stays uncertain and is never sent again', async t => {
