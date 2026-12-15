@@ -334,7 +334,8 @@ const outputsOf=assignment=>new Set(Array.isArray(assignment.output_paths)?assig
 // A file the job created (absent at HEAD, present in the worktree) stays editable. `ls-tree` lists an entry for a file or
 // directory named exactly `file`; any git failure throws rather than reading as "absent".
 function existsAtHead(dir,file) {
-  const r=spawnSync('git',['-C',dir,'ls-tree','-z','HEAD','--',file],{encoding:'utf8',timeout:10000,maxBuffer:1024*1024,env:gitEnv()});
+  // Literal pathspecs: a path like ':/token.js' must name itself, never the root file it would match as pathspec magic.
+  const r=spawnSync('git',['-C',dir,'ls-tree','-z','HEAD','--',file],{encoding:'utf8',timeout:10000,maxBuffer:1024*1024,env:{...gitEnv(),GIT_LITERAL_PATHSPECS:'1'}});
   if(r.error||r.status!==0) throw new Error(`git ls-tree failed: ${(r.stderr||r.error?.message||'').slice(0,200)}`);
   return r.stdout.length>0;
 }
@@ -598,12 +599,15 @@ export function writableScope(assignment) {
 }
 // The files a patch edits or deletes in place: they exist at the base, since the patch must apply there. New files are not in it.
 export function patchEditedFiles(patch) {
-  const edited=new Set();
+  // A path any section creates is never "edited in place", even if another section then edits it: git applies both.
+  const edited=new Set(),created=new Set();
   for(const section of String(patch).split(/^(?=diff --git )/m)) {
     const match=/^diff --git a\/(.+) b\/\1$/.exec(section.split('\n',1)[0]);
     const body=section.search(/^(?:@@ |GIT binary patch)/m);
-    if(match&&!/^(?:new file mode|--- \/dev\/null)/m.test(body<0?section:section.slice(0,body))) edited.add(match[1]);
+    if(!match) continue;
+    (/^(?:new file mode|--- \/dev\/null)/m.test(body<0?section:section.slice(0,body))?created:edited).add(match[1]);
   }
+  for(const file of created) edited.delete(file);
   return edited;
 }
 // git with a write to its stdin (checkout-index --stdin), never blocking the live server.
@@ -1930,7 +1934,7 @@ export class Workspace {
       const installInput=install?firstSnap:null;
       const checkInput=check?(build?{sha256:null,reason:'private_execution_copy_after_build'}:install?{sha256:null,reason:'private_execution_copy_after_install'}:firstSnap):null;
       const inputDiff=install||build?null:preDiff,inputDiffError=build?'private_execution_copy_after_build':install?'private_execution_copy_after_install':preDiffError;
-      const withheldCount=a.assignment.execution_scope==='implementation'?a.assignment.scope_excluded?.length??0:0;
+      const withheldCount=a.assignment.execution_scope==='implementation'||isFilteredHostRead(a.assignment)?a.assignment.scope_excluded?.length??0:0;
       const blocker=hostCheckBlocker(hosted,check,spec,withheldCount);
       if(install) this.store.recordSandboxStop(checkRunId,'install',hosted.stop);
       if(check) this.store.recordSandboxStop(checkRunId,'check',hosted.stop);
