@@ -74,7 +74,7 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-artifact-horizon.test.mjs`.
 
-**CI commands:** `node --test scripts/w4-inputs.test.mjs`, `node --test scripts/w4-source-anchors.test.mjs`. The named exact command is a proposed file that is not built; these shipped tests run this gate in CI.
+**CI commands:** `node --test scripts/w4-inputs.test.mjs`, `node --test scripts/w4-input-authority.test.mjs`, `node --test scripts/w4-archive-read.test.mjs`, `node --test scripts/w4-source-anchors.test.mjs`. The named exact command is a proposed file that is not built; these shipped tests run this gate in CI.
 
 - `InputEvictedMidJob`: too-short retention, eviction before stage, live authority revoked before a modeled launch and during unresolved-effect fixture; no replay, substitution, publication or renewal, original duration and protection retained.
 - `InputGenerationAndConfinedMediaAreExact`: equal-byte new grant invalidates old binding. Check same basename, wrong media, invalid typed-entry descriptors, alias and unsupported execution profile are scoped refusals, not ambient reads. The regular fixture can be read only with exact matching digest/size and current entitlement.
