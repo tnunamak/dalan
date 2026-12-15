@@ -7737,7 +7737,8 @@ export class Store {
     this.inTransaction(()=>{
       const capacities=new Map();
       const capacityOf=worker=>{ if(!capacities.has(worker))capacities.set(worker,this.deadlineCapacity(worker)); return capacities.get(worker); };
-      this.deadlines.evidence.scan(this.stamp(),row=>this.pickupStageState(row,capacityOf));
+      const result=this.deadlines.evidence.scan(this.stamp(),row=>this.pickupStageState(row,capacityOf));
+      this.db.prepare(`INSERT INTO bridge_state(key,value) VALUES('pickup_scan',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify(result));
     });
   }
   // An authenticated worker poll: records the poll stage and fresh capacity. It must never fail the poll.

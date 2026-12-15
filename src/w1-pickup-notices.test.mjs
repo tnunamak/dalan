@@ -154,10 +154,10 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   assert.ok(item.enqueue_age_ms>=item.eligible_wait_ms);
   assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_notice_episodes').get().n,1);
   const pages=[];
-  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup:'))pages.push({message,key});return true;}});
-  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup:'))pages.push({message,key});return true;}});
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup-digest:'))pages.push({message,key});return true;}});
+  await checkAlerts(store,()=>{},{alert:async(_t,message,key)=>{if(key.startsWith('alert:pickup-digest:'))pages.push({message,key});return true;}});
   assert.equal(pages.length,1,'the episode pages once');
-  assert.match(pages[0].message,/pickup_stall 180s: request job-wait/);
+  assert.match(pages[0].message,/pickup_stall 180s: 1 job waiting on worker \w+ .*job-wait/);
 });
 
 test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and stall notices from polling alone',t=>{

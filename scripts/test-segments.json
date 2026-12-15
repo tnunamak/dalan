@@ -676,6 +676,7 @@
   "node scripts/release-capacity-claims-test.mjs",
   "node scripts/ordinary-retention-backfill-test.mjs",
   "node --test src/w1-pickup-notices.test.mjs",
+  "timeout --kill-after=5s 120s node scripts/pickup-digest-test.mjs",
   "node --test scripts/release-crosswalk-test.mjs",
   "node --test scripts/home-storage.test.mjs",
   "node scripts/w1-edge-inventory-test.mjs",
