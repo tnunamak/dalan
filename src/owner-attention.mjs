@@ -190,13 +190,15 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     effects.transition(key,'sending','host_accepted',outcome);
     return {ok:true,disposition:'host_accepted'};
   }
-  async function alert(title,text,idempotencyKey,{logged=false}={}) {
+  // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
+  async function alertResult(title,text,idempotencyKey,{logged=false}={}) {
     const fields=sanitize(title,text);
     if(!logged)log({kind:'alert',...fields});
     // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
-    if(!threadId||!available()) return false;
-    return (await effect(idempotencyKey,`${fields.title}\n${fields.message}`)).ok;
+    if(!threadId||!available()) return {ok:false,disposition:'no_channel'};
+    return effect(idempotencyKey,`${fields.title}\n${fields.message}`);
   }
+  async function alert(title,text,idempotencyKey,options) { return (await alertResult(title,text,idempotencyKey,options)).ok; }
   async function notify(worker,text,key) {
     const id=destination();
     const fields=sanitize('Dalan message',text);
@@ -210,5 +212,5 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
       throw noReceipt(`owner notification not sent (${result.disposition})`);
     });
   }
-  return {status,alert,notify};
+  return {status,alert,alertResult,notify};
 }

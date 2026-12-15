@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {PickupEvidence,migratePickupEvidence} from './pickup-evidence.mjs';
+import {pickupDigestView} from './pickup-digest.mjs';
 
 // Pickup is about a queued job; start is about one lease. Neither is a queue poll.
 export function migrateDispatchDeadlines(db) {
@@ -519,6 +520,7 @@ export class DispatchDeadlines {
       pickup:{open:rows.length-pickupLapsed,lapsed:pickupLapsed,eligible_not_woken:capacity.state==='unknown'||capacity.free_lanes>0?awaitingWake.size:0,
         oldest_open_age_ms:openAges.length?openAges.reduce((a,b)=>Math.max(a,b)):null,items:pickupItems.slice(0,20)},
       start:{open:starts.length-notObservable-startLapsed,lapsed:startLapsed,not_observable:notObservable,items:startItems.slice(0,20)},
+      pickup_digest:pickupDigestView(this.db,worker,now),
       woken_not_claimed:rows.length,claimed_not_started:starts.length-notObservable,
     };
   }

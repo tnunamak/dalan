@@ -4,6 +4,7 @@
 //   stage  the last poll/receipt/grant/start fact. A push or ACK is a receipt, never started work.
 // The due scan advances notice events only. It never wakes, claims, cancels or frees anything.
 import { pickupAge } from './dispatch-deadlines.mjs';
+import { migratePickupDigest } from './pickup-digest.mjs';
 
 // W1 v3-silent: v3 proposes 180 s / 360 s eligible-stage thresholds; these are the defaults, in one place.
 export const PICKUP_NOTICE_THRESHOLDS_MS = Object.freeze({'180s':180_000,'360s':360_000});
@@ -49,6 +50,7 @@ export function migratePickupEvidence(db) {
       PRIMARY KEY(pickup_id,audience,family,stage,episode)
     );
     CREATE INDEX IF NOT EXISTS pickup_notice_open ON pickup_notice_episodes(request_id) WHERE closed_at IS NULL;`);
+  migratePickupDigest(db);
 }
 
 const ms=text=>{const n=Date.parse(text);return Number.isFinite(n)?n:null;};
@@ -149,6 +151,8 @@ export class PickupEvidence {
     }
     this.db.prepare('DELETE FROM pickup_notice_episodes WHERE closed_at IS NOT NULL AND closed_at<?')
       .run(new Date(now-CLOSED_EPISODE_RETENTION_MS).toISOString());
+    // A full batch means older-id rows may not have been visited this pass (scan order is by id); the digest says "at least".
+    return {capped:rows.length>=SCAN_LIMIT,scanned:rows.length,at};
   }
   #notices(row,now,at) {
     // Only a currently eligible, unstarted job can miss pickup. Stale/unknown/full/held/blocked are shown, never claimed as a miss.
@@ -166,7 +170,7 @@ export class PickupEvidence {
   }
   // Owner-facing fields for one open pickup row.
   fields(row,now) {
-    const episodes=this.db.prepare(`SELECT stage,episode,reason,opened_at,closed_at,closed_reason FROM pickup_notice_episodes
+    const episodes=this.db.prepare(`SELECT stage,episode,reason,opened_at,closed_at,closed_reason,alerted_at FROM pickup_notice_episodes
       WHERE pickup_id=? ORDER BY episode,stage LIMIT 20`).all(row.id);
     // The bare deadline tables can exist without the queue (unit fixtures), so the enqueue age is read only when it can be.
     this.queue??=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get();
@@ -174,14 +178,5 @@ export class PickupEvidence {
     return {enqueue_age_ms:created?Math.max(0,now-Date.parse(created)):null,eligible_wait_ms:eligibleWaitMs(row,now),
       confirmed_capacity_ms:confirmedCapacityMs(row,now),last_stage:row.last_stage,last_stage_at:row.last_stage_at,
       stage_state:row.stage_state,notice_episodes:episodes};
-  }
-  // Open episodes the owner alert path has not yet sent.
-  unsent(limit=20) {
-    return this.db.prepare(`SELECT * FROM pickup_notice_episodes WHERE closed_at IS NULL AND alerted_at IS NULL
-      ORDER BY opened_at,pickup_id,stage LIMIT ?`).all(limit);
-  }
-  markSent(row,at) {
-    return this.db.prepare(`UPDATE pickup_notice_episodes SET alerted_at=? WHERE pickup_id=? AND audience=? AND family=? AND stage=?
-      AND episode=? AND alerted_at IS NULL`).run(at,row.pickup_id,row.audience,row.family,row.stage,row.episode).changes;
   }
 }

@@ -59,6 +59,7 @@
   "node --test scripts/destination-revision-admission-test.mjs": 9.6,
   "node --test scripts/destination-supersede-requeue-test.mjs": 0.8,
   "node --test scripts/dispatch-deadline-store-test.mjs": 3.5,
+  "timeout --kill-after=5s 120s node scripts/pickup-digest-test.mjs": 40,
   "node --test scripts/disposable-native-bridge.test.mjs": 1.2,
   "node --test scripts/dot-deadman-clock.test.mjs": 0.2,
   "node --test scripts/dot-worker-timeout-test.mjs": 0.3,

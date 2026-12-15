@@ -1,0 +1,427 @@
+// Store-level tests of the spaced pickup digest (src/pickup-digest.mjs): injected clock, fake owner-attention sender, no network.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../src/store.mjs';
+import { checkAlerts } from '../src/alerts.mjs';
+import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
+
+process.env.DALAN_ALERTS_FILE=join(tmpdir(),'pickup-digest-test-no-alerts.env');
+const S=1000, MIN=60*S, BOUND=3_600_000, origin=Date.parse('2026-12-15T08:00:00Z');
+
+// A fake owner attention ledger: an accepted key replays as accepted and is never delivered twice.
+function fakeSender() {
+  const s={calls:[],accepted:new Map(),mode:()=>'ok',during:null};
+  s.send=async(_title,text,key)=>{
+    s.calls.push({key,text});
+    if(s.accepted.has(key)) return {ok:true,disposition:'host_accepted'};
+    const mode=s.mode(key,text);
+    if(s.during) await s.during(key);
+    if(mode==='ok') {s.accepted.set(key,text);return {ok:true,disposition:'host_accepted'};}
+    if(mode==='accept_then_throw') {s.accepted.set(key,text);throw new Error('crash after accept');}
+    if(mode==='throw') throw new Error('sender failed');
+    return {ok:false,disposition:mode};
+  };
+  s.pages=(re=/./)=>[...s.accepted.entries()].filter(([,text])=>re.test(text)).map(([key,text])=>({key,text,ids:(text.match(/Waiting at \S+: (.*?)\. Inspect/)?.[1]??'').split(', ').filter(Boolean)}));
+  return s;
+}
+
+function fixture(t,{file}={}) {
+  const root=mkdtempSync(join(tmpdir(),'dalan-pickup-digest-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let now=origin;
+  const path=file??join(root,'bridge.db');
+  const open=()=>{
+    const store=new Store(path,{now:()=>now});
+    store.deadlineCapacity=()=>({state:'known',free_lanes:2});
+    store.allDeadlineLanesStarted=()=>false;
+    return store;
+  };
+  const h={root,path,store:open(),sender:fakeSender(),n:0,
+    advance:ms=>{now+=ms;},setNow:v=>{now=v;},nowMs:()=>now,at:()=>new Date(now).toISOString(),
+    reopen:()=>{h.store.db.close();h.store=open();}};
+  t.after(()=>{try{h.store.db.close();}catch{}});
+  h.add=(count,worker='dot',prefix='job')=>{
+    const ids=[];
+    for(let i=0;i<count;i++) {
+      const id=`${prefix}-${worker}-${++h.n}`;
+      const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
+      h.store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker);
+      h.store.db.prepare('INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)')
+        .run(id,worker,'wake-'+id,'known',h.at(),BOUND);
+      ids.push(id);
+    }
+    return ids;
+  };
+  h.sweep=()=>h.store.sweepDispatchDeadlines();
+  h.digest=()=>{h.sweep();return runPickupDigests(h.store,h.sender.send);};
+  // One minute passes, then the alert pass runs.
+  h.tick=async(n=1)=>{for(let i=0;i<n;i++){h.advance(MIN);await h.digest();}};
+  h.rows=(where='1=1')=>h.store.db.prepare(`SELECT e.*,p.worker FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id WHERE ${where} ORDER BY e.opened_at,e.pickup_id,e.stage`).all();
+  h.attempts=()=>h.store.db.prepare('SELECT * FROM pickup_digest_attempts ORDER BY id').all();
+  h.grant=id=>h.store.deadlines.claim({requestId:id,claimId:'c-'+id,worker:'dot',at:h.at(),bound:BOUND,observable:true});
+  h.view=(worker='dot')=>h.store.status().by_worker[worker]?.pickup_digest??{};
+  return h;
+}
+const stage180=/pickup_stall 180s/;
+
+test('5 jobs cross 180 s in one tick: one page naming all 5, exactly those 5 rows marked',async t=>{
+  const h=fixture(t);
+  const ids=h.add(5);
+  await h.tick(4);
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,1,'one page, not one per row');
+  assert.deepEqual(pages[0].ids.sort(),[...ids].sort());
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NOT NULL").length,5);
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NULL").length,0);
+});
+
+test('3 more jobs cross 2 minutes later: no page until 10 minutes after the first, then one page naming exactly those 3',async t=>{
+  const h=fixture(t);
+  h.add(5);
+  await h.tick(4);
+  const firstAt=Date.parse(h.store.db.prepare("SELECT last_paged_at FROM pickup_digest WHERE stage='180s'").get().last_paged_at);
+  assert.equal(h.sender.pages(stage180).length,1);
+  const more=h.add(3);
+  while(h.nowMs()<firstAt+DIGEST_SPACING_MS-MIN){await h.tick();}
+  assert.equal(h.sender.pages(stage180).length,1,'spacing holds the second page back');
+  await h.tick(2);
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,2);
+  assert.deepEqual(pages[1].ids.sort(),[...more].sort());
+});
+
+test('130 waiting jobs: 4 pages of at most 40 ids and 3500 bytes, every id printed exactly once, rows marked only as their page settles',async t=>{
+  const h=fixture(t);
+  const ids=h.add(130);
+  // A chunk's rows are unmarked until that chunk settles: observe the count while each send is in flight.
+  const markedDuringSend=[];
+  h.sender.during=async()=>{markedDuringSend.push(h.rows("e.stage='180s' AND e.alerted_at IS NOT NULL").length);};
+  await h.tick(4);
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,4);
+  assert.deepEqual(markedDuringSend,[0,40,80,120],'no member marked before its own chunk settles');
+  const printed=pages.flatMap(p=>p.ids);
+  assert.equal(printed.length,130);
+  assert.deepEqual([...new Set(printed)].sort(),[...ids].sort(),'every id exactly once, no "+K more"');
+  for(const p of pages) {assert.ok(p.ids.length<=DIGEST_CHUNK_IDS);assert.ok(Buffer.byteLength(p.text)<=DIGEST_CHUNK_BYTES);assert.doesNotMatch(p.text,/\+\d+ more/);}
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NULL").length,0);
+});
+
+test('a sender that rejects oversize text does not wedge a group with long ids',async t=>{
+  const h=fixture(t);
+  h.add(60,'dot','x'.repeat(200));
+  h.sender.mode=(_key,text)=>Buffer.byteLength(text)>DIGEST_CHUNK_BYTES?'rejected_before_accept':'ok';
+  await h.tick(4);
+  assert.equal(h.sender.pages(stage180).flatMap(p=>p.ids).length,60);
+  assert.ok(h.sender.pages(stage180).length>=2,'long ids split by bytes before the id count');
+  assert.equal(h.attempts().filter(a=>a.state==='pending').length,0);
+});
+
+test('a job crosses and is granted before its group is due: not paged, and the readback counts it (D2)',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  await h.tick(4);
+  assert.equal(h.sender.pages(stage180).length,1);
+  const [late]=h.add(1);
+  await h.tick(4);
+  h.grant(late);
+  await h.tick(1);
+  assert.equal(h.view()['180s'].unpaged_closed_24h,1);
+  while(h.nowMs()<origin+20*MIN) await h.tick();
+  assert.ok(h.sender.pages(stage180).every(p=>!p.ids.includes(late)),'the granted job is never named');
+  assert.equal(h.sender.pages(stage180).length,1);
+});
+
+test('a job that closed after the first digest never appears as still waiting in a later digest',async t=>{
+  const h=fixture(t);
+  const first=h.add(2);
+  await h.tick(4);
+  h.grant(first[0]);
+  const next=h.add(1);
+  while(h.nowMs()<origin+20*MIN) await h.tick();
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,2);
+  assert.deepEqual(pages[1].ids,next);
+});
+
+test('a stall resolves fully, then 4 minutes later a new job crosses: it pages on that tick, without waiting for the spacing',async t=>{
+  const h=fixture(t);
+  const first=h.add(2);
+  await h.tick(4);
+  for(const id of first) h.grant(id);
+  await h.tick(4);
+  const fresh=h.add(1);
+  await h.tick(2);
+  assert.equal(h.sender.pages(stage180).length,1,'not yet crossed');
+  const before=h.sender.pages(stage180).length;
+  await h.tick(1);
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,before+1,'paged on the first tick it crossed');
+  assert.deepEqual(pages[pages.length-1].ids,fresh);
+  assert.ok(h.nowMs()-Date.parse(h.store.db.prepare("SELECT last_paged_at FROM pickup_digest WHERE stage='180s'").get().last_paged_at)<DIGEST_SPACING_MS);
+});
+
+test('a row opens during an awaited send: it is not marked and pages in the next attempt',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.advance(181*S);
+  let late;
+  h.sender.during=async()=>{h.sender.during=null;late=h.add(1);h.advance(181*S);h.sweep();};
+  await h.digest();
+  const lateRow=h.rows(`e.request_id='${late[0]}' AND e.stage='180s'`)[0];
+  assert.ok(lateRow,'the row opened during the send');
+  assert.equal(lateRow.alerted_at,null,'not marked: it was not printed');
+  while(h.sender.pages(stage180).length<2&&h.nowMs()<origin+40*MIN) await h.tick();
+  assert.deepEqual(h.sender.pages(stage180)[1].ids,late);
+});
+
+test('no channel, then a channel appears: the same attempt id is sent once, nothing marked before',async t=>{
+  const h=fixture(t);
+  h.add(3);
+  h.sender.mode=()=>'no_channel';
+  await h.tick(6);
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0);
+  const pending=h.attempts().filter(a=>a.stage==='180s');
+  assert.equal(pending.length,1,'one attempt, retried');
+  assert.equal(pending[0].state,'pending');
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  const settled=h.attempts().filter(a=>a.stage==='180s');
+  assert.equal(settled.length,1);
+  assert.equal(settled[0].state,'sent');
+  assert.equal(h.sender.pages(stage180).length,1);
+  assert.equal(h.sender.pages(stage180)[0].key,`alert:pickup-digest:${settled[0].id}`);
+});
+
+test('uncertain disposition: members marked, attempt uncertain, the key is never sent again, later rows get a new id',async t=>{
+  const h=fixture(t);
+  const ids=h.add(2);
+  h.sender.mode=()=>'uncertain';
+  await h.tick(4);
+  const [attempt]=h.attempts().filter(a=>a.stage==='180s');
+  assert.equal(attempt.state,'uncertain');
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NOT NULL").length,ids.length);
+  h.sender.mode=()=>'ok';
+  h.add(1);
+  await h.tick(12);
+  const key=`alert:pickup-digest:${attempt.id}`;
+  assert.equal(h.sender.calls.filter(c=>c.key===key).length,1,'the uncertain key is sent exactly once');
+  const later=h.attempts().filter(a=>a.stage==='180s').at(-1);
+  assert.ok(later.id>attempt.id);
+  assert.equal(later.state,'sent');
+  assert.equal(h.view()['180s'].uncertain_attempts_24h,1);
+});
+
+test('crash after the host accepted, before settle: the replay settles it and exactly one page is delivered',async t=>{
+  const h=fixture(t);
+  h.add(3);
+  h.sender.mode=()=>'accept_then_throw';
+  await h.tick(3);
+  assert.equal(h.attempts().find(a=>a.stage==='180s').state,'pending','a thrown send leaves the attempt pending');
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0);
+  await h.tick(1);
+  assert.equal(h.attempts().find(a=>a.stage==='180s').state,'sent');
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NOT NULL").length,3);
+  assert.equal(h.sender.accepted.size,1,'one delivery');
+});
+
+test('retention reuses rowids but attempt ids never repeat (AUTOINCREMENT)',async t=>{
+  const h=fixture(t);
+  h.add(1);
+  await h.tick(4);
+  const first=h.attempts()[0].id;
+  h.store.db.prepare("UPDATE pickup_digest_attempts SET settled_at='2000-01-01T00:00:00.000Z'").run();
+  await h.digest();
+  assert.equal(h.attempts().filter(a=>a.id===first).length,0,'old settled attempt deleted');
+  h.add(1);
+  await h.tick(14);
+  assert.ok(h.attempts().every(a=>a.id>first),'a deleted id is never reissued');
+});
+
+test('two workers, and two stages on one worker, page separately',async t=>{
+  const h=fixture(t);
+  h.add(2,'dot');
+  h.add(2,'other');
+  await h.tick(7);
+  const pages=h.sender.pages();
+  const key=p=>`${/on worker (\w+)/.exec(p.text)[1]}:${/pickup_stall (\w+)/.exec(p.text)[1]}`;
+  assert.deepEqual(pages.map(key).sort(),['dot:180s','dot:360s','other:180s','other:360s']);
+});
+
+test('clock moves back past last_paged_at: the group is due; the page re-bases last_paged_at so the next new row waits (A4)',async t=>{
+  const h=fixture(t);
+  h.add(1);
+  await h.tick(4);
+  const paged=Date.parse(h.store.db.prepare("SELECT last_paged_at FROM pickup_digest WHERE stage='180s'").get().last_paged_at);
+  h.add(1);
+  h.advance(181*S);h.sweep();
+  h.setNow(paged-5*MIN);
+  // The new row's notice opened at a later time stamp; the stored stamp is ahead of the clock.
+  h.store.db.prepare("UPDATE pickup_notice_episodes SET opened_at=? WHERE alerted_at IS NULL").run(h.at());
+  await runPickupDigests(h.store,h.sender.send);
+  assert.equal(h.sender.pages(stage180).length,2,'paged at once on a clock that went back');
+  assert.equal(h.store.db.prepare("SELECT last_paged_at FROM pickup_digest WHERE stage='180s'").get().last_paged_at,h.at());
+  const after=h.add(1);
+  h.store.db.prepare("INSERT INTO pickup_notice_episodes(pickup_id,request_id,audience,family,stage,episode,reason,opened_at,last_seen_at) SELECT id,request_id,'owner','pickup','180s',1,'r',?,? FROM pickup_deadlines WHERE request_id=?").run(h.at(),h.at(),after[0]);
+  h.advance(2*MIN);
+  await runPickupDigests(h.store,h.sender.send);
+  assert.equal(h.sender.pages(stage180).length,2,'the next new row waits out the spacing');
+});
+
+test('an unparseable last_paged_at makes the group due',async t=>{
+  const h=fixture(t);
+  h.add(1);
+  await h.tick(4);
+  h.add(1);
+  await h.tick(4);
+  assert.equal(h.sender.pages(stage180).length,1,'spacing holds');
+  h.store.db.prepare("UPDATE pickup_digest SET last_paged_at='not a time'").run();
+  await h.tick(1);
+  assert.equal(h.sender.pages(stage180).length,2);
+});
+
+test('more than 200 open pickup rows: the page says "at least"',async t=>{
+  const h=fixture(t);
+  h.add(201);
+  await h.tick(4);
+  const texts=h.sender.pages(stage180).map(p=>p.text);
+  assert.ok(texts.length>0);
+  assert.ok(texts.every(text=>/at least \d+ jobs waiting/.test(text)),'every page of a capped scan says "at least"');
+});
+
+test('one group send throws: the other groups still page in that tick',async t=>{
+  const h=fixture(t);
+  h.add(2,'dot');
+  h.add(2,'other');
+  h.sender.mode=(_key,text)=>/worker dot /.test(text)?'throw':'ok';
+  await h.tick(4);
+  assert.equal(h.sender.pages(/worker other /).length,1);
+  assert.equal(h.sender.pages(/worker dot /).length,0);
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  assert.equal(h.sender.pages(/worker dot /).length,1,'the failed group retried the same attempt');
+});
+
+test('checkAlerts: a legacy boolean sender pages the digest once and sends no per-row page',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.advance(181*S);
+  const keys=[];
+  const logs=[];
+  await checkAlerts(h.store,e=>logs.push(e),{alert:async(_t,_m,key)=>{keys.push(key);return true;}});
+  await checkAlerts(h.store,e=>logs.push(e),{alert:async(_t,_m,key)=>{keys.push(key);return true;}});
+  assert.equal(keys.filter(k=>k.startsWith('alert:pickup-digest:')).length,1);
+  assert.equal(keys.filter(k=>k.startsWith('alert:pickup:')).length,0,'no per-row pages');
+});
+
+test('migration from a schema without the digest tables, with existing unsent rows: the first tick sends one digest per group naming them',async t=>{
+  const h=fixture(t);
+  const ids=h.add(3);
+  h.advance(181*S);h.sweep();
+  assert.equal(h.rows("e.alerted_at IS NULL").length,3);
+  h.store.db.exec('DROP TABLE pickup_digest;DROP TABLE pickup_digest_attempts;DROP INDEX pickup_notice_unsent;');
+  h.reopen();
+  await h.digest();
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,1);
+  assert.deepEqual(pages[0].ids.sort(),[...ids].sort());
+});
+
+test('disposition map: every value owner attention can return settles by one principle',()=>{
+  const sent=['host_accepted','turn_started','used'].map(disposition=>({ok:true,disposition}));
+  for(const r of sent) assert.equal(classifyDisposition(r),'sent');
+  for(const d of ['uncertain','uncertain:x','sending','sending:x','reserved','reserved:x','not_sending'])
+    assert.equal(classifyDisposition({ok:false,disposition:d}),'uncertain',d);
+  for(const d of ['no_channel','rejected_before_accept','suppressed','suppressed:attention_cap_owner','suppressed:attention_cap_binding','suppressed:attention_cap_chain','inbox_only:no_binding','refused:retry_backoff','unconfirmed'])
+    assert.equal(classifyDisposition({ok:false,disposition:d}),'retry',d);
+  for(const d of ['suppressed:other','held','held:inbox_only:quiet_hours','expired','retired','refused:occurrence_conflict','refused:retry_attempts_exhausted','refused:retry_window_expired'])
+    assert.equal(classifyDisposition({ok:false,disposition:d}),'abandon',d);
+});
+
+test('a non-cap suppression abandons the attempt unmarked; once sendable, a fresh attempt pages the open rows exactly once',async t=>{
+  const h=fixture(t);
+  const ids=h.add(2);
+  h.sender.mode=()=>'suppressed:binding_disabled';
+  await h.tick(4);
+  const [first]=h.attempts().filter(a=>a.stage==='180s');
+  assert.equal(first.state,'abandoned');
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0,'abandoned without marking');
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  const pages=h.sender.pages(stage180);
+  assert.equal(pages.length,1);
+  assert.deepEqual(pages[0].ids.sort(),[...ids].sort());
+  assert.notEqual(pages[0].key,`alert:pickup-digest:${first.id}`);
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NULL").length,0);
+});
+
+test('a cap suppression retries the same key and marks only when it sends',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.sender.mode=()=>'suppressed:attention_cap_owner';
+  await h.tick(6);
+  assert.equal(h.attempts().filter(a=>a.stage==='180s').length,1);
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0);
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  assert.equal(h.rows("e.stage='180s' AND e.alerted_at IS NOT NULL").length,2);
+});
+
+test('a crash during the send (sender result lost as sending) marks the members once and never resends the key',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.sender.mode=()=>'sending';
+  await h.tick(4);
+  const [a]=h.attempts().filter(x=>x.stage==='180s');
+  assert.equal(a.state,'uncertain');
+  h.sender.mode=()=>'ok';
+  const more=h.add(1);
+  await h.tick(14);
+  assert.equal(h.sender.calls.filter(c=>c.key===`alert:pickup-digest:${a.id}`).length,1);
+  assert.ok(h.sender.pages(stage180).some(p=>p.ids.includes(more[0])),'later rows still page');
+});
+
+test('A3: a pending attempt whose members all closed is abandoned without sending or marking',async t=>{
+  const h=fixture(t);
+  const ids=h.add(2);
+  h.sender.mode=()=>'no_channel';
+  await h.tick(4);
+  for(const id of ids) h.grant(id);
+  h.sender.calls.length=0;
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  assert.equal(h.sender.calls.length,0,'nothing sent for a closed stall');
+  assert.equal(h.attempts().find(a=>a.stage==='180s').state,'abandoned');
+});
+
+test('A5: a notice whose pickup row is gone is shown as orphan_unsent and never silently dropped',async t=>{
+  const h=fixture(t);
+  const [id]=h.add(1);
+  h.add(1,'dot','keep');
+  h.advance(181*S);h.sweep();
+  h.store.db.prepare('DELETE FROM pickup_deadlines WHERE request_id=?').run(id);
+  assert.equal(h.view()['180s'].orphan_unsent,1);
+  await h.digest();
+  assert.ok(h.sender.pages(stage180).every(p=>!p.ids.includes(id)));
+  assert.equal(h.view()['180s'].orphan_unsent,1,'still visible after the tick');
+});
+
+test('readback and fields expose the digest state',async t=>{
+  const h=fixture(t);
+  h.add(2);
+  h.sender.mode=()=>'no_channel';
+  await h.tick(4);
+  let view=h.view()['180s'];
+  assert.equal(view.open_unsent,2);
+  assert.equal(view.pending_attempt.disposition,'no_channel');
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  view=h.view()['180s'];
+  assert.equal(view.pending_attempt,null);
+  assert.ok(view.last_paged_at);
+  const item=h.store.status().by_worker.dot.pickup.items[0];
+  assert.ok(item.notice_episodes.every(e=>'alerted_at' in e));
+});
