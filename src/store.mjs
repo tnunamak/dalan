@@ -5356,13 +5356,13 @@ export class Store {
     }
   }
   // The selectable predicate for one claim route; the same rules the listing applies for it.
-  w1Selection(worker,{batch=false,handoff=false,memo=null}={}) {
+  w1Selection(worker,{batch=false,handoff=false,memo=null,requeuedId=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id??null;
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     return {reservedId:handoff?null:reservedId,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&
-      !(legacyClosed&&w1IsLegacyRow(row))&&
+      !(legacyClosed&&w1IsLegacyRow(row)&&row.request_id!==requeuedId)&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
   }
@@ -5378,8 +5378,9 @@ export class Store {
   // Throws allocation_order when another request is the chosen head; that rolls back everything.
   w1GateInTransaction(a,worker,route={}) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    // Amendment 6 W1-19: after the contract-v1 submit cutover a queued legacy job gets no fresh grant.
-    if(a.status==='queued'&&w1IsLegacyRow(a)&&w1LegacyAdmissionClosed(this.w1Release))throw legacyAdmissionClosedError(a.request_id);
+    // Amendment 6 W1-19 (Amendment 5, v3 lines 61, 64, 69): after the contract-v1 submit cutover a queued legacy job gets no
+    // fresh grant. A held legacy claim keeps its rights: its takeover or rotation (route.requeuedId) is not a queued job.
+    if(a.status==='queued'&&a.request_id!==route.requeuedId&&w1IsLegacyRow(a)&&w1LegacyAdmissionClosed(this.w1Release))throw legacyAdmissionClosedError(a.request_id);
     // W1 ruling (2b): a work order's child is chosen among the orders of its pull domain (w1PullGateInTransaction).
     if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker);
     if(a.status!=='queued'||!this.w1Chooses(a))return null;
@@ -5495,7 +5496,12 @@ export class Store {
   // domain. The chooser's answer for it is the gate run on the job as if it were requeued (a new tail sequence), inside a
   // savepoint that is always rolled back. This one predicate decides both the grant (w1TakeoverGateInTransaction) and the
   // returning poll's resume offer (w1MayRotate), so a poll never offers what the claim then refuses (audit ruling, W1-08).
+  // With the W1 switch off there is no chooser, so nothing is opened: the returning poll calls this for each idle claim, and a
+  // savepoint with an UPDATE would take the write lock on every poll. A held legacy claim's new epoch keeps its rights
+  // (requeuedId), with the switch on or off (Amendment 6 W1-19).
   w1RequeuedChoice(a,worker,route={}) {
+    if(!w1Live())return {choice:null,scan:null};
+    route={...route,requeuedId:a.request_id};
     let choice, scan=null;
     this.db.exec('SAVEPOINT w1_requeued');
     try {

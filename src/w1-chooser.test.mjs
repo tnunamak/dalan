@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { admissionConsumer } from './consumer.mjs';
+import { pollGeneration } from './w4-returning-poll.mjs';
 import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
@@ -179,6 +181,61 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   assert.equal(again.duplicate, true, 'the held legacy claim resumes outside the chooser');
   assert.equal(again.claim_id, held.claim_id);
   assert.ok(claim(after, 'H3').claim_id, 'the stranded legacy job does not hide later eligible work');
+});
+
+// Amendment 6 W1-19 with Amendment 5 (v3 lines 61, 64, 69): after the contract-v1 cutover a held legacy claim keeps its
+// rights with the W1 switch off or on. Its holder resumes it, and after its lease lapses it is resumed or taken over;
+// only a queued legacy job, which holds nothing, gets no fresh grant, and a new submit with no consumer is refused.
+const withW1 = (t, on) => {
+  const before = process.env.DALAN_W1_LIVE;
+  if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+};
+for (const on of [false, true]) {
+  test(`a held legacy claim keeps resume and takeover after the cutover; a queued legacy job does not start (W1 ${on ? 'on' : 'off'})`, t => {
+    withW1(t, on);
+    const { open, tick } = fixture(t, { resumeIdleMs: 1 });
+    const before = open({ release: '0.9.82' });
+    // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
+    submit(before, 'H1'); tick(); submit(before, 'H2'); tick(); submit(before, 'Q1'); tick();
+    const h1 = claim(before, 'H1', 'acq-h1'), h2 = claim(before, 'H2', 'acq-h2');
+    before.db.close();
+    const after = open({ release: '0.9.83' });
+    // Falsifier guard (v3 line 64): the queued legacy job gets no fresh grant.
+    assert.throws(() => claim(after, 'Q1'), error => error.code === 'legacy_admission_closed');
+    assert.equal(row(after, 'Q1').status, 'queued');
+    const again = claim(after, 'H1', 'acq-h1');
+    assert.deepEqual([again.claim_id, again.duplicate], [h1.claim_id, true], 'the live holder continues');
+    tick(limits.leaseMs + 60000);
+    const resumed = claim(after, 'H2', 'acq-h2-resume');
+    assert.ok(resumed.claim_id && resumed.resumed, 'the same credential resumes its idle legacy claim under a new epoch');
+    assert.ok(resumed.epoch > h2.epoch);
+    const taken = after.claim('H1', 'second-run', 'second-principal', after.capacity, null, worker, 'acq-take');
+    assert.ok(taken.claim_id && taken.claim_id !== h1.claim_id, 'another credential takes the lapsed legacy claim over');
+    assert.equal(row(after, 'Q1').status, 'queued');
+    // Falsifier guard: a new contract-v1 submit with no consumer is refused at admission (the server's own check).
+    assert.throws(() => admissionConsumer(undefined, 1, !w1LegacyAdmissionClosed(after.w1Release)), error => error.code === 'consumer_required');
+  });
+}
+
+// v3 W1.1 with the switch off there is no chooser: the returning poll (list_pending and the wake check) only reads.
+test('with the W1 switch off, the returning poll writes nothing for an idle claim', t => {
+  withW1(t, false);
+  const { open, tick } = fixture(t, { resumeIdleMs: 1 });
+  const store = open();
+  submit(store, 'H1'); tick(); submit(store, 'H2'); tick();
+  claim(store, 'H1', 'acq-h1');
+  tick(limits.leaseMs + 60000);
+  assert.equal(store.idleClaims(worker).length, 1);
+  const writes = [];
+  const exec = store.db.exec.bind(store.db), prepare = store.db.prepare.bind(store.db);
+  const record = sql => { if (/^\s*(UPDATE|INSERT|DELETE|REPLACE|SAVEPOINT)\b/i.test(sql)) writes.push(sql.trim().slice(0, 60)); };
+  store.db.exec = sql => { record(sql); return exec(sql); };
+  store.db.prepare = sql => { record(sql); return prepare(sql); };
+  t.after(() => { store.db.exec = exec; store.db.prepare = prepare; });
+  store.hasWakeFor(worker);
+  store.listPending(worker, { generation: pollGeneration({ subject }) });
+  assert.deepEqual(writes, []);
 });
 
 test('the discovery cursor persists across reopen and reaches a target beyond the first window', t => {
