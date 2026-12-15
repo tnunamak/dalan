@@ -54,6 +54,8 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
   let stale = document;
   for (const key of profile.config.staleKey ?? []) stale = isRecord(stale) ? stale[key] : undefined;
   const dropStale = profile.config.staleKey && isRecord(stale) && stale !== holder && Object.hasOwn(stale, 'dalan');
+  // A stale entry that differs from ours may hold the user's own edits: same rule as a differing current entry.
+  if (dropStale && !util.isDeepStrictEqual(stale.dalan, entry) && !replaceExisting) return { action: 'conflict' };
   if (dropStale) delete stale.dalan;
   if (Object.hasOwn(holder, 'dalan')) {
     const same = util.isDeepStrictEqual(holder.dalan, entry);
