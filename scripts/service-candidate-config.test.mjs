@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CALLBACKS, initAsFiles } from '../src/as-files.mjs';
 import { defaultPath } from '../src/paths.mjs';
@@ -36,9 +37,18 @@ test('the candidate self-check runs with the owner limits, so a non-default clai
   fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { codex: { repos: [] } } }), { mode: 0o600 });
   initAsFiles(config, { publicUrl: 'https://candidate-limits.example.test' });
   const leaseMs = 10_800_000;
-  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ claim_lease_ms: leaseMs }), { mode: 0o600 });
+  fs.writeFileSync(path.join(config, 'limits.json'), JSON.stringify({ claim_lease_ms: leaseMs, owner_thread_id: 'owner-real-thread' }), { mode: 0o600 });
   const repo = fileURLToPath(new URL('..', import.meta.url));
-  const probe = await probeCandidate(home, { node: process.execPath, enable_workspace: false, enable_t3: false }, repo, { scratchBase: path.join(home, 'scratch') });
+  let candidateLimits;
+  const probe = await probeCandidate(home, { node: process.execPath, enable_workspace: false, enable_t3: false }, repo, {
+    scratchBase: path.join(home, 'scratch'),
+    spawn: (command, args, options) => {
+      const file = defaultPath(options.env.HOME, '.config/dot-bridge', 'limits.json');
+      candidateLimits = { value: JSON.parse(fs.readFileSync(file, 'utf8')), mode: fs.statSync(file).mode & 0o777 };
+      return spawn(command, args, options);
+    },
+  });
+  assert.deepEqual(candidateLimits, { value: { claim_lease_ms: leaseMs }, mode: 0o600 }, 'the candidate gets the lease but not the owner thread');
   const tool = name => probe.catalogs.codex.find(entry => entry.name === name);
   assert.equal(tool('claim').inputSchema.properties.lease_ms.maximum, leaseMs, 'claim advertises the owner lease, as the live service does');
 });
