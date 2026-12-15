@@ -78,15 +78,15 @@ function cliAtRelease(version) {
 }
 
 test('the CLI sends an older job with no consumer before the cutover release, with a warning, and refuses it from the cutover', async () => {
-  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.83');
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84');
   const home = fresh('refuse'), b = await standIn(home);
   try {
-    const before = cliAtRelease('0.9.82');
+    const before = cliAtRelease('0.9.83');
     for (const more of [[], ['--deliver', 'none']]) {
       const out = await before(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
       assert.equal(out.code, 0, out.stderr);
       assert.match(out.stderr, /names no consumer/);
-      assert.match(out.stderr, /from Dalan 0\.9\.83 this submit will be refused/);
+      assert.match(out.stderr, /from Dalan 0\.9\.84 this submit will be refused/);
       assert.match(out.stderr, /--consumer owner-digest/);
     }
     assert.equal(b.seen.length, 2);
@@ -94,7 +94,7 @@ test('the CLI sends an older job with no consumer before the cutover release, wi
       assert.equal(sent.assignment.schema_version, 1, 'sent on contract version 1, which the bridge admits as unnamed-legacy');
       assert.equal('consumer' in sent, false, 'no consumer is sent; the bridge stores unnamed-legacy');
     }
-    const at = cliAtRelease('0.9.83');
+    const at = cliAtRelease('0.9.84');
     for (const more of [[], ['--deliver', 'none']]) {
       const out = await at(submitArgs(...more), fresh('real'), { DALAN_HOME: home });
       assert.notEqual(out.code, 0, 'from the cutover a submit with no consumer must fail');
@@ -387,18 +387,18 @@ test('the bridge refuses a current-version submit with no consumer, and an older
 });
 
 test('an older client with no consumer is admitted before the W1 cutover release and refused at and after it', () => {
-  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.83', 'the cutover follows the flip (v3 lines 59 and 62)');
+  assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84', 'the cutover follows the flip (v3 lines 59 and 62)');
   const at = release => (sent, version) => admissionConsumer(sent, version, !w1LegacyAdmissionClosed(release));
   const refused = fn => assert.throws(fn, error => error.code === 'consumer_required' && /update the Dalan plugin/.test(error.fix[0]));
-  for (const release of ['0.9.80', '0.9.81', '0.9.82']) {
+  for (const release of ['0.9.80', '0.9.81', '0.9.82', '0.9.83']) {
     assert.equal(at(release)(undefined, 1), UNNAMED_LEGACY, `${release} keeps contract version 1 admitted`);
     refused(() => at(release)(undefined, 2));
   }
-  for (const release of ['0.9.83', '0.9.84', '0.10.0', '1.0.0']) {
+  for (const release of ['0.9.84', '0.9.85', '0.10.0', '1.0.0']) {
     refused(() => at(release)(undefined, 1));
     refused(() => at(release)(undefined, 2));
   }
-  for (const release of ['0.9.82', '0.9.83'])
+  for (const release of ['0.9.83', '0.9.84'])
     for (const version of [1, 2]) assert.equal(at(release)('owner-digest', version), 'owner-digest', 'a named consumer is admitted on both sides');
   refused(() => admissionConsumer(undefined, 1));
 });

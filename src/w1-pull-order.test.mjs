@@ -177,7 +177,7 @@ test('two workers acquiring one order at the same moment: exactly one grant', as
 // meets legacy_admission_closed), so it must not be the pull domain's head and must not be listed first.
 test('after the legacy cutover, an unnamed-legacy order does not hold back a named order', t => {
   withW1(t, true);
-  const f = fixture(t, { release: '0.9.83' });
+  const f = fixture(t, { release: '0.9.84' });
   f.order('req_order_legacy', 'normal', ['alpha', 'beta'], UNNAMED_LEGACY);
   f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
   assert.notEqual(f.listed()[0], 'req_order_legacy', 'the ungrantable legacy order is not listed as the head');
@@ -186,7 +186,7 @@ test('after the legacy cutover, an unnamed-legacy order does not hold back a nam
 });
 test('before the legacy cutover, an unnamed-legacy order keeps its place', t => {
   withW1(t, true);
-  const f = fixture(t, { release: '0.9.82' });
+  const f = fixture(t, { release: '0.9.83' });
   f.order('req_order_legacy', 'normal', ['alpha', 'beta'], UNNAMED_LEGACY);
   f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
   assert.equal(f.refusal(() => f.acquire('req_order_named')).head_request_id, 'req_order_legacy');
