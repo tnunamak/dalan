@@ -292,10 +292,13 @@ function checkLoopback(port, timeout = 1500) {
 
 // The candidate runs before promotion and may be incompatible or hostile. It receives configuration shape (workers, public origin)
 // but never a live secret: signing keys, cookie keys, the storage key and the operator key are generated fresh for each probe.
+// The owner files that shape a worker's tool catalog. limits.json sets the claim lease, which bounds lease_ms and
+// run_timeout_ms in the claim tools: a candidate run without it advertises a different catalog than the live service.
+export const CANDIDATE_CONFIG_FILES = Object.freeze(['workers.json', 'workers-repos.json', 'limits.json']);
 function prepareProbeConfig(from, to) {
   const source = defaultPath(from, '.config/dot-bridge'), target = defaultPath(to, '.config/dot-bridge');
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  for (const name of ['workers.json', 'workers-repos.json']) {
+  for (const name of CANDIDATE_CONFIG_FILES) {
     const a = path.join(source, name); if (!fs.existsSync(a)) continue;
     const stat = fs.lstatSync(a); if (!stat.isFile() || stat.isSymbolicLink()) continue;
     fs.copyFileSync(a, path.join(target, name), fs.constants.COPYFILE_EXCL); fs.chmodSync(path.join(target, name), stat.mode & 0o777);

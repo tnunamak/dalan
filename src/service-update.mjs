@@ -44,7 +44,7 @@ function configurationDigest(home, receipt) {
   const root = defaultPath(home, '.config/dot-bridge');
   const hash = createHash('sha256');
   hash.update(canonical({ enable_workspace: !!receipt.enable_workspace, enable_t3: !!receipt.enable_t3 }));
-  for (const name of ['workers.json', 'workers-repos.json', 'as.json', 'as-jwks.json', 'as-cookie-keys.json', 'as-storage.key', 'operator.key', 'env']) {
+  for (const name of ['workers.json', 'workers-repos.json', 'limits.json', 'as.json', 'as-jwks.json', 'as-cookie-keys.json', 'as-storage.key', 'operator.key', 'env']) {
     const file = path.join(root, name);
     let st;
     try { st = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') { hash.update(`missing:${name}`); continue; } throw error; }
