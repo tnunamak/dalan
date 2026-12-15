@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import './require-host-checks.mjs';
-// Cancellation and claim rotation during awaited check preparation must prevent the next sandbox spawn.
+// Cancellation and claim rotation during awaited check preparation must prevent the sandbox launch, and a cancellation while the
+// install phase runs must stop the job before its check phase starts.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,25 +14,28 @@ const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-check-cancel-await-'));
 process.env.HOME=home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 delete process.env.DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL;
+delete process.env.DALAN_CHECKS_FILE;
+// A host check runs only when the owner allows the (repository, check) pair and defines the check with a host budget. Install and
+// check run as two phases of one host-budget launch through systemd-run, so the sandbox count below counts those launches.
+const config=path.join(home,'.config/dot-bridge');fs.mkdirSync(config,{recursive:true,mode:0o700});
+const budget={cpu_ms:20000,wall_ms:30000,memory_bytes:256*1024**2,processes:32,disk_write_bytes:8*1024**2,output_bytes:8192};
+const checkArgv=['/runtime/node','-e','process.stdout.write("CHECK_PHASE_RAN")'];
+fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
+  default:{argv:checkArgv,host_budget:budget,timeout_ms:30000,output_bytes:8192},
+  install:{install_argv:['/runtime/node','-e','process.stdout.write("INSTALL_PHASE_RAN");setTimeout(()=>{},20000)'],argv:checkArgv,host_budget:budget,timeout_ms:30000,output_bytes:8192}}}}),{mode:0o600});
+fs.writeFileSync(path.join(config,'host-check-allowlist.json'),JSON.stringify({version:1,checks:[{repo:'example-owner/fixture',check_id:'default'},{repo:'example-owner/fixture',check_id:'install'}]}),{mode:0o600});
+
 const originalSpawn=childProcess.spawn;
-let hook=null;
-const wrappedSpawn=function(command,args=[],options={}) {
-  const child=originalSpawn(command,args,options);
+let hook=null;const launches=[];
+childProcess.spawn=function(command,args=[],options={}) {
   const argv=Array.isArray(args)?args:[];
+  if(command==='/usr/bin/systemd-run') launches[launches.length-1]=(launches.at(-1)??0)+1;
+  const child=originalSpawn(command,args,options);
   if(hook?.kind==='digest'&&command==='git'&&argv.includes('ls-files')&&argv.includes('-v')) {
     const current=hook;hook=null;queueMicrotask(current.action);
   }
-  const sandbox=argv.includes('/usr/bin/bwrap');
-  if(hook&&sandbox) {
-    hook.spawns++;
-    if(argv[3]==='/usr/bin/pasta'&&hook.kind==='install-close') {
-      const current=hook;
-      child.once('close',()=>queueMicrotask(current.action));
-    }
-  }
   return child;
 };
-childProcess.spawn=wrappedSpawn;
 syncBuiltinESMExports();
 const {Store}=await import('../src/store.mjs');
 const {Workspace}=await import('../src/workspace.mjs');
@@ -40,66 +44,74 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 try {
   const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
   fs.writeFileSync(path.join(repo,'hello.txt'),'base\n');
-  fs.writeFileSync(path.join(repo,'.dot-bridge.json'),JSON.stringify({checks:{default:{argv:['/runtime/node','-e','0'],timeout_ms:10000,output_bytes:4096}}}));
   run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);
   process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;
   const store=new Store(path.join(home,'db.sqlite')),ws=new Workspace(store);
-  function assignment({install=false}={}) {
+  function assignment() {
     const id=`req_${randomUUID()}`,payload={schema_version:1,request_id:id,brief:'cancel during awaited preparation',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'patch',execution_scope:'implementation'};
     store.submit(payload,'thread','environment','owner');
     const claim=store.claim(id,'dot','subject',99).claim_id;
     ws.ensure(id,claim,'subject');
-    const marker=`check-marker-${id}`;
-    fs.writeFileSync(path.join(home,'work/worktrees',id,'.dot-bridge.json'),JSON.stringify({checks:{default:{...(install?{install_argv:['/runtime/node','-e','process.stdout.write("INSTALL")']}:{}),argv:['/runtime/node','-e',`require('node:fs').writeFileSync('${marker}','ran')`],timeout_ms:10000,output_bytes:4096}}}));
-    return {id,claim,marker,dir:path.join(home,'work/worktrees',id)};
+    return {id,claim};
   }
   const failures=[];
-  async function awaitDigestRace({install=false,rotate=false}={}) {
-    const item=assignment({install});let spawns=0,rotated=null;
-    hook={kind:'digest',spawns:0,action:()=>{if(rotate)rotated=store.resume(item.id,'subject');else store.cancel(item.id,'cancelled during tree digest');}};
-    const pending=ws.check(item.id,item.claim,'subject','default');
-    const started=await pending;
-    spawns=hook?.spawns??0;
-    // The digest hook clears itself before its action. Count actual bubblewrap/pasta launches independently below by run records.
-    await sleep(50);
-    if(!rotate&&store.get(item.id).status!=='cancelled') failures.push('tree-digest cancellation did not leave a cancelled assignment');
-    if(rotate&&(!rotated||rotated.claim_id===item.claim||store.get(item.id).status!=='claimed')) failures.push('resume did not rotate the active claim while keeping the assignment claimed');
-    if(ws.activeChecks.has(item.id)) failures.push('activeChecks stayed set after the interrupted check');
-    if(fs.existsSync(path.join(item.dir,item.marker))) failures.push('check marker was written after tree-digest authority changed');
-    // `started` may be a running response for unusually slow hosts; the check job is still fenced by its check-run row.
-    if(started.check_run_id&&store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(started.check_run_id)?.status==='running') failures.push('cancelled check job stayed running');
-    // Actual sandbox spawn count is tracked by a separate per-run counter around the spawn boundary below.
-    if(raceSpawnCounts.at(-1)!==0) failures.push(`tree-digest race launched ${raceSpawnCounts.at(-1)} sandbox process(es)`);
-  }
-  const raceSpawnCounts=[];
-  // Count only real sandbox launcher processes. `hook.spawns` is local to the moment of a digest hook and is not enough once cleared.
-  const spawnWithCount=wrappedSpawn;
-  childProcess.spawn=function(command,args=[],options={}) {
-    const argv=Array.isArray(args)?args:[];
-    if(command==='/usr/bin/pasta'||argv.includes('/usr/bin/bwrap')) raceSpawnCounts[raceSpawnCounts.length-1]=(raceSpawnCounts.at(-1)??0)+1;
-    return spawnWithCount(command,args,options);
-  };
-  syncBuiltinESMExports();
-  for(const scenario of [{},{install:true},{rotate:true}]) {
-    raceSpawnCounts.push(0);
-    await awaitDigestRace(scenario);
+  const jobStatus=result=>result?.check_run_id?store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(result.check_run_id)?.status:null;
+  const resultText=result=>JSON.stringify(result??null);
+
+  // Positive control: with nothing interrupted, the same fixture launches the sandbox once and runs the check phase.
+  {
+    const item=assignment();launches.push(0);
+    const result=await ws.check(item.id,item.claim,'subject','default');
+    if(launches.at(-1)!==1) failures.push(`control launched ${launches.at(-1)} sandbox process(es), expected 1: ${resultText(result).slice(0,300)}`);
+    if(!resultText(result).includes('CHECK_PHASE_RAN')) failures.push(`control check phase did not run: ${resultText(result).slice(0,300)}`);
   }
 
-  const gap=assignment({install:true});raceSpawnCounts.push(0);
-  hook={kind:'install-close',spawns:0,action:()=>store.cancel(gap.id,'cancelled after install stop')};
-  const gapResult=await ws.check(gap.id,gap.claim,'subject','default');
-  await sleep(50);
-  const gapSpawns=raceSpawnCounts.at(-1);
-  if(gapSpawns!==1) failures.push(`install/check gap launched ${gapSpawns} sandbox process(es), expected install only`);
-  if(fs.existsSync(path.join(gap.dir,gap.marker))) failures.push('check marker was written after install/check gap cancellation');
-  if(store.get(gap.id).status!=='cancelled') failures.push('install/check gap cancellation did not leave a cancelled assignment');
-  if(ws.activeChecks.has(gap.id)) failures.push('activeChecks stayed set after install/check cancellation');
-  if(gapResult.check_run_id&&store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(gapResult.check_run_id)?.status==='running') failures.push('install/check gap job stayed running');
+  // The authority changes while the tree digest is awaited: no sandbox launch may follow.
+  for(const scenario of [{checkId:'default'},{checkId:'install'},{checkId:'default',rotate:true}]) {
+    const item=assignment();launches.push(0);let rotated=null,rotateRefusal=null,fired=false;
+    // A claim rotates only after its lease expired (Store.resume, assertRegrantReady), so the rotation ages the lease first. The
+    // bridge may refuse it outright (a host check job of this request has not verifiably stopped); then nothing rotated.
+    const rotate=()=>{
+      const past='2000-01-01T00:00:00.000Z';
+      store.db.prepare('UPDATE claims SET last_claim_activity_at=?,last_progress_at=?,lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?').run(past,past,past,item.id);
+      try{rotated=store.resume(item.id,'subject');}catch(error){rotateRefusal=error.message;}
+    };
+    hook={kind:'digest',action:()=>{fired=true;if(scenario.rotate)rotate();else store.cancel(item.id,'cancelled during tree digest');}};
+    const started=await ws.check(item.id,item.claim,'subject',scenario.checkId);
+    await sleep(50);
+    const label=JSON.stringify(scenario);
+    if(!fired) { failures.push(`${label}: the tree-digest hook never fired: ${resultText(started).slice(0,300)}`); hook=null; continue; }
+    if(!scenario.rotate&&store.get(item.id).status!=='cancelled') failures.push(`${label}: tree-digest cancellation did not leave a cancelled assignment`);
+    if(process.env.CHECK_CANCEL_AWAIT_DEBUG) console.error(label,'rotated',rotated?.claim_id??null,'refusal',rotateRefusal,'status',store.get(item.id).status,'result',resultText(started).slice(0,400));
+    if(scenario.rotate&&rotated&&(rotated.claim_id===item.claim||store.get(item.id).status!=='claimed')) failures.push(`${label}: resume did not rotate the active claim while keeping the assignment claimed`);
+    if(scenario.rotate&&!rotated&&!/^claim_effects_unverified|^claim_busy/.test(rotateRefusal??'')) failures.push(`${label}: rotation neither happened nor was refused as unverified host work: ${rotateRefusal}`);
+    if(ws.activeChecks.has(item.id)) failures.push(`${label}: activeChecks stayed set after the interrupted check`);
+    if(resultText(started).includes('CHECK_PHASE_RAN')) failures.push(`${label}: check phase ran after tree-digest authority changed`);
+    if(jobStatus(started)==='running') failures.push(`${label}: interrupted check job stayed running`);
+    if(launches.at(-1)!==0) failures.push(`${label}: tree-digest race launched ${launches.at(-1)} sandbox process(es)`);
+  }
+
+  // Cancellation while the install phase runs: the one launch is stopped and the check phase never starts.
+  {
+    const gap=assignment();launches.push(0);
+    const pending=ws.check(gap.id,gap.claim,'subject','install');
+    for(let i=0;i<600&&launches.at(-1)===0;i++) await sleep(25);
+    await sleep(1500);
+    store.cancel(gap.id,'cancelled during install');
+    const gapResult=await pending;
+    await sleep(50);
+    if(launches.at(-1)!==1) failures.push(`install cancellation: ${launches.at(-1)} sandbox launch(es), expected 1: ${resultText(gapResult).slice(0,300)}`);
+    if(resultText(gapResult).includes('CHECK_PHASE_RAN')) failures.push('install cancellation: the check phase ran after the cancellation');
+    if(store.get(gap.id).status!=='cancelled') failures.push('install cancellation did not leave a cancelled assignment');
+    if(ws.activeChecks.has(gap.id)) failures.push('activeChecks stayed set after install cancellation');
+    if(jobStatus(gapResult)==='running') failures.push('install cancellation: check job stayed running');
+    if(process.env.CHECK_CANCEL_AWAIT_DEBUG) console.error('install cancellation result',resultText(gapResult).slice(0,1200));
+  }
 
   assert.deepEqual(failures,[],`await-boundary authority failures: ${failures.join('; ')}`);
   console.log('check-cancel-await-test: PASS');
-  store.db.close();
 } finally {
-  childProcess.spawn=originalSpawn;syncBuiltinESMExports();
+  childProcess.spawn=originalSpawn;
+  syncBuiltinESMExports();
   fs.rmSync(home,{recursive:true,force:true});
 }
