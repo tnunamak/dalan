@@ -73,13 +73,16 @@ export const OWNER_SWITCH_ROUTE='harness:claude';
  *  nothing holds again: new evidence, and holding fails closed. */
 export function sweepResumeFetch(db,{now}) {
   requireTransaction(db);
-  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w JOIN w2_effects e ON e.effect_key=w.effect_key
+  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w LEFT JOIN w2_effects e ON e.effect_key=w.effect_key
     WHERE w.fetched_ms IS NULL AND w.missed_ms IS NULL AND w.deadline_ms<=?`).all(now);
   const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
   for(const w of missed) {
     db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
     db.prepare("UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,now,w.effect_key);
-    if(w.reserved_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+    // A watch whose effect row is gone has no reservation time. Its deadline (after the reservation) at or before the latest
+    // `wake on` still proves the owner decided after it; otherwise hold (fail closed).
+    const reserved=w.reserved_ms??(w.deadline_ms<=lastOn?-Infinity:Infinity);
+    if(reserved>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
   }
   return missed.length;
 }

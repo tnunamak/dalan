@@ -29,9 +29,16 @@ Ask Claude in plain words, for example: "Use Dalan to have assistant review src/
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
 
-## Wake on result (optional, off by default, not available yet)
+## Wake on result (optional, off by default)
 
-Not enabled in this release: `dalan wake on` is refused with `auto_continuation_not_enabled` (v3 W2, Amendment 5). Until a release turns it on, every result waits in the inbox and no session is started.
+Off by default; each owner opts in. Set up once, then turn it on:
+
+```sh
+dalan wake policy --zone America/Chicago --quiet 22:00-07:00   # your IANA time zone; --quiet is optional
+dalan wake pair --isolation isolated-account                    # or same-uid
+```
+
+Then add `mcp__plugin_dalan_dalan__dalan_work_recover` to `permissions.allow` in `~/.claude/settings.json` (see below) and run `dalan wake on`. Until you run it, nothing wakes and every result waits in the inbox.
 
 
 If you close Claude Code before a job finishes, the result waits in your inbox. To have Dalan reopen that conversation once with the result instead, run:
@@ -43,6 +50,8 @@ dalan wake on
 A job handed over from a session then resumes that session after it has ended, with a short message naming the job. It never resumes a session that is still open, and never more than 2 times per chain of jobs, and 4 per session and 8 in all per 24 hours. The result stays in the inbox either way, and a wake never marks it as read or decided. Pass `return_to: "none"` on a job to opt that job out. Turn it off with `dalan wake off`; `dalan status --json` shows the switch and the last wake.
 
 The resumed turn runs without a terminal, so your settings must already allow the tool the wake names: add `mcp__plugin_dalan_dalan__dalan_work_recover` (or, for a server you added yourself, `mcp__<name>__dalan_work_recover`) to `permissions.allow` in `~/.claude/settings.json`. Without it `dalan wake on` and each wake refuse with `resume_tools_not_permitted`, and the result waits in the inbox. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
+
+Wake counts only settings you own. Enable the Dalan plugin, or add the Dalan server, at user scope (`~/.claude/settings.json`, `claude mcp add --scope user`), and put the allow rule there too. Turning Dalan on or granting the tool only in a project's `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` does not count, and the wake refuses with `resume_tools_not_permitted`. A project server whose name matches or looks like the Dalan server refuses with `resume_tool_server_unknown`.
 
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 

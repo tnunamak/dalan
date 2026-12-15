@@ -759,6 +759,7 @@
   "node --test scripts/status-attention-once-test.mjs",
   "node scripts/restore-check-live-config-test.mjs",
   "node scripts/batch-claim-question-test.mjs",
+  "node --test scripts/plain-recover-wake-test.mjs",
   "node --test scripts/migration-failure-rehearsal-test.mjs",
   "node --test scripts/w6-slice-gate.test.mjs",
   "node --test scripts/w6b-no-reroute-sleeping-default.test.mjs",
