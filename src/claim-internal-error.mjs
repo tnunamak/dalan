@@ -12,9 +12,10 @@ export function snapshotClaimQueue({store,principal,args,room}={}){
       try{
         if(!store?.hasAssignment(request_id)||!store.mayAct(principal.worker,request_id))
           return {request_id,status:'unknown',claim:null};
-        const row=store.get(request_id);
+        // Primary-key reads only: this runs before every claim, so never the full store.get projection.
+        const row=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(request_id);
         const claim=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(request_id);
-        return {request_id,status:row.status??'unknown',
+        return {request_id,status:row?.status??'unknown',
           claim:claim?{state:claim.state,claim_id:claim.claim_id,epoch:claim.epoch,lease_expires_at:(typeof store.leaseExpiresAt==='function'?store.leaseExpiresAt(claim):claim.lease_deadline_at)??null,worker:claim.worker}:null};
       }catch{return {request_id,status:'unknown',claim:null};}
     });

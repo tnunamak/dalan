@@ -14,7 +14,10 @@ test('claim dispatch throwing past the tool catch yields -32603 trace_id with be
   const store=fixture(),rows=[];
   try{
     const args=rpc.params.arguments,room=()=>({free_lanes:3,ready:[{request_id:id}]});
+    // The before-snapshot runs on every claim: it must not use the full store.get projection.
+    const get=store.get;store.get=()=>{throw new Error('snapshot must not call store.get');};
     const before=snapshotClaimQueue({store,principal,args,room});
+    store.get=get;
     const exchange=await sdkHttpExchange({rpc,headers:{'mcp-protocol-version':'2026-07-28'},
       dispatch(){throw new TypeError('boom Bearer [redacted secret]');},
       recoverDispatch(){throw new Error('recovery unavailable');},
