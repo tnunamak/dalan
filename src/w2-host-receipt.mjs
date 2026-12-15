@@ -73,7 +73,7 @@ export const OWNER_SWITCH_ROUTE='harness:claude';
  *  nothing holds again: new evidence, and holding fails closed. */
 export function sweepResumeFetch(db,{now}) {
   requireTransaction(db);
-  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w JOIN w2_effects e ON e.effect_key=w.effect_key
+  const missed=db.prepare(`SELECT w.*,COALESCE(e.reserved_ms,9007199254740991) AS reserved_ms FROM w2_resume_fetch_watch w LEFT JOIN w2_effects e ON e.effect_key=w.effect_key
     WHERE w.fetched_ms IS NULL AND w.missed_ms IS NULL AND w.deadline_ms<=?`).all(now);
   const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
   for(const w of missed) {
