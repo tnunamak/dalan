@@ -68,7 +68,7 @@ try {
  fetchMirror(mirror,'file://'+fixture,process.env,10000);const prior=refs();
  prepareGithubRepo({github_repo:'fixture/repo',base_sha:head},{worker:'test'});assert.equal(refs(),prior);
  const missing='f'.repeat(40);
- const invalidPin=label=>error=>error.code==='DOT_BRIDGE_INVALID_INPUT'&&error.message.includes(`${label} SHA`);
+ const invalidPin=label=>error=>error.code==='DOT_BRIDGE_INVALID_INPUT'&&error.pinnedSourceUnavailable===true&&error.message.includes(`${label} SHA`);
  assert.throws(()=>prepareGithubRepo({github_repo:'fixture/repo',base_sha:missing},{worker:'test'}),invalidPin('base'));
  assert.equal(refs(),prior);assert(!fs.existsSync(mirror+'.fetch-lock'));
  assert.throws(()=>prepareGithubRepo({github_repo:'fixture/repo',base_sha:base,head_sha:missing},{worker:'test'}),invalidPin('head'));

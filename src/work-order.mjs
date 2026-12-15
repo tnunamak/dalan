@@ -120,6 +120,10 @@ export function reasonsFromError(error) {
   if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'return_mode',message,
       fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];
+  // A pin the repository or this worker's mirror cannot provide is the requester's input to fix, whichever check found it.
+  if(error?.pinnedSourceUnavailable===true)
+    return [{verdict:'clarify',code:'pinned_source_unavailable',field:'inputs',message,
+      fix:'pin a base_sha that exists in the repository and is available to the approved worker'}];
   if(error?.code==='context_too_large'||message==='context_too_large')
     return [{verdict:'reject',code:'context_too_large',field:'local_context_file',message:`selected local text is over ${fmt(requesterLocalContextMaxBytes)} UTF-8 bytes`,fix:'select a smaller Markdown or text file'}];
   if(error?.code==='immutable_input_unsupported'&&typeof error.reason==='string'&&typeof error.fix==='string')

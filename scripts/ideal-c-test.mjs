@@ -11,6 +11,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
 import { workerCheckPin } from '../src/worker-check-pin.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+import { requesterErrorFields } from '../src/requester-advice.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 test('worker pin requires the tracked blobs in a clean checkout', t => {
@@ -239,6 +240,29 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal(withheld.worker_run_limit,'worker_pin_missing');
     assert.equal(withheld.report.workspace_evidence?.worker_pin_checks,undefined);
     assert.deepEqual(withheld.checks,[]);
+  });
+
+  await t.test('a pin the repository does not have is a typed yes_after_fix refusal and stores nothing',async t=>{
+    const workers=path.join(config,'workers.json');
+    t.after(()=>rmSync(workers,{force:true}));
+    writeFileSync(workers,JSON.stringify({default_execution:'host',workers:{dot:{connections:[
+      {issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}],repos:[],capabilities:['t3']}}}),{mode:0o600});
+    updateWorkerRepoPolicy(workers,'dot','allow','example/pin');
+    const request_id='ideal_c_unfetchable_pin';
+    const refused=await admin('/submit',{owner_token:owner,delivery:'none',execution:'worker',assignment:{schema_version:1,request_id,
+      brief:'Inspect the fixture.',expected_output:'Findings',execution_scope:'read-only',scope_paths:['.'],
+      inputs:[{github_repo:'example/pin',base_sha:'f'.repeat(40)}]}});
+    assert.equal(refused.status,400,JSON.stringify(refused.value));
+    assert.equal(refused.value.request_certainty,'declined');
+    assert.deepEqual(refused.value.reasons.map(r=>r.code),['pinned_source_unavailable'],JSON.stringify(refused.value));
+    // The requester sees the closed cause, not the generic "No supported refusal detail" fallback.
+    const fields=requesterErrorFields(Object.assign(new Error(refused.value.error),
+      {kind:'http',http_status:refused.status,...refused.value}),{mutationSent:true});
+    assert.equal(fields.cause_code,'pinned_source_unavailable');
+    assert.equal(fields.acceptable,'yes_after_fix');
+    const stored=await admin(`/get?id=${request_id}&peek=1`);
+    assert.notEqual(stored.status,200,'nothing is stored');
+    assert.equal(stored.value.request_id,undefined,JSON.stringify(stored.value));
   });
 
   await t.test('D14: typical hosted-session length from worker-reported sessions shows in track record and admission',async t=>{

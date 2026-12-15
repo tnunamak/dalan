@@ -247,7 +247,7 @@ export function prepareGithubRepo(input,{worker}={}) {
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));
-      if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT'});
+      if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT',pinnedSourceUnavailable:true});
       const recovery = githubAuthRecovery(error);
       if (recovery) throw recovery;
       // Provider output can include private URLs, paths, or credentials. Keep
