@@ -783,5 +783,6 @@
   "node scripts/w2b-question-limit-e2e.mjs",
   "node scripts/w2-owner-inbox-scope-test.mjs",
   "node --test scripts/w2b-resume-gates-test.mjs",
-  "node --test scripts/w2b-artifact-seal-test.mjs"
+  "node --test scripts/w2b-artifact-seal-test.mjs",
+  "node --test scripts/w2b-waiter-disconnect-test.mjs"
 ]
