@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:327",
+        "bin/dot-acp-agent.mjs:334",
         "scripts/acp-e2e.mjs",
         "scripts/acp-review-test.mjs"
       ]
@@ -34,7 +34,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1186",
+        "bin/dot-acp-agent.mjs:1193",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -44,7 +44,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:745",
+        "bin/dot-acp-agent.mjs:752",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -54,7 +54,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:932",
+        "bin/dot-acp-agent.mjs:939",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -64,7 +64,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1197",
+        "bin/dot-acp-agent.mjs:1204",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -74,7 +74,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1010",
+        "bin/dot-acp-agent.mjs:1017",
         "scripts/acp-e2e.mjs"
       ]
     }
