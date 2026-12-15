@@ -216,3 +216,19 @@ test('A12-4 a held push lane raises one owner alert only once it is held past th
   assert.equal(declined.length, 2, 'an undelivered alert is not marked');
   assert.equal(next.s.db.prepare('SELECT alerted_at FROM worker_push_jobs WHERE request_id=?').get('a12_retry_job').alerted_at, null);
 });
+
+test('A12-4 a held push lane cancelled while held stays listed in status while its hold is open', () => {
+  const { s, clock } = pushFixture();
+  implementation(s, 'a12_cancel_held_job', { ask: 'owner' });
+  const claim = claimFor(s, 'a12_cancel_held_job');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['a12_cancel_held_job']);
+  s.cancel('a12_cancel_held_job', 'owner cancel');
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='a12_cancel_held_job'").get().status, 'cancelled');
+  assert.ok(s.stopUnprovedHold('a12_cancel_held_job', claim.claim_id), 'the hold is still open, so the lane stays charged');
+  const lanes = s.leaseRecoveryStatus().by_worker['dot'];
+  assert.equal(lanes.held_stop_unproved, 1);
+  assert.deepEqual(lanes.held_worker_push_lanes.map(l => l.request_id), ['a12_cancel_held_job'], 'status lists every open held push lane, cancelled or not');
+  clock.now += 31 * MIN;
+  assert.equal(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes[0].alert, 'worker_push_held_lane_past_cooling');
+});

@@ -4036,7 +4036,12 @@ export class Store {
     const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
-      const pushLanes=allPushLanes.filter(lane=>lane.worker===worker);
+      // Claimed held lanes, plus jobs cancelled while held: chargesWithoutStopProof names those (an open hold on a cancelled job
+      // keeps its lane charged), and each is then read by its request id.
+      const listed=new Set(allPushLanes.filter(lane=>lane.worker===worker).map(lane=>lane.request_id));
+      const cancelledHeld=[...new Set(this.chargesWithoutStopProof(worker).map(row=>row.request_id))].filter(id=>!listed.has(id));
+      const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
+        .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
       return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
           note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
@@ -5265,10 +5270,15 @@ export class Store {
   // Held lanes of jobs whose guidance let the worker push (open holds only), each with whether the lane has been held past the
   // W1 cooling floor of its pool. Ids and times only.
   // claimedOnly (the /status read): start from claimed jobs, so the read walks open jobs, not the hold history; a held job stays
-  // claimed (no other run gets it), so only a job cancelled while held is left out there. The alert timer reads every open hold.
-  heldWorkerPushLanes({claimedOnly=false}={}) {
+  // claimed (no other run gets it). requestId: the open held push lanes of one job (status reads a job cancelled while held this
+  // way, from the lane charges). The alert timer reads every open hold.
+  heldWorkerPushLanes({claimedOnly=false,requestId=null}={}) {
     const now=this.nowMs();
-    const rows=claimedOnly
+    const rows=requestId!==null
+      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
+        WHERE h.request_id=? AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at`).all(requestId,PARK_HOLD_REASON)
+      :claimedOnly
       ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
         FROM assignments a CROSS JOIN stop_unproved_holds h ON h.request_id=a.request_id CROSS JOIN worker_push_jobs p ON p.request_id=a.request_id
         WHERE a.status='claimed' AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON)
