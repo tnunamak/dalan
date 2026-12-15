@@ -472,6 +472,67 @@ test('IntakeGateOrder: same-byte replacement between attachment pin and snapshot
   assert.equal(attachment.opened(),0);
 });
 
+// IntakeLinearization: the winner is applied after the worker's advisory checks and before the finish transaction opens
+// (first Store.transaction of the finish), so the Store's own in-transaction gates are the only thing that can fence it.
+const interleave=(f,winner)=>{
+  const real=f.store.transaction;let fired=false;
+  f.store.transaction=function(fn){if(!fired){fired=true;winner();}return real.call(this,fn);};
+  return ()=>{f.store.transaction=real;};
+};
+const noReport=f=>{
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,0);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id='fixture-finisher-b' AND kind='patch'").get().n,0);
+  assert.equal(f.captured.length,0);
+};
+test('IntakeLinearization: a cancellation, claim loss or new note that wins the order fences the stale finish',t=>{
+  const cases={
+    cancellation:[f=>f.store.cancel('fixture-finisher-b','owner withdrew'),error=>JSON.parse(error.message).error==='assignment_cancelled'],
+    'claim loss':[f=>f.store.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id='fixture-finisher-b'").run(),
+      error=>!error.message.includes('receipt_')&&/claim|epoch|fence|refus/i.test(error.message)],
+  };
+  for(const [name,[winner,expected]] of Object.entries(cases)) {
+    const f=fixture(t);let restore=interleave(f,()=>winner(f));
+    const outcome=(()=>{try{return {reply:ordinaryFinish(f)};}catch(error){return {error};}})();
+    restore();
+    assert.ok(outcome.error,name+': the stale finish must not be accepted');
+    assert.ok(expected(outcome.error),name+': '+outcome.error.message);
+    noReport(f);
+  }
+  const f=fixture(t);let restore=interleave(f,()=>f.store.note('fixture-finisher-b','A newer fixture instruction'));
+  const reply=ordinaryFinish(f);restore();
+  assert.equal(reply.deferred,true);
+  assert.equal(reply.owner_notes.length,1);
+  noReport(f);
+});
+
+test('IntakeLinearization: a withdrawal that falls due before the insert fences the finish and keeps only evidence',t=>{
+  const f=fixture(t),T=Date.parse(STAMP);
+  // The clock passes the deadline after the finish's advisory check and before the transaction commits.
+  const restore=interleave(f,()=>{
+    f.store.db.prepare('INSERT INTO facade_withdrawals(request_id,intent,due_ms) VALUES(?,?,?)').run('fixture-finisher-b','fixture',T+1);
+    f.store.nowMs=()=>T+2;
+  });
+  assert.throws(()=>ordinaryFinish(f),error=>JSON.parse(error.message).error==='assignment_cancelled');
+  restore();
+  noReport(f);
+  assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='fixture-finisher-b'").get().status,'cancelled');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM late_evidence WHERE request_id='fixture-finisher-b'").get().n,1);
+});
+
+test('IntakeLinearization: a finish that wins the order keeps its accepted result against a later cancel, note or claim change',t=>{
+  const f=fixture(t),ids=['art_fixture_declared_a'];
+  const accepted=ordinaryFinish(f,{artifactIds:ids});
+  assert.equal(accepted.duplicate,false);
+  assert.throws(()=>f.store.cancel('fixture-finisher-b','too late'),/already finished/);
+  assert.throws(()=>f.store.note('fixture-finisher-b','A note after the result'),/job_ended/);
+  f.store.db.prepare("UPDATE claims SET state='abandoned' WHERE request_id='fixture-finisher-b'").run();
+  const report=f.store.get('fixture-finisher-b').report;
+  assert.equal(report.receipt_id,accepted.receipt_id);
+  assert.equal(report.outcome,'completed');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM reports WHERE request_id='fixture-finisher-b'").get().n,1);
+  assert.equal(f.captured.length,1);
+});
+
 test('FinishCanonicalReplayMatrix: display-only replay after restored Store keeps one original patch and receipt',t=>{
   const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
   f.upload(a,'first fictional bytes');f.upload(b,'second fictional bytes');
@@ -562,6 +623,19 @@ test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the or
   for(const outcome of ['blocked','failed'])
     assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome}),alreadyAccepted(accepted.receipt_id));
   assert.equal(f.store.get('fixture-finisher-b').report.outcome,'completed');
+});
+
+test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, display text is not',t=>{
+  const f=fixture(t),ids=['art_fixture_declared_a'];
+  const blocked=summary=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary});
+  // A sealed patch turns the first blocked finish back once per claim; the second is stored.
+  assert.equal(blocked('reason: needs_decision, pick a fictional option').deferred,true);
+  const accepted=blocked('reason: needs_decision, pick a fictional option');
+  const replay=ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary:'reason: needs_decision, regenerated display wording'});
+  assert.equal(replay.duplicate,true);
+  assert.equal(replay.receipt_id,accepted.receipt_id);
+  assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary:'reason: scope_denied, pick a fictional option'}),alreadyAccepted(accepted.receipt_id));
+  assert.equal(f.store.get('fixture-finisher-b').report.summary,'reason: needs_decision, pick a fictional option');
 });
 
 test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
