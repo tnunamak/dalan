@@ -378,3 +378,13 @@ test('W1-30: a retained terminal unknown can be re-reviewed once, linked, and an
   assert.deepEqual(job(s,'a'),{status:'cancelled',cancelled_reason:'execution_unknown'});
   assert.equal(lane(s),3);
 });
+
+test('W1-32 (audit ruling R4): limits.json provider_physical_ceiling is a worker -> whole number map, and nothing else is accepted', ()=>{
+  const file=join(home,'ceiling-limits.json');
+  const write=value=>writeFileSync(file,JSON.stringify(value),{mode:0o600});
+  for(const bad of [null,[],{'dot':0},{'dot':'4'},{'dot':1.5},{'dot':1001},{'Bad Name':2}]) { write({provider_physical_ceiling:bad}); assert.throws(()=>loadRedeliveryLimits(file),/invalid provider_physical_ceiling/); }
+  write({provider_physical_ceiling:{'dot':4}});
+  assert.deepEqual(loadRedeliveryLimits(file).providerPhysicalCeiling,{'dot':4});
+  write({});
+  assert.equal(loadRedeliveryLimits(file).providerPhysicalCeiling,undefined,'none recorded: retirement is ineligible once W1 is live');
+});
