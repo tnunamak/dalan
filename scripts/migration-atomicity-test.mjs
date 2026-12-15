@@ -22,6 +22,20 @@ const snapshot = db => ({
   events: db.prepare('SELECT * FROM lifecycle_events ORDER BY rowid').all().map(row => ({ ...row })),
 });
 const payload = { schema_version: 1, request_id: 'in-flight', brief: 'migration fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
+// A closed database with the storage key folder the Store reads on open.
+function copyDatabase(from, to) {
+  fs.copyFileSync(from, to);
+  const secrets = `${fs.realpathSync(from)}.secrets`;
+  if (fs.existsSync(secrets)) fs.cpSync(secrets, `${fs.realpathSync(to)}.secrets`, { recursive: true }); // a database from before the storage key has none
+}
+// What opening `file` with a Store leaves when migrate() stops before doing anything: the bootstrap's additions only.
+async function bootstrapOnly(file, leak) {
+  const real = Store.prototype.migrate;
+  Store.prototype.migrate = function stop() { if (leak) this.db.exec(leak); throw new Error('baseline: migrate stopped'); };
+  try { assert.throws(() => new Store(file), /baseline: migrate stopped/); } finally { Store.prototype.migrate = real; }
+  const db = new DatabaseSync(file);
+  try { return snapshot(db); } finally { db.close(); }
+}
 // seed(file) writes a schema-34 database holding payload under an in-flight claim and returns its open handle.
 async function midMigrationFailure(name, file, seed) {
   let db, current;
@@ -30,13 +44,18 @@ async function midMigrationFailure(name, file, seed) {
     assert.equal(seeded.prepare('PRAGMA user_version').get().user_version, 34);
     // SQLite itself fails after ALTERs and attribution writes, before the v35 migration is complete.
     seeded.exec('CREATE TABLE worker_calls_v35(collision TEXT)');
-    const before = snapshot(seeded);
     seeded.close();
+    // Opening a Store first runs its idempotent bootstrap (CREATE TABLE/INDEX IF NOT EXISTS for every current table) outside the migration, then migrate().
+    // A database written by an older release lacks the tables added since, so opening it adds them (empty) even when migrate() then fails. That is the
+    // bootstrap, not a migration write. The baseline is what the bootstrap alone leaves: the same file opened with migrate() stopped before it does anything.
+    const baselineFile = path.join(path.dirname(file), `baseline-${path.basename(file)}`);
+    copyDatabase(file, baselineFile);
+    const baseline = await bootstrapOnly(baselineFile);
     assert.throws(() => new Store(file), /worker_calls_v35 already exists/);
     db = new DatabaseSync(file);
     // The trusted-clock high-water mark is monotonic safety state the Store records on open, whatever the schema does.
     assert.equal(db.prepare("SELECT count(*) n FROM bridge_state WHERE key<>'w1_trusted_time_high_water'").get().n, 0, 'failed migration recorded no profile state');
-    assert.deepEqual(snapshot(db), before, 'failed migration must roll back every schema, attribution and version write');
+    assert.deepEqual(snapshot(db), baseline, 'failed migration must roll back every migration schema, attribution and version write (only the bootstrap tables and indexes may remain)');
     db.exec('DROP TABLE worker_calls_v35'); db.close(); db = null;
     current = new Store(file);
     assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,88);
@@ -57,6 +76,13 @@ try {
   assert.equal(guardDb.prepare('SELECT count(*) AS count FROM job_questions').get().count, 1, 'nonempty questions survive refusal');
   assert.equal(guardDb.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name='question_answer_wakes'").get().count, 1, 'empty wake table is also retained when another table refuses downgrade');
   guardDb.close();
+
+  // The comparison must still see a migration write: a stopped migrate() that leaks one table is a different snapshot from one that leaks nothing.
+  {
+    const plain = new Store(path.join(home, 'leak-a.db')); plain.db.close();
+    copyDatabase(path.join(home, 'leak-a.db'), path.join(home, 'leak-b.db'));
+    assert.notDeepEqual(await bootstrapOnly(path.join(home, 'leak-b.db'), 'CREATE TABLE migration_leak(x)'), await bootstrapOnly(path.join(home, 'leak-a.db')), 'a leaked migration table is visible to the snapshot comparison');
+  }
 
   const fixture = new Store(path.join(home, 'fixture.db'));
   try {
