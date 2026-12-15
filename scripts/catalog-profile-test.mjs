@@ -113,13 +113,20 @@ try {
     assert.ok(additive,name+' is in the golden');
     for(const snapshot of [stableCatalog,enabledCatalog,batchCatalog]) assert.deepEqual(snapshot.tools.tools.find(tool=>tool.name===name),additive);
   }
+  // batch-claim-v1 advertises the typed question tools with the questions-v1
+  // definitions, and its progress description points at ask_question, not a note.
+  for(const name of questionNames)
+    assert.deepEqual(batchCatalog.tools.tools.find(tool=>tool.name===name),
+      enabledCatalog.tools.tools.find(tool=>tool.name===name),name+' on batch-claim-v1');
+  assert.equal(batchCatalog.tools.tools.find(tool=>tool.name==='progress').description,
+    'Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim.');
   const catalogHashes=Object.fromEntries(Object.entries({stable:withoutRelease(stableCatalog.tools),questions:withoutRelease(withoutFinishEvidence(enabledCatalog)),batch:withoutRelease(withoutFinishEvidence(batchCatalog))})
     .map(([name,tools])=>[name,createHash('sha256').update(encode(tools)).digest('hex')]));
   console.log('native tools/list',JSON.stringify(catalogHashes));
   assert.deepEqual(catalogHashes,{
     stable:'ae847c807e104317420373d0083159f46fe757ad1bf20b1be02dd3aa5769520b',
     questions:'201fbb5affb708abfd6d2e97693b25b23ef515f0f5107d5fe7b97c45a1d7aa2c',
-    batch:'54d07fe2eaf153e6f96e5161f4b9d0e51d9654da862a098659f39fa081b9545c',
+    batch:'15d593b69e03a233d97e85b71d239a139b4c31a0496c0846bb230bd43d3d9b4b',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));
