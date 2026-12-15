@@ -132,6 +132,7 @@ const reasonHelp = {
   namespace_unavailable: ['Dalan could not read the repository visibility, the branch rules or the publisher login, so nothing was pushed', id => 'check that the publisher login can read the repository (gh auth status with the publisher folder), then run dalan materialize ' + id + ' --dir DIR again; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   visibility_changed: ['the repository changed between public and private while Dalan was publishing, so the next write was not made', id => 'check who can see the repository now; if you still mean to publish, run dalan materialize ' + id + ' --dir DIR again'],
   publisher_identity_mismatch: ['the login the publisher folder is signed in as is not the account named in publisher.json, so nothing was pushed', id => 'sign the publisher folder in as the account publisher.json names, or correct publisher.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  ledger_missing: ['no publication record is available, so nothing was pushed (the record is mandatory before any write)', id => 'publish through dalan materialize ' + id + ' --dir DIR on a running bridge, or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
@@ -160,6 +161,7 @@ function ledgerRefusal(reply,stage) {
     issue_deadline_passed:'the time allowed to start this publication has passed',
     ref_held_by_other_intent:'this branch name is held by a different publication',
     generation_conflict:'another change already holds this publication number',
+    claim_stale:'a newer claim holds this publication, or this claim lapsed, so this holder sends nothing',
   };
   const error=Object.assign(publicationError(code==='branch_drifted'?'drifted':['dispatch_uncertain','claim_active','terminal','tombstoned'].includes(code)?'uncertain':'ledger_refused',
     'materialize: '+(words[code]??('the publication record refused the '+stage+' ('+code+')'))+'; nothing was sent'+(op?' (operation '+op+')':'')),{local_code:code,...(op?{operation:op}:{})});
@@ -310,6 +312,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
     throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one (add "draft": true to materialize.json, or publish the branch only)');
   }
+  // W3-31 (v3 Amendment 8): the ledger is mandatory. A write without one refuses here, before any temp file, push or pull request.
+  if(!ledger && !dryRun && (decision.push || decision.needs_approval && approve)) return refused(result,decision,'ledger_missing');
   if(art.size>MAX_MATERIALIZE_PATCH_BYTES) throw new Error(`materialize patch exceeds the ${MAX_MATERIALIZE_PATCH_BYTES} byte limit`);
   const budget=publicationBudget(timeoutMs);
   const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-materialize-')));
@@ -687,7 +691,19 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     }
     if(reply?.ok!==true) throw ledgerRefusal(reply,stage);
     operation=reply.op.op_id;
+    claimEpoch=reply.epoch;
     return reply.claim;
+  };
+  // W3-48: immediately before the send, the claim must still be the current one at the epoch it was granted. Stale sends nothing.
+  let claimEpoch=null;
+  const recheckClaim=async(stage,claim)=>{
+    let reply;
+    try { reply=await ledgerCall('check',{claim,epoch:claimEpoch}); }
+    catch(error) {
+      const unconfirmed=Object.assign(publicationError('ledger_unconfirmed','materialize could not recheck the publication record, so nothing was sent for the '+stage+' ('+String(error.message).slice(0,200)+')',error),{local_code:'ledger_unconfirmed'});
+      throw stage==='branch'?refusedBeforeWrite(unconfirmed,'ledger_unconfirmed'):unconfirmed;
+    }
+    if(reply?.ok!==true) throw ledgerRefusal(reply,stage);
   };
   const evidence=async(action,payload)=>{
     if(!ledger) return null;
@@ -857,6 +873,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
     if (!tip) {
       // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
       const claim=ledger?await reserveWrite('branch'):null;
+      if(ledger) await recheckClaim('branch',claim);
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
       catch(error) { if(ledger) await evidence('settle',{claim,outcome:'unknown'}); throw error; }
@@ -908,6 +925,7 @@ async function materializePatch({publisher, dir, temp, body, sha256, baseSha, fi
         pr_url=findDraft();
       } else {
         const claim=ledger?await reserveWrite('draft'):null;
+        if(ledger) await recheckClaim('draft',claim);
         draftAttempted = true;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,

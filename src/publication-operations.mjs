@@ -174,10 +174,22 @@ export function createPublicationOperations({ db, clock, transaction }) {
       }
       if (rankOf(op) !== 3) return refuse(rankOf(op) > 3 ? 'draft_already_dispatched' : 'stage_order', { op: view(op) });
       if (now >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
-      db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=? WHERE op_id=?")
+      // Each new claim of the same intent raises the epoch; it never goes down and nothing resets it (v3 Amendment 8, W3-42/48).
+      db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=?,epoch=epoch+1 WHERE op_id=?")
         .run(op.stage, randomUUID(), now + PUBLICATION_CLAIM_MS, op.op_id);
       op = get(op.op_id);
       return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
+    }),
+
+    // The recheck made immediately before a send (v3 Amendment 8: epoch recheck is mandatory; takeover stays disabled). Granted only while
+    // this exact claim, at this exact epoch, is still the current one and the lease has not lapsed. Writes nothing but the lapse itself.
+    check: input => transaction(() => {
+      let op = get(input?.op_id);
+      if (!op) return refuse('no_operation');
+      op = sweep(op);
+      if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
+      if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
+      return { ok: true, epoch: op.epoch, op: view(op) };
     }),
 
     // The outcome of the one send under a claim. `sent` means the forge answered positively; `unknown` means no answer or a lost one.

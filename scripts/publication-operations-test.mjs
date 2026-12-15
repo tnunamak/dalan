@@ -77,7 +77,8 @@ function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
     return reply;
   };
   return { reserve: call('reserve', p => store.publication.reserve(p)), settle: call('settle', p => store.publication.settle(p)),
-    observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)) };
+    observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)),
+    check: call('check', p => store.publication.check(p)) };
 }
 const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
@@ -147,6 +148,63 @@ test('W3-35 the published branch is dalan/v1/<40 hex> from the stored intent fie
 const steps = f => f.calls(/./).map(c => c[0] === 'ledger' ? 'ledger:' + c[1] + ':' + c[2] : c[0] === 'git' ? (c.includes('push') ? 'git:push' : null) : (c[1] === 'pr' && c[2] === 'create' ? 'gh:create' : null)).filter(Boolean);
 const refused = async promise => { try { await promise; } catch (error) { return error; } assert.fail('expected the publication to be refused'); };
 const ledgerLines = f => f.calls(/^\["ledger"/);
+
+test('W3-31 a missing ledger refuses before any write, and the claim is rechecked immediately before each send (W3-15, W3-42, W3-48)', async () => {
+  const root = tmp('w3-31m-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    // No ledger at all: nothing is pushed and no pull request is opened, and the refusal says so.
+    const f = fixture(root), store = openStore(root, clock);
+    for (const missing of [null, undefined]) {
+      const none = await f.publish(f.makeRow('ledger_none_1'), { ledger: missing });
+      assert.equal(none.published, false); assert.equal(none.outcome, 'refused_before_write'); assert.equal(none.refusal, 'ledger_missing'); assert.equal(none.patch_available, true);
+    }
+    assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0); assert.deepEqual(f.remoteBranches(), []);
+    // The order, with the ledger: reserve, recheck, send; then reserve, recheck, send for the draft.
+    const ok = await f.publish(f.makeRow('ledger_epoch_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(ok.published, true);
+    const seq = steps(f), at = name => seq.indexOf(name), lastAt = name => seq.lastIndexOf(name);
+    assert.ok(at('ledger:reserve:branch') < at('ledger:check:null') && at('ledger:check:null') < at('git:push'), 'branch: reserve, recheck, push: ' + seq);
+    assert.ok(at('ledger:reserve:draft') < lastAt('ledger:check:null') && lastAt('ledger:check:null') < at('gh:create'), 'draft: reserve, recheck, create: ' + seq);
+    // The epoch is stored and rises with each new claim of the same intent: branch claim 1, draft claim 2.
+    const [op] = store.publication.forRequest('ledger_epoch_1');
+    assert.equal(op.epoch, 2);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-48 a holder whose claim is no longer the current one sends nothing (stale epoch, lapsed lease), for the branch and for the draft', async () => {
+  const clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  const newerClaim = store => payload => {   // another holder took a newer claim between this holder's reserve and its send
+    store.db.prepare("UPDATE publication_operations SET claim_id='newer-holder',epoch=epoch+1 WHERE op_id=?").run(payload.id ? payload.id + '~1' : payload.request_id + '~1');
+  };
+  const cases = [
+    { id: 'ledger_stale_1', stage: 'branch', how: 'newer', pushes: 0, creates: 0 },
+    { id: 'ledger_stale_2', stage: 'draft', how: 'newer', pushes: 1, creates: 0 },
+    { id: 'ledger_stale_3', stage: 'branch', how: 'lapsed', pushes: 0, creates: 0 },
+    { id: 'ledger_stale_4', stage: 'draft', how: 'lapsed', pushes: 1, creates: 0 },
+  ];
+  for (const c of cases) {
+    const root = tmp('w3-48s-');
+    try {
+      const f = fixture(root), store = openStore(root, clock);
+      const act = c.how === 'newer' ? newerClaim(store) : () => { clock.t += PUBLICATION_CLAIM_MS + 1000; };
+      const ledger = ledgerOver(store, { trace: f.trace, hooks: { reserve: p => { if (p.stage === c.stage) act(p); } } });
+      const error = await refused(f.publish(f.makeRow(c.id), { ledger }));
+      assert.equal(error.publicationCode, 'ledger_refused', c.id + ': refused by the recheck'); assert.match(error.message, /newer claim/);
+      assert.equal(f.pushes(), c.pushes, c.id + ': pushes'); assert.equal(f.creates(), c.creates, c.id + ': pull requests');
+      if (c.stage === 'branch') { assert.deepEqual(f.remoteBranches(), []); assert.equal(error.outcome, 'refused_before_write'); }
+      const [op] = store.publication.forRequest(c.id);
+      if (c.how === 'newer') {
+        assert.equal(store.db.prepare('SELECT claim_id FROM publication_operations WHERE op_id=?').get(op.op_id).claim_id, 'newer-holder', 'the stale holder did not touch the newer claim');
+        assert.ok(op.epoch >= 2, 'the epoch never goes down'); assert.equal(op.terminal, null);
+      }
+      // The refused holder wrote nothing to the record either: no settle for a send that never happened.
+      assert.equal(ledgerLines(f).filter(l => l[1] === 'settle').length, c.stage === 'draft' ? 1 : 0, c.id + ': settles');
+      store.db.close();
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
 
 test('W3-31 reserve before write: the push and the draft are sent only after a positive reply', async () => {
   const root = tmp('w3-31-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };

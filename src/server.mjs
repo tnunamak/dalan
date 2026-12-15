@@ -3531,7 +3531,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id); adminOwner(req,requestId);
       return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields}));
     }
-    if(['/publication/settle','/publication/observe','/publication/complete','/publication/resolve'].includes(url.pathname)&&req.method==='POST') {
+    if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');
       adminOwner(req,requestId);
       const action=url.pathname.slice('/publication/'.length), ledger=store.publication;
