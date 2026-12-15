@@ -818,5 +818,6 @@
   "node --test scripts/w6-slice-gate.test.mjs",
   "node --test scripts/w6b-no-reroute-sleeping-default.test.mjs",
   "node --test scripts/w6b-revoked-requester-read.test.mjs",
-  "node --test scripts/as-strict-expiry.test.mjs"
+  "node --test scripts/as-strict-expiry.test.mjs",
+  "node --test scripts/w6b-pairing-clock-recovers.test.mjs"
 ]
