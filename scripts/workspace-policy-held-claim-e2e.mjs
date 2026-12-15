@@ -20,7 +20,8 @@ const git=(...args)=>{const result=spawnSync('git',args,{cwd:repo,encoding:'utf8
 git('init','-q');git('config','user.email','test@example.com');git('config','user.name','Test');fs.writeFileSync(path.join(repo,'hello.txt'),'workspace fixture\n');git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
 seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
 const workersFile=path.join(config,'workers.json');
-const writeWorkers=workspaceAllowed=>fs.writeFileSync(workersFile,JSON.stringify({workers:{dot:{connections:[{issuer,subject:'dot',client_id:'test-client'}],repos:['example-owner/fixture'],workspaceAllowed}}}),{mode:0o600});
+// unmediated_effects:false makes an expired claim releasable by the fence, so its expiry ends it (v3 Amendment 6).
+const writeWorkers=workspaceAllowed=>fs.writeFileSync(workersFile,JSON.stringify({workers:{dot:{connections:[{issuer,subject:'dot',client_id:'test-client'}],repos:['example-owner/fixture'],workspaceAllowed,unmediated_effects:false}}}),{mode:0o600});
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048}),jwk={...publicKey.export({format:'jwk'}),kid:'test',use:'sig'};
 const jwks=http.createServer((_req,res)=>res.end(JSON.stringify({keys:[jwk]})));await new Promise(resolve=>jwks.listen(0,'127.0.0.1',resolve));
 const jwksPort=jwks.address().port;issuer=`http://127.0.0.1:${jwksPort}/realm`;

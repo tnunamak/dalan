@@ -334,6 +334,9 @@ const SKIP_AFTER_PASSED=3, PASSED_SEEN_MS=180000, SKIP_AFTER_ELIGIBLE_MS=600000,
 // Preparation expiry uses one predicate for every queued count, list, gate and sweep.
 // Learned windows end at first claim; claims rows survive abandonment and requeue.
 export const validUntilOf=payload=>{const ms=typeof payload?.valid_until==='string'?Date.parse(payload.valid_until):NaN;return Number.isFinite(ms)?iso(ms):null;};
+// The bridge's own lease expiry of one claim, fenced to the claim row it read (the sweep and a returning holder use this).
+const leaseExpiry=({claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms})=>
+  ({actor:'system',reason:'lease_expired',fence:{claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms}});
 const expired=nowMs=>`(valid_until IS NOT NULL AND valid_until<='${iso(nowMs)}' AND NOT (COALESCE(valid_until_source,'')='queue_p90' AND request_id IN (SELECT request_id FROM claims)))`;
 const live=nowMs=>`NOT ${expired(nowMs)} AND (request_id NOT IN (SELECT request_id FROM protocol_jobs) OR request_id IN (
   SELECT p.request_id FROM protocol_jobs p JOIN job_retention_policy r ON r.job=p.request_id
@@ -3932,6 +3935,14 @@ export class Store {
     return {previous_run:{epoch:row.epoch,stop:'unproved',ended_by:row.reason,
       note:`Epoch ${row.epoch} of this job ended without proof that its run stopped, so that run may still be working. Before you change anything, read get for its progress notes and look for a branch, commits or pull request it made. Build on what it did; do not make the same change twice.`}};
   }
+  // The held run's own call can arrive after its lease expired but before the lease sweep wrote the hold. Apply the
+  // sweep's own expiry here, so whether the holder gets back in does not depend on the sweep's timing (v3:193).
+  // A native protocol grant is left alone: its fixed deadline ends its authority until the sweep holds it.
+  holdExpiredForHolder(c) {
+    if(!this.clockAllowsRelease()||!this.leaseExpired(c)||this.isProtocolJob(c.request_id)||this.expiredEpochReleasable(c)||
+      this.stopUnprovedHold(c.request_id,c.claim_id)) return;
+    this.inTransaction(()=>this.abandonInTransaction(c.request_id,leaseExpiry(c)));
+  }
   // The held run comes back under its own claim: it is the only run of this job, so it continues under the same epoch.
   reviveHeldClaim(c) {
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
@@ -5650,8 +5661,9 @@ export class Store {
     if(park?.state==='parked') throw jobParkedRefusal(id);
     if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredEpochReleasable(old)) throw parkedHolderRefusal(id,park);
     // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
-    if(takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId&&
-      this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
+    const holderReturns=takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId;
+    if(holderReturns) this.holdExpiredForHolder(old);
+    if(holderReturns&&this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
       this.assertRetryConnection(id,old,worker,connectionId);
       this.reviveHeldClaim(old);
     }
@@ -6201,6 +6213,7 @@ export class Store {
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
     const parkHold=this.stopUnprovedHold(id,claimId);
     if(parkHold?.reason===PARK_HOLD_REASON&&!release) throw runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
+    if(revive||release) this.holdExpiredForHolder(c);
     if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
       if(release) return c;
@@ -6787,10 +6800,10 @@ export class Store {
       .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
     // Held ids ride along unenumerated, so callers comparing the abandoned ids are unchanged.
     Object.defineProperty(done,'held',{value:[]});
-    for(const {request_id,claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms} of stale) {
+    for(const c of stale) {
+      const {request_id}=c;
       try {
-        const fence={claim_id,epoch,lease_deadline_at,lease_boot_id,lease_deadline_monotonic_ms};
-        const result=this.abandon(request_id,{actor:'system',reason:'lease_expired',fence});
+        const result=this.abandon(request_id,leaseExpiry(c));
         if(result?.stop_unproved) done.held.push(request_id);
         else if(result) done.push(request_id);
       }
