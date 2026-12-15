@@ -44,6 +44,9 @@ export function migrateW2Installation(db) {
     CREATE TABLE IF NOT EXISTS w2_installation_holds(
       installation_id TEXT PRIMARY KEY, reason TEXT NOT NULL, effect_key TEXT, held_ms INTEGER NOT NULL);
   `);
+  // The key that proved the credential. A credential outlives no key: it dies when its key retires (W2a-50, v3:490).
+  if(!db.prepare('PRAGMA table_info(w2_installation_credentials)').all().some(c=>c.name==='kid'))
+    db.exec('ALTER TABLE w2_installation_credentials ADD COLUMN kid TEXT');
 }
 
 function receiptKey(pem) {
@@ -55,9 +58,12 @@ function receiptKey(pem) {
   } catch { return null; }
 }
 
-function issueCredential(db,installationId,incarnation,now) {
-  const credential=randomBytes(32).toString('base64url'), expiresAt=now+CREDENTIAL_TTL_MS;
-  db.prepare('INSERT INTO w2_installation_credentials VALUES(?,?,?,?,?,NULL)').run(sha(credential),installationId,incarnation,now,expiresAt);
+function issueCredential(db,installationId,incarnation,now,kid) {
+  // A key in its overlap window has a retire time; a credential it mints never outlives that time.
+  const retiresAt=db.prepare('SELECT retired_at_ms FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,kid)?.retired_at_ms??null;
+  const credential=randomBytes(32).toString('base64url'), expiresAt=retiresAt===null?now+CREDENTIAL_TTL_MS:Math.min(now+CREDENTIAL_TTL_MS,retiresAt);
+  db.prepare('INSERT INTO w2_installation_credentials(credential_hash,installation_id,incarnation,issued_at_ms,expires_at_ms,revoked_at_ms,kid) VALUES(?,?,?,?,?,NULL,?)')
+    .run(sha(credential),installationId,incarnation,now,expiresAt,kid);
   return {credential,expiresAt};
 }
 
@@ -117,6 +123,9 @@ export function verifyInstallation(db,{installationId,incarnation,credential,now
   if(cred.incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
   if(cred.revoked_at_ms!==null) return {ok:false,reason:'credential_invalid'};
   if(!NAT(now)||now>=cred.expires_at_ms) return {ok:false,reason:'credential_expired'};
+  // Whatever its own expiry, a credential minted with a key that has retired is refused.
+  if(cred.kid!==null&&db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=? AND retired_at_ms IS NOT NULL AND retired_at_ms<=?').get(installationId,cred.kid,now))
+    return {ok:false,reason:'receipt_key_retired'};
   return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
     qualified:row.isolation===ISOLATION.isolated};
 }
@@ -137,7 +146,7 @@ export function authenticateInstallation(db,{installationId,incarnation,kid,nonc
   // Each nonce mints at most one credential, so a proof seen on the wire cannot be replayed.
   if(db.prepare('INSERT OR IGNORE INTO w2_installation_auth_nonces VALUES(?,?,?)').run(sha(nonce),installationId,now).changes!==1)
     return {ok:false,reason:'auth_nonce_reused'};
-  return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now)};
+  return {ok:true,installationId,incarnation,...issueCredential(db,installationId,incarnation,now,kid)};
 }
 
 export function depairInstallation(db,{installationId,now,fence=noFence}) {
@@ -156,6 +165,9 @@ function rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now}) {
   if(!key) return {ok:false,reason:'receipt_key_invalid'};
   if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
     return {ok:false,reason:'receipt_key_reused'};
+  db.prepare(`UPDATE w2_installation_credentials SET expires_at_ms=min(expires_at_ms,?) WHERE installation_id=? AND incarnation=? AND (kid IS NULL
+      OR kid IN (SELECT kid FROM w2_installation_keys WHERE installation_id=? AND incarnation=? AND retired_at_ms IS NULL))`)
+    .run(now+KEY_OVERLAP_MS,installationId,incarnation,installationId,incarnation);
   db.prepare(`UPDATE w2_installation_keys SET retired_at_ms=? WHERE installation_id=? AND incarnation=? AND retired_at_ms IS NULL`)
     .run(now+KEY_OVERLAP_MS,installationId,incarnation);
   db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);

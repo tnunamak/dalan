@@ -8,7 +8,7 @@ import {test} from 'node:test';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
-import {KEY_OVERLAP_MS,migrateW2Installation,verifyReceiptSignature} from '../src/w2-installation.mjs';
+import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,migrateW2Installation,verifyInstallation,verifyReceiptSignature} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
@@ -279,6 +279,40 @@ test('through the real resume destination the installation claims the start once
   const held=await b.d.send(b.item,{started:{attempt_id:'x'}});
   assert.equal(held.state,'suppressed'); assert.equal(held.reason,'inbox_only:wake_off'); assert.equal(runner.calls.ownerTurns,1);
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get('req_b').n,0,'nothing reserved');
+});
+
+// v3:490 (W2a-50, audit ruling): nothing authenticated by the retired key works after the re-pair time plus 15 minutes.
+test('W2a-50: a credential minted with the old key during the overlap dies with the key, not 15 minutes later', async t => {
+  const {wake,db,w,store}=bridge(t);
+  const MIN=60_000;
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const first={installation:{...w.installation},keys:w.keys};
+  w.clock.now+=1000;
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const T=w.clock.now, id=first.installation.installationId, inc=first.installation.incarnation, kid=first.installation.kid;
+  let n=0;
+  const mint=(at,old=first)=>store.inTransaction(()=>{
+    const nonce=`${'n'.repeat(30)}${String(++n).padStart(4,'0')}`;
+    return authenticateInstallation(db,{installationId:id,incarnation:inc,kid:old.installation.kid,nonce,now:at,
+      signature:sign(null,authMessage({nonce,installationId:id,incarnation:inc,kid:old.installation.kid}),createPrivateKey(old.keys.privateKeyPem)).toString('base64url')});
+  });
+  const verify=(credential,at)=>store.inTransaction(()=>verifyInstallation(db,{installationId:id,incarnation:inc,credential,now:at}));
+  const early=mint(T+14*MIN);
+  assert.equal(early.ok,true,'at T+14 min the old key is accepted');
+  assert.equal(verify(early.credential,T+14*MIN).ok,true,'and the credential it minted works at once');
+  assert.ok(early.expiresAt<=T+KEY_OVERLAP_MS,'the credential does not outlast the key that minted it');
+  assert.equal(mint(T+16*MIN).reason,'receipt_key_retired','at T+16 min the old key is refused');
+  assert.equal(verify(early.credential,T+16*MIN).ok,false,'and so is the credential minted at T+14');
+  // De-pair refuses the old key and its credential at once, inside the overlap.
+  const repaired=await wake.pair({isolation:'isolated-account'});
+  assert.equal(repaired.ok,true);
+  const T2=w.clock.now;
+  const live=mint(T2+MIN,{installation:{...first.installation,kid:w.installation.kid},keys:w.keys});
+  assert.equal(live.ok,true);
+  assert.equal(wake.depair().ok,true);
+  assert.equal(verify(live.credential,T2+MIN).ok,false,'de-pair refuses the credential at once');
+  assert.equal(mint(T2+MIN,first).ok,false,'and the old key');
 });
 
 // v3:434: a continuation only through an explicitly enabled binding. `wake off` disables this session's binding; `wake on` later
