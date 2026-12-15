@@ -2555,6 +2555,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
+        if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return p.name==='claim'?withClaimErrorAdvice(error,p.arguments??{},principal):error;
       } finally {
@@ -3778,7 +3779,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.action==='ack') return json(res,200,store.settlement.acknowledgeIncident(String(body.incident_id??''),'operator'));
       if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
       if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
-      throw new Error('settlement action must be ack, attest-clock or reconcile-version');
+      if(body.action==='reconcile') return json(res,200,store.settlement.reconcile(id(body.request_id),'operator'));
+      if(body.action==='attest-unable') return json(res,200,store.settlement.attestUnable(id(body.request_id),'operator'));
+      throw new Error('settlement action must be ack, attest-clock, reconcile-version, reconcile or attest-unable');
     }
     // W4 input revocation (v3 W4.3): the operator withdraws a sealed artifact as a job input, or grants it again as a new
     // generation. Every open job bound to a revoked artifact is blocked at once and keeps its original deadline.
@@ -3843,7 +3846,7 @@ const adminServer=http.createServer(async(req,res)=>{
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
-      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
+      ...(rejected?{request_certainty:infrastructure||mutationMayHaveCommitted?'unconfirmed':'declined'}:{}),...(!infrastructure&&rejected&&e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),error:infrastructure?'admin service unavailable':shown,...(e.destination?{destination:e.destination}:{}),...(e.stale?{stale:e.stale}:{}),...(infrastructure?{code:e.code??null,reason:shown.slice(0,300)}:{}),...(!infrastructure&&e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(reasons?{verdict,reasons,...(e.bytes?{bytes:e.bytes}:{})}:{})});
   } finally { if(tracked)admittedInFlight--; }
 });
 

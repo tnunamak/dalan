@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { cliError } from '../src/mcp-stdio.mjs';
 
 const MIN = 60_000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-live-'));
@@ -122,6 +123,92 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   assert.equal(envelope(store, 'after-3'), undefined);
   assert.deepEqual([store.settlement.status().open, store.settlement.status().isolated], [2, 1]);
   store.db.close();
+});
+
+
+// A bridge whose capacity is full only because one row is held for repair (the RepairHeldCapacity fixture, reused).
+function repairHeldBridge() {
+  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = opened;
+  submit(store, 'held'); submit(store, 'gone');
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  submit(store, 'after-1'); submit(store, 'after-2');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity');
+  return opened;
+}
+const receipts = (s, id) => s.db.prepare('SELECT action,operator,at,disposition FROM settlement_repair_receipts WHERE request_id=? ORDER BY rowid').all(id);
+
+test('ReconcileRepairsTheExactOriginalAndReleasesItsChargeOnce', () => {
+  const { store } = repairHeldBridge();
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('held')), 'held');
+  const receipt = store.settlement.reconcile('held', 'operator');
+  assert.deepEqual([receipt.action, receipt.operator, receipt.disposition, receipt.state, receipt.outcome],
+    ['reconcile', 'operator', 'capacity_timeout', 'settled', 'capacity_timeout'],
+    'the drain normal disposition for a queued job past its due time, not a new outcome');
+  assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status, 'cancelled',
+    'no re-dispatch: the job is ended, never requeued');
+  assert.equal(receipts(store, 'held').length, 1, 'exactly one repair receipt on the fault');
+  const replay = store.settlement.reconcile('held', 'operator');
+  assert.equal(replay.at, receipt.at, 'an exact replay returns the same receipt');
+  assert.equal(receipts(store, 'held').length, 1, 'a second reconcile adds no second receipt');
+  assert.equal(submit(store, 'after-3').status, 'queued', 'the released charge admits the next submit');
+  assert.equal(store.settlement.view('held').repair_receipts.length, 1, 'readback shows the receipt');
+  store.db.close();
+});
+
+test('ReconcileWhileStillUnreadableRefusesAndKeepsTheCharge', () => {
+  const { store } = repairHeldBridge();
+  const unreadable = refusal(() => store.settlement.reconcile('held', 'operator'));
+  assert.equal(unreadable?.code, 'settlement_repair_unreadable');
+  assert.deepEqual([envelope(store, 'held').state, envelope(store, 'held').outcome], ['isolated', 'settlement_fault']);
+  assert.equal(receipts(store, 'held').length, 0, 'a refused reconcile links no receipt');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge is kept');
+  // A record that decodes but is not the exact original under its scope is refused the same way.
+  store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(JSON.stringify(payload('someone-else')), 'held');
+  assert.equal(refusal(() => store.settlement.reconcile('held', 'operator'))?.code, 'settlement_repair_mismatch');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  assert.equal(receipts(store, 'held').length, 0);
+  store.db.close();
+});
+
+test('AttestUnableKeepsTheChargeAndIsNeverASuccessfulOutcome', () => {
+  const { store } = repairHeldBridge();
+  const receipt = store.settlement.attestUnable('held', 'operator');
+  assert.deepEqual([receipt.action, receipt.disposition, receipt.state, receipt.outcome, receipt.administrative_non_resolution],
+    ['attest-unable', null, 'isolated', 'settlement_fault', true]);
+  assert.equal(receipts(store, 'held').length, 1);
+  assert.equal(store.settlement.attestUnable('held', 'operator').at, receipt.at, 'an exact replay returns the same receipt');
+  assert.equal(receipts(store, 'held').length, 1, 'a second attestation adds no second receipt');
+  const view = store.settlement.view('held');
+  assert.equal(view.administrative_non_resolution, true, 'readback shows administrative non-resolution');
+  assert.notEqual(view.outcome, 'completed');
+  assert.equal(refusal(() => submit(store, 'after-3'))?.subreason, 'repair_held_capacity',
+    'attest-unable releases no capacity: the next submit is still refused for repair-held capacity');
+  store.db.close();
+});
+
+test('IsolatedRowAndAttestationSurviveRestart', () => {
+  const { store, file } = repairHeldBridge();
+  store.settlement.attestUnable('held', 'operator');
+  store.db.close();
+  const { store: again } = open({ capacity: 3, horizonMs: 10 * MIN }, file);
+  assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
+    'persistently unrecoverable cases stay visibly fault-isolated on restart');
+  assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
+  assert.equal(receipts(again, 'held').length, 1);
+  assert.equal(refusal(() => submit(again, 'after-3'))?.subreason, 'repair_held_capacity', 'the charge survives restart');
+  again.db.close();
+});
+
+test('RequesterMcpCarriesTheTypedCapacityRefusalFields', () => {
+  // dalan_submit runs the CLI and surfaces its error body; the typed fields must survive that carry unchanged.
+  const body = { code: 'settlement_capacity_full', subreason: 'repair_held_capacity', error: 'settlement_capacity_full: held' };
+  const result = cliError({ code: 1, stdout: '', stderr: JSON.stringify(body) }, 'submit', 'after-3');
+  assert.equal(result.isError, true);
+  assert.deepEqual([result.value.code, result.value.subreason], ['settlement_capacity_full', 'repair_held_capacity']);
 });
 
 test('IsolatedJobCannotBeClaimed', () => {
