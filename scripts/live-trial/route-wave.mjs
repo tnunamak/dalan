@@ -21,7 +21,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {
-  PACKET, SCENARIO_T_IDS, LIVE_STORE_METHOD, RESERVED_ROUTES, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
+  PACKET, SCENARIO_T_IDS, LIVE_STORE_METHOD, RESERVED_ROUTES, DIGEST, loadRouteRecords, receiptProblems, qualificationDecision, repoRoot,
 } from '../../qualification/route-records.mjs';
 
 const FIXTURES = ['scripts/t3-wake-fence-e2e.mjs', 'scripts/durability-e2e.mjs'];
@@ -123,16 +123,39 @@ export function fixtureReceipts(records, evidences, date = today()) {
 
 const OUTCOMES = ['passed', 'failed', 'blocked', 'inconclusive'];
 const REQUIRED_RUN = ['requester', 'worker', 'scenario', 'work_id', 'outcome', 'evidence_ref'];
+/** The serving release is a 64-hex digest, never a label: a record with anything else can never qualify. */
+function releaseProblems(records, observation) {
+  const label = 'the worker release id the serving bridge reports for that worker (src/worker-release-instructions.mjs, `worker_release`)';
+  if (!DIGEST.test(observation.serving_release_id)) throw new Error(`serving_release_id must be a 64-hex digest (${label}), not ${JSON.stringify(observation.serving_release_id)}`);
+  for (const [route, id] of Object.entries(observation.serving_release_ids ?? {})) {
+    if (!records.some(r => r.route.route_id === route)) throw new Error(`serving_release_ids names unknown route ${route}`);
+    if (!DIGEST.test(id)) throw new Error(`serving_release_ids.${route} must be a 64-hex digest (${label}), not ${JSON.stringify(id)}`);
+  }
+}
+
 /** Live receipts from the observations of the sanctioned wave, each re-read from the bridge database. */
 export function liveReceipts(records, observation, db) {
   for (const key of ['wave_id', 'issuer', 'observed_on', 'serving_release_id', 'runs'])
     if (observation[key] == null) throw new Error(`observation file lacks ${key}`);
   if (/^fixture/i.test(observation.issuer)) throw new Error('a fixture issuer cannot issue live receipts');
+  releaseProblems(records, observation);
+  const planned = new Set(pairings(records).map(p => `${p.requester}+${p.worker}`));
+  const scenarioByWork = new Map();
   const out = new Map(records.map(r => [r.route.route_id, []]));
   for (const [i, run] of observation.runs.entries()) {
     if (!OUTCOMES.includes(run.outcome)) throw new Error(`run ${i}: outcome must be one of ${OUTCOMES.join(', ')}, not ${run.outcome}`);
     for (const key of run.outcome === 'passed' ? [...REQUIRED_RUN, 'red_mutation'] : REQUIRED_RUN) if (run[key] == null) throw new Error(`run ${i} lacks ${key}`);
     if (!PACKET.includes(run.scenario) && run.scenario !== 'activation') throw new Error(`run ${i}: unknown scenario ${run.scenario}`);
+    for (const route of [run.requester, run.worker]) if (!records.some(r => r.route.route_id === route)) throw new Error(`run ${i}: unknown route ${route}`);
+    if (!planned.has(`${run.requester}+${run.worker}`))
+      throw new Error(`run ${i}: not a planned pairing: ${run.requester} + ${run.worker} (route-wave.mjs --plan lists the pairings: a requester route, then the worker it is paired with)`);
+    // One job cannot back two packet scenarios. The activation run is the submitted work woken again, so it shares the submit job.
+    if (run.scenario !== 'activation') {
+      const seen = scenarioByWork.get(run.work_id);
+      if (seen && seen.scenario !== run.scenario)
+        throw new Error(`run ${i}: work ${run.work_id} is cited for more than one scenario (${seen.scenario} in run ${seen.run}, ${run.scenario} in run ${i}); each scenario needs its own job`);
+      if (!seen) scenarioByWork.set(run.work_id, {scenario: run.scenario, run: i});
+    }
     const sides = [[run.requester, run.worker], [run.worker, run.requester]].map(([self, partner]) => {
       const record = records.find(r => r.route.route_id === self);
       if (!record) throw new Error(`run ${i}: unknown route ${self}`);
@@ -163,7 +186,7 @@ export function liveReceipts(records, observation, db) {
 export function applyMeta(record, observation) {
   const meta = observation.routes?.[record.route.route_id];
   const next = structuredClone(record);
-  next.route.serving_release_id = observation.serving_release_id;
+  next.route.serving_release_id = observation.serving_release_ids?.[record.route.route_id] ?? observation.serving_release_id;
   next.observed_on = observation.observed_on;
   if (observation.dalan_commit) next.pins.dalan_commit = observation.dalan_commit;
   if (meta) {
