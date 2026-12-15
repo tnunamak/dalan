@@ -30,6 +30,7 @@ export async function receiver({ tls, reply = (req, body) => ({ status: 204 }) }
     let body = ''; for await (const chunk of req) body += chunk;
     hits.push({ method: req.method, url: req.url, headers: req.headers, body, sni: req.socket.servername });
     const out = reply(req, body, hits.length);
+    if (out.destroy) { req.socket.destroy(); return; }
     res.writeHead(out.status, out.headers ?? {}).end(out.body ?? '');
   };
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
