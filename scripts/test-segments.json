@@ -780,5 +780,6 @@
   "node --test scripts/w2b-clarify-authority-test.mjs",
   "node scripts/w2b-clarify-authority-e2e.mjs",
   "node scripts/inbox-window-test.mjs",
-  "node scripts/w2b-question-limit-e2e.mjs"
+  "node scripts/w2b-question-limit-e2e.mjs",
+  "node scripts/w2-owner-inbox-scope-test.mjs"
 ]

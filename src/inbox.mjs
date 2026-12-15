@@ -121,6 +121,8 @@ export function formatInbox(inbox) {
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
   const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${h.reason}  (finished; waiting for its owner check to settle, then it shows here)`));
   gaps.push(...waiting);
+  // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
+  gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';

@@ -5,15 +5,21 @@ import {continuingKindOf} from './continuing-events.mjs';
 import {inboxItem} from './inbox.mjs';
 import {createW2InboxPositions,INBOX_DISPOSITION_MAP} from './w2-inbox-question.mjs';
 import {readW2Return} from './w2-return-journal.mjs';
+import {W2_OWNER} from './w2-effects.mjs';
+import {PARKED_LIST_LIMIT} from './w2-inbox-question.mjs';
 
 // One-owner bridge: the local operator-authenticated admin is the owner of the stream.
 export const OWNER_INBOX_OWNER='bridge-local-admin';
 export const OWNER_INBOX_INSTALLATION='bridge-local';
-// v3 is silent on audience/binding scope generations and the bridge has none yet: constant 1. Bump it when the
-// owner's audience or binding scope changes; a new generation starts a fresh position (nothing is lost, only re-read).
+// With no installation paired the stream keeps one constant scope: installation 'bridge-local', generation 1.
+// With one paired, its id and incarnation are the scope (inboxScopeFor); a re-pair is a new generation and starts a fresh
+// position (nothing is lost, only re-read).
 export const OWNER_INBOX_SCOPE_GENERATION=1;
 export const OWNER_INBOX_PAGE_LIMIT=64;
-const STREAM=`w2-owner-inbox-v1:g${OWNER_INBOX_SCOPE_GENERATION}`;
+const streamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${generation}`).digest('hex').slice(0,40);
+/** Effect states parked on the inbox page (v3 sets no list): refused before the host accepted, held for a stated reason, or
+ *  accepted-unknown. Each stays in the effects ledger; the inbox only shows it, with its durable reason. */
+export const OWNER_INBOX_PARKED_EFFECT_STATES=Object.freeze(['held','rejected_before_accept','uncertain']);
 const INBOX_KINDS=['completed','cancelled','blocked','question_open'];
 
 /** How a scanned event maps to a stored disposition (the ledger written in the acknowledging transaction). */
@@ -43,22 +49,50 @@ function classify(store,row) {
   return {...base,kind,visible:item!==null};
 }
 
-export function ownerInboxStream(store) {
-  const scope={owner:OWNER_INBOX_OWNER,installation:OWNER_INBOX_INSTALLATION,stream:createHash('sha256').update(STREAM).digest('hex').slice(0,40),filter:'*'};
+/**
+ * The scope of the inbox position for one caller (v3 W2.4 P1-2: "One independently scoped position per installation and scope
+ * generation"). The installation id and its incarnation come from the paired installation. A caller naming an installation
+ * that is not active is refused. With none named: the single active installation, else the constants.
+ */
+export function inboxScopeFor({db,installationId=null}) {
+  const rows=db?.prepare("SELECT installation_id,incarnation FROM w2_installations WHERE owner_ref=? AND state='active' ORDER BY paired_at_ms,installation_id").all(W2_OWNER)??[];
+  const row=installationId===null?(rows.length===1?rows[0]:null):rows.find(r=>r.installation_id===installationId);
+  if(installationId!==null&&!row) throw new Error('w2_inbox_not_authorized');
+  return row?{installation:row.installation_id,generation:row.incarnation}:{installation:OWNER_INBOX_INSTALLATION,generation:OWNER_INBOX_SCOPE_GENERATION};
+}
+
+export function ownerInboxStream(store,caller={}) {
+  const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
+  const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
   const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
       WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
-  const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound===scope,now:()=>store.nowMs(),
+  const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound.owner===scope.owner&&bound.installation===scope.installation&&bound.stream===scope.stream&&bound.filter===scope.filter,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
     recheck:(_,{sequence})=>{
       const row=store.db.prepare(sql).get(sequence-1,1);
       if(row?.seq!==sequence) return {sequence,kind:'unknown',eventId:'event_'+createHash('sha256').update(JSON.stringify(['gone',sequence])).digest('hex'),visible:false,gap:'job_expired'};
       return classify(store,row);
     },
-    readRows:(_,{after,limit})=>store.db.prepare(`SELECT seq,request_id,kind,reason FROM continuing_events
-      WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`)
-      .all(after,limit).map(row=>classify(store,row))});
+    readRows:(_,{after,limit})=>store.db.prepare(sql).all(after,limit).map(row=>classify(store,row))});
+  // Failed or held effects of this owner, oldest first, listed on every page until the ledger settles them (v3 W2.4 P2-4).
+  // They are not events: they have no position and an acknowledgement cannot accept them.
+  const parkedEffects=()=>{
+    const marks=OWNER_INBOX_PARKED_EFFECT_STATES.map(()=>'?').join(',');
+    const rows=store.db.prepare(`SELECT effect_key,request_id,event_id,action_kind,state,reason,reserved_ms FROM w2_effects
+      WHERE owner_ref=? AND state IN (${marks}) ORDER BY reserved_ms,rowid LIMIT ?`).all(W2_OWNER,...OWNER_INBOX_PARKED_EFFECT_STATES,PARKED_LIST_LIMIT+1);
+    return {list:rows.slice(0,PARKED_LIST_LIMIT).map(r=>({effectKey:r.effect_key,...(r.request_id?{requestId:r.request_id}:{}),eventId:r.event_id,kind:r.action_kind,state:r.state,reason:r.reason??'unrecorded',since:r.reserved_ms})),more:rows.length>PARKED_LIST_LIMIT};
+  };
   return {
-    read:({limit=OWNER_INBOX_PAGE_LIMIT}={})=>positions.read(scope,{limit}),
-    acknowledge:receipt=>store.inTransaction(()=>positions.acknowledge(scope,receipt)),
+    scope:{installation,generation},
+    read:({limit=OWNER_INBOX_PAGE_LIMIT}={})=>{
+      const page=positions.read(scope,{limit}), parked=parkedEffects();
+      return {...page,installation,scope_generation:generation,...(parked.list.length?{parked_effects:parked.list}:{}),...(parked.more?{parked_effects_truncated:true}:{})};
+    },
+    // A receipt made under another installation or an earlier generation is refused before it touches any position.
+    acknowledge:receipt=>{
+      if((receipt?.installation??OWNER_INBOX_INSTALLATION)!==installation||(receipt?.scope_generation??OWNER_INBOX_SCOPE_GENERATION)!==generation)
+        throw new Error('w2_inbox_not_authorized');
+      return store.inTransaction(()=>positions.acknowledge(scope,receipt));
+    },
   };
 }

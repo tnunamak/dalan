@@ -67,6 +67,7 @@ import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-retu
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds} from './w2-owner-inbox.mjs';
+import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
@@ -3365,7 +3366,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const limit=url.searchParams.get('limit');
-      const page=store.readOwnerInboxPage(limit===null?{}:{limit:Number(limit)});
+      const page=ownerInboxStream(store,{installationId:url.searchParams.get('installation')}).read(limit===null?{}:{limit:Number(limit)});
       const ids=[...new Set(page.events.map(e=>e.requestId))];
       return json(res,200,{page,states:ids.map(ownerStateRow)});
     }
@@ -3378,7 +3379,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
-      return json(res,200,store.acknowledgeOwnerInboxPage(body.receipt));
+      return json(res,200,ownerInboxStream(store,{installationId:url.searchParams.get('installation')}).acknowledge(body.receipt));
     }
     // `dalan inbox --mark-read`: record the owner read (the same marker as /get) for each owned request, returning no results.
     if(url.pathname==='/owner-mark-read'&&req.method==='POST') {
