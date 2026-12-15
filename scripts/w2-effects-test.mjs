@@ -7,6 +7,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {ALLOWED_TRANSITIONS,DAY_MS,W2_LIMITS,createW2Effects,migrateW2Effects,w2EffectFence,w2Gates} from '../src/w2-effects.mjs';
 import {ISOLATION,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,pairInstallation,depairInstallation} from '../src/w2-installation.mjs';
+import {migrateW2ReturnJournal} from '../src/w2-return-journal.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 
 const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
@@ -263,4 +264,17 @@ test('a bridge restart neither repeats a wake nor resets its caps (V2 P6/T14, v3
   assert.equal(third.state,'suppressed','the per-chain cap of 2 survives the restart');
   assert.match(third.reason,/budget_exhausted:chain/);
   assert.equal(b.db.prepare("SELECT count(*) n FROM w2_effects WHERE state IN ('reserved','sending')").get().n,2);
+});
+
+test('a job sealed native_followed never gets a receiver continuation, on any binding (v3:356, W2a-26)', t => {
+  const {db,reserve}=ledger(t);
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  migrateW2ReturnJournal(db);
+  for(const id of ['job-native','job-plain']) db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(id);
+  db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode) VALUES('job-native',3600,3600,'native_followed')").run();
+  db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode) VALUES('job-plain',3600,3600,'inbox_only')").run();
+  const native=reserve({job:'native',requestId:'job-native'});
+  assert.deepEqual([native.state,native.reason],['inbox_only','inbox_only:native_followed_exclusive']);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_effects WHERE request_id='job-native'").get().n,0,'nothing was written');
+  assert.equal(reserve({job:'plain',requestId:'job-plain'}).state,'reserved','an inbox_only job is unaffected');
 });
