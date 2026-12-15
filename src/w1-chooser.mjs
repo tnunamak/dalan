@@ -13,22 +13,29 @@ export const w1Live = () => process.env.DALAN_W1_LIVE === '1';
 export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });
 // v3 W1.1: "One persisted H,H,H,L pointer per D".
 export const W1_SERVICE_RING = Object.freeze(['H', 'H', 'H', 'L']);
-// v3 W1.1: a qualified profile proves a finite bound N from W4 admission; none exists on this
-// bridge yet, so discovery is reported unqualified and no bounded scan claim is made.
+// v3 W1.1: a qualified profile proves a finite bound N from W4 admission. The bound is the settlement capacity (below); a
+// profile that cannot prove one reports discovery_unqualified and makes no bounded scan claim.
 export const W1_DISCOVERY_BOUND_SOURCE = 'w4_admission_bound';
 // Audit ruling 12-15 R2, refined: the standing W4 admission cap is the settlement capacity; max_queued is per-submit only.
 // Every queued job holds one open settlement envelope, reserved in its submit transaction (Store.submitInTransaction ->
 // settlement.reserveInTransaction), and the next submit past the capacity is refused settlement_capacity_full. So the queued
-// positions of any domain never exceed that capacity: it is the finite bound N that v3 W1.1 asks a qualified profile to prove.
-// It is not a cap or a change on W4 admission, only read from it. A capacity cut below the open count never discards a job
-// (v3 W4.1), so N is the larger of the capacity and the positions the domain holds now: the bound never under-claims.
+// positions of an ordinary domain never exceed that capacity: it is the finite bound N that v3 W1.1 asks a qualified profile to prove.
+// It is not a cap or a change on W4 admission, only read from it. N is exactly that capacity, never inflated to what is queued now:
+// a capacity cut below the open count never discards a job (v3 W4.1), so a domain that holds more than the capacity is under-bounded
+// and reports discovery_unqualified (queued_exceeds_capacity). A pull (work-order) domain takes no settlement envelope at admission
+// (PullQueue.submit), so no cap bounds it (pull_orders_unbounded). With the go-live switch off no chooser runs (w1_not_live).
 // With no readable capacity the profile reports discovery_unqualified and makes no bounded claim.
 export const W1_DISCOVERY_N_SOURCE = 'w4_settlement_capacity';
-export function w1DiscoveryQualification({ capacity, queued = 0, m = W1_DISCOVERY_WINDOW_M, s = W1_DISCOVERY_MIN_SLICE_S } = {}) {
+export function w1DiscoveryQualification({ capacity, queued = 0, pull = false, live = true, m = W1_DISCOVERY_WINDOW_M, s = W1_DISCOVERY_MIN_SLICE_S } = {}) {
   const base = { bound_source: W1_DISCOVERY_BOUND_SOURCE, window_m: m, min_slice_s: s };
+  const unqualified = (reason_code, reason) => ({ qualified: false, state: 'discovery_unqualified', ...base, reason_code, reason });
+  if (!live) return unqualified('w1_not_live', 'W1 is not live on this bridge: no chooser runs and no bounded scan is enforced');
+  if (pull) return unqualified('pull_orders_unbounded', 'work orders take no settlement envelope at admission, so no cap bounds a pull domain and no finite bound N is proved');
   if (!Number.isSafeInteger(capacity) || capacity < 1)
-    return { qualified: false, state: 'discovery_unqualified', ...base, reason: 'no W4 settlement capacity is readable for this profile, so no finite bound N is proved and no bounded claim is made' };
-  const n = Math.max(capacity, queued);
+    return unqualified('no_settlement_capacity', 'no W4 settlement capacity is readable for this profile, so no finite bound N is proved and no bounded claim is made');
+  if (queued > capacity)
+    return { ...unqualified('queued_exceeds_capacity', `this domain holds ${queued} queued positions, more than the settlement capacity ${capacity} (a capacity cut discards nothing), so N is not proved`), capacity, queued };
+  const n = capacity;
   // v3 W1.1: each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a continuously eligible target just beyond the
   // current H waits at most the rest of that pass and one complete successor.
   const perPass = Math.ceil(n / m) * Math.ceil(m / s);
