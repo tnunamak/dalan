@@ -1602,7 +1602,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
   const offer=async()=>{
     // W1: while a failure exchange waits for ready_at, the pull gets no grant. Inside the window the grant is the exchange's.
     const exchange=store.w1Exchanges.openFor(worker,subject,connectionId);
-    if(exchange&&Date.now()<Date.parse(exchange.ready_at)) return null;
+    if(store.w1Exchanges.beforeReady(exchange)) return null;
     if(exchange&&!store.w1Exchanges.mayGrant(exchange)) store.w1Exchanges.dispose(exchange.finish_key,'expired');
     const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch

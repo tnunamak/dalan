@@ -57,6 +57,9 @@ export class W1Exchanges {
   get(key) { return this.db.prepare('SELECT * FROM w1_exchanges WHERE finish_key=?').get(key); }
   // True only while the exchange may still grant: undisposed, past ready_at, before ends_at.
   mayGrant(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at>=Date.parse(row.ready_at)&&at<Date.parse(row.ends_at); }
+  // True while a job-local-failure exchange is still before its 30 s lower edge: the pull gets no grant yet, and the exchange stays open.
+  // Reads the Store clock, the same one that stamped ready_at, never the host clock.
+  beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
   dispose(key,disposition,takenRequestId=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
     const at=this.nowMs();
