@@ -70,3 +70,25 @@ test('plain recovery through the real /get records one receipt for the stored co
     assert.deepEqual(bridge.receipts(id),[consumer],'a second read adds no second receipt');
   } finally { await bridge.stop(); }
 });
+
+test('a woken turn reads an open question and a finished result with dalan_work_recover alone (the wake prompt carries neither)',async()=>{
+  const asked='req_plainrecover_q1', done='req_plainrecover_r1', consumer='session:claude:woken-2';
+  const bridge=await bridgeUp(store=>{
+    const t=new Date().toISOString();
+    for(const id of [asked,done]) store.submit(job(id),'none',null,'owner-x',false,null,'normal',null,undefined,null,'dot',null,'none',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,consumer);
+    store.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(asked);
+    store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(asked,'QUESTION: which branch should I use?',t,'dot');
+    store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(done);
+    store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(done,'dot','claim_d',t);
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','the summary text','the full result text','report_d',?)").run(done,'claim_d',t);
+  });
+  try {
+    const route=createRequesterWorkRoute({credential:()=>{ throw new Error('no handle'); },savedOwnerCredential:()=>'owner-x',
+      call:async(raw,{token})=>{ const r=await bridge.call(raw,token); if(r.status>=400) throw new Error(r.body); return JSON.parse(r.body); }});
+    const invoke=args=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_work_recover',arguments:args}},{requesterWork:route});
+    const q=await invoke({request_id:asked,consumer});
+    assert.match(JSON.stringify(q.result?.structuredContent?.progress),/which branch should I use/,JSON.stringify(q));
+    const r=await invoke({request_id:done,consumer});
+    assert.equal(r.result?.structuredContent?.report?.result,'the full result text',JSON.stringify(r));
+  } finally { await bridge.stop(); }
+});

@@ -762,5 +762,6 @@
   "node --test scripts/plain-recover-wake-test.mjs",
   "node --test scripts/inbox-owner-unread-test.mjs",
   "node --test scripts/w2-inbox-installation-fence-test.mjs",
-  "node --test scripts/w2-owner-event-source-test.mjs"
+  "node --test scripts/w2-owner-event-source-test.mjs",
+  "node --test scripts/resume-prompt-reference-test.mjs"
 ]
