@@ -2,6 +2,24 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.83
+
+Owners see which alerts they have not read and whose finished results nobody has collected, while `dalan status` stays fast. Backups are encrypted, updates survive a busy bridge, and woken sessions find their results. Agents that hand over work get a reason and a fix for every refusal.
+
+- `dalan status` lists finished results nobody has read yet, by who was expected to read them, and the owner alerts you have not seen (blocked notes, blocked results, open questions, held work, refused notes), with the time it counted them. The counts are kept for up to a minute, so status answers quickly on a bridge with tens of thousands of jobs.
+- `dalan backup` writes an encrypted copy, the same way as the copy taken before an upgrade. A failed backup removes only the files it wrote.
+- `dalan service update` works on a busy bridge: it waits for a long database migration instead of rolling back, works when you set a longer claim lease, and its self-check never sends an alert to your real thread. `dalan doctor` says a busy service is busy, not out of date.
+- `dalan restore FILE --yes` works after the service has been stopped. A copy is refused when the record before its checkpoint is gone.
+- Wake on result reaches sessions on a bridge installed as a service, on a bridge outside the default home, and on the default Claude Code account, and the woken session sees your files with the login it had. `dalan wake on` says plainly that this release never starts a session by itself; automatic session restarts stay off.
+- Requesters: a version 2 job can be corrected; every consumer and action refusal says why and how to fix it; an agent that puts `action` inside the assignment is told to move it, and only where the job would fail anyway; an artifact can be read by the id in its ready event however the job was sent; an offer pinned to a missing commit says why it was refused.
+- A job whose inputs the bridge cannot carry, or whose `execution_scope` is not `read-only` or `implementation`, is refused when you send it instead of running without a repository or a scope.
+- When a protocol worker's final report arrives after its job's deadline, the report and its change are kept as a sealed patch that nothing applies or checks, and the result says so.
+- Workers are offered only jobs they can start now, can tell whether a job's slot is their own, and see whether their earlier checks verifiably stopped. A worker's claim records the MCP session it was granted on.
+- Publishing checks the repository and who opened a pull request before it trusts either. Owner verification says plainly why it cannot run on a repository that tracks files marked sensitive.
+- Older Dalan callers keep working in this release: a job with no named consumer is still sent, with a warning, and jobs already waiting still start. From 0.9.84 such a submit is refused with "update the Dalan plugin".
+- The W1 fair claim order and pool cap still ship switched off (`DALAN_W1_LIVE`).
+- The bridge database moves from schema 86 to 88 on first start. The migration rewrites the database file, so the first status call after the upgrade is slower once. Earlier versions cannot open the upgraded database: to go back, restore the pre-upgrade copy with `dalan restore`.
+
 ## 0.9.82
 
 Status, owner calls and submits answer again on a busy bridge. In 0.9.81, a bridge with tens of thousands of finished jobs recounted them for every status call, so the bridge stayed fully busy and owner calls timed out. 0.9.82 keeps those counts for up to a minute, so the job counts that status shows can be up to a minute old.

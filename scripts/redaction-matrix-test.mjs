@@ -142,7 +142,7 @@ const SINKS={
     return all;
   },
   worker:async cell=>{
-    const assignment={schema_version:1,request_id:'req-matrix-0001',brief:`deploy with ${cell.text}`,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'implementation'};
+    const assignment={schema_version:1,request_id:'req-matrix-0001',brief:`deploy with ${cell.text}`,inputs:[],expected_output:'one result',execution_scope:'implementation'};
     try {await validateSubmissionAsync(assignment,{worker:'dot'});return 'admitted';}
     catch(error) {return /hard sensitive content exclusion/.test(error.message)?'[refused]':`admitted: ${error.message}`;}
   },

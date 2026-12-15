@@ -1,0 +1,287 @@
+import { randomUUID } from 'node:crypto';
+import { encodePublicationRef } from './publication-ref.mjs';
+import { continuingEvent } from './continuing-events.mjs';
+
+// v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
+// claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
+// every call here is one short transaction, and a caller sends to the forge only after a positive reply from `reserve`.
+// This is the ledger, not a second idempotency service: the audit log (materialize-audit.jsonl) stays, the ledger is the authority.
+export const PUBLICATION_ISSUE_MS = 10 * 60 * 1000;     // no fresh dispatch after this (v3:487: at most 15 minutes from the intent)
+export const PUBLICATION_RECONCILE_MS = 15 * 60 * 1000; // an unresolved uncertain stage becomes publication_indeterminate here
+export const PUBLICATION_CLAIM_MS = 2 * 60 * 1000;      // a dispatch claim not settled this long is treated as possibly sent
+export const PUBLICATION_STAGES = Object.freeze(['reserved_branch', 'dispatched_branch', 'observed_branch', 'reserved_draft', 'dispatched_draft', 'observed_draft', 'dispatch_uncertain']);
+export const PUBLICATION_TERMINALS = Object.freeze(['published', 'refused_before_write', 'no_change', 'publication_indeterminate', 'observed_conflict']);
+export const PUBLICATION_RESOLUTIONS = Object.freeze(['accept_observed', 'proved_nonapplication', 'abandon_with_tombstone']);
+// The effect each stage has reached: 0 nothing sent, 1 branch reserved, 2 branch sent, 3 branch seen, 4 draft reserved, 5 draft sent, 6 draft seen.
+const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_branch: 3, reserved_draft: 4, dispatched_draft: 5, observed_draft: 6 });
+const sha40 = /^[a-f0-9]{40}$/, requestPattern = /^[-\w]{8,128}$/, repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
+const refuse = (code, extra = {}) => ({ ok: false, code, ...extra });
+
+export const publicationOperationId = (requestId, generation) => requestId + '~' + generation;
+export const publicationRequestOf = opId => { const match = /^([-\w]{8,128})~[1-9]\d{0,8}$/.exec(opId ?? ''); return match ? match[1] : null; };
+
+export function migratePublicationOperations(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS publication_operations(
+      op_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>=1),
+      repo TEXT NOT NULL, intent_sha256 TEXT NOT NULL CHECK(length(intent_sha256)=64), intent_fields TEXT NOT NULL,
+      branch_ref TEXT NOT NULL UNIQUE, commit_oid TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 1,
+      stage TEXT NOT NULL CHECK(stage IN ('reserved_branch','dispatched_branch','observed_branch','reserved_draft','dispatched_draft','observed_draft','dispatch_uncertain')),
+      prior_stage TEXT, uncertain_stage TEXT CHECK(uncertain_stage IS NULL OR uncertain_stage IN ('branch','draft')),
+      claim_id TEXT, claim_stage TEXT CHECK(claim_stage IS NULL OR claim_stage IN ('branch','draft')), claim_expires_ms INTEGER,
+      terminal TEXT CHECK(terminal IS NULL OR terminal IN ('published','refused_before_write','no_change','publication_indeterminate','observed_conflict')),
+      terminal_ms INTEGER, terminal_detail TEXT,
+      issue_deadline_ms INTEGER NOT NULL, reconcile_deadline_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+      pr_url TEXT, resolution TEXT, tombstone INTEGER NOT NULL DEFAULT 0 CHECK(tombstone IN (0,1)),
+      UNIQUE(request_id,generation),
+      CHECK(issue_deadline_ms<=created_ms+900000 AND reconcile_deadline_ms<=created_ms+900000 AND reconcile_deadline_ms>=issue_deadline_ms));
+    CREATE TABLE IF NOT EXISTS publication_observations(
+      op_id TEXT NOT NULL REFERENCES publication_operations(op_id), revision INTEGER NOT NULL CHECK(revision>=1),
+      at_ms INTEGER NOT NULL, kind TEXT NOT NULL, stage TEXT, data TEXT NOT NULL, notice TEXT,
+      PRIMARY KEY(op_id,revision));
+    CREATE TRIGGER IF NOT EXISTS publication_observations_append_only_update BEFORE UPDATE ON publication_observations
+      BEGIN SELECT RAISE(ABORT,'publication_observations_append_only'); END;
+    CREATE TRIGGER IF NOT EXISTS publication_observations_append_only_delete BEFORE DELETE ON publication_observations
+      BEGIN SELECT RAISE(ABORT,'publication_observations_append_only'); END;
+    CREATE TRIGGER IF NOT EXISTS publication_operations_intent_fixed BEFORE UPDATE OF op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,issue_deadline_ms,reconcile_deadline_ms,created_ms ON publication_operations
+      BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS publication_operations_no_delete BEFORE DELETE ON publication_operations
+      BEGIN SELECT RAISE(ABORT,'publication_operations_kept'); END;`);
+}
+
+const isOid = value => typeof value === 'string' && sha40.test(value);
+
+export function createPublicationOperations({ db, clock, transaction }) {
+  const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
+  const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
+  const revisionOf = opId => db.prepare('SELECT COALESCE(MAX(revision),0) AS n FROM publication_observations WHERE op_id=?').get(opId).n;
+  const rankOf = op => RANK[op.stage] ?? RANK[op.prior_stage] ?? 0;
+  const priorEffect = op => {
+    const rank = rankOf(op);
+    return rank >= 6 ? 'draft_observed' : rank >= 5 ? 'draft_sent' : rank >= 3 ? 'branch_observed' : rank >= 2 ? 'branch_sent' : 'none';
+  };
+
+  // The linked-evidence notice (v3:495): one idempotent typed event in the requester's feed when the job has a W2 return binding.
+  // It names no new terminal and wakes nobody. A job with no binding records that the notice had no destination.
+  function noticeFor(op, revision, stage) {
+    const binding = db.prepare('SELECT 1 FROM w2_return_binding WHERE request_id=?').get(op.request_id);
+    if (!binding) return 'no_destination';
+    // One notice per stage of evidence: the same fact read back again appends an observation and no second notice.
+    if (db.prepare("SELECT 1 FROM publication_observations WHERE op_id=? AND stage=? AND notice='enqueued'").get(op.op_id, stage)) return 'already_noticed';
+    const reason = 'op:' + op.op_id + ':r' + revision;
+    if (!db.prepare("SELECT 1 FROM continuing_events WHERE request_id=? AND kind='publication_evidence' AND reason=?").get(op.request_id, reason)) {
+      continuingEvent(db, op.request_id, 'publication_evidence', new Date(clock()).toISOString(), null, reason);
+    }
+    return 'enqueued';
+  }
+
+  function appendObservation(op, kind, stage, data, { notice = false } = {}) {
+    const revision = revisionOf(op.op_id) + 1;
+    db.prepare('INSERT INTO publication_observations(op_id,revision,at_ms,kind,stage,data,notice) VALUES(?,?,?,?,?,?,?)')
+      .run(op.op_id, revision, clock(), kind, stage, JSON.stringify(data), notice ? noticeFor(op, revision, stage) : null);
+    return revision;
+  }
+  const setTerminal = (op, terminal, detail) => {
+    if (op.terminal) return;
+    db.prepare('UPDATE publication_operations SET terminal=?,terminal_ms=?,terminal_detail=? WHERE op_id=? AND terminal IS NULL')
+      .run(terminal, clock(), JSON.stringify(detail ?? {}), op.op_id);
+  };
+  // A claim that was never settled, or an uncertain stage past its bound, is resolved here by the Store clock, on any touch of the row.
+  function sweep(op) {
+    const now = clock();
+    if (op.terminal) return get(op.op_id);
+    if (op.claim_id && now >= op.claim_expires_ms) {
+      db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=claim_stage,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run(op.op_id);
+      appendObservation(op, 'dispatch_uncertain', op.claim_stage, { reason: 'claim_not_settled' });
+      op = get(op.op_id);
+    }
+    if (op.stage === 'dispatch_uncertain' && now >= op.reconcile_deadline_ms) {
+      setTerminal(op, 'publication_indeterminate', { stage: op.uncertain_stage, target: op.branch_ref, prior_effect: priorEffect(op), fence: 'retained' });
+      op = get(op.op_id);
+    }
+    return op;
+  }
+  const view = op => {
+    if (!op) return null;
+    const detail = op.terminal_detail ? JSON.parse(op.terminal_detail) : null;
+    return {
+      op_id: op.op_id, request_id: op.request_id, generation: op.generation, repo: op.repo, branch_ref: op.branch_ref, commit_oid: op.commit_oid,
+      intent_sha256: op.intent_sha256, intent_fields: JSON.parse(op.intent_fields), epoch: op.epoch, stage: op.stage, uncertain_stage: op.uncertain_stage,
+      prior_effect: priorEffect(op), terminal: op.terminal, terminal_detail: detail, issue_deadline_ms: op.issue_deadline_ms,
+      reconcile_deadline_ms: op.reconcile_deadline_ms, created_ms: op.created_ms, pr_url: op.pr_url, tombstone: op.tombstone === 1,
+      resolution: op.resolution ? JSON.parse(op.resolution) : null,
+      observations: db.prepare('SELECT revision,at_ms,kind,stage,data,notice FROM publication_observations WHERE op_id=? ORDER BY revision').all(op.op_id)
+        .map(row => ({ ...row, data: JSON.parse(row.data) })),
+    };
+  };
+  const checkIntent = input => {
+    const fields = input?.fields;
+    let encoded;
+    try { encoded = encodePublicationRef(fields); } catch (error) { return refuse('intent_invalid', { message: error.message }); }
+    if (!requestPattern.test(input.request_id ?? '') || !Number.isSafeInteger(fields[9]) || !repoPattern.test(input.repo ?? '')) return refuse('intent_invalid', { message: 'request, generation and repository are required' });
+    if (!isOid(fields[10])) return refuse('intent_invalid', { message: 'candidate commit is required' });
+    // The intent names this job and this repository; a caller cannot reserve one job's ref under another's.
+    if (fields[8] !== input.request_id || input.repo.toLowerCase() !== fields[2] + '/' + fields[3]) return refuse('intent_invalid', { message: 'the intent does not name this job and repository' });
+    return { encoded, fields };
+  };
+
+  return {
+    show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
+    forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
+      .map(row => get(row.op_id)).map(view),
+
+    // Insert the intent (first call) and claim the next stage. Granted only when nothing else can be in flight, nothing ended the
+    // operation and the deadline allows a fresh dispatch. Every refusal leaves zero writes to the forge to be made by the caller.
+    reserve: input => transaction(() => {
+      const stage = input?.stage;
+      if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
+      const checked = checkIntent(input);
+      if (checked.ok === false) return checked;
+      const { encoded, fields } = checked;
+      const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
+      const held = byRef(encoded.ref);
+      let op = held ?? get(opId);
+      if (!op) {
+        if (stage !== 'branch') return refuse('stage_order', { message: 'a draft needs its branch first' });
+        db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
+          claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?)`)
+          .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
+            now + PUBLICATION_ISSUE_MS, now + PUBLICATION_RECONCILE_MS, now);
+        op = get(opId);
+        return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
+      }
+      // The same ref, or the same (job, generation), is held by a different immutable intent: refuse, never overwrite or suffix.
+      if (held && held.intent_sha256 !== encoded.sha256) return refuse('ref_held_by_other_intent', { op: view(op) });
+      if (!held) return refuse('generation_conflict', { op: view(op) });
+      op = sweep(op);
+      if (op.tombstone === 1) return refuse('tombstoned', { op: view(op) });
+      if (op.terminal === 'published' && stage === 'branch') {
+        // Published once and absent now: an external deletion. Report it, never recreate the ref (v3:478).
+        appendObservation(op, 'branch_head', 'branch', { head: null, drifted: true });
+        return refuse('branch_drifted', { op: view(op) });
+      }
+      if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
+      if (op.claim_id) return refuse('claim_active', { op: view(op) });
+      if (op.stage === 'dispatch_uncertain') {
+        if (stage === 'branch') appendObservation(op, 'branch_head', 'branch', { head: null });
+        return refuse('dispatch_uncertain', { stage: op.uncertain_stage, op: view(op) });
+      }
+      if (stage === 'branch') {
+        // A branch that was already sent or seen and is absent now is drifted, not missing: no second push.
+        appendObservation(op, 'branch_head', 'branch', { head: null, drifted: rankOf(op) >= 2 });
+        return rankOf(op) >= 2 ? refuse('branch_drifted', { op: view(op) }) : refuse('claim_unavailable', { op: view(op) });
+      }
+      if (rankOf(op) !== 3) return refuse(rankOf(op) > 3 ? 'draft_already_dispatched' : 'stage_order', { op: view(op) });
+      if (now >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
+      db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=? WHERE op_id=?")
+        .run(op.stage, randomUUID(), now + PUBLICATION_CLAIM_MS, op.op_id);
+      op = get(op.op_id);
+      return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
+    }),
+
+    // The outcome of the one send under a claim. `sent` means the forge answered positively; `unknown` means no answer or a lost one.
+    settle: input => transaction(() => {
+      const op = get(input?.op_id);
+      if (!op) return refuse('no_operation');
+      if (!op.claim_id || op.claim_id !== input.claim) return refuse('claim_not_active', { op: view(sweep(op)) });
+      if (!['sent', 'unknown'].includes(input.outcome)) return refuse('outcome_invalid');
+      const was = op.claim_stage;
+      if (input.outcome === 'sent') {
+        db.prepare("UPDATE publication_operations SET stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run('dispatched_' + was, op.op_id);
+      } else {
+        db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run(was, op.op_id);
+        appendObservation(op, 'dispatch_uncertain', was, { reason: 'no_positive_reply' });
+      }
+      return { ok: true, op: view(sweep(get(op.op_id))) };
+    }),
+
+    // Evidence read from the forge. Append-only. An exact match for the stored intent moves the stage forward; a contradictory head ends the
+    // lineage; an absent branch decides nothing. Late exact evidence on an indeterminate operation also enqueues the linked notice.
+    observe: input => transaction(() => {
+      let op = get(input?.op_id);
+      if (!op) return { ok: true, recorded: false, reason: 'no_operation' };
+      op = sweep(op);
+      const kind = input.kind;
+      if (kind === 'branch_head') {
+        const head = input.head ?? null;
+        if (head !== null && !isOid(head)) return refuse('observation_invalid');
+        const exact = head === op.commit_oid;
+        const late = op.terminal === 'publication_indeterminate' && exact && op.uncertain_stage === 'branch';
+        const revision = appendObservation(op, 'branch_head', 'branch', { head, exact }, { notice: late });
+        if (exact) {
+          // An exact head on the remote proves the send landed, even if its settle reply was lost: the claim is spent.
+          // Once the operation ended as indeterminate, a late exact read-back is evidence and a notice; the owner accepts it (resolve).
+          const promote = !op.terminal && (['reserved_branch', 'dispatched_branch'].includes(op.stage) || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'branch'));
+          if (promote) db.prepare("UPDATE publication_operations SET stage='observed_branch',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run(op.op_id);
+        } else if (head !== null && (rankOf(op) >= 2 || op.stage === 'dispatch_uncertain' || op.claim_id) && !op.terminal) {
+          setTerminal(op, 'observed_conflict', { stage: 'branch', expected: op.commit_oid, observed: head });
+        }
+        return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
+      }
+      if (kind === 'draft') {
+        const exact = input.exact === true && typeof input.pr_url === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(input.pr_url);
+        const attributable = (RANK[op.stage] ?? 0) >= 4 || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft');
+        const late = op.terminal === 'publication_indeterminate' && exact && attributable && op.uncertain_stage === 'draft';
+        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32) }, { notice: late });
+        if (exact && attributable) {
+          const promote = !op.terminal && (['reserved_draft', 'dispatched_draft'].includes(op.stage) || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
+          if (promote) db.prepare("UPDATE publication_operations SET stage='observed_draft',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL,pr_url=? WHERE op_id=?").run(input.pr_url, op.op_id);
+        }
+        return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
+      }
+      if (kind === 'provider_nonapplication') {
+        // Affirmative provider evidence that a stage did not apply; absence of a record is never this.
+        if (!['branch', 'draft'].includes(input.stage) || !text(input.evidence, 300)) return refuse('observation_invalid');
+        const revision = appendObservation(op, 'provider_nonapplication', input.stage, { evidence: text(input.evidence, 300) });
+        return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
+      }
+      return refuse('observation_invalid');
+    }),
+
+    // The caller finished its work and read back an exact result: end the operation as published.
+    complete: input => transaction(() => {
+      let op = get(input?.op_id);
+      if (!op) return refuse('no_operation');
+      op = sweep(op);
+      if (op.terminal) return op.terminal === 'published' ? { ok: true, op: view(op) } : refuse('terminal', { terminal: op.terminal, op: view(op) });
+      if (op.claim_id || rankOf(op) < 3 || op.stage === 'dispatch_uncertain') return refuse('not_complete', { op: view(op) });
+      setTerminal(op, 'published', { stage: op.stage });
+      return { ok: true, op: view(get(op.op_id)) };
+    }),
+
+    // The owner settles an uncertain or indeterminate stage (v3:496). None of these writes to the forge.
+    resolve: input => transaction(() => {
+      let op = get(input?.op_id);
+      if (!op) return refuse('no_operation');
+      op = sweep(op);
+      const action = input.action, reason = text(input.reason, 500);
+      if (!PUBLICATION_RESOLUTIONS.includes(action)) return refuse('resolution_invalid');
+      if (!reason) return refuse('reason_required');
+      if (op.resolution) return JSON.parse(op.resolution).action === action ? { ok: true, op: view(op), repeated: true } : refuse('already_resolved', { op: view(op) });
+      if (op.stage !== 'dispatch_uncertain') return refuse('nothing_to_resolve', { op: view(op) });
+      const stage = op.uncertain_stage, seen = db.prepare('SELECT kind,data FROM publication_observations WHERE op_id=? ORDER BY revision DESC').all(op.op_id)
+        .map(row => ({ kind: row.kind, data: JSON.parse(row.data) }));
+      const resolution = { action, reason, at_ms: clock(), stage };
+      if (action === 'accept_observed') {
+        // Only an effect that matches the stored intent exactly. A look-alike, an absence or a different head is refused.
+        const match = stage === 'branch' ? seen.find(row => row.kind === 'branch_head' && row.data.exact === true)
+          : seen.find(row => row.kind === 'draft' && row.data.exact === true);
+        if (!match) return refuse('observation_does_not_match', { op: view(op) });
+        db.prepare("UPDATE publication_operations SET stage=?,uncertain_stage=NULL,pr_url=COALESCE(?,pr_url),resolution=? WHERE op_id=?")
+          .run('observed_' + stage, stage === 'draft' ? match.data.pr_url : null, JSON.stringify(resolution), op.op_id);
+      } else if (action === 'proved_nonapplication') {
+        if (!seen.some(row => row.kind === 'provider_nonapplication')) return refuse('no_affirmative_observation', { op: view(op) });
+        // The stage did not apply. The old claim stays closed: no automatic second attempt for this lineage.
+        const back = op.prior_stage ?? 'reserved_branch', neverSent = (RANK[op.prior_stage] ?? 0) < 2;
+        db.prepare('UPDATE publication_operations SET stage=?,uncertain_stage=NULL,resolution=? WHERE op_id=?').run(back, JSON.stringify(resolution), op.op_id);
+        if (neverSent) setTerminal(op, 'refused_before_write', { stage, proved: 'nonapplication' });
+      } else {
+        // Ends routine reconciliation, keeps the ref fenced and records that a late effect or duplicate may still appear.
+        db.prepare('UPDATE publication_operations SET tombstone=1,resolution=? WHERE op_id=?').run(JSON.stringify({ ...resolution, residual_risk: 'late_effect_or_duplicate' }), op.op_id);
+        setTerminal(op, 'publication_indeterminate', { stage, target: op.branch_ref, prior_effect: priorEffect(op), fence: 'retained', abandoned: true });
+      }
+      return { ok: true, op: view(get(op.op_id)) };
+    }),
+  };
+}

@@ -61,6 +61,7 @@ const TOOLS={
 // worker's live current claim on its job and re-checks claim_id and epoch while the run lasts (lent-tools stillCurrent).
 const REGISTRY_HANDLERS={
   scoped_input_artifact:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertClaim(requestId,claimId,subject,worker)'},
+  bounded_archive_read:{kind:'claim_edge',file:'src/server.mjs',entry:'const claim=store.assertClaim(requestId,claimId,subject,worker);\n    store.assertMutationConnection(requestId,claim,connection);\n    return [requestId,claim.claim_id,claim.epoch,subject,connection];'},
   worker_refusal:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertFinishClaim(args.request_id,args.claim_id,subject,worker)'},
   worker_question:{kind:'claim_edge',file:'src/server.mjs',entry:'store.assertClaim(args.request_id,args.claim_id,subject,worker)'},
   snapshot_read:{kind:'claim_edge',file:'src/lent-snapshot.mjs',entry:'store.assertClaim(request, args.claim_id, subject, worker)'},
@@ -74,13 +75,13 @@ const REGISTRY_HANDLERS={
 // public). /a2a-worker/step: operator-driven bridge-as-worker; its adapter asserts the claim (a2a-worker-adapter.mjs).
 // /protocol/service/: capability-header protocol services for native protocol jobs.
 const WORKER_HTTP={'/a2a-worker/step':'operator_driven_claim_edge','/protocol/service/':'protocol_capability'};
-const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
+const NON_WORKER_HTTP=new Set(['/workers/modes','/settlement','/inputs','/retire/reviews','/retire/policy','/retire/decide','/retire/relink','/owner-inbox','/owner-inbox/ack','/worker/removed','/protocol/ack','/reject','/reconcile','/local-attachments/verify','/local-attachments/apply-material','/local-attachments/applied','/a2a','/a2a/agent-card','/abandon','/allocator-holds','/accept','/admission','/answer','/artifact','/audit',
   '/backfill-objectives','/break','/breaks','/break-usage-backfill','/cancel','/cancel-grace','/cancel-if-queued','/claims',
   '/connect/','/connect/add-client','/connect/allow-callback','/connect/approve','/connect/cleanup-self-check','/connect/clients',
   '/connect/approved','/connect/list','/connect/pending','/connect/remove-client','/connect/reset','/connect/revoke','/connect/signal-token',
   '/connect/start','/connect/stop','/continuing/decline','/continuing/events','/continuing/inbox','/continuing/inbox/ack','/continuing/questions','/decide','/doctor/snapshot','/get','/grants',
   '/learned','/lifecycle','/metrics','/note','/notify-pending','/notify-reconcile','/owner-mark-read','/owner-recent-jobs',
-  '/owner-states','/pause','/pool','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
+  '/owner-states','/pause','/pool','/publication/complete','/publication/observe','/publication/reserve','/publication/resolve','/publication/settle','/publication/show','/protocol/inbox','/protocol/wait','/questions','/quiesce','/relationships','/relationships/end',
   '/relationships/publish','/requester-capabilities','/result-ack','/resume','/runs','/runs/','/service-check','/status',
   '/subagent','/submit','/submit-preview','/tell','/tools','/tools/','/tools/save','/tools/saved','/tools/unsave','/untell','/use','/w2/wake/','/confirmation',
   '/verify-stops','/wait','/.well-known/oauth-protected-resource']);

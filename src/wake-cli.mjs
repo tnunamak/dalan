@@ -1,21 +1,28 @@
 // `dalan wake` (the owner's switch, and the SessionStart hook's record) and `dalan resume-run` (the runner the bridge starts).
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
+import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The caps are the
  *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
 export function wakeStatus({configDir},bridge=null) {
   const config=readWakeConfig(configDir), {continue:limits}=W2_LIMITS;
-  const qualified=bridge?.live===true;
-  return {enabled:qualified&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
-    ...(bridge&&!qualified?{reason:bridge.reason??'unknown'}:{}),clarify:bridge?.clarify===true,
+  // Qualified means both: continuation is live on this bridge AND its installation is qualified (isolated account, v3:374).
+  // A same-UID installation still wakes when on, but its status must never read as qualified.
+  const live=bridge?.live===true, qualified=live&&bridge.installation?.qualified===true;
+  return {enabled:live&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
+    ...(bridge&&!live?{reason:bridge.reason??'unknown'}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
     installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:config.harnesses,
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
-const unavailable=(reason,fix)=>Object.assign(new Error(`${continuationUnavailableReason} (${reason})`),{code:CONTINUATION_UNAVAILABLE,
+// The release switch is off (v3 Amendment 5 item 2): its own code, not "not set up here", since no setup lifts it.
+const unavailable=(reason,fix)=>Object.assign(new Error(reason===AUTO_CONTINUATION_REFUSAL
+  ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason})`),
+  {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
@@ -85,12 +92,18 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
   const target=inspectClaudeSession({dataDir,sessionId});
   if(target.state!=='active') throw new Error(`session is ${target.state}`);
-  const {cwd,config_dir:configDir,transcript_path:file}=target.record;
+  const {cwd,config_dir:configDir,config_explicit:explicit,home,transcript_path:file}=target.record;
+  // Start claude as the session was started. CLAUDE_CONFIG_DIR only if the session named one (a record from before the flag
+  // did): an explicit value changes where Claude Code reads its login (on macOS a different Keychain entry). Otherwise the
+  // session's own HOME, with CLAUDE_CONFIG_DIR removed.
+  // Either way the turn gets the session's own HOME, so its tools (git, gh, ssh) see the owner's files, not the bridge home.
+  const named=explicit!==false&&configDir, {CLAUDE_CONFIG_DIR:_inherited,...base}=env;
+  const childEnv={...base,...(home&&path.isAbsolute(home)?{HOME:home}:{}),...(named?{CLAUDE_CONFIG_DIR:configDir}:{})};
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null;
   const sawMarker=markerWatcher(file,from,marker);
   const child=spawn('claude',[`--resume=${sessionId}`,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
-    cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:{...env,...(configDir?{CLAUDE_CONFIG_DIR:configDir}:{})}});
+    cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:childEnv});
   child.once('error',error=>{ failed=error; });
   child.once('exit',code=>{ if(code!==0) failed=new Error(`claude exited ${code}`); });
   const deadline=Date.now()+timeoutMs;

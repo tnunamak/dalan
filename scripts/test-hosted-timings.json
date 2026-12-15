@@ -586,5 +586,7 @@
   "timeout --kill-after=5s 360s nice -n 10 node --test scripts/dalan-try-test.mjs": 192,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-http-test.mjs": 5.9,
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 scripts/claim-statechart-test.mjs": 1.9,
-  "timeout --kill-after=5s 90s nice -n 10 node --test scripts/prepared-dependencies-host-test.mjs": 1.7
+  "timeout --kill-after=5s 90s nice -n 10 node --test scripts/prepared-dependencies-host-test.mjs": 1.7,
+  "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs": 40,
+  "node scripts/status-query-plan-test.mjs": 6
 }

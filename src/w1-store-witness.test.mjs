@@ -1,0 +1,151 @@
+// v3 W1.3 rows W1-35, W1-36, W1-37: the Store is the one writer of W1 charge state. A second connection or a raw sqlite3
+// writer cannot insert, change or delete claims and holds, and history cannot be deleted or backdated.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { Store } from './store.mjs';
+import { W1_PROTECTED_WRITES } from './w1-store-witness.mjs';
+
+const home=await mkdtemp(join(tmpdir(),'dalan-w1-witness-'));
+const MIN=60000,HOUR=3600000;
+const base={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90000,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN,maxClaimsPerHour:30,maxToolCallsPerHour:330,maxResponseBytesPerHour:2500000,maxDispatchPerHour:30};
+const payload=id=>({schema_version:1,request_id:id,brief:`witness ${id}`,inputs:[],expected_output:'findings',execution_scope:'read-only'});
+let n=0;
+// opaque: the hold's fence refusal is one the bridge cannot clear (as for a native protocol job), so expiry holds the claim.
+function fixture({opaque=true}={}) {
+  const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
+  const file=join(home,`s${n++}.db`);
+  const s=new Store(file,{now:()=>clock.now,capacity:3,limits:base});
+  if(opaque) s.fenceRefusal=()=>'native_protocol_job';
+  s.startedMs=clock.now-HOUR;
+  return {s,clock,file};
+}
+const claim=(s,id,acq)=>s.claim(id,'dot','local-principal',3,null,'dot',acq);
+const submit=(s,id)=>s.submit(payload(id),{mode:'none'},'','owner');
+const raw=file=>new DatabaseSync(file);
+// A second connection has no witness function at all; the Store's own connection meets the transition rules in the triggers.
+const refused=(db,sql,...args)=>assert.throws(()=>db.prepare(sql).run(...args),/no such function: w1_|requires|retained|append-only|keeps|cannot|advance|immutable|must/,sql);
+function heldClaim(s,clock,id) {
+  submit(s,id); const c=claim(s,id,`acq-${id}`);
+  clock.now+=HOUR+MIN;
+  assert.deepEqual(s.sweepStaleLeases().held,[id]);
+  return c;
+}
+
+test('a second connection cannot insert, update or delete claims or holds, though it can read them', ()=>{
+  const {s,clock,file}=fixture();
+  const c=heldClaim(s,clock,'a');
+  const other=raw(file);
+  try {
+    assert.equal(other.prepare('SELECT count(*) n FROM claims').get().n,1,'reads are open');
+    refused(other,"UPDATE claims SET state='abandoned' WHERE request_id='a'");
+    refused(other,'UPDATE claims SET lease_deadline_at=? WHERE request_id=?','2099-01-01T00:00:00.000Z','a');
+    refused(other,'DELETE FROM claims WHERE request_id=?','a');
+    refused(other,"INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES('x','x','x','2026-12-14T00:00:00.000Z')");
+    refused(other,'UPDATE stop_unproved_holds SET resolved_at=?,resolution=? WHERE request_id=?','2026-12-14T03:00:00.000Z','stop_proved','a');
+    refused(other,'DELETE FROM stop_unproved_holds WHERE request_id=?','a');
+    refused(other,"INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at) VALUES('a','zz',9,'dot','s','r','2030-01-01T00:00:00.000Z')");
+    refused(other,"UPDATE w1_debt_reviews SET state='retained' WHERE request_id='a'");
+    refused(other,"UPDATE w1_retirement_policy SET enabled=1");
+    refused(other,"INSERT INTO w1_retirement_policy(pool,generation,updated_at,updated_by) VALUES('dot',1,'2026-12-14T00:00:00.000Z','operator')");
+    refused(other,"UPDATE w1_pools SET cap_k=64");
+  } finally { other.close(); }
+  const row=s.db.prepare('SELECT state,epoch,claim_id FROM claims WHERE request_id=?').get('a');
+  assert.deepEqual({...row},{state:'active',epoch:1,claim_id:c.claim_id},'nothing changed');
+  assert.equal(s.db.prepare('SELECT resolved_at FROM stop_unproved_holds WHERE request_id=?').get('a').resolved_at,null);
+});
+
+test('the Store still runs claim, finish, lease expiry hold, cancel and retirement', ()=>{
+  const {s,clock}=fixture();
+  submit(s,'done'); const c=claim(s,'done','acq-done');
+  assert.ok(s.finish('done',c.claim_id,'completed','done','result').receipt_id);
+  submit(s,'gone'); claim(s,'gone','acq-gone');
+  s.cancel('gone','owner stop');
+  const held=heldClaim(s,clock,'held');
+  assert.equal(s.db.prepare('SELECT resolved_at FROM stop_unproved_holds WHERE request_id=?').get('held').resolved_at,null);
+  s.setRetirementPolicy('dot',{generation:0,actor:'operator',enabled:true});
+  const review=s.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id='held'").get();
+  clock.now=Date.parse(review.cooling_until)+MIN;
+  const out=s.retire(review.review_id,{actor:'operator',generation:1});
+  assert.equal(out.review.state,'retired_risk_accepted');
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status,'queued');
+  const next=claim(s,'held','acq-held-2');
+  assert.equal(next.epoch,held.epoch+1,'a takeover moves one epoch');
+});
+
+test('every charge transition leaves an append-only log row with its previous state', ()=>{
+  const {s,clock,file}=fixture();
+  const c=heldClaim(s,clock,'a');
+  const log=s.db.prepare('SELECT * FROM w1_store_witness_log WHERE request_id=? ORDER BY seq').all('a').map(r=>r.operation);
+  assert.deepEqual(log,['claim_grant','hold_open']);
+  s.releaseWorkerClaim('a',c.claim_id,c.epoch,'giving it back');
+  claim(s,'a','acq-2');
+  const ops=s.db.prepare('SELECT operation,previous_epoch,epoch,witness FROM w1_store_witness_log WHERE request_id=? ORDER BY seq').all('a');
+  assert.ok(ops.some(r=>r.operation==='claim_takeover'&&r.previous_epoch===1&&r.epoch===2));
+  assert.ok(ops.every(r=>['store_transaction','store_connection'].includes(r.witness)));
+  assert.ok(ops.some(r=>r.operation==='hold_resolve'));
+  refused(s.db,"UPDATE w1_store_witness_log SET operation='x'");
+  refused(s.db,'DELETE FROM w1_store_witness_log');
+  const other=raw(file);
+  try { refused(other,"INSERT INTO w1_store_witness_log(at,witness,operation,subject_table,request_id) VALUES('t','w','o','claims','a')"); } finally { other.close(); }
+});
+
+test('history cannot be deleted or backdated, and generations only move forward', ()=>{
+  const {s,clock}=fixture();
+  heldClaim(s,clock,'a');
+  refused(s.db,'DELETE FROM claims WHERE request_id=?','a');
+  refused(s.db,'DELETE FROM stop_unproved_holds WHERE request_id=?','a');
+  refused(s.db,'DELETE FROM w1_debt_reviews WHERE request_id=?','a');
+  refused(s.db,'DELETE FROM w1_pool_audit');
+  refused(s.db,"UPDATE claims SET epoch=0 WHERE request_id='a'");
+  refused(s.db,"UPDATE claims SET epoch=epoch+2,claim_id='zz' WHERE request_id='a'");
+  refused(s.db,"UPDATE claims SET epoch=epoch+1 WHERE request_id='a'");
+  refused(s.db,"UPDATE claims SET claimed_at='2020-01-01T00:00:00.000Z' WHERE request_id='a'");
+  refused(s.db,"UPDATE stop_unproved_holds SET held_at='2020-01-01T00:00:00.000Z' WHERE request_id='a'");
+  refused(s.db,"UPDATE stop_unproved_holds SET epoch=9 WHERE request_id='a'");
+  refused(s.db,"UPDATE stop_unproved_holds SET resolved_at='2020-01-01T00:00:00.000Z',resolution='stop_proved' WHERE request_id='a'");
+  refused(s.db,"UPDATE w1_debt_reviews SET decided_at='2020-01-01T00:00:00.000Z',state='retained' WHERE request_id='a'");
+  // A resolved hold (not a returned holder) is immutable.
+  s.db.prepare("UPDATE stop_unproved_holds SET resolved_at=?,resolution='owner_released',resolved_by='owner' WHERE request_id='a'").run(s.stamp());
+  refused(s.db,"UPDATE stop_unproved_holds SET resolution='stop_proved' WHERE request_id='a'");
+  refused(s.db,"UPDATE stop_unproved_holds SET resolved_at=NULL,resolution=NULL WHERE request_id='a'");
+  // Retirement policy: one generation step, no backdating, owner authority, only inside the configuration witness.
+  s.setRetirementPolicy('dot',{generation:0,actor:'operator',enabled:true});
+  refused(s.db,"UPDATE w1_retirement_policy SET enabled=0,generation=generation+1,updated_by='operator',updated_at='2030-01-01T00:00:00.000Z'");
+  refused(s.db,"UPDATE w1_pools SET generation=generation+5");
+  assert.equal(s.retirementPolicy('dot').generation,1);
+  // The trusted-time high-water only moves forward.
+  s.settlement.readClock();
+  const hw=s.db.prepare('SELECT high_water_ms h FROM settlement_clock WHERE id=1').get();
+  if(hw) { refused(s.db,'UPDATE settlement_clock SET high_water_ms=? WHERE id=1',hw.h-1); refused(s.db,'DELETE FROM settlement_clock'); }
+  else assert.ok(s.db.prepare("SELECT 1 FROM sqlite_master WHERE name='w1_clock_high_water_forward'").get(),'the high-water guard is installed');
+});
+
+test('an owner configuration write needs owner authority and the expected generation', ()=>{
+  const {s}=fixture();
+  assert.throws(()=>s.setRetirementPolicy('dot',{generation:0,actor:'worker',enabled:true}),/not_owner/);
+  s.setRetirementPolicy('dot',{generation:0,actor:'owner',enabled:true});
+  assert.throws(()=>s.setRetirementPolicy('dot',{generation:0,actor:'owner',enabled:false}),/stale_generation/);
+  assert.equal(s.retirementPolicy('dot').enabled,true);
+  // Even with the Store's own handle, a row written without the configuration witness or under another authority is refused.
+  refused(s.db,"INSERT INTO w1_retirement_policy(pool,generation,updated_at,updated_by) VALUES('zz',1,'2026-12-14T00:00:00.000Z','operator')");
+});
+
+test('the inventory names a guard that exists for every protected table', ()=>{
+  const {s}=fixture();
+  const triggers=new Set(s.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all().map(r=>r.name));
+  for(const entry of W1_PROTECTED_WRITES) {
+    assert.ok(['store_witness','pool_config','not_guarded'].includes(entry.guard),entry.table);
+    assert.ok(entry.writers.length>0&&entry.rules,entry.table);
+    if(entry.guard==='not_guarded') continue;
+    for(const table of entry.table.split(' / ')) assert.ok([...triggers].some(name=>name.includes(table)),`${table} has a guard trigger`);
+  }
+});
+
+test('the schema number refuses an older binary that cannot register the witness', ()=>{
+  const {s}=fixture();
+  assert.ok(s.db.prepare('PRAGMA user_version').get().user_version>=88);
+});

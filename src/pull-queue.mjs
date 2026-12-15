@@ -1,4 +1,5 @@
 import {createHash, timingSafeEqual, randomBytes,createCipheriv,createDecipheriv} from 'node:crypto';
+import {scanInProgressError,w1Live,w1ServiceOrder,w1IsLegacyRow,w1LegacyAdmissionClosed} from './w1-chooser.mjs';
 
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
@@ -36,6 +37,30 @@ export function migratePullQueue(db) {
   ); CREATE INDEX policy_work_backlog ON policy_work_orders(state,priority,created_at);
   CREATE TRIGGER policy_work_intent_immutable BEFORE UPDATE OF work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority ON policy_work_orders BEGIN SELECT RAISE(ABORT,'policy work intent is immutable'); END;`);
 }
+
+// W1 ruling (2b), v3 W1.1 line 191: "For a first grant this sequence is the original enqueue sequence." A routed order
+// is admitted long before any worker acquires it, so it reserves its service sequence at admission, from the same counter
+// as queued assignments (w1_service_counter, src/w1-chooser.mjs). Its one execution child takes that sequence at
+// acquisition. A database trigger reserves it, so every writer's admission gets one. Additive and idempotent, like
+// migrateW1Chooser, which must run first (it creates the counter). Queued orders admitted before this keep their rowid order.
+export function migrateW1PullOrders(db) {
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get())return;
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('policy_work_orders') WHERE name='service_sequence'").get())
+    db.exec('ALTER TABLE policy_work_orders ADD COLUMN service_sequence INTEGER');
+  const bump=db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1 RETURNING last');
+  const set=db.prepare('UPDATE policy_work_orders SET service_sequence=? WHERE rowid=?');
+  for(const {rowid} of db.prepare("SELECT rowid FROM policy_work_orders WHERE state='queued' AND service_sequence IS NULL ORDER BY rowid").all())set.run(bump.get().last,rowid);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w1_service_sequence_order_admit AFTER INSERT ON policy_work_orders BEGIN
+      UPDATE w1_service_counter SET last=last+1 WHERE singleton=1;
+      UPDATE policy_work_orders SET service_sequence=(SELECT last FROM w1_service_counter WHERE singleton=1) WHERE rowid=new.rowid; END;
+    CREATE INDEX IF NOT EXISTS policy_work_w1_service ON policy_work_orders(state,service_sequence);`);
+}
+
+// W1 ruling (2b): an order's turn may be refused in favour of an older order. Unlike an ordinary job, the head is named:
+// it is a work order this same worker may list and take (v3:191 "without disclosing another request unless separately
+// authorized"), and naming it is what keeps "claim the first listed" from refusing again.
+export const orderTurnError=(id,head)=>Object.assign(new Error(JSON.stringify({error:'allocation_order',request_id:id,head_request_id:head,
+  message:`Work order ${id} is waiting for its turn: work order ${head}, which you may also take, is older in the same queue, so ${id} was not granted and nothing was charged. ${id} keeps its place. Claim ${head} first; list_pending shows the orders you may take in the order they are served.`})),{code:'allocation_order'});
 
 // A work order reserves the submitted request ID. Its one execution child takes
 // that ID at acquisition, so the owner's durable capability and wait path survive.
@@ -125,6 +150,39 @@ export class PullQueue {
     if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) return false;
     try { admit(worker,JSON.parse(row.payload),JSON.parse(row.options).execution,JSON.parse(row.approvals)[worker]); return true; } catch { return false; }
   }
+  // W1 discovery (ruling 2b): the queued orders this worker may be offered in one pull domain (worker, execution), in service
+  // order, between a cursor and a high-water. Rows carry the fields the chooser classifies and orders by; the routing and
+  // admission checks stay in w1OrderSelectable, so the costly admission check runs only for rows discovery reaches.
+  w1Orders(worker,execution,after,high,limit) {
+    return this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders WHERE state='queued' AND service_sequence>? AND service_sequence<=?
+      AND json_extract(options,'$.execution')=? AND EXISTS(SELECT 1 FROM json_each(routing,'$.allowed_workers') WHERE value=?)
+      ORDER BY service_sequence,request_id LIMIT ?`).all(after,high,execution,worker,limit).map(row=>this.w1OrderRow(row,worker));
+  }
+  w1OrderHighWater(worker,execution) {
+    return this.db.prepare(`SELECT max(service_sequence) n FROM policy_work_orders WHERE state='queued'
+      AND json_extract(options,'$.execution')=? AND EXISTS(SELECT 1 FROM json_each(routing,'$.allowed_workers') WHERE value=?)`).get(execution,worker).n??0;
+  }
+  w1Order(id,worker) { const row=this.row(id); return row&&row.state==='queued'&&row.child_request_id===null?this.w1OrderRow(row,worker):null; }
+  w1OrderRow(row,worker) {
+    return {request_id:row.request_id,priority:row.priority,service_sequence:row.service_sequence,target_worker:worker,
+      execution:JSON.parse(row.options).execution,required_capabilities:null,work_order:true,order:row};
+  }
+  // The same rules get() applies before it offers an order: queued, deadline not passed, routed to this worker, admitted. Plus the one
+  // lasting refusal acquire() would meet: an order stored before the verification gate ran carries no accepted requirements, so the
+  // child's insert checks them against today's owner plan. An order that plan refuses can never be granted, so it is not a head that
+  // holds younger orders back. Likewise an order admitted with no consumer (unnamed-legacy) once the contract-v1 cutover has passed:
+  // its child would meet legacy_admission_closed, so it is skipped exactly as Store.w1Selection skips a legacy ordinary row.
+  w1OrderSelectable(candidate,worker,admit) {
+    const row=candidate.order;
+    return row.state==='queued'&&Date.parse(JSON.parse(row.routing).deadline_at)>this.store.nowMs()&&this.eligible(row,worker,admit)&&
+      !(w1LegacyAdmissionClosed(this.store.w1Release)&&w1IsLegacyRow({consumer:JSON.parse(row.options).consumer??null}))&&
+      this.requirementsGrantable(row);
+  }
+  requirementsGrantable(row) {
+    const options=JSON.parse(row.options);
+    if(options.acceptedFrozenRequirements!==undefined) return true;
+    try { this.store.verificationRequirements(JSON.parse(row.payload),options.execution,{warn:false}); return true; } catch { return false; }
+  }
   get(id,worker,admit) {
     const row=this.row(id);
     if(!row||row.state!=='queued'||Date.parse(JSON.parse(row.routing).deadline_at)<=this.store.nowMs()||!this.eligible(row,worker,admit)) throw new Error('assignment not found');
@@ -133,6 +191,7 @@ export class PullQueue {
     return {...offer,guidance:'Claim this request_id with a fresh acquisition_id. The receipt names the immutable execution child; use its request_id and claim_id for all later tools.'};
   }
   list(worker,admit,cursor=null) {
+    if(w1Live())return this.w1List(worker,admit,cursor);
     let after=0,rank=0,snapshot;
     if(cursor!==null) [snapshot,rank,after]=this.readCursor(worker,cursor);
     else snapshot=this.db.prepare('SELECT COALESCE(max(rowid),0) n FROM policy_work_orders').get().n;
@@ -154,9 +213,41 @@ export class PullQueue {
     }
     return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot. Capacity limits claims, not this backlog.'};
   }
+  // W1 ruling (2b): with W1 on, orders are listed in the order the chooser serves them: pages follow the reserved service
+  // sequence (both priorities together), and within a page each pull domain's orders follow its H,H,H,L pointer, so the
+  // first listed order of a domain is that domain's head. The cursor keeps its format: [high-water, 0, last sequence].
+  w1List(worker,admit,cursor=null) {
+    let after=0,snapshot;
+    if(cursor!==null) [snapshot,,after]=this.readCursor(worker,cursor);
+    else snapshot=this.db.prepare("SELECT COALESCE(max(service_sequence),0) n FROM policy_work_orders WHERE state='queued'").get().n;
+    const rows=this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders WHERE state='queued' AND service_sequence>? AND service_sequence<=?
+      ORDER BY service_sequence,request_id LIMIT ?`).all(after,snapshot,MAX_PAGE_SCAN+1);
+    const more=rows.length>MAX_PAGE_SCAN;
+    const offered=[];let last=null,next=null;
+    for(const row of rows.slice(0,MAX_PAGE_SCAN)) {
+      if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last]);break;}
+      last=row.service_sequence;
+      const candidate=this.w1OrderRow(row,worker);
+      if(this.w1OrderSelectable(candidate,worker,admit))offered.push(candidate);
+    }
+    if(next===null&&more)next=this.cursor(worker,[snapshot,0,last]);
+    const domains=new Map();
+    const slots=offered.map(candidate=>{
+      const key=this.store.w1PullDomain(worker,candidate.execution);
+      if(!domains.has(key))domains.set(key,[]);
+      domains.get(key).push(candidate);
+      return key;
+    });
+    const ordered=new Map([...domains].map(([key,list])=>[key,w1ServiceOrder(list,this.store.w1Pointer(key)).map(x=>x.row)]));
+    const items=slots.map(key=>ordered.get(key).shift()).map(({order:row})=>{
+      const {deadline_at}=JSON.parse(row.routing);
+      return {request_id:row.request_id,work_order_id:row.work_order_id,title:JSON.parse(row.payload).brief.slice(0,160),created_at:row.created_at,priority:row.priority,deadline_at,remaining_result_slots:1};
+    });
+    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. Capacity limits claims, not this backlog.'};
+  }
   acquire(id,{worker,subject,connectionId,claimant,acquisitionId,leaseMs,capacity,preflight,admit}) {
     if(typeof acquisitionId!=='string'||!(/^[A-Za-z0-9_-]{1,128}$/).test(acquisitionId)) throw new Error('policy work requires a fresh acquisition_id');
-    return this.store.transaction(()=>{
+    const acquired=this.store.transaction(()=>{
       const row=this.row(id);
       if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) throw new Error('assignment not found');
       if(row.child_request_id) {
@@ -174,15 +265,35 @@ export class PullQueue {
       admit(worker,payload,options.execution,approval);
       // Both insert and ordinary claim join this transaction. A failed capacity,
       // destination or preflight check leaves no child and no consumed slot.
-      this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash,null,null,null,null,undefined,undefined,false,options.acceptedFrozenRequirements,null,options.consumer??null,options.action??null);
-      this.store.assertPoolCapacity(id,worker,subject,capacity);
-      const claimed=this.store.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs??this.store.limits.leaseMs,connectionId);
+      this.db.exec('SAVEPOINT pull_child');
+      let claimed;
+      try {
+        this.store.submitInTransaction({...payload,valid_until:routing.deadline_at},options.delivery,options.environmentId,'',options.review,preflight,options.priority,options.meta,payload,null,worker,options.execution,options.execution,null,null,null,null,approval??null,row.owner_hash,null,null,null,null,undefined,undefined,false,options.acceptedFrozenRequirements,null,options.consumer??null,options.action??null);
+        // W1 ruling (2b): the child keeps the place its order reserved at admission, not the tail sequence its own insert just took.
+        if(row.service_sequence!=null)this.db.prepare('UPDATE assignments SET service_sequence=? WHERE request_id=?').run(row.service_sequence,id);
+        this.store.assertPoolCapacity(id,worker,subject,capacity);
+        // The chooser's discovery reads the orders this worker may take with the same admission check as list and get.
+        claimed=this.store.w1WithOrderAdmit(admit,()=>this.store.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs??this.store.limits.leaseMs,connectionId));
+      } catch(error) { this.db.exec('ROLLBACK TO pull_child; RELEASE pull_child'); throw error; }
+      if(claimed.w1_scan_in_progress) {
+        // v3:191: a progressing discovery slice is durable, but the child it searched for is not created yet. Keep the
+        // persisted scan rows, drop the child, and tell the caller to call again (scan_in_progress, nothing charged).
+        const scans=this.db.prepare('SELECT * FROM w1_scan').all();
+        this.db.exec('ROLLBACK TO pull_child; RELEASE pull_child');
+        const keep=this.db.prepare(`INSERT INTO w1_scan(domain,high_water,cursor,best_h,best_l,slices,pass_started_at) VALUES(@domain,@high_water,@cursor,@best_h,@best_l,@slices,@pass_started_at)
+          ON CONFLICT(domain) DO UPDATE SET high_water=excluded.high_water,cursor=excluded.cursor,best_h=excluded.best_h,best_l=excluded.best_l,slices=excluded.slices,pass_started_at=excluded.pass_started_at`);
+        for(const scan of scans)keep.run(scan);
+        return claimed;
+      }
+      this.db.exec('RELEASE pull_child');
       if(!claimed.claim_id) throw new Error('policy child admission refused');
       const held=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
       const receipt={...claimed,lease_expires_at:this.store.leaseExpiresAt(held),work_order_id:row.work_order_id,child_request_id:id};
       this.db.prepare("UPDATE policy_work_orders SET state='acquired',child_request_id=?,receipt=?,worker=?,subject=?,connection_id=?,acquisition_id=? WHERE request_id=?").run(id,JSON.stringify(receipt),worker,subject,connectionId??null,acquisitionId,id);
       return receipt;
     });
+    if(acquired?.w1_scan_in_progress) throw scanInProgressError(id,acquired.w1_scan_in_progress);
+    return acquired;
   }
   cancel(id,reason=null,at=this.store.stamp()) {
     return this.store.inTransaction(()=>{

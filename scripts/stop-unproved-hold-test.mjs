@@ -29,11 +29,11 @@ function grantTool(s,name,kind,expiresAt=null,job=null) {
 }
 // declared: the fixture worker record's unmediated_effects (true, false, or 'undeclared'). The default is the
 // legacy profile's built-in hosted worker, which declares true.
-function fixture({outside=false,declared='legacy'}={}) {
+function fixture({outside=false,declared='legacy',resumeIdleMs}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');
   const workers=declared==='legacy'?undefined:{...LEGACY_PROFILE,workers:new Map([['dot',declared==='undeclared'?dot:{...dot,unmediatedEffects:declared}]])};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base,...(workers?{workers}:{})});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base,...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
   if(outside) grantTool(s,'fixture_publish','command');
   // A bridge start counts as activity; start the fixture clock after it.
   s.startedMs=clock.now-HOUR;
@@ -116,6 +116,37 @@ test('the held run repeating its own claim continues under the same epoch', ()=>
   const again=claim(s,'again','acq-first');
   assert.equal(again.claim_id,c.claim_id); assert.equal(again.duplicate,true);
   assert.equal(hold(s,'again').resolution,'holder_returned');
+});
+
+// No lease sweep runs in these tests: the held run's own return applies the sweep's hold, then revives (v3:193).
+test('a held run that returns before the lease sweep continues under the same epoch', ()=>{
+  for(const [kind,options] of [['outside',{outside:true}],['undeclared',{declared:'undeclared'}]]) {
+    const {s,clock}=fixture(options);
+    const id=`early-${kind}`;
+    submit(s,id); const c=expire(s,clock,id);
+    assert.equal(hold(s,id),undefined,`${kind}: no sweep has held the job yet`);
+    const again=claim(s,id,'acq-first');
+    assert.equal(again.claim_id,c.claim_id,kind); assert.equal(again.epoch,c.epoch,kind); assert.equal(again.duplicate,true,kind);
+    assert.equal(hold(s,id).resolution,'holder_returned',kind);
+    assert.equal(lane(s),1,`${kind}: the run keeps its lane`);
+  }
+});
+
+test('a held run that continues with its claim ID before the lease sweep is revived and finishes', ()=>{
+  const {s,clock}=fixture({declared:'undeclared'});
+  submit(s,'early-id'); const c=expire(s,clock,'early-id');
+  s.progress('early-id',c.claim_id,'still here');
+  assert.equal(hold(s,'early-id').resolution,'holder_returned');
+  assert.equal(s.get('early-id').claim.epoch,c.epoch);
+  assert.ok(s.finish('early-id',c.claim_id,'completed','done','result').receipt_id);
+});
+
+test('a new run with the same credential before the lease sweep is still refused', ()=>{
+  const {s,clock}=fixture({declared:'undeclared',resumeIdleMs:MIN});
+  submit(s,'early-new'); const c=expire(s,clock,'early-new');
+  assert.match(refusal(()=>claim(s,'early-new','acq-second')),/stop_unproved/);
+  assert.equal(status(s,'early-new'),'claimed'); assert.equal(lane(s),1,'the lane stays with the held run');
+  assert.equal(claim(s,'early-new','acq-first').claim_id,c.claim_id,'the held run still gets back in');
 });
 
 test('the held run releasing the job is stop evidence', ()=>{
@@ -261,6 +292,21 @@ test('an undeclared worker keeps its quiet job held until its record declares un
   assert.deepEqual([...s.sweepStaleLeases()],['undeclared']);
   const row=hold(s,'undeclared');
   assert.equal(row.resolution,'epoch_fenced_no_outside_effect'); assert.equal(row.fence_refused,null); assert.equal(row.residual,null);
+});
+
+// v3:193 and Amendment 1 item 3: the hold keeps the lane from being freed or granted again; it does not stop the held run.
+// The returning poll is reached only after the lease expired and always opens a new epoch, so it needs stop proof.
+test('an undeclared worker resumes its own held job under the same epoch, and a new run with the same credential is refused', ()=>{
+  const {s,clock}=fixture({declared:'undeclared',resumeIdleMs:MIN});
+  submit(s,'undeclared-back'); const c=expire(s,clock,'undeclared-back');
+  assert.deepEqual(s.sweepStaleLeases().held,['undeclared-back']);
+  assert.match(refusal(()=>claim(s,'undeclared-back','acq-second')),/stop_unproved/,'a returning poll would open a new epoch');
+  assert.equal(lane(s),1,'the refused poll leaves the lane with the held run');
+  const back=claim(s,'undeclared-back','acq-first');
+  assert.equal(back.claim_id,c.claim_id); assert.equal(back.epoch,c.epoch); assert.equal(back.duplicate,true);
+  assert.equal(hold(s,'undeclared-back').resolution,'holder_returned');
+  s.progress('undeclared-back',c.claim_id,'still here');
+  assert.ok(s.finish('undeclared-back',c.claim_id,'completed','done','result').receipt_id);
 });
 
 test('a worker that declares unmediated effects is freed by the fence with the residual recorded and shown', ()=>{

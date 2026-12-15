@@ -1,5 +1,6 @@
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
+import { OWNER_UNSEEN_CACHE_KEY,unseenCounts,unseenView } from './owner-unseen.mjs';
 
 const prefix='attention:receipt:';
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -96,7 +97,10 @@ const itemOf=row=>{
     default: return {...base,state:'unresolved',reason:'send_unconfirmed'};
   }
 };
-export function attentionStatus(db,threadId,available=true,effects=null) {
+// `statusRead(key,compute)` is Store.cachedStatusRead on the bridge: the unseen counts scan finished jobs, so /status computes them at
+// most once per status window and says when (unseen.computed_at). Left out, the counts are exact as of now.
+const exactRead=(key,compute)=>{ const at=Date.now(); return {at,value:compute(at),computed_at:new Date(at).toISOString()}; };
+export function attentionStatus(db,threadId,available=true,effects=null,statusRead=exactRead) {
   let rows=[];
   try {
     rows=db?.prepare(`SELECT e.event_id,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
@@ -117,9 +121,12 @@ export function attentionStatus(db,threadId,available=true,effects=null) {
   const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
     bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
-  return {channel:threadId?'t3':'none',state:!threadId||!available?'unresolved':statusItem?.state??'ready',
+  const channel=threadId?'t3':'none';
+  return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
-    items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck)};
+    items:items.map(publicReceipt),suppressed,budget,recovery:attentionRecovery(threadId,available,items,stuck),
+    unseen:(read=>({...unseenView(read.value,Date.now(),{channel,suppressed:suppressed.length}),computed_at:read.computed_at}))(
+      statusRead(OWNER_UNSEEN_CACHE_KEY,at=>unseenCounts(db,at)))};
 }
 
 /**
@@ -127,9 +134,9 @@ export function attentionStatus(db,threadId,available=true,effects=null) {
  * must run in one. A send is reserved, marked `sending` before the T3 call, then settled from the T3 outcome. An unconfirmed
  * send stays `uncertain` and is never retried. With no enabled attention binding nothing is sent (default zero).
  */
-export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER}) {
+export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,sanitize,stamp,effects,transact=fn=>fn(),owner=ATTENTION_OWNER,statusRead=exactRead}) {
   if(!effects) throw new Error('owner attention requires the W2 action ledger');
-  const status=()=>attentionStatus(db,threadId,available(),effects);
+  const status=()=>attentionStatus(db,threadId,available(),effects,statusRead);
   function destination() {
     if(!threadId) throw noReceipt('no owner thread configured','no_owner_thread');
     if(!available()) throw noReceipt('owner thread transport unavailable','t3_unavailable');

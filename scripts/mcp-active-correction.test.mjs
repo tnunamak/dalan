@@ -73,3 +73,87 @@ test('CLI correct-active wrapper uses the same running MCP route and returns wit
   assert.equal(f.store.get(old).authority_revoked,true);
   assert.equal((await requesterEvidenceOffer(args,{correct:true,work:f.route})).value.duplicate,true);
 });
+
+test('a version 2 correction carries its action, and a missing action is refused with typed advice',async t=>{
+  // Job format version 2 requires an action; dalan_work_correct must accept and forward it.
+  const sent=[];
+  const v2=(request_id,brief)=>({...assignment(request_id,brief),schema_version:2});
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(o.payload);
+    if(o.payload.action===undefined) throw {kind:'http',http_status:400,request_certainty:'declined',code:'action_required',
+      error:'action_required: this job says nothing about what will be done with its result',
+      fix:['say what the consumer will do with the result: pass --action TEXT, or `action` in the tool call']};
+    return {subagent_id:handle,request_id:o.payload.assignment.request_id,status:'queued',duplicate:false,withdraw_prior:true,require_active_prior:true,selected_worker:worker};
+  }});
+  const call=args=>handleFrame({jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_correct',arguments:args}},{requesterWork:route});
+  const base={subagent_id:handle,prior_request_id:old};
+  const ok=(await call({...base,assignment:v2(next,'Choose Birch.'),action:'Read the label and record it.'})).result;
+  assert.equal(ok.isError,undefined,JSON.stringify(ok));
+  assert.equal(sent.at(-1).action,'Read the label and record it.');
+  assert.equal(sent.at(-1).revises.prior_id,old);
+  const refused=(await call({...base,assignment:v2('fixture-active-v2-none','Choose Birch.')})).result;
+  assert.equal(refused.isError,true);
+  assert.equal(refused.structuredContent.cause_code,'action_required');
+  assert.equal(refused.structuredContent.request_certainty,'declined');
+  assert.equal(refused.structuredContent.requester_advice[0].acceptable,'yes_after_fix');
+});
+
+test('an action inside the assignment is refused before sending, with where it belongs',async t=>{
+  // Two lanes put action inside assignment on 12-15; the bridge dropped it and the reply had no reason.
+  const sent=[];
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(path); return {};
+  }});
+  const misplaced={...assignment('fixture-misplaced-action','Choose Birch.'),schema_version:2,action:'Read the label.'};
+  for(const [name,extra] of [['dalan_work_offer',{}],['dalan_work_correct',{subagent_id:handle,prior_request_id:old}]]) {
+    const r=(await handleFrame({jsonrpc:'2.0',id:9,method:'tools/call',params:{name,arguments:{...extra,assignment:misplaced}}},{requesterWork:route})).result;
+    assert.equal(r.isError,true,name);
+    assert.equal(r.structuredContent.code,'action_required',name);
+    assert.equal(r.structuredContent.request_certainty,'not_sent',name);
+    assert.match(r.structuredContent.error,/top level/,name);
+  }
+  assert.deepEqual(sent.filter(p=>p==='/submit'),[]);
+});
+
+test('every consumer and action refusal from the bridge reaches the requester as typed advice',async t=>{
+  for(const code of ['action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed']) {
+    const route=createRequesterWorkRoute({credential:()=>owner,call:async(path)=>{
+      if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+      if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+      throw {kind:'http',http_status:400,request_certainty:'declined',code,error:`${code}: fixture refusal`};
+    }});
+    const r=(await handleFrame({jsonrpc:'2.0',id:11,method:'tools/call',params:{name:'dalan_work_correct',
+      arguments:{subagent_id:handle,prior_request_id:old,assignment:{...assignment('fixture-typed-'+code.replaceAll('_','-'),'Choose Birch.'),schema_version:2},action:'Read the label.'}}},{requesterWork:route})).result;
+    assert.equal(r.isError,true,code);
+    assert.equal(r.structuredContent.cause_code,code,code);
+    assert.equal(r.structuredContent.request_certainty,'declined',code);
+    assert.equal(r.structuredContent.requester_advice[0].acceptable,'yes_after_fix',code);
+  }
+});
+
+test('an inner action is still sent on format 1, and beside a top-level action on format 2',async t=>{
+  // Only a format 2 call with no top-level action fails at the bridge, so only that call is refused locally.
+  const sent=[];
+  const route=createRequesterWorkRoute({credential:()=>owner,call:async(path,o)=>{
+    if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+    if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+    sent.push(o.payload);
+    return {subagent_id:handle,request_id:o.payload.assignment.request_id,status:'queued',duplicate:false,withdraw_prior:true,require_active_prior:true,selected_worker:worker};
+  }});
+  const call=args=>handleFrame({jsonrpc:'2.0',id:13,method:'tools/call',params:{name:'dalan_work_correct',
+    arguments:{subagent_id:handle,prior_request_id:old,...args}}},{requesterWork:route});
+  const v1=(await call({assignment:{...assignment('fixture-inner-v1','Choose Birch.'),action:'Read the label.'}})).result;
+  assert.equal(v1.isError,undefined,JSON.stringify(v1));
+  const both=(await call({assignment:{...assignment('fixture-inner-v2-both','Choose Birch.'),schema_version:2,action:'Read the label.'},action:'Read the label.'})).result;
+  assert.equal(both.isError,undefined,JSON.stringify(both));
+  assert.equal(sent.at(-1).action,'Read the label.');
+  const v2only=(await call({assignment:{...assignment('fixture-inner-v2-only','Choose Birch.'),schema_version:2,action:'Read the label.'}})).result;
+  assert.equal(v2only.isError,true);
+  assert.equal(v2only.structuredContent.code,'action_required');
+  assert.equal(v2only.structuredContent.request_certainty,'not_sent');
+  assert.equal(sent.length,2);
+});

@@ -146,8 +146,8 @@ test('pending-delivery alert log is sanitised like emit',async() => {
   const logs=[];
   const store={
     pendingDeliveryAlerts:()=>[{request_id:HEX,notification_id:'n1',reason:'whsec_fixture9',logged_at:null}],
-    settlement:{unalertedFaults:()=>[],pendingIncidentNotices:()=>[]},
     deliveryAlertLogged(){},deliveryAlertPublished(){},
+    settlement:{unalertedFaults:()=>[],pendingIncidentNotices:()=>[]},
     pruneWorkerCalls(){},inferBreak(){},hasQueuedFor:()=>false,breakAlertsDue:()=>[],sweepDispatchDeadlines(){},
     status:()=>{throw new Error('stop after pending alerts');},
   };
@@ -236,7 +236,7 @@ test('an HTTP tool crash returns the tool name and an error id; the detail goes 
     assert(port!==null,'server did not start');
     const {Store}=await import('../src/store.mjs');
     const store=new Store(path.join(dir,'.local/share/dot-bridge/bridge.db'));
-    store.submit({schema_version:1,request_id:'req-crash-0001',brief:'crash test',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'},'t','e','owner');
+    store.submit({schema_version:1,request_id:'req-crash-0001',brief:'crash test',inputs:[],expected_output:'one result',execution_scope:'read-only'},'t','e','owner');
     // A corrupt row makes JSON.parse throw a SyntaxError that quotes the stored text.
     store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(stored,'req-crash-0001');
     store.db.close();
@@ -647,7 +647,7 @@ test('a secret registered at runtime is refused at intake inside the submission 
   const held='runtime-held-operator-value-7Qk2';
   registerSecret(held);
   // Implementation scope runs admission in a worker thread; the worker starts with an empty registry of its own.
-  const assignment={schema_version:1,request_id:'req-worker-0001',brief:`deploy with ${held}`,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'implementation'};
+  const assignment={schema_version:1,request_id:'req-worker-0001',brief:`deploy with ${held}`,inputs:[],expected_output:'one result',execution_scope:'implementation'};
   await assert.rejects(validateSubmissionAsync(assignment,{worker:'dot'}),/hard sensitive content exclusion/);
 });
 
@@ -788,7 +788,7 @@ test('a single-line BEGIN-less body and a JSON-key body are masked at every chun
 test('a secret registered after a submission worker starts is still refused',async() => {
   const {validateSubmissionAsync}=await import('../src/submission-policy.mjs');
   const late='late-registered-operator-value-9Xq';
-  const assignment={schema_version:1,request_id:'req-worker-0002',brief:`deploy with ${late}`,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'implementation'};
+  const assignment={schema_version:1,request_id:'req-worker-0002',brief:`deploy with ${late}`,inputs:[],expected_output:'one result',execution_scope:'implementation'};
   const pending=validateSubmissionAsync(assignment,{worker:'dot'});
   registerSecret(late);
   await assert.rejects(pending,/hard sensitive content exclusion/);

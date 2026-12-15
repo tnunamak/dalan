@@ -165,6 +165,7 @@ test('dalan get --json and the terminal view show the forge result for the publi
   const home = path.join(tmp, 'cli-home'), dalanHome = path.join(tmp, 'cli-dalan'), gh = path.join(tmp, 'gh-cli');
   fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(dalanHome, { recursive: true });
   executable(gh, `const a=process.argv.slice(2),route=a[a.length-1];
+    if(route.includes('/git/ref/heads/')){console.log(JSON.stringify({object:{sha:'${NEW}'}}));process.exit(0);}
     console.log(JSON.stringify(route.includes('${NEW}/check-runs')?{total_count:2,check_runs:[{head_sha:'${NEW}',name:'test',status:'completed',conclusion:'failure',html_url:'https://github.com/${REPO}/runs/2'},{head_sha:'${NEW}',name:'lint',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',statuses:[]}));`);
   const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: home, DALAN_HOME: dalanHome, NO_COLOR: '1', DALAN_GH: gh };
   delete env.npm_command;
@@ -190,6 +191,7 @@ test('dalan get --json and the terminal view show the forge result for the publi
     assert.equal(view.evidence[0].head_sha, NEW);
     assert.equal(view.evidence[0].pr_url, `https://github.com/${REPO}/pull/7`);
     assert.deepEqual(verificationLines(view), [`Checked: forge_ci failed by ${REPO} CI on ${NEW.slice(0, 12)} (https://github.com/${REPO}/pull/7): 1 passed, 1 failed`,
-      `  failed: test https://github.com/${REPO}/runs/2`]);
+      `  failed: test https://github.com/${REPO}/runs/2`,
+      `Published head: still ${NEW.slice(0, 12)} (a draft link, not a merge check)`]);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

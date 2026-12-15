@@ -14,6 +14,7 @@ import { createLentEnvironments, maskBuffer } from './lent-env.mjs';
 import { createLentSource } from './lent-source.mjs';
 import { createLentTools, cutWindow, readChunk, FOLLOW } from './lent-tools.mjs';
 import { gitEnv } from './git-env.mjs';
+import { fixtureEdit } from './test-support/witnessed-db.mjs';
 
 const suffix = `u${process.pid}-${randomUUID().slice(0, 8)}`;
 const systemd = createSystemd({ unitSuffix: suffix });
@@ -44,8 +45,8 @@ function fixture() {
   const registry = createToolRegistry({ store, handlers: tools.handlers });
   const lease = (id, worker, deadline = new Date(Date.now() + 3_600_000).toISOString()) => {
     store.db.pragma?.('foreign_keys = OFF'); try { store.db.exec('PRAGMA foreign_keys = OFF'); } catch {}
-    store.db.prepare("INSERT OR REPLACE INTO claims(request_id,claimant,claim_id,claimed_at,worker,lease_ms,lease_deadline_at,last_claim_activity_at) VALUES (?,?,?,?,?,?,?,?)")
-      .run(id, 't', 'claim_00000001', new Date().toISOString(), worker, 3_600_000, deadline, new Date().toISOString());
+    fixtureEdit(store.db, () => store.db.prepare("INSERT OR REPLACE INTO claims(request_id,claimant,claim_id,claimed_at,worker,lease_ms,lease_deadline_at,last_claim_activity_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(id, 't', 'claim_00000001', new Date().toISOString(), worker, 3_600_000, deadline, new Date().toISOString()));
   };
   const job = (id, worker = 'dot') => { lease(id, worker); jobs.set(id, { worker, row: { status: 'claimed', cancelled_at: null, claim: { claim_id: 'claim_00000001', epoch: 1, worker, subject: 's' } } }); };
   job('req_00000001');

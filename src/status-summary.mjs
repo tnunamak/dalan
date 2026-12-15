@@ -50,7 +50,7 @@ function workerLine(name, w, { now, oldestMs }) {
 const attentionReasons={no_owner_thread:'no alert route configured, alerts are only logged',
   not_accepted:'the last alert was refused',send_unconfirmed:'the last alert may not have arrived',
   local_alert_state_unavailable:'the alert record could not be read',
-  service_not_running:'the service is not running',snapshot_unavailable:'the service gave no snapshot',snapshot_stale_or_unsupported:'the service snapshot was stale or unsupported',
+  service_not_running:'the service is not running',snapshot_unavailable:'the service gave no snapshot',snapshot_stale_or_unsupported:'the service snapshot was stale or unsupported',snapshot_timed_out:'the service did not answer in time',
   not_reported:'the service snapshot did not report alert state',update_in_progress:'an update is in progress',sealing:'the service is restarting'};
 // v3 W2b-23/27: docs/t3-wake-fence-r4.md says the fence is not atomic and a resumed parent looks eligible.
 export const T3_STOP_FENCE_LINE='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
@@ -59,6 +59,29 @@ export function ownerAttentionLine(attention) {
   const route=attention.channel==='none'?'none':attention.channel==='unknown'?'unknown':'owner thread';
   const state=attention.state==='unknown'?`not observed: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state==='unresolved'?`unresolved: ${attentionReasons[attention.reason]??attention.reason??'unknown'}`:attention.state;
   return `Owner alerts: ${route} (${state})`;
+}
+const UNSEEN_LABELS={blocked_notes:['blocked note','blocked notes'],blocked_results:['blocked result','blocked results'],open_questions:['question','questions'],held:['held','held'],refused_notes:['refused note','refused notes']};
+const UNSEEN_WHY={no_owner_thread:'no alert channel set',suppressed:'alerts were suppressed',unread:'not yet read'};
+// One short line when the owner has alerts they have not seen, whether or not anything was sent. Null when there are none.
+export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
+  const unknown=Array.isArray(unseen?.unknown)?unseen.unknown.filter(kind=>UNSEEN_LABELS[kind]).map(kind=>UNSEEN_LABELS[kind][1]):[];
+  if(!unseen||!(unseen.total>0)&&!unknown.length) return null;
+  // A kind the bridge could not count is said so, never shown as none.
+  if(!(unseen.total>0)) return `Owner alerts not seen: could not count ${unknown.join(', ')}; run \`${cli} inbox\``;
+  const parts=Object.entries(UNSEEN_LABELS).filter(([kind])=>unseen.counts?.[kind]>0).map(([kind,[one,many]])=>`${unseen.counts[kind]} ${unseen.counts[kind]===1?one:many}`);
+  if(unknown.length) parts.push(`could not count ${unknown.join(', ')}`);
+  const age=unseen.oldest_age_seconds;
+  const oldest=Number.isFinite(age)?` (oldest ${age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d'})`:'';
+  return `Owner alerts not seen: ${parts.join(', ')}${oldest}${UNSEEN_WHY[unseen.reason]?` - ${UNSEEN_WHY[unseen.reason]}`:''}; run \`${cli} inbox\``;
+}
+const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
+// One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
+export function unreadByReaderLine(byReader) {
+  const readers=byReader?.readers??[];
+  if(!readers.length) return null;
+  const parts=readers.map(r=>`${terminalSafeLine(r.consumer)} ${r.count} (oldest ${shortAge(r.oldest_age_seconds)})`);
+  if(byReader.other?.readers>0) parts.push(`${byReader.other.readers} more reader${byReader.other.readers===1?'':'s'} ${byReader.other.count}`);
+  return `Unread results by reader: ${parts.join(', ')}`;
 }
 // One plain line per delivery route: how far it is proven and what it can read back.
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
@@ -85,13 +108,20 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   for(const route of status?.routes??[]) lines.push(routeLine(route));
   if(status?.caller_routes!==undefined) lines.push(...callerRouteLines(status.caller_routes));
   if(status?.owner_attention) lines.push(ownerAttentionLine(status.owner_attention));
+  // The unseen counts and the two counts further down are kept up to a minute (Store.cachedStatusRead), so each line says when it
+  // was counted.
+  const countedAt=at=>typeof at==='string'&&!Number.isNaN(Date.parse(at))?` (counted ${new Date(at).toISOString().slice(11,19)} UTC)`:'';
+  const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
+  if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
   }
+  const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
+  if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));
   const use = status?.use_states;
-  if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}`);
+  if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}${countedAt(use.computed_at)}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.
   const held = Number.isInteger(status?.held_wakes) ? status.held_wakes : 0;
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);

@@ -24,7 +24,7 @@ export function updateFixture(root, receiptExtra = {}) {
   const seams = {
     latestRelease: async () => release,
     installRelease: async (_home, r) => { events.push('install'); const c = path.join(home, 'versions', r.version, 'node_modules', '@tnunamak', 'dalan'); fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: r.version })); return c; },
-    probeService: async h => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(h, 'current')), 'package.json'), 'utf8')).version, catalogs }),
+    probeService: async h => ({ version: JSON.parse(fs.readFileSync(path.join(fs.realpathSync(path.join(h, 'current')), 'package.json'), 'utf8')).version, catalogs, schema_version: 83, issuer_generation: null, enable_workspace: false }),
     probeCandidate: async () => ({ version: '0.7.0', catalogs }),
     controlService: async (_receipt, action) => { events.push(action); },
   };

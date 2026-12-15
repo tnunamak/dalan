@@ -15,7 +15,7 @@ let store;
 const open=()=>new Store(file,{now:()=>now});
 try {
   store=open();
-  const assignment={schema_version:1,request_id:id,brief:'Choose a format',inputs:[],expected_output:'format',execution_scope:'analysis',
+  const assignment={schema_version:1,request_id:id,brief:'Choose a format',inputs:[],expected_output:'format',execution_scope:'read-only',
     protocol:{profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'owner-inbox',retain_until_ms:now+86400000}};
   store.submit(assignment,{mode:'none'},null,token,false,null,'normal',null,assignment,null,'dot','worker');
   const context=key=>({key,revision:store.protocolRevision(id)});

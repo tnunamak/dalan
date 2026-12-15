@@ -47,6 +47,8 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const db=new DatabaseSync(':memory:'); migrateW2Effects(db);
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
+  // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).
+  const onAt=now(); effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,
     transaction:fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(error) { db.exec('ROLLBACK'); throw error; } },
     holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'t3',held_kind:'t3',created_at:'1',reason}),
@@ -61,7 +63,8 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
     async submit(requestId,route,extra={}) {
       const d=await dest.for(parseDelivery(route));
       const row={request_id:requestId,status:'finished',delivery_mode:route,thread_id:null,environment_id:null,
-        target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),...extra};
+        target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route)),
+        created_at:new Date(Math.max(now(),onAt+1)).toISOString(),...extra};
       rows.set(requestId,row); readyAt.set(`n_${requestId}`,extra.readyMs??now());
       return {d,row,item:{id:`n_${requestId}`,request_id:requestId,kind:'t3'}};
     },
@@ -95,6 +98,68 @@ test('(h) two live sessions and the hook record each find their own session',asy
   const c=await session(null,[{hook:'1a9ff00c-2da5-4873-8e04-11f6b12bd574'},{probe:true}]);
   assert.match(c.out.hook,/recorded/); assert.equal(c.out.route,'resume:claude:1a9ff00c-2da5-4873-8e04-11f6b12bd574');
   await a.end(); await b.end(); await c.end();
+});
+
+test('a session started without CLAUDE_CONFIG_DIR is recorded under its own HOME, not the bridge home, and can be woken',async()=>{
+  // The CLI swaps HOME for the bridge home. Claude Code keeps this session under the caller's ~/.claude, so the record must too.
+  const id='3c1f2a90-5b7e-4d21-9a3c-2f6e8b1d4c70', callerHome=path.join(root,'caller-home');
+  const dir=path.join(callerHome,'.claude','projects','proj'); fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,`${id}.jsonl`),JSON.stringify({type:'user',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
+  const s=await session(null,[{hook:id}],{HOME:callerHome,CLAUDE_CONFIG_DIR:''});
+  assert.match(s.out.hook,/recorded/);
+  const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
+  assert.equal(record.config_dir,path.join(callerHome,'.claude'));
+  assert.equal(record.transcript_path,path.join(dir,`${id}.jsonl`)); assert.equal(record.transcript_seen,true);
+  assert.equal(record.config_explicit,false); assert.equal(record.home,callerHome);
+  await s.end();
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:id}).state,'active');
+  // The resumed turn starts as the session did: the caller's HOME and no CLAUDE_CONFIG_DIR (an explicit value would move the
+  // login lookup), even though the bridge's own environment names one.
+  resetCalls();
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  const out=await resumeRun(['claude',id,'eff_home','continue'],{dataDir,env:{...process.env,HOME:home,CLAUDE_CONFIG_DIR:claudeConfig}});
+  assert.equal(out.state,'delivered');
+  const [call]=calls(); assert.equal(call.config_env,null); assert.equal(call.home,callerHome); assert.equal(call.config,path.join(callerHome,'.claude'));
+});
+
+// The installation runner (src/w2-wake-runner.mjs runOwner) starts `dalan resume-run` with only PATH, the CLI path and the
+// bridge home, then reads the last line of its output that parses as JSON. A pretty-printed result has no such line, so a
+// wake the session received was recorded as not delivered.
+test('resume-run, started as the installation runner starts it, answers on one line the runner can read',async()=>{
+  const id='5c1e9a07-3b2d-4f68-9e41-a0d7c3b58f12';
+  const s=await session(id,[{transcript:id},{hook:id}]);
+  await s.end();
+  const cli=path.join(repo,'bin/dalan.mjs');
+  const child=spawn(process.execPath,[cli,'resume-run','claude',id,'eff_runner','continue'],{stdio:['ignore','pipe','inherit'],
+    env:{PATH:process.env.PATH,DALAN_RESUME_RUN_CLI:cli,DALAN_HOME:home,DALAN_NO_FOLLOW:'1',DALAN_RESUME_RUN_TIMEOUT_MS:'1500'}});
+  let out=''; child.stdout.on('data',chunk=>{ out+=chunk; });
+  const [code]=await once(child,'close');
+  assert.equal(code,0,out);
+  let parsed=null;
+  for(const line of out.trim().split('\n').reverse()) { try { parsed=JSON.parse(line); break; } catch {} }
+  assert.equal(parsed?.state,'delivered',`the runner could not read: ${out}`);
+});
+
+test('a session started with CLAUDE_CONFIG_DIR is resumed with it, and a stale caller home never wins',async()=>{
+  const id='8d2b6e41-0c3f-4a7e-b5d9-71e0c4f2a8b3';
+  const s=await session(id,[{transcript:id},{hook:id}],{DALAN_CALLER_HOME:path.join(root,'stale-home')});
+  const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
+  assert.equal(record.config_dir,claudeConfig); assert.equal(record.config_explicit,true);
+  await s.end(); resetCalls();
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  assert.equal((await resumeRun(['claude',id,'eff_named','continue'],{dataDir,env:{...process.env,CLAUDE_CONFIG_DIR:''}})).state,'delivered');
+  assert.equal(calls()[0].config_env,claudeConfig);
+  // The turn gets the session's HOME even when it named a config folder and the runner's HOME is the bridge home.
+  assert.equal(calls()[0].home,record.home);
+  // A record from before config_explicit existed keeps naming its folder; the next check-in from the session rewrites it.
+  const legacy={...record}; delete legacy.config_explicit; delete legacy.home;
+  fs.writeFileSync(path.join(dataDir,'wake','sessions',`${s.pid}.json`),JSON.stringify(legacy));
+  resetCalls();
+  assert.equal((await resumeRun(['claude',id,'eff_legacy','continue'],{dataDir,env:{HOME:home,PATH:process.env.PATH,FAKE_CLAUDE_LOG:callLog}})).state,'delivered');
+  assert.equal(calls()[0].config_env,claudeConfig);
+  // HOME is not the bridge home here, so an inherited DALAN_CALLER_HOME is ignored.
+  assert.equal(wake.callerHome({HOME:'/h/real',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/stale'}),'/h/real');
+  assert.equal(wake.callerHome({HOME:'/h/bridge',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/real'}),'/h/real');
 });
 
 test('(a) a job from a session that then exits wakes it once, with the effect id, and the receipt is recorded',async()=>{
@@ -241,6 +306,27 @@ test('turning wake off holds a pending wake',async()=>{
   wakeOn(true);
 });
 
+// A status that says qualified must mean it: live on the bridge AND a qualified (isolated-account) installation.
+test('wake status is qualified only when the installation is, not merely when the bridge is live',async()=>{
+  const {wakeStatus}=await import('../src/wake-cli.mjs');
+  const sameUid={live:true,on:true,clarify:false,installation:{paired:true,isolation:'same-uid',qualified:false,
+    qualification:'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'}};
+  const s=wakeStatus({configDir,dataDir},sameUid);
+  assert.equal(s.qualified,false); assert.equal(s.installation.qualified,false); assert.equal(s.reason,'installation_unqualified');
+  const isolated=wakeStatus({configDir,dataDir},{...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
+  assert.equal(isolated.qualified,true); assert.equal('reason' in isolated,false);
+});
+
+// The help states the ledger's continuation caps and names no caps file.
+test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
+  const {COMMANDS}=await import('../src/cli-help.mjs');
+  const {W2_LIMITS:{continue:c}}=await import('../src/w2-effects.mjs');
+  const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
+  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session and ${c.owner24h} in all in 24 hours`));
+  assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
+  assert.match(text,/not enabled in this release/i); assert.match(text,/does not turn those sessions back on for jobs they handed over before it/);
+});
+
 // v3 Amendment 5: no automatic start until the bridge's W2 parts (policy, paired installation, wake on) are live in its Store.
 test('until the bridge reports continuation live, wake on is refused and a saved switch starts nothing',async()=>{
   const {wakeCommand,wakeStatus}=await import('../src/wake-cli.mjs');
@@ -260,6 +346,16 @@ test('until the bridge reports continuation live, wake on is refused and a saved
   assert.match(b.held.get(job.item.id).reason,/not set up on this bridge/);
   assert.equal(calls().length,0,'no claude process was started');
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
+});
+
+test('with the release switch off, dalan wake on fails with auto_continuation_not_enabled and saves no switch',async()=>{
+  const {wakeCommand}=await import('../src/wake-cli.mjs');
+  wakeOn(false);
+  const request=async route=>route==='/w2/wake/on'?{ok:false,reason:'auto_continuation_not_enabled',fix:'Results and questions wait in the inbox: run dalan inbox.'}:
+    route==='/w2/wake/status'?{live:false,reason:'auto_continuation_not_enabled',on:false}:{ok:true};
+  await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='auto_continuation_not_enabled'&&
+    e.message.startsWith('auto_continuation_not_enabled')&&e.fix.some(f=>/inbox/.test(f)));
+  assert.equal(wake.readWakeConfig(configDir).harnesses.claude?.enabled===true,false,'no switch was saved');
 });
 
 // --- review fixes (PR 981) ----------------------------------------------------------------------------------------------------

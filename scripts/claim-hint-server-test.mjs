@@ -13,6 +13,7 @@ import { workerProbePlan } from './worker-probe-canary.mjs';
 import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 function test_H0338() {
   const opts={id:'fixture',cli:'dalan',decideWords:'accepted|not_useful'};
@@ -41,8 +42,9 @@ test_H0338();
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
     slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
-    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false},
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width},
   });
+  let width=8; // a qualified route; the unqualified width-1 advice is checked below
   assert.match(capacity(3,0),/declared zero free slots/);
   assert.equal(capacity(0,1),'Continue held work and finish one before claiming more.');
   assert.equal(capacity(4,4),'claim with next=4 now');
@@ -50,6 +52,9 @@ test_H0338();
   assert.equal(capacity(4,4,1),'claim with next=1 now');
   assert.equal(capacity(0,1,4,1),'claim with next=1 now');
   assert.match(capacity(3,1,0),/No ready queued work/);
+  width=1; // W1-03: an unqualified route's poll reserves one seat, so the advice asks for one
+  assert.equal(capacity(4,4),'claim with next=1 now');
+  width=8;
 
   let at=0;
   const signals=[];
@@ -77,7 +82,7 @@ test_H0338();
     describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),ready_queued:waiting.length,reservedId:null}),
-      claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false},
+      claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8},
     logPendingReply:(_reply,_principal,callId,evidence)=>logged.push({callId,evidence}),
     recordStarvation:step=>step(),
     workerStarvation:{observe:(principal,slots)=>starvationObserved.push({principal,slots}),forget(){}},
@@ -123,7 +128,7 @@ const root=process.env.DOT_BRIDGE_TEST_TMP||path.join(os.homedir(),'.tmp');fs.mk
 const home=fs.mkdtempSync(path.join(root,'claim-hint-server-'));
 const batchFixture=process.env.DALAN_BATCH_CLAIM_FIXTURE==='1';
 const plainFixture=process.env.DALAN_PLAIN_CLAIM_GUIDANCE_FIXTURE==='1';
-const env={...fixtureEnv(home),HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
+const env={...fixtureEnv(home),DALAN_W1_LIVE:'1',HOME:home,DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_RESUME_IDLE_MS:'0'};
 if(batchFixture) env.DALAN_CATALOG_PROFILE='batch-claim-v1';
 else if(!plainFixture) env.DALAN_ENABLE_T3_TOOLS='1';
 fs.mkdirSync(path.join(home,'.config/dalan'),{recursive:true,mode:0o700});
@@ -271,6 +276,14 @@ try {
     assert.equal(zero.demand_source,'worker_declared');
     assert.equal((await decision()).recommended_claims,0);
     recordFixtureWork(two);
+    // W1-03 (Amendment 6): with no route-width record the route is unqualified and one poll reserves one seat.
+    const narrow=parse(await rpc('list_pending',{free_slots:4}));
+    assert.equal(narrow.recommended_claims,1,'an unqualified route is advised one seat per poll');
+    await decision();
+    const owner=fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim();
+    const widthReply=await admin('/pool',{op:'set_width',pool:'dot',width:4,evidence:'fixture: four jobs start from one poll',generation:0},{'x-operator-key':owner});
+    assert.equal(widthReply.status,200,'the owner records a route width through the admin socket');
+    assert.deepEqual([widthReply.body.width,widthReply.body.source,widthReply.body.generation],[4,'record',1]);
     const four=parse(await rpc('list_pending',{free_slots:4}));
     assert.equal(four.recommended_claims,2,'broker admission still bounds worker demand');
     assert.equal(four.claim_offer.declared_worker_free_slots,4);

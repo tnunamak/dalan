@@ -1,0 +1,26 @@
+// A test publisher credential beside a fixture grant file: the folder and hosts.yml in single custody, and an attestation that
+// covers `repositories`. The token is a placeholder; fixture gh stubs never read it.
+import fs from 'node:fs';
+import path from 'node:path';
+import { PUBLISHER_ATTESTATION_SCHEMA, publisherAttestationFile, publisherCredentialDir } from '../../src/publisher-credential.mjs';
+
+export function installFixturePublisher(grantFile, repositories = ['example-owner/example-repo'], extra = {}) {
+  const dir = publisherCredentialDir(grantFile);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  fs.writeFileSync(path.join(dir, 'hosts.yml'), 'github.com:\n    oauth_token: fixture-placeholder\n    user: fixture\n', { mode: 0o600 });
+  fs.writeFileSync(publisherAttestationFile(grantFile), JSON.stringify({ schema: PUBLISHER_ATTESTATION_SCHEMA, service: 'fixture publisher', principal: 'fixture',
+    credential_kind: 'github_fine_grained_pat', credential_id: 'sha256:0123456789abcdef', generation: 1, repositories, reserved_namespace: 'refs/heads/dalan/', ...extra }), { mode: 0o600 });
+  return dir;
+}
+
+// Source for a fake gh script: answers the publication target reads (publisher login, repository visibility, branch rules, who opened a
+// pull request). Paste it where `a` is the gh argument list; it exits when it answered. A test steers the answers through a JSON file named
+// by DALAN_FIXTURE_TARGET: {user, visibility, rules, author, fail}. `fail` makes every target read fail.
+export const ghTargetStub = (args = 'a') => `{const _a=${args},_f=process.env.DALAN_FIXTURE_TARGET;if(_a[0]==='api'){let _t={};try{_t=JSON.parse(require('node:fs').readFileSync(_f,'utf8'))}catch{}
+const _jq=_a.includes('--jq')?_a[_a.indexOf('--jq')+1]:'',_say=v=>{if(_t.fail){console.error('HTTP 502');process.exit(1)}console.log(v);process.exit(0)};
+if(_a[1]==='user'&&_jq==='.login')_say(_t.user??'fixture');
+if(/^repos\\/[^/]+\\/[^/]+$/.test(_a[1])&&_jq==='.visibility')_say(_t.visibility??'public');
+if(/^repos\\/[^/]+\\/[^/]+\\/rules\\/branches\\//.test(_a[1])&&_jq==='length')_say(_t.rules??0);
+if(/\\/pulls\\/\\d+$/.test(_a[1])&&_jq==='.user.login')_say(_t.author??'fixture');}}
+`;

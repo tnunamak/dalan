@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { safeRequesterAdvice, adminRequestContext, requesterTransportFields } from '../src/requester-advice.mjs';
+import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
@@ -57,6 +57,8 @@ import {w2ReturnStatement} from '../src/w2-return-journal.mjs';
 import {parseW2SubmitConsent,reconcileW2SubmitConsent,w2SubmitEnvelope,assertW2SubmitReceipt,assertW2OrdinarySubmission} from '../src/w2-submit-consent.mjs';
 import { parseDelivery, routeQualification } from '../src/destinations/index.mjs';
 import { cliCommand } from '../src/cli-name.mjs';
+import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
+import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
@@ -65,6 +67,7 @@ import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mj
 import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
+import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -288,7 +291,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       });
     });
     if(timeoutMs>0) {
-      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'}));
+      // Marks a request that got no answer in time, so the doctor can name a busy service. A symbol never reaches printed error fields; a
+      // registered one (Symbol.for), not a module constant, because tests evaluate this function on its own.
+      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true}));
       if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
       else req.setTimeout(timeoutMs,expire);
     }
@@ -718,7 +723,7 @@ async function waitDrained() {
   }
 }
 async function main() {
-  let result, waitOutput=false, plainOutput=false, earlyId=false;
+  let result, waitOutput=false, plainOutput=false, earlyId=false, oneLine=false;
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
   switch (command) {
@@ -773,9 +778,16 @@ async function main() {
       if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
       if(revision!==null&&!args.includes('--decline')) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
+        // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
         const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
-        const shown=held?.snapshot??{};
-        await requireHuman({digest:held?.revision??revision,what:`confirm held job ${id}`,preview:`Held job ${id}\nrevision ${held?.revision??revision}\nexceeds ${(shown?.exceeds??[]).join(', ')||'the standing scope'}\nworker ${shown?.worker??'unknown'}`});
+        if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
+        if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
+        const s=held.snapshot??{}, line=(k,v)=>`${k.padEnd(12)}${v}`;
+        await requireHuman({digest:held.revision,what:`confirm held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
+          line('exceeds',(s.exceeds??[]).join(', ')||'the standing scope'),line('repos',(s.scopes?.repositories??[]).join(' ')||'(none)'),
+          line('scope',`${s.scopes?.execution_scope??'?'}, execution ${s.scopes?.execution??'?'}`),line('deliver',JSON.stringify(s.recipients?.deliver??null)),
+          line('disclosure',s.disclosure?s.disclosure.revision:'none'),line('valid_until',s.valid_until??'none'),line('task',`${s.task_digest??'?'} (digest of the brief, inputs and expected output)`),
+          line('expires',held.expires_at)].join('\n')});
       }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
         :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);
@@ -885,6 +897,16 @@ async function main() {
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // A repository named by a branch, tag or short name is pinned here, before anything is sent: the bridge takes only a
+      // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
+      if(Array.isArray(body.inputs)) {
+        let pinned;
+        try { pinned=await pinRepositoryInputs(body.inputs); }
+        catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
+          throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
+        body.inputs=pinned.inputs;
+        for(const line of pinned.filled) process.stderr.write(`dalan: pinned ${line}\n`);
+      }
       const id=body.request_id, review=args.includes('--review'), background=args.includes('--background'), worker=option('--worker');
       if(args.includes('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
       if(args.includes('--eligible')&&args.includes('--policy'))throw new Error('use either --eligible or --policy');
@@ -1363,10 +1385,17 @@ async function main() {
       const count=(value,name)=>{ if(!/^\d+$/.test(value??'')) throw new Error(`${name} must be a whole number`); return Number(value); };
       if(sub==='show'&&!rest.length) {
         result=await request('/pool','GET',null,headers);
-        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.retained_charges?` retained=${p.retained_charges}`:''}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
+        const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w]));
+        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}`:'')(widths.get(p.pool))}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
       } else if(sub==='set-cap') { const g=generation(); if(rest.length!==2) throw new Error('usage: dalan pool set-cap WORKER K|live --generation N'); result=await request('/pool','POST',{op:'set_cap',pool:rest[0],cap_k:rest[1]==='live'?null:count(rest[1],'K'),generation:g},headers); }
+      else if(sub==='set-width') {
+        // W1-03: how many jobs one poll of this worker's route may start. "default" removes the record (width 1).
+        const g=generation(), i=rest.indexOf('--evidence'); const evidence=i<0?undefined:rest[i+1]; if(i>=0) rest.splice(i,2);
+        if(rest.length!==2) throw new Error('usage: dalan pool set-width WORKER N|default --evidence "why" --generation N');
+        result=await request('/pool','POST',{op:'set_width',pool:rest[0],width:rest[1]==='default'?null:count(rest[1],'width'),evidence,generation:g},headers);
+      }
       else if(sub==='enroll-tenant') { const g=generation(), i=rest.indexOf('--cap'); const cap=i<0?null:count(rest[i+1],'--cap'); if(i>=0) rest.splice(i,2); if(rest.length!==2) throw new Error('usage: dalan pool enroll-tenant WORKER TENANT [--cap C] --generation N'); result=await request('/pool','POST',{op:'enroll_tenant',pool:rest[0],tenant:rest[1],cap_c:cap,generation:g},headers); }
-      else throw new Error('pool takes show, set-cap WORKER K|live or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
+      else throw new Error('pool takes show, set-cap WORKER K|live, set-width WORKER N|default --evidence TEXT or enroll-tenant WORKER TENANT [--cap C], with --generation N for writes (optional --json)');
       break;
     }
     case 'settlement': {
@@ -1374,6 +1403,11 @@ async function main() {
       if(action==='ack'){ if(args.length!==2||!/^inc_[0-9a-f-]{36}$/.test(args[1])) throw new Error('settlement ack requires one incident id (inc_...)'); }
       else if(!['attest-clock','reconcile-version'].includes(action)||args.length!==1) throw new Error('settlement requires ack INCIDENT_ID, attest-clock or reconcile-version');
       result=await request('/settlement','POST',{action,...(action==='ack'?{incident_id:args[1]}:{})},{'x-operator-key':operator()}); break;
+    }
+    case 'input': {
+      const [action,artifactId,...extra]=args.filter(a=>a!=='--json');
+      if(!['revoke','regrant'].includes(action)||extra.length||!/^[-\w]{8,128}$/.test(artifactId??'')) throw new Error('usage: dalan input revoke ARTIFACT_ID | dalan input regrant ARTIFACT_ID [--json]');
+      result=await request('/inputs','POST',{action,artifact_id:artifactId},{'x-operator-key':operator()}); break;
     }
     case 'claims': { if(args.some(a=>a!=='--json')) throw new Error('claims accepts only --json'); result=await request('/claims','GET',null,{'x-operator-key':operator()}); break; }
     case 'retire': {
@@ -1410,6 +1444,26 @@ async function main() {
       if(!json&&process.stdout.isTTY) { result=`Recorded ${id} as ${decision}.`; plainOutput=true; }
       break;
     }
+    // The owner's view of one publication, and the three ways to settle one the bridge could not confirm (v3:496). Neither writes to the forge.
+    case 'publication': {
+      const usage='usage: dalan publication show OPERATION_ID [--json] | dalan publication resolve OPERATION_ID accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT [--json]';
+      const [sub,opId,action]=args, requestId=publicationRequestOf(opId);
+      if(!requestId||!['show','resolve'].includes(sub)) throw new Error(usage);
+      const headers={'x-owner-capability':receipt(requestId).token};
+      if(sub==='show') {
+        if(args.slice(2).some(a=>a!=='--json')) throw new Error(usage);
+        result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers)).op;
+      } else {
+        if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
+        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);
+        if(reply.ok!==true) throw Object.assign(new Error('publication not resolved: '+reply.code),{local_code:reply.code});
+        result=reply.op;
+      }
+      if(!json) { plainOutput=true; result=[result.op_id+'  '+(result.terminal??result.stage)+(result.tombstone?'  (ref fenced)':''),'  branch '+result.branch_ref+' at '+result.commit_oid,
+        ...(result.resolution?['  resolved: '+result.resolution.action+' ('+result.resolution.reason+')']:[]),
+        ...result.observations.map(o=>'  #'+o.revision+' '+o.kind+' '+JSON.stringify(o.data)+(o.notice?' notice:'+o.notice:''))].join('\n'); }
+      break;
+    }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
       const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--dry-run] [--json]';
@@ -1430,7 +1484,7 @@ async function main() {
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
-        baseAdvanceFor, requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
+        baseAdvanceFor, ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
@@ -1462,6 +1516,8 @@ async function main() {
     case 'resume-run': {
       const {resumeRun}=await import('../src/wake-cli.mjs');
       result=await resumeRun(args.filter(a=>a!=='--json'),{dataDir:root});
+      // The installation runner reads the last output line that parses as JSON, so the answer must be one line.
+      oneLine=true;
       break;
     }
     case 'steward': {
@@ -1661,11 +1717,21 @@ async function main() {
     case 'reconcile': { const id=args[0]; if(!id) throw new Error('reconcile requires id'); const adopt=args.includes('--adopt'); let ownerToken; if(adopt) ownerToken=writeReceipt(id,randomBytes(32).toString('hex'),'', '').token; result=await request('/reconcile','POST',{id,adopt,owner_token:ownerToken},{'x-operator-key':operator()}); break; }
     case 'verify-stops': { const id=args.find(a=>a!=='--json'); result=await request('/verify-stops','POST',id?{id}:{},{'x-operator-key':operator()}); break; }
     case 'prepare-deps': {
-      const usage='usage: dalan prepare-deps SOURCE_DIRECTORY [--go|--pnpm] [--json] [--replace-invalid] | dalan prepare-deps --prune [--keep N] [--json]';
+      const usage='usage: dalan prepare-deps SOURCE_DIRECTORY [--go|--pnpm] [--json] [--replace-invalid] | dalan prepare-deps --companion OWNER/REPO --base SHA [--check ID] [--dir CHECKOUT] [--json] | dalan prepare-deps --prune [--keep N] [--json]';
       if(args.includes('--prune')) {
         const at=args.indexOf('--keep'),keep=at<0?4:Number(args[at+1]);
         if(args.some((a,i)=>!['--prune','--json','--keep'].includes(a)&&!(at>=0&&i===at+1))||!Number.isInteger(keep)||keep<1) throw new Error(usage);
         result={...pruneNodeStore({keep}),go:pruneGoStore({keep}),env:prunePreparedEnvStore({keep})};
+        break;
+      }
+      if(args.includes('--companion')) {
+        // Freeze the owner-approved companion declaration from the same verified bytes a check mounts: the blob at BASE:PATH, checked against the owner's approved digest.
+        const cusage='usage: dalan prepare-deps --companion OWNER/REPO --base SHA [--check ID] [--dir CHECKOUT] [--json]';
+        const crepo=option('--companion'),cbase=option('--base'),cdir=option('--dir')??undefined,ccheck=option('--check')??'default';
+        const known=['--companion','--base','--check','--dir','--json'];
+        if(!crepo||crepo.startsWith('-')||!cbase||!/^[0-9a-f]{40}$/.test(cbase)||args.some((a,i)=>a.startsWith('-')&&!known.includes(a)&&!(i>0&&known.includes(args[i-1])))) throw new Error(cusage);
+        const {prepareCompanionForCheck}=await import('../src/check-companions-prepare.mjs');
+        result=prepareCompanionForCheck({repo:crepo,checkId:ccheck,baseSha:cbase,dir:cdir});
         break;
       }
       const positional=args.filter(a=>!['--json','--replace-invalid','--go','--pnpm'].includes(a));
@@ -1747,7 +1813,9 @@ async function main() {
         else snapshotReason='snapshot_stale_or_unsupported';
       } catch(error) {
         // Older or unavailable service: do not fall back to Store. A refusal inside an update or restart window is named as such.
+        // A running service that does not answer within the budget is busy or stuck, not an older release: it is named so.
         if(error?.http_status===503) snapshotReason=error.message==='service_updating'?'update_in_progress':'sealing';
+        else if(error?.[Symbol.for('dalan.admin_timed_out')]===true) snapshotReason='snapshot_timed_out';
       }
       // Owner-alert state is 'unknown' unless a valid snapshot reported it. Item bodies are never sent, so items is null, not [].
       const alert=snapshot?.owner_attention, alertReported=alert!==null&&typeof alert==='object';
@@ -1815,7 +1883,7 @@ async function main() {
       let repo;
       for(let i=1;i<args.length;i++) {
         const a=args[i];
-        if(['--dir','--check','--argv','--setup','--inputs'].includes(a)) { i++; continue; }
+        if(['--dir','--check','--argv','--setup','--inputs','--companion'].includes(a)) { i++; continue; }
         if(['--yes','--json'].includes(a)) continue;
         if(a.startsWith('-')) throw new Error(`checks enable: unknown option ${JSON.stringify(a)}. See the options with: dalan checks --help`);
         if(repo) throw new Error(`checks enable: unexpected argument ${JSON.stringify(a)}`);
@@ -1824,8 +1892,8 @@ async function main() {
       if(!repo) throw new Error('checks enable requires OWNER/REPO');
       // Host checks are Linux only: say so before asking for anything, and write nothing.
       if(platform!=='linux') { const step=hostChecksStep({platform}); result=json?{written:false,host_checks:step}:`${repo}: ${step.message}`; plainOutput=!json; break; }
-      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs');
-      const plan=planEnable({repo,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
+      const argvText=need('--argv'), setupText=need('--setup'), inputsText=need('--inputs'), companionText=need('--companion');
+      const plan=planEnable({repo,companion:companionText?parseJson('--companion',companionText):undefined,dir:need('--dir')??undefined,checkId:need('--check')??'default',argv:argvText?parseJson('--argv',argvText):undefined,setup:setupText?parseJson('--setup',setupText):undefined,inputs:inputsText?inputsText.split(',').map(x=>x.trim()).filter(Boolean):undefined});
       if(!json) console.log(describePlan(plan,files));
       if(!args.includes('--yes')) {
         if(!process.stdin.isTTY||!process.stdout.isTTY) throw Object.assign(new Error('confirmation_required: rerun with --yes'),{local_code:'confirmation_required'});
@@ -1843,7 +1911,7 @@ async function main() {
     }
     default: throw new Error(`unknown command "${command}"`);
   }
-  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
+  console.log(plainOutput ? terminalSafe(result) : jsonTerminalSafe(waitOutput||json||oneLine ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
   if(endNote) console.error(endNote);
 }
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one

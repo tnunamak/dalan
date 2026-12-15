@@ -82,13 +82,28 @@ test('UnboundAliasIsInputRefRequired', () => {
   s.db.close();
 });
 
+// Owner scope is the tenant (v3:328 "opaque owner-scoped ID"; v1 is single tenant, Amendment 2). Every job carries its own
+// owner capability, so two jobs of one requester never share one; that must not refuse the requester's own upload.
+test('AnUploadFromAnotherJobOfTheSameTenantIsAdmitted', () => {
+  const s = open();
+  const art = sealed(s, { owner: 'first-job-capability' });
+  submit(s, payload('same-tenant', { brief: '[[input:notes]]', input_files: [artifactEntry(art)] }), 'second-job-capability');
+  assert.equal(s.inputs.manifest('same-tenant').entries[0].artifact_id, art.id);
+  s.db.close();
+});
+
 test('ForeignAndAbsentArtifactsAreIndistinguishable', () => {
   const s = open();
   const foreign = sealed(s, { owner: 'someone-else' });
+  // The producing job belongs to another tenant (written as a second tenant's envelope would be).
+  const producer = s.db.prepare('SELECT request_id FROM artifacts WHERE id=?').get(foreign.id).request_id;
+  s.db.prepare("UPDATE settlement_envelopes SET tenant='other-tenant' WHERE kind='job' AND request_id=?").run(producer);
+  assert.equal(s.settlement.tenantOf(producer), 'other-tenant');
   const a = refusal(() => submit(s, payload('foreign', { brief: '[[input:notes]]', input_files: [artifactEntry(foreign)] })));
   const b = refusal(() => submit(s, payload('absent', { brief: '[[input:notes]]', input_files: [artifactEntry({ ...foreign, id: 'art_nope' })] })));
   assert.equal(a?.code, 'input_ref_required');
   assert.equal(a.message, b.message, 'the same refusal for a foreign and an absent artifact');
+  assert.deepEqual(Object.entries(a).sort(), Object.entries(b).sort(), 'byte-identical refusal fields');
   nothingLeft(s, 'foreign'); nothingLeft(s, 'absent');
   s.db.close();
 });

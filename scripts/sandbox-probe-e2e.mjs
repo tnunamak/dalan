@@ -85,6 +85,8 @@ run('git', ['add', '.'], repo); run('git', ['commit', '-qm', 'base'], repo);
 const baseSha = run('git', ['rev-parse', 'HEAD'], repo);
 process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 const store = new Store(path.join(home, 'db.sqlite'));
+// The probes claim many jobs and finish none. The owner's worker cap sets the worker's pool cap K (src/w1-pool.mjs).
+store.limits = { ...store.limits, workerMaxClaims: { dot: 99 } };
 const ws = new Workspace(store);
 let manifest = {};
 let lastSandboxExit = null;

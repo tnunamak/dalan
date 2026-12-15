@@ -86,7 +86,7 @@ async function tool(name, args) {
 const dbFile = join(home, '.local/share/dalan/bridge.db');
 function query(sql, ...params) { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return db.prepare(sql).all(...params).map(r => ({ ...r })); } finally { db.close(); } }
 const notices = id => query('SELECT id,kind,state,last_error,attempts,body FROM notifications WHERE request_id=? ORDER BY rowid', id);
-const payload = (id, brief = 'wake fence e2e') => ({ schema_version: 1, request_id: id, brief, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = (id, brief = 'wake fence e2e') => ({ schema_version: 1, request_id: id, brief, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 async function submit(id) {
   const r = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', thread, '--stdin', '--json', '--queue-anyway'], JSON.stringify(payload(id)));
   assert(r.code === 0, `submit ${id}: ${r.stderr}`);
@@ -463,7 +463,7 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 86, 'schema version is not 86');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 88, 'schema version is not 88');
   } finally { reopened.db.close(); }
   log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();

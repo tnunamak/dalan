@@ -23,7 +23,7 @@ export function formatPending(result) {
   for (const p of result.pending) {
     lines.push('', `code        ${p.code}`, `worker      ${p.worker}`, `client_id   ${q(p.client_id)}`, `client_name [untrusted, set by the app] ${q(p.client_name)}`,
       `redirect    ${q(p.redirect_uri)}`, ...(p.redirect_host ? [`host        ${q(p.redirect_host)} (the redirect host; the app name above proves nothing)`] : []), ...(p.known_client ? [`known       ${q(p.known_client)} (label from the redirect origin only; it proves nothing)`] : []), ...(p.redirect_punycode ? ['WARNING     the host contains punycode (xn--); it may look like another name when decoded'] : []), `resource    ${q(p.resource)}`, `scopes      ${p.scopes.map(q).join(' ')}`, `age         ${p.age_seconds}s (expires in ${p.expires_in_seconds}s)`,
-      ...(p.plan_digest_short ? [`plan        ${p.plan_digest_short} (digest of the facts below; approval is refused if any of them change)`, `plan facts  worker ${q(p.plan_facts.worker)}, client_id ${q(p.plan_facts.client_id)}, redirect origin ${q(p.plan_facts.redirect_origin)}, scopes ${q(p.plan_facts.scopes)}`, `            window ${q(p.plan_facts.window_id)} until ${p.plan_facts.window_expires_at}, worker generation ${p.plan_facts.worker_generation}, repositories ${p.plan_facts.repos.length ? p.plan_facts.repos.map(q).join(' ') : '(none)'}`] : []),
+      ...(p.plan_digest_short ? [`plan        ${p.plan_digest_short} (digest of the facts below; approval is refused if any of them change)`, `plan facts  worker ${q(p.plan_facts.worker)}, client_id ${q(p.plan_facts.client_id)}, redirect origin ${q(p.plan_facts.redirect_origin)}, scopes ${q(p.plan_facts.scopes)}`, `            window ${q(p.plan_facts.window_id)} until ${p.plan_facts.window_expires_at}, worker generation ${p.plan_facts.worker_generation}, repositories ${p.plan_facts.repos.length ? p.plan_facts.repos.map(q).join(' ') : '(none)'}`, ...(p.plan_facts.replaces_connection ? [`REPLACES    connection ${q(p.plan_facts.replaces_connection)} of worker ${p.worker}: approving (with --replace) ends it and moves its queued and future jobs to this client`] : [])] : []),
       ...(p.superseded ? [`SUPERSEDED  by the newer attempt ${p.superseded_by}; an app that registered again cannot finish this one, so approve the newest code`] : []),
       ...(p.native ? ['WARNING     native client, identity not verified: host and name prove nothing; teammate must read this code from the browser page on their own machine and compare it over a trusted channel', '            redirect confirmation is a typo check only; it is not identity proof', `APPROVE     dalan connect approve ${p.code} --worker ${p.worker}   (approves this code only; other pending codes are unaffected. A native client also needs the exact redirect shown above.)`] : []));
   }
@@ -163,6 +163,7 @@ async function completeLocalConnection(input, worker, replace, request, headers,
   if (matches.length !== 1 || pairing.worker !== worker || !pairing.native || pairing.redirect_uri !== redirects[0]) {
     throw new Error('Could not verify the exact loopback pairing for this authorization request.');
   }
+  if (!pairing.plan_digest) throw new Error('The bridge could not compute the plan digest for this pairing, so nothing was approved. Check the worker repository policy, then run dalan connect pending.');
   await requireHuman({ digest: pairing.plan_digest, what: `approve the local sign-in for worker ${worker}`, preview: formatPending({ window: current.window, pending: [pairing] }), human });
   const result = await owner('/connect/approve', 'POST', { worker, replace, code: pairing.code, confirm_redirect: pairing.redirect_uri, plan_digest: pairing.plan_digest });
   // Approval committed. Reuse the same interaction and cookies, with a new bounded
@@ -254,13 +255,17 @@ async function pairingPreview(code, worker, request, headers, found = {}) {
 }
 
 // Reads what an earlier approval of this code made. Returns that approval's answer, or null when no approval of this code exists.
-async function replayApproval({ code, worker, wanted, request, headers }) {
-  const { approved } = await request('/connect/approved?code=' + encodeURIComponent(code), 'GET', null, headers());
+// The code travels in the request body, never in a URL. A replay commits nothing new, but it is still an approve command, so it needs
+// the same person at a terminal: a piped or agent-run approve is refused whether or not the pairing was already approved.
+async function replayApproval({ code, worker, wanted, request, headers, human }) {
+  const { approved } = await request('/connect/approved', 'POST', { code }, headers());
   if (!approved || approved.worker !== worker) return null;
   const wantedHex = wanted?.replaceAll('-', '').toLowerCase() ?? null;
   if (wantedHex !== null && !(/^[0-9a-f]{12,64}$/.test(wantedHex) && approved.plan_digest.startsWith(wantedHex))) {
     throw new Error(`${refusalText('pairing_plan_changed', `This code was already approved with a different plan (${approved.plan_digest_short}).`)} Nothing new was approved.`);
   }
+  await requireHuman({ digest: approved.plan_digest, what: `see the connection this code already made for worker ${q(worker)} (nothing new is approved)`,
+    preview: `This code was already approved for worker ${q(worker)} with plan ${approved.plan_digest_short}.`, human });
   return request('/connect/approve', 'POST', { code, worker, replace: false, plan_digest: approved.plan_digest }, headers());
 }
 
@@ -343,13 +348,15 @@ export async function connectCommand(args, { request, operator, option, json, si
       const matches = view.pending.filter(item => normalizeCode(item.code) === normalizeCode(positional[0]));
       if (matches.length === 0) {
         // A lost reply: the first approval committed, so the same approval repeated returns that connection and commits nothing new.
-        const replay = await replayApproval({ code: positional[0], worker, wanted: option('--plan-digest'), request, headers });
+        const replay = await replayApproval({ code: positional[0], worker, wanted: option('--plan-digest'), request, headers, human });
         if (replay) return json ? { result: replay } : { result: `Already approved ${q(replay.connection_id)} for worker ${q(worker)}. This is the original connection${replay.revoked ? ', which has since been revoked' : ''}; nothing new was approved.`, plain: true };
       }
       if (matches.length !== 1) {
         const reason = matches.length ? 'More than one pending pairing matches this code. Run dalan connect pending and compare codes before approval.'
           : `No pending pairing matches this code. The attempt may have expired (attempts last ${PAIRING_MINUTES} minutes) or the code may be mistyped. Start the sign-in again in the client, then compare codes with dalan connect pending before approval.`;
-        throw new Error(`${reason}\n\n${formatPending({ ...view, pending: matches.length ? matches : view.pending })}`);
+        // Error text can end up in a transcript or log, so it names no other pending code; dalan connect pending shows them to the owner.
+        throw new Error(matches.length ? `${reason}\n\n${formatPending({ ...view, pending: matches })}`
+          : `${reason}${view.window ? ` ${view.pending.length} other attempt${view.pending.length === 1 ? ' is' : 's are'} pending for worker ${q(view.window.worker)}.` : ''}`);
       }
       const pairing = matches[0];
       const confirmRedirect = option('--confirm-redirect');

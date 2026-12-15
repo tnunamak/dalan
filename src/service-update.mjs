@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
-import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -16,6 +16,14 @@ import { latestRelease as defaultLatest, installRelease as defaultInstall, probe
 // The package this install came from. A fork or renamed package updates itself from its own name.
 const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
 const HEALTH_TIMEOUT_MS = 30_000;
+// The new release migrates the live database before it answers. The switch waits the base window plus this many times the
+// migration time the rehearsal measured on a copy: the live disk and a loaded host can be slower than the copy. v3 names no
+// figure; 2 is the smallest margin that covers a live start twice as slow as the rehearsal.
+export const MIGRATION_HEALTH_FACTOR = 2;
+export const switchHealthWindow = (baseMs, rehearsal) => {
+  const migrationMs = rehearsal?.migration_ms;
+  return baseMs + (Number.isSafeInteger(migrationMs) && migrationMs > 0 ? MIGRATION_HEALTH_FACTOR * migrationMs : 0);
+};
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 // A receipt names the home it was installed for; the same directory reached through a link is still that home.
@@ -44,7 +52,7 @@ function configurationDigest(home, receipt) {
   const root = defaultPath(home, '.config/dot-bridge');
   const hash = createHash('sha256');
   hash.update(canonical({ enable_workspace: !!receipt.enable_workspace, enable_t3: !!receipt.enable_t3 }));
-  for (const name of ['workers.json', 'workers-repos.json', 'as.json', 'as-jwks.json', 'as-cookie-keys.json', 'as-storage.key', 'operator.key', 'env']) {
+  for (const name of ['workers.json', 'workers-repos.json', 'limits.json', 'as.json', 'as-jwks.json', 'as-cookie-keys.json', 'as-storage.key', 'operator.key', 'env']) {
     const file = path.join(root, name);
     let st;
     try { st = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') { hash.update(`missing:${name}`); continue; } throw error; }
@@ -381,7 +389,8 @@ export function recoverService({ home }) {
   } finally { release(); }
 }
 // What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
-function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain }) {
+// databaseRestored is true (restored and observed), false (nothing was restored) or null (a restore began and its end was not observed).
+function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, restoreNote }) {
   let packageVersion = null, currentLink = null;
   try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
   try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
@@ -389,7 +398,7 @@ function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain })
     serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
     artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
     executable: { package_version: packageVersion, current_link: currentLink },
-    store: { database_restored: !!databaseRestored, drain: drain ?? null },
+    store: { database_restored: databaseRestored === null ? null : !!databaseRestored, ...(databaseRestored === null ? { database_restore_note: restoreNote ?? 'the restore began and did not finish; the state of the database is unknown' } : {}), drain: drain ?? null },
   };
 }
 async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
@@ -418,7 +427,11 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    restoreFiles(home, tx);
+    try { restoreFiles(home, tx); }
+    catch (error) {
+      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
+      throw error;
+    }
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
@@ -461,17 +474,35 @@ function recordResult(file, result, startedAtMs) {
     return false;
   }
 }
+// A pre-update probe of the running service waits this long. A loaded bridge took 80 to 89 s to answer /service-check
+// while every /status call ran full-history counts; the old 30 s refused the update meant to fix it. v3 names no figure.
+// Budget under the daily timer's 20 min limit, every step at its cap: release check and install 120 s, these two probes
+// 360 s, candidate 30 s, rehearsal 150 s, drain 320 s, stop, reload and restart 90 s, about 1070 s plus the snapshot copy.
+// So the limit can only fall in the health check after the restart, where the journal lets the next run recover.
+export const LIVE_PROBE_TIMEOUT_MS = 180_000;
+// Typed outcomes of an update that stopped before touching the service. They do not mark the release as failed.
+const NOT_STARTED = new Set(['live_service_unresponsive']);
+async function probeLive(probe, home, receipt) {
+  try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
+  catch (error) {
+    if (error?.code !== 'ETIMEDOUT') throw error;
+    const detail = `the running service did not answer its update check within ${LIVE_PROBE_TIMEOUT_MS / 1000} s, so it is too busy to update safely. The service was not stopped or changed. Run the update again when it is less busy; dalan doctor shows whether it answers.`;
+    throw Object.assign(new Error(detail), { updateOutcome: 'live_service_unresponsive', detail });
+  }
+}
 const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
-// After the switch, the running service must carry the identity the update promised. Only fields both sides report are compared.
+// After the switch, the running service must carry the identity the update promised. A promise that exists is checked
+// against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
+// A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
 export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
-  if (Number.isInteger(schemaTo) && Number.isInteger(live.schema_version) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', `schema ${live.schema_version}, expected ${schemaTo}`];
-  if (typeof issuer === 'string' && live.issuer_generation !== undefined && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', 'the issuer key generation changed'];
-  if (typeof live.enable_workspace === 'boolean' && live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', `workspace gate ${live.enable_workspace}, expected ${!!workspace}`];
+  if (Number.isInteger(schemaTo) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', Number.isInteger(live.schema_version) ? `schema ${live.schema_version}, expected ${schemaTo}` : `did not report its schema version, expected ${schemaTo}`];
+  if (typeof issuer === 'string' && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', typeof live.issuer_generation === 'string' ? 'the issuer key generation changed' : 'did not report its issuer key generation'];
+  if (live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', typeof live.enable_workspace === 'boolean' ? `workspace gate ${live.enable_workspace}, expected ${!!workspace}` : `did not report its workspace gate, expected ${!!workspace}`];
   return null;
 }
 function failedUpdate(error, phase) {
-  const outcome = UPDATE_FAILURES.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...(outcome === 'candidate_migration_failed' && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -522,6 +553,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   let result, attempted, recoveryWarning, phase = 'recover';
   const crashRecovery = {};
   try {
+    removeStaleRehearsals(home);
     recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
@@ -558,7 +590,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
     phase = 'verify_candidate';
-    const base = await probe(home, receipt), legacy = base.legacy === true;
+    const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
@@ -572,7 +604,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     // A catalog difference requires explicit consent; exact parity may proceed without it.
     const digestBeforeRecheck = configurationDigest(home, receipt);
-    const liveAgain = await probe(home, receipt);
+    const liveAgain = await probeLive(probe, home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
     if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
     // The candidate migrates a private copy of the live database before anything is switched.
@@ -595,10 +627,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
         drain = await sealRestart(home) ?? undefined;
         phase='switch';
       }
-      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       stopRequested=true;
       await control(receipt, 'stop');
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
+      // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
+      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       snapshot(home, txDir);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
@@ -607,7 +640,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
-      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
+      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, switchHealthWindow(healthTimeoutMs, rehearsal));
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
       const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
@@ -653,7 +686,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError, databaseRestored = false, readback;
+      let rollbackError, databaseRestored = false, readback, restoreNote;
       try {
         if (tx.phase === 'switched') {
           validateSnapshot(tx);
@@ -671,17 +704,21 @@ export async function updateService({ home, check = false, yes = false, retry = 
         }
         // The old release is about to serve again: the fence must name it before it starts.
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
-        if (tx.phase === 'switched') restoreFiles(home, tx);
-        databaseRestored = tx.phase === 'switched';
+        if (tx.phase === 'switched') {
+          databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
+          try { restoreFiles(home, tx); }
+          catch (restoreError) { restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError; }
+          databaseRestored = true;
+        }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
+      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
-      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain });
+      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
       throw error;
     }
     return result;
@@ -707,6 +744,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
+  'live_service_unresponsive',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.

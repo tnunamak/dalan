@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { LentError, DEFAULT_ISOLATION } from './lent-env.mjs';
+import { publisherCredentialDirs } from './publisher-credential.mjs';
 
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
@@ -217,8 +218,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
     // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
     const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
+    // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
+    const hide = publisherCredentialDirs().filter(dir => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
     const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
-      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env) };
+      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env), ...(hide.length ? { hide } : {}) };
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
     fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
     const unit = systemd.unitName(id);

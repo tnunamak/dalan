@@ -9,6 +9,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {materialize} from '../src/patch-apply.mjs';
 import {publicationRouteDecision, publicationRouteQualified, stateProblems, PUBLICATION_ROUTE_FILE} from '../qualification/publication-routes.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publication-route-gate-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -37,7 +38,7 @@ before(() => {
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main');
@@ -49,6 +50,7 @@ before(() => {
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
   fs.writeFileSync(grantFile, JSON.stringify({mode: 'standing', draft: true, grant: ['org:example-owner']}), {mode: 0o600});
+  installFixturePublisher(grantFile);
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));
 

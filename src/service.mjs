@@ -586,7 +586,8 @@ async function installServiceLocked(o, seams) {
   const homeScope = checkHomeScope(o.home, configDir, o, profile.workers);
   // A home that holds encrypted bridge data but no key cannot start. Say so plainly instead of failing later in the bridge.
   const lostKeys = findLostKeys({ dataRoot: defaultPath(o.home, '.local/share/dot-bridge'), configRoot: configDir });
-  if (lostKeys) throw Object.assign(new Error(`${LOST_KEYS_SENTENCE} (${lostKeys})`), { recovery: RECOVERY_NEW_HOME });
+  if (lostKeys?.lost) throw Object.assign(new Error(`${LOST_KEYS_SENTENCE} (${lostKeys.detail})`), { recovery: RECOVERY_NEW_HOME });
+  if (lostKeys) fail(lostKeys.detail);
   if (mac && !(o.target.host === '127.0.0.1' && o.target.port === o.port)) fail('on macOS the target must be 127.0.0.1:<port> (the same as --port)');
   const proxy = o.target.host === '127.0.0.1' && o.target.port === o.port ? null : (seams.proxy ?? findProxy());
   const repo = seams.repo ?? REPO, node = seams.node ?? nodePath(process.execPath);
@@ -609,8 +610,8 @@ async function installServiceLocked(o, seams) {
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
   // A generated unit the owner edited by hand is never overwritten. A receipt without a manifest has nothing to compare.
-  // launchd plists are regenerated and reloaded by design when they differ, so only systemd units are fenced here.
-  if (!mac && !o.writeUnitsOnly && previous) {
+  // launchd plists are recorded as managed entries too, so the same fence covers them.
+  if (!o.writeUnitsOnly && previous) {
     const edited = handEdited(verifyManagedEntries(previous));
     if (edited.length) fail(driftRefusal(edited[0]));
   }

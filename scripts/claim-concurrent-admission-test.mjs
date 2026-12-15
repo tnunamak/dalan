@@ -25,12 +25,15 @@ if (process.argv[2] === '--contender') {
   const home = fs.mkdtempSync(path.join(temp.pathname, 'claim-race-'));
   const file = path.join(home, 'bridge.db'), store = new Store(file, { workers });
   const children = [];
-  const submit = (id, worker = 'dot') => {
+  const submit = (id, worker = 'dot', execution = null) => {
     const payload = { schema_version: 1, request_id: id, brief: 'claim race', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
-    store.submit(payload, { mode: 'none' }, null, 'owner', false, null, 'normal', null, payload, null, worker);
+    store.submit(payload, { mode: 'none' }, null, 'owner', false, null, 'normal', null, payload, null, worker, execution);
   };
   try {
-    submit('race-a'); submit('race-b'); submit('other-worker', 'lark');
+    // The two racers sit in different claim-order domains (v3 W1.1, target-architecture-v3.md line 191: an exact-ID claim
+    // uses the chooser, keyed by worker, execution and required capabilities). Each is first in its own line, so only the
+    // shared worker lane decides the race, with or without the fair claim order.
+    submit('race-a'); submit('race-b', 'dot', 'none'); submit('other-worker', 'lark');
     for (const [request, subject] of [['race-a', 'subject-a'], ['race-b', 'subject-b']]) {
       const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--contender', file, request, subject], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       children.push(child);

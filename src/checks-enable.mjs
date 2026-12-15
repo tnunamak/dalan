@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { writeAtomic } from './as-files.mjs';
 import { defaultOwnerCheck } from './ecosystem-checks.mjs';
+import { COMPANION_DIGEST_ALGORITHM } from './check-companions.mjs';
 import { mirrorPath, normalizeOwnerCheck, ownerChecks, ownerChecksFile } from './projects.mjs';
 import { hostCheckAllowlistFile, readHostCheckAllowlist } from './host-check-allowlist.mjs';
 import { hostBudgetBackendRefusal } from './host-execution-policy.mjs';
@@ -61,7 +62,7 @@ function detectFrom({ repo, dir }) {
 // ---- plan ---------------------------------------------------------------------------------------------------------------
 
 // What enable would write. Pure of writes: validates the entry with the same normalizer the bridge uses at run time.
-export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs }, detect = detectFrom) {
+export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs, companion }, detect = detectFrom) {
   if (!validRepo(repo)) throw refuse('invalid_repo', 'expected OWNER/REPO');
   if (!checkIdOk(checkId)) throw refuse('invalid_check', 'a check ID is letters, digits, period, dash or underscore, up to 64 characters');
   const detected = argv && !dir ? null : detect({ repo, dir });
@@ -75,6 +76,7 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
     argv: argv ?? base.argv,
     ...(base?.install_argv ? { install_argv: base.install_argv } : {}),
     ...(setupArgv ? { setup: { argv: setupArgv, inputs: setupInputs } } : {}),
+    ...(companion ? { companion } : {}),
     timeout_ms: 1200000, output_bytes: 262144, host_budget: { ...DEFAULT_HOST_BUDGET },
   };
   let spec;
@@ -88,6 +90,7 @@ export function describePlan(plan, files) {
   return [
     `Repository: ${plan.repo}   check: ${plan.check_id}   (${plan.ecosystem})`,
     ...(plan.entry.setup ? [`Setup (runs once per dependency change, with network, on the pinned commit): ${say(plan.entry.setup.argv)}`, `  setup inputs: ${plan.entry.setup.inputs.join(', ') || '(none)'}`] : ['Setup: none']),
+    ...(plan.entry.companion ? [`Companion (read-only, verified at the pinned commit before setup): ${plan.entry.companion.repo} via ${plan.entry.companion.path}`, `  approved ${COMPANION_DIGEST_ALGORITHM}: ${plan.entry.companion.digest}`] : []),
     `Check: ${say(plan.entry.argv)}`,
     `Limits: ${plan.entry.timeout_ms / 60000} min wall, ${plan.entry.host_budget.memory_bytes / 2 ** 30} GiB memory, ${plan.entry.host_budget.processes} processes, ${plan.entry.host_budget.disk_write_bytes / 2 ** 30} GiB disk writes`,
     ...(plan.note ? [`Note: ${plan.note}`] : []),

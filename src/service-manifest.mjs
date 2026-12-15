@@ -5,11 +5,13 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 export const MANIFEST_SCHEMA = 1;
+// null: the file is gone (the owner removed it). A sentinel: something is there that is not a plain readable file, which is never "removed".
+export const NOT_REGULAR = 'not-a-regular-file', UNREADABLE = 'unreadable';
 const fingerprint = file => {
   try {
     const info = fs.lstatSync(file);
-    return info.isFile() ? createHash('sha256').update(fs.readFileSync(file)).digest('hex') : null;
-  } catch { return null; }
+    return info.isFile() ? createHash('sha256').update(fs.readFileSync(file)).digest('hex') : NOT_REGULAR;
+  } catch (error) { return error.code === 'ENOENT' ? null : UNREADABLE; }
 };
 const isDropIn = name => /\.d$/.test(path.dirname(name)) || name.endsWith('.conf') || name.includes('.service.d');
 
@@ -17,7 +19,7 @@ const isDropIn = name => /\.d$/.test(path.dirname(name)) || name.endsWith('.conf
 export function managedEntries(unitDir, names) {
   return [...new Set(names)].filter(name => !isDropIn(name)).sort()
     .map(name => ({ id: name, path: path.join(unitDir, name), sha256: fingerprint(path.join(unitDir, name)) }))
-    .filter(entry => entry.sha256 !== null);
+    .filter(entry => entry.sha256 !== null && entry.sha256 !== NOT_REGULAR && entry.sha256 !== UNREADABLE);
 }
 
 // Replace or add entries by id.
@@ -39,7 +41,7 @@ export function verifyManagedEntries(receipt) {
   return { status: drifted.length ? 'drift' : 'ok', drifted };
 }
 
-// A hand edit is an entry that exists and differs. A file the owner removed has nothing left to overwrite.
+// A hand edit is an entry that is present and differs, including a link, folder or unreadable file in its place. Only a file that is gone has nothing left to overwrite.
 export const handEdited = verification => verification.drifted.filter(entry => entry.actual !== null);
 
 export const driftRefusal = entry => `managed_entry_drift: ${entry.path} was changed by hand; restore it or remove it, then run install again`;

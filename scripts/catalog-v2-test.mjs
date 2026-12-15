@@ -34,7 +34,7 @@ try {
 
   const tools = (await rpc('tools/list')).tools;
   const names = tools.map(tool => tool.name);
-  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'release', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 't3_thread_list', 't3_thread_read', 't3_thread_create', 't3_thread_send', 't3_thread_wait', 't3_thread_set', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'exact stable tool list');
+  assert.deepEqual(names, ['list_pending', 'claim', 'get', 'ack_message', 'progress', 'release', 'checkpoint', 'finish', 'list_files', 'read_file', 'apply_patch', 'run_check', 'workspace_result', 'artifact_chunk', 't3_thread_list', 't3_thread_read', 't3_thread_create', 't3_thread_send', 't3_thread_wait', 't3_thread_set', 'notify_owner', 'list_tools', 'call_tool_read', 'call_tool_write'], 'exact stable tool list');
   for (const removed of ['capabilities']) assert(!names.includes(removed), `${removed} must be gone`);
   assert(!JSON.stringify(tools).includes('extensions'), 'no extensions anywhere in the catalog');
 
@@ -43,7 +43,7 @@ try {
   const expected = {
     list_pending: READ, get: READ, list_files: READ, read_file: READ, workspace_result: READ, t3_thread_list: READ, t3_thread_read: READ, t3_thread_wait: READ, t3_thread_create: W(false), t3_thread_send: W(false), t3_thread_set: W(true),
     list_tools: READ, call_tool_read: READ,
-    claim: W(true), ack_message: W(true), progress: W(false), release: W(true), finish: W(true), apply_patch: W(false), run_check: W(false), artifact_chunk: W(true),
+    claim: W(true), ack_message: W(true), progress: W(false), release: W(true), checkpoint: W(true), finish: W(true), apply_patch: W(false), run_check: W(false), artifact_chunk: W(true),
     notify_owner: W(false, true), call_tool_write: W(false),
   };
   for (const tool of tools) assert.deepEqual(tool.annotations, expected[tool.name], `${tool.name} annotations`);
@@ -105,12 +105,24 @@ try {
       properties: { ...grant, result: { ...string, minLength: 1 } },
       required: ['request_id', 'claim_id', 'result'],
     },
+    {
+      // v3 W4.3 bounded_archive_read/v1: a claim-scoped read with bounded arguments; no path or command argument.
+      name: 'read_archive_input', class: 'read',
+      properties: {
+        ...grant,
+        alias: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[a-z0-9_-]{1,64}$' },
+        entry: { type: 'string', minLength: 1, maxLength: 255 },
+        offset: { type: 'integer', minimum: 0 },
+        max_bytes: { type: 'integer', minimum: 1, maximum: 65536 },
+      },
+      required: ['request_id', 'claim_id', 'alias'],
+    },
   ];
   assert.deepEqual(parsedList.tools.map(tool => tool.name), expectedBuiltins.map(tool => tool.name));
-  for (const [index, { name, properties, required }] of expectedBuiltins.entries()) {
+  for (const [index, { name, properties, required, class: toolClass = 'write' }] of expectedBuiltins.entries()) {
     const tool = parsedList.tools[index];
     assert.deepEqual(Object.keys(tool).sort(), ['class', 'description', 'input_schema', 'name', 'schema_hash']);
-    assert.equal(tool.class, 'write', name);
+    assert.equal(tool.class, toolClass, name);
     assert(tool.description.length > 0, name);
     assert.match(tool.schema_hash, /^[a-f0-9]{64}$/, name);
     assert.deepEqual(tool.input_schema, { type: 'object', properties, required, additionalProperties: false }, name);

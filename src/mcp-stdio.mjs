@@ -18,7 +18,7 @@ import { safeDiagnostic } from './diagnostic.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
-import { completeRequest } from './requester-defaults.mjs';
+import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
@@ -37,7 +37,7 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
-import { consumerCandidates } from './consumer.mjs';
+import { consumerCandidates, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -250,7 +250,8 @@ const workTools = [
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,prior_request_id:existingRequestId,require_native_tasks:nativePolicy,...localSelectionProps},['assignment','subagent_id','prior_request_id']),
   workTool('dalan_work_correct','Replace active continuing work','Atomically revoke the prior queued or claimed work and queue its linked correction on the same handle. Does not promise physical stop or an immediate worker handoff.',
-    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:existingRequestId,require_native_tasks:nativePolicy},
+    {assignment:continuingAssignment,subagent_id:handleId,prior_request_id:existingRequestId,require_native_tasks:nativePolicy,
+      action:submitProperties.action},
     ['assignment','subagent_id','prior_request_id'],false,true),
   workTool('dalan_work_questions','Read continuing work questions','Read current clarification questions using the local owner credential.',
     workIdProps,['subagent_id','request_id'],true),
@@ -601,6 +602,35 @@ const handlers = {
     return asResult({value,allowOwnerExact:finished?reportBearing:value.request_id===args.request_id});
   },
   async dalan_result(args) { return asResult({...await readJob(args.request_id),allowOwnerExact:true}); },
+  // The plain verb reads with the same owner authority as dalan_result: this home's saved receipt for the job, through
+  // the CLI. `get` lists the artifact and indexes it for `artifact`; the bytes must match the listed size and sha256.
+  async dalan_artifact(args) {
+    const {request_id:work,artifact_id:id}=args;
+    const unavailable=()=>asResult({isError:true,value:{code:'work_artifact_unavailable',
+      error:'This sealed artifact could not be verified for the requested work.'}});
+    const job=await readJob(work,{peek:true});
+    if(job.value===undefined) return asResult(job);
+    if(job.value?.request_id!==work) return unavailable();
+    const matches=Array.isArray(job.value.artifacts)?job.value.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
+    if(matches.length!==1) return unavailable();
+    const {sha256,size}=matches[0];
+    if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(size)||size<0) return unavailable();
+    if(size>MCP_ARTIFACT_MAX_BYTES) return asResult({isError:true,value:{code:'work_artifact_inline_limit',
+      error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
+      request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
+      next_step:'Run dalan get REQUEST_ID --peek --json. If the artifact is still listed, run dalan artifact ARTIFACT_ID --output NEW_FILE with a new local filename.'}});
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-artifact-'));
+    try {
+      const file=path.join(dir,'artifact');
+      const run=await runCli(['artifact',id,'--output',file]);
+      if(run.code!==0) return unavailable();
+      const bytes=fs.readFileSync(file);
+      if(bytes.length!==size||createHash('sha256').update(bytes).digest('hex')!==sha256) return unavailable();
+      return {structuredContent:{request_id:work,artifact_id:id,sha256,size},content:[{type:'resource',resource:{
+        uri:'dalan://work/'+encodeURIComponent(work)+'/artifact/'+encodeURIComponent(id),mimeType:'application/octet-stream',
+        blob:bytes.toString('base64')}}]};
+    } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+  },
   async dalan_questions(args) { return asResult(await readQuestions(args.id)); },
   async dalan_answer(args) {
     if (!args.text.trim()) throw fail('answer text must not be blank');
@@ -716,7 +746,9 @@ export function workOfferRepositoryRefusal(args) {
     return refused('invalid_repository_inputs','repo and base are top-level arguments of this tool, not assignment fields.','Move repo (and base, if any) out of assignment to the top level and keep assignment.inputs [].');
   const inputs = assignment.inputs;
   const hasAlias = args.repo !== undefined || args.base !== undefined;
-  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined);
+  // The older {kind:'repo', repo, ref} entry names a repository too: the requester defaults pin it (repositoryAlias), so the
+  // one-repository and no-mixing rules apply to it exactly as to a github_repo pin.
+  const hasRepo = Array.isArray(inputs) && inputs.some(input=>input?.github_repo !== undefined || repositoryAlias(input) !== null);
   const hasPinParts = Array.isArray(inputs) && inputs.some(input=>input?.base_sha !== undefined || input?.head_sha !== undefined);
   const hasPaths = ['scope_paths','read_paths','output_paths'].some(key=>Array.isArray(assignment[key])&&assignment[key].length);
   if (hasRepo && inputs.length > 1)
@@ -757,22 +789,21 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
       return value;
     }
   }
-  // One bounded, verified read of a sealed artifact listed on the job. handle is the continuing-work subagent, or
-  // undefined for the plain dalan_artifact verb, which the request's own owner authority alone authorizes.
+  // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
-    const plain=handle===undefined, suffix='?id='+esc(work);
+    const suffix='?id='+esc(work);
     const reject = () => unavailable('work_artifact_unavailable','This sealed artifact could not be verified for the requested work.');
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
-    if(view?.request_id!==work||(!plain&&holder.token===token&&view.subagent_id!==handle))throw reject();
+    if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
     const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
     if(matches.length!==1)throw reject();
     const {sha256,size}=matches[0];
     if(Number.isSafeInteger(size)&&size>MCP_ARTIFACT_MAX_BYTES&&
       typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256)) {
       // The new owner-only guidance needs an exact returned handle, even on a legacy work-bound owner read.
-      if(!plain&&view.subagent_id!==handle)throw reject();
+      if(view.subagent_id!==handle)throw reject();
       return asResult({isError:true,value:{code:'work_artifact_inline_limit',
         error:'This sealed artifact exceeds the 512 KiB MCP inline limit. No bytes were fetched.',
         request_id:work,artifact_id:id,size,inline_limit_bytes:MCP_ARTIFACT_MAX_BYTES,
@@ -786,7 +817,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     catch {throw reject();}
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-    const structuredContent={...(plain?{}:{subagent_id:handle}),request_id:work,artifact_id:id,sha256,size};
+    const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
@@ -815,11 +846,6 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
-      if(name==='dalan_artifact') {
-        if(typeof homeCredential!=='function') throw ownerUnsupported();
-        const token=homeCredential(rawArgs.request_id);
-        return await readArtifact(rawArgs.request_id,rawArgs.artifact_id,token,undefined,{token});
-      }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
@@ -860,6 +886,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
           (structured&&!nonblank(a.stop_rule))&&'assignment.stop_rule (a nonblank string)',
         ].filter(Boolean);
         if(invalid.length)throw unavailable('invalid_work_assignment','Invalid assignment: '+invalid.join('; ')+'.');
+        // The bridge reads only the top-level action; one inside the assignment is dropped. Refuse only the call that would
+        // fail anyway (a version 2 job with no top-level action), and say where the action belongs. Version 1 jobs, and
+        // jobs that also send a top-level action, are sent as before.
+        if(isRecord(args.assignment)&&args.assignment.action!==undefined&&args.action===undefined&&
+           a.schema_version>=CONSUMER_CONTRACT_VERSION)
+          throw unavailable('action_required','assignment.action is not read. Move action to the top level of the tool call, beside assignment. No request was submitted.');
       }
 
       if(name==='dalan_work_offer'&&a?.execution_scope==='implementation'&&
@@ -1128,10 +1160,6 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         if (typeof params?.name !== 'string') return rpcError(id, -32602, 'tools/call requires a tool name');
         if (params.name === delegateTool.name) {
           return hasTasks ? ok(await invokeTool(delegateTool, params.arguments, tasks.delegate)) : missingTasks();
-        }
-        if(params.name==='dalan_artifact') {
-          const tool=TOOLS.find(t=>t.name==='dalan_artifact');
-          return ok(await invokeTool(tool,params.arguments,args=>requesterWork(tool.name,args)));
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {

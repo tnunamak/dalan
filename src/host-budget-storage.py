@@ -115,7 +115,7 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
     # The guest learns only that this is a setup run, never the owner's host paths.
-    for key in ('preparedEnv', 'toolchain'):
+    for key in ('preparedEnv', 'toolchain', 'companion'):
         guest_config.pop(key, None)
     if config.get('setupCache'):
         guest_config['setupCache'] = True
@@ -165,6 +165,9 @@ if sys.argv[1] != '--inside':
         command += ['--bind', setup_cache, '/budget/cache']
     elif config.get('preparedEnv'):
         command += ['--overlay-src', config['preparedEnv']['treePath'], '--tmp-overlay', '/budget/cache']
+    # The owner-approved companion declaration: exactly the verified bytes, one read-only file, at a fixed path the check finds in DALAN_COMPANION_PATH.
+    if config.get('companion'):
+        command += ['--ro-bind', config['companion']['hostPath'], config['companion']['sandboxPath']]
     # Toolchains outside /usr (a uv binary, a rustup toolchain, a mise install), read-only.
     toolchain = config.get('toolchain') or {'binds': [], 'pathDirs': []}
     for bind in toolchain['binds']:
@@ -209,6 +212,7 @@ if sys.argv[1] != '--inside':
                 '--symlink', '/budget/tmp', '/dev/shm',
                 '--proc', '/proc', '--remount-ro', '/proc', '--remount-ro', '/', '--clearenv',
                 '--setenv', 'PATH', ':'.join(['/budget/bin', '/runtime', *toolchain['pathDirs'], '/usr/bin', '/bin']), '--setenv', 'HOME', '/home/worker', '--setenv', 'TMPDIR', '/tmp',
+                *(['--setenv', 'DALAN_COMPANION_PATH', config['companion']['sandboxPath']] if config.get('companion') else []),
                 '--setenv', 'XDG_CACHE_HOME', '/cache/xdg', '--setenv', 'npm_config_cache', '/cache/npm', '--setenv', 'UV_CACHE_DIR', '/cache/uv',
                 '--setenv', 'CARGO_HOME', '/cache/cargo', '--setenv', 'GOPATH', '/cache/go', '--setenv', 'GOMODCACHE', '/cache/go/pkg/mod',
                 '--setenv', 'GOPROXY', 'off', '--setenv', 'GOFLAGS', '-mod=readonly',

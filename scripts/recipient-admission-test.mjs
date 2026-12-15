@@ -16,6 +16,8 @@ test('v3 "no worker subscription reuse": the wake notices the bridge sends today
   assert.equal(workerWakeBodyRefusal(wake()), null);
   assert.equal(workerWakeBodyRefusal(wake({ message_id: 'msg_0123456789', title: 'Hello' })), null);
   assert.equal(workerWakeBodyRefusal(wake({ request_id: 'req_0123456789' })), null);
+  assert.equal(workerWakeBodyRefusal(wake({ request_id: 'req_0123456789', title: 'x', free_lanes: 0 })), null);
+  assert.equal(workerWakeBodyRefusal(wake({ request_id: 'req_0123456789', title: 'x', free_lanes: 8 })), null);
 });
 
 test('v3 "no worker subscription reuse": no result, report, artifact or credential fits a subscription body', () => {
@@ -32,6 +34,10 @@ test('v3 "no worker subscription reuse": no result, report, artifact or credenti
     wake({ request_id: 'not an id with spaces', title: 'x' }),
     wake({ request_id: 'req_0123456789', title: 'x'.repeat(257) }),
     wake({ request_id: 'req_0123456789', title: { text: 'x' } }),
+    wake({ request_id: 'req_0123456789', free_lanes: -1 }),
+    wake({ request_id: 'req_0123456789', free_lanes: 1.5 }),
+    wake({ request_id: 'req_0123456789', free_lanes: '8' }),
+    wake({ request_id: 'req_0123456789', free_lanes: 'whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }),
     JSON.stringify({ type: 'verification', challenge: 'ok', result: 'x' }),
     JSON.stringify({ type: 'verification', challenge: 'has spaces and a long secret value' }),
     JSON.stringify({ type: 'result', request_id: 'req_0123456789', summary: 'done' }),

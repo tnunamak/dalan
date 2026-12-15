@@ -14,7 +14,7 @@ const receiptsDir=path.join(root,'receipts');fs.mkdirSync(receiptsDir,{mode:0o70
 let now=1800000000000;
 const store=new Store(path.join(root,'state.sqlite'),{now:()=>now});
 const payload=(id,deadline)=>({schema_version:1,request_id:id,brief:'Offline journal retention',
-  inputs:[],scope_paths:[],execution_scope:'analysis',expected_output:'evidence',
+  inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'evidence',
   protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:deadline}});
 const submit=(id,deadline)=>{
   const p=payload(id,deadline);

@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { assignmentDeliveryMuted, parseResumeAddress, resumeRouteOf } from './index.mjs';
 import { W2_OWNER } from '../w2-effects.mjs';
+import { MASTER_ROUTE } from '../w2-wake-service.mjs';
 
 /** v3-silent default (named): one model turn is one unit of continuation cost. The binding's ceiling is the same unit. */
 export const WAKE_UNIT_COST=1;
@@ -31,8 +32,8 @@ function readGeneration(row) {
   } catch { return null; }
 }
 
-// The Store writes a finished job's result notification with kind 't3' for every routed delivery, resume routes included
-// (store.deliveryKind). Questions arrive as 'blocker'. Matching any other kind would suppress every real result wake.
+// The Store writes a finished job's result notification with its legacy routed-result kind for every routed delivery, resume
+// routes included (store.deliveryKind). Questions arrive as 'blocker'. Matching any other kind would suppress every real result wake.
 export const RESUME_RESULT_KIND='t3';
 function promptFor(item,row) {
   if(!eventId(item?.request_id)||!eventId(item?.id)||item.request_id!==row.request_id) return null;
@@ -156,14 +157,24 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
   }
-  /** The reserve call of v3:356 for the receiver caller. The owner's switch for this harness is the binding for this exact session
-   *  (named default: the enable-switch build replaces the auto-bind with explicit bindings). */
+  /** The reserve call of v3:356 for the receiver caller. The binding for this exact session is derived enabled on its first job
+   *  and never re-enabled by a claim. */
   function reserveWake(row,item,prompt,ctx=null) {
     const effects=store.w2Effects;
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
     const route=`resume:${resumeRouteOf(row)}`, revision=Number(row.revision);
     const run=()=>{
-      effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
+      // v3:434: a continuation only for an explicitly enabled exact requester binding. A session's binding is derived only by a
+      // job submitted after the latest `dalan wake on`: a disabled one is never re-enabled, and a missing one is never created,
+      // by an older job (or one with no submit time). Every other result stays in the inbox.
+      const bindingOf=r=>store.db?.prepare("SELECT enabled,updated_ms FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,r);
+      const prior=bindingOf(route);
+      if(prior?.enabled!==1) {
+        const master=bindingOf(MASTER_ROUTE);
+        const submitted=Date.parse(row.created_at??'');
+        if(!(master?.enabled===1&&Number.isFinite(submitted)&&submitted>master.updated_ms)) return {state:'refused',reason:'binding_disabled'};
+      }
+      if(prior?.enabled!==1) effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:WAKE_UNIT_COST});
       return effects.reserve({owner:W2_OWNER,requestId:row.request_id,revision:Number.isSafeInteger(revision)&&revision>=0?revision:0,
         eventId:item.id,kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update(prompt).digest('hex'),
         cost:WAKE_UNIT_COST,...(ctx??{})});

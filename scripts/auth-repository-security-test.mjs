@@ -59,6 +59,8 @@ process.env.DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE = repo;
 const data = path.join(home, '.local/share/dot-bridge');
 fs.mkdirSync(data, { recursive: true });
 const store = new Store(path.join(data, 'bridge.db'), { allowDefaultHomeMigration: true });
+// Each case opens a claimed job and finishes none. The owner's worker cap sets the worker's pool cap K (src/w1-pool.mjs).
+store.limits = { ...store.limits, workerMaxClaims: { dot: 1000 } };
 const ws = new Workspace(store, false);
 let scopedJob, finishedJob, legacyJob;
 function open(extra = {}) {

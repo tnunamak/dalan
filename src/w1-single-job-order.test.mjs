@@ -1,4 +1,3 @@
-process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // W1.1 queue order seen by the two kinds of worker Dalan hands work to (v3 W1.1, line 190):
 // - a single-job worker, given "Request X is your only job" by `dalan submit --brief` or `dalan try`;
 // - standing workers (the hosted workers run up to 8 at once) that call list_pending and claim the first listed job.
@@ -9,6 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { w1Domain } from './w1-chooser.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 const subject = 'local-principal';

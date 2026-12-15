@@ -26,25 +26,25 @@ import {isDeepStrictEqual} from 'node:util';
 // deadline (expireAllocatorHolds), so a deadline passing mid-test is not a refused call's change.
 const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices','bridge_state','worker_breaks','scoped_worker_breaks','integration_verifications',
   'learned_limits','lifecycle_daily','lifecycle_retention','ordinary_rewake_capacity','operator_state','protocol_delivery_attempts','schema_migrations',
-  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence','input_artifact_revocations']);
+  'subscription_storage_meta','worker_activity','worker_calls','worker_starvation_intervals','w1_holds','settlement_service','transport_sessions','settlement_retries','settlement_clock','settlement_profile','settlement_incidents','worker_modes','w2_installation_auth_nonces','w2_owner_presence']);
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.
-const unscopedCompared=new Set(['relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+const unscopedCompared=new Set(['publication_observations','relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
-  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences','w1_retirement_policy',
+  'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences','w2_installation_holds','w1_retirement_policy',
   // W1.1 chooser state is per fairness domain: a refusal, preview or contention never moves the pointer,
   // the service counter or the discovery pass.
   'w1_domain_pointer','w1_service_counter','w1_scan',
   // W1 pool configuration changes only through the owner's witnessed writes, never through a claim or its refusal.
-  'w1_pools','w1_tenants','w1_pool_audit']);
+  'w1_pools','w1_tenants','w1_pool_audit','w1_route_widths','w1_route_width_audit']);
 
 // Only these attachment tables use work as the assignment foreign identity.
 const workScoped=new Set(['local_attachment_bindings','local_attachment_manifests','local_attachment_receipts','local_attachment_verifications','local_attachment_refusals']);
 
 // These w2 tables are keyed by effect_key; w2_effects maps an effect to its request_id.
-const effectScoped=new Set(['w2_attempts','w2_host_acceptances','w2_host_receipts','w2_host_attempts']);
+const effectScoped=new Set(['w2_attempts','w2_host_acceptances','w2_host_receipts','w2_host_attempts','w2_resume_fetch_watch']);
 
 // A retiring upload can outlive its artifact metadata row. A durable charge
 // names its exact generation; existing metadata can also tie the same ID and path

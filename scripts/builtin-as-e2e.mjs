@@ -202,7 +202,7 @@ class Bridge {
     const text = body.result.content[0].text;
     return body.result.isError ? { ok: false, error: text } : { ok: true, value: JSON.parse(text) };
   }
-  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', '--queue-anyway', '--consumer', 'owner-digest', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `as-e2e ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
+  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', '--queue-anyway', '--consumer', 'owner-digest', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `as-e2e ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' })); }
   // `connect start` itself drops unapproved attempts left from earlier windows.
   start_window(worker, minutes) { this.stop_window(); const r = this.cli(['connect', 'start', '--worker', worker, ...(minutes ? ['--minutes', String(minutes)] : []), '--json']); assert.equal(r.code, 0, r.stderr + r.stdout); return r.json(); }
   stop_window() { return this.cli(['connect', 'stop', '--json']); }
@@ -677,9 +677,16 @@ try {
       // This check ran the bridge on a test wall clock up to days ahead, and the bridge kept that time as its protected
       // trusted-time high-water (it never moves trusted time back, v3 W1.3/W4.1). Returning to the real clock is a
       // deliberate step back by the fixture, so the fixture forgets that high-water; the product refusal stays intact.
+      // The settlement clock row is retained history that the bridge never deletes, so the fixture lifts that guard for
+      // its own step back only; the bridge installs the guard again when it starts, and the check below proves it.
       main.bridgeDb("DELETE FROM bridge_state WHERE key='w1_trusted_time_high_water'");
-      if (main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length) main.bridgeDb('DELETE FROM settlement_clock');
+      const clockTable = main.bridgeDb("SELECT 1 FROM sqlite_master WHERE name='settlement_clock'").length > 0;
+      if (clockTable) {
+        main.bridgeDb('DROP TRIGGER IF EXISTS w1_witness_settlement_clock_delete');
+        main.bridgeDb('DELETE FROM settlement_clock');
+      }
       assert.equal(await main.start(), true, main.stderr);
+      if (clockTable) assert.equal(main.bridgeDb("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='w1_witness_settlement_clock_delete'").length, 1, 'the bridge did not restore the settlement clock delete guard');
     }
   });
   await check('9e', 'simultaneous bridge starters have one owner; loser and live rotation touch no files; both termination signals permit restart', async () => {
@@ -910,7 +917,8 @@ try {
       const unknownCode = tls.cli(['connect', 'approve', 'ZZZZ-ZZZZ', '--worker', 'lark', '--confirm-redirect', native.redirect]);
       assert.notEqual(unknownCode.code, 0, 'an unknown code was approved');
       assert.match(unknownCode.stderr + unknownCode.stdout, /start the sign-in again in the client, then compare codes with dalan connect pending/i);
-      assert.ok((unknownCode.stderr + unknownCode.stdout).includes(flow.code) && (unknownCode.stderr + unknownCode.stdout).includes(flowB.code));
+      // 880568ba: a refused approval names no pending code, so a typo cannot be used to read the codes of other attempts.
+      assert.ok(!(unknownCode.stderr + unknownCode.stdout).includes(flow.code) && !(unknownCode.stderr + unknownCode.stdout).includes(flowB.code), 'the no-match answer must not list other pending codes');
       const lookalikePort = tls.cli(['connect', 'approve', flow.code, '--worker', 'lark', '--confirm-redirect', 'http://127.0.0.1:43211/callback']);
       assert.notEqual(lookalikePort.code, 0, 'a look-alike callback port was accepted');
       const nativeApproval = tls.cli(['connect', 'approve', flow.code, '--worker', 'lark', '--confirm-redirect', native.redirect, '--replace', '--json']);
@@ -1353,6 +1361,9 @@ try {
   await check('15d', 'a write retried after a token refresh keeps the connection\'s scope and takes effect once', async () => {
     const c = await vendor.connect('lark');
     const id = `req_r_${randomUUID().slice(0, 8)}`;
+    // Earlier checks leave their own unclaimed jobs queued for lark. Fair order makes a claim wait for the oldest job of its
+    // own profile, and this check is about a retried write, not order: park those jobs in a profile of their own.
+    main.bridgeDb("UPDATE assignments SET required_capabilities='[\"w1-fixture-other\"]' WHERE status='queued'");
     assert.equal(main.submit(id, 'lark').code, 0);
     const claim = await main.tool(c.access, 'claim', { request_id: id, claimant: 'lark' }); assert.equal(claim.ok, true, JSON.stringify(claim));
     const finish = { request_id: id, claim_id: claim.value.claim_id, outcome: 'completed', summary: 'retry across refresh', result: 'one result' };
@@ -1362,7 +1373,10 @@ try {
     const retry = await main.tool(refreshed.body.access_token, 'finish', finish);
     assert.equal(retry.ok, true, JSON.stringify(retry));
     assert.equal(first.value.duplicate, false);
-    assert.deepEqual(retry.value, { ...first.value, duplicate: true }, 'the retried write returns the original receipt, marked as a duplicate');
+    // The first reply also carries live scheduling advice for the lark job parked above (free_lanes, next_queued, ...);
+    // a duplicate returns the stored receipt only, so compare the receipt, not the advice of that moment.
+    const { free_lanes, guidance, next_action, next_queued, queued_after_finish, ...receipt } = first.value;
+    assert.deepEqual(retry.value, { ...receipt, duplicate: true }, 'the retried write returns the original receipt, marked as a duplicate');
     assert.equal(main.bridgeDb('SELECT count(*) n FROM delegated_results WHERE request_id=?', id)[0].n, 1, 'the retry added a second result');
     const other = await main.tool(refreshed.body.access_token, 'finish', { ...finish, result: 'a different result' });
     assert.equal(other.ok, false, 'a changed retry under the refreshed token must not replace the first result');

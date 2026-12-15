@@ -47,8 +47,12 @@ export function narrowScope(assignment) {
   const scope=assignment?.scope_paths;
   return Array.isArray(scope)&&scope.length>0&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
 }
+// A read scope that leaves out part of the checkout, other than the sensitive paths the bridge excluded.
+export function readScopeNarrowed(assignment={}) {
+  return assignment.paged_read_scope===true||narrowScope(assignment)||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment));
+}
 export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expectedSpec=null,excludedPathsAbsent=false) {
-  if(assignment.paged_read_scope===true||narrowScope(assignment)||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment))||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
+  if(readScopeNarrowed(assignment)||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {
     return 'scope_paths_read_isolation_unavailable: this executor exposes the whole checkout; a check needs an owner-approved repository-wide read grant';
   }
   if(process.platform!=='linux') return `resource_limits_unavailable: host checks need Linux (this is ${process.platform}); they are not supported on this platform`;

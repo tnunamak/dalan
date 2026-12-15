@@ -33,7 +33,7 @@ const open=()=>new Store(file,{now:()=>now});
 const context=(id,key)=>({key,revision:store.protocolRevision(id)});
 function submit(id) {
   const payload={schema_version:1,request_id:id,brief:'Offline native regression',
-    inputs:[],scope_paths:[],execution_scope:'analysis',expected_output:'test evidence',
+    inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'test evidence',
     protocol:{profile:'job-v0',source:'offline-source',scope:'offline-scope',
       policy:'offline-policy',destination:'offline-owner',retain_until_ms:now+86400000}};
   store.submit(payload,{mode:'none'},null,token,false,null,'normal',null,payload,null,'dot','worker');
@@ -60,6 +60,19 @@ try {
     new Date(now+86400000).toISOString(),subject,'dot');
   const id='answer-case',claim=submit(id);
   ask(id,claim,'question');
+  // W2b-20: a human-only protocol question refuses an answer without stated operator authority, before the command receipt or any event.
+  const humanId='human-answer-case',humanClaim=submit(humanId);
+  store.askQuestion(humanId,humanClaim.claim_id,'secret','Please authenticate',subject,'dot',
+    {...context(humanId,'ask-secret'),epoch:humanClaim.epoch},null,'authentication');
+  const humanCommand=context(humanId,'human-answer-key');
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand),/FORBIDDEN/);
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'owner'),/FORBIDDEN/);
+  unchanged(humanId,()=>store.answerQuestion(humanId,'secret','yes',humanCommand,token),/FORBIDDEN/);
+  assert.equal(answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'operator').answered,true);
+  // A keyed replay of the operator's answer by an owner-only caller is refused too, not handed the operator's receipt.
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand),/FORBIDDEN/);
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'owner'),/FORBIDDEN/);
+  assert.equal(answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'operator').answered,true);
   const command=context(id,'answer-key');
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes','wrong',command),/owner/);
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes',token,{...command,revision:0}),/revision_conflict/);

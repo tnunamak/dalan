@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Status reads its counts over every finished job (use states, unreceipted results) at most once per window, on the Store's
+// Status reads its counts over every finished job (use states, unread results per kind and per reader) at most once per window, on the Store's
 // clock, and says when it computed them. Real Store with a fake clock; a spy on prepare counts the queries that run.
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -25,7 +25,7 @@ const finished=()=>{
 try {
   finished();
   assert.equal(s.statusCacheMs,MIN,'the default window is one minute');
-  const first=s.status().use_states, firstUnread=s.statusUnreceiptedResults();
+  const first=s.status().use_states, firstUnread=s.statusUnreadStatus();
   assert.equal(first.finished,1);
   assert.equal(first.computed_at,new Date(now).toISOString());
   assert.equal(firstUnread.unconsumed_results_computed_at,new Date(now).toISOString());
@@ -33,21 +33,26 @@ try {
 
   finished();
   now+=MIN-1;
-  const again=s.status().use_states, againUnread=s.statusUnreceiptedResults();
+  const again=s.status().use_states, againUnread=s.statusUnreadStatus();
   assert.deepEqual(runs,{use:1,unread:1},'a second status inside the window ran the counts again');
   assert.equal(again.finished,1,'inside the window status shows the counts it computed');
   assert.equal(again.computed_at,first.computed_at);
   assert.deepEqual(againUnread,firstUnread);
+  assert.deepEqual(againUnread.unconsumed_by_reader,firstUnread.unconsumed_by_reader,'the per-reader view rides the same read');
+  assert.equal(s.unreceiptedByReader(now).readers.reduce((x,r)=>x+r.count,0),2,'the plain per-reader call stays exact');
+  runs.unread--;
   assert.equal(Object.values(s.unreceiptedResults(now)).reduce((x,v)=>x+v.count,0),2,'the plain call stays exact');
   runs.unread--;
   pass('two status reads inside the window run each count once and carry the same computed_at');
 
   now+=1;
-  const later=s.status().use_states, laterUnread=s.statusUnreceiptedResults();
+  const later=s.status().use_states, laterUnread=s.statusUnreadStatus();
   assert.deepEqual(runs,{use:2,unread:2});
   assert.equal(later.finished,2,'after the window status shows the new finished job');
   assert.equal(later.computed_at,new Date(now).toISOString());
   assert.equal(Object.values(laterUnread.unconsumed_results).reduce((x,v)=>x+v.count,0),2);
+  assert.equal(laterUnread.unconsumed_by_reader.readers.reduce((x,r)=>x+r.count,0),2);
+  assert.equal(laterUnread.unconsumed_results_computed_at,new Date(now).toISOString());
   pass('after the window status computes afresh and moves computed_at');
 
   now-=10*MIN;

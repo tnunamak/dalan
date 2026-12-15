@@ -196,6 +196,14 @@ const token = (azp, extra = {}) => {
   const claims = Buffer.from(JSON.stringify({ iss: issuer, aud: audience, exp: Math.floor(Date.now() / 1000) + 600, sub: 'owner', scope: 'dot-bridge.read dot-bridge.work', ...(azp ? { azp } : {}), ...extra })).toString('base64url');
   return `${head}.${claims}.${sign('RSA-SHA256', Buffer.from(`${head}.${claims}`), privateKey).toString('base64url')}`;
 };
+// A pinned repository is the one input kind that carries an object with free keys (same-named keys are data there).
+const fixtureRepo = path.join(root, 'fixture-repo');
+const fixtureGit = (...args) => { const r = spawnSync('git', ['-C', fixtureRepo, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+fs.mkdirSync(fixtureRepo, { recursive: true });
+fixtureGit('init', '-q'); fixtureGit('config', 'user.name', 'Fixture'); fixtureGit('config', 'user.email', 'fixture@example.test');
+fs.writeFileSync(path.join(fixtureRepo, 'README.md'), '# fixture\n');
+fixtureGit('add', '-A'); fixtureGit('commit', '-qm', 'fixture');
+const fixtureSha = fixtureGit('rev-parse', 'HEAD');
 const ntfy = http.createServer(async (req, res) => { for await (const chunk of req); res.end('ok'); });
 await new Promise(resolve => ntfy.listen(0, '127.0.0.1', resolve));
 
@@ -209,7 +217,7 @@ async function startServer(name, workers) {
   if (workers) fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify(workers), { mode: 0o600 });
   fs.writeFileSync(path.join(home, 'bin/t3code'), `#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true,data:{threads:[]}}));\n`, { mode: 0o755 });
   // the stable catalog hides ask_question; questions-v1 adds only ask_question and consume_answer
-  const env = { ...process.env, DALAN_ENABLE_T3_TOOLS: '1', DALAN_CATALOG_PROFILE: 'questions-v1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin/t3code'), T3CODE_HOME: path.join(home, '.t3-unused') };
+  const env = { ...process.env, DALAN_ENABLE_T3_TOOLS: '1', DALAN_CATALOG_PROFILE: 'questions-v1', HOME: home, DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_GITHUB_URL_TEST_FIXTURE: fixtureRepo, DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DOT_BRIDGE_WORKSPACE_ROOT: path.join(home, 'work'), PATH: `${path.join(home, 'bin')}:${process.env.PATH}`, NODE_ENV: 'test', DALAN_T3CODE_BIN: path.join(home, 'bin/t3code'), T3CODE_HOME: path.join(home, '.t3-unused') };
   delete env.DOT_BRIDGE_WORKERS_FILE;
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let port = null, stderr = '', done = false;
@@ -235,7 +243,7 @@ async function startServer(name, workers) {
   };
   server.cli = (args, input) => { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; };
   server.submit = (id, extraInput = {}) => server.cli(['submit', '--stdin', '--json', '--worker', 'lark'], JSON.stringify({
-    schema_version: 1, request_id: id, brief: `redaction ${id}`, inputs: [{ revision: 'abc', ...extraInput }],
+    schema_version: 1, request_id: id, brief: `redaction ${id}`, inputs: Object.keys(extraInput).length ? [{ github_repo: 'test/fixture', base_sha: fixtureSha, ...extraInput }] : [],
     expected_output: 'one result', execution_scope: 'read-only',
   }));
   return server;
@@ -244,7 +252,7 @@ const dbRead = (server, sql, ...args) => { const db = new DatabaseSync(server.db
 
 const profile = { workers: {
   dot: { unmediated_effects: false, connections: [{ issuer, subject: 'owner', client_id: 'client-dot' }] },
-  lark: { unmediated_effects: false, connections: [{ issuer, subject: 'owner', client_id: 'client-lark' }] },
+  lark: { unmediated_effects: false, connections: [{ issuer, subject: 'owner', client_id: 'client-lark' }], repos: ['test/fixture'] },
 } };
 const T = { lark: token('client-lark') };
 let server = null;

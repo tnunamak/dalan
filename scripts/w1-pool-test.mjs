@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // W1 pool cap K on the product Store: K defaults to each worker's live job limit, every new charge is refused at K across
 // subjects, retries and held claims are not new charges, configuration needs the owner and the current generation, and
 // (Amendment 1) a second tenant is always refused in v1 with its reasons named.
@@ -11,6 +10,7 @@ import { homedir } from 'node:os';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { W1_DEFAULT_POOL_CAP_K } from '../src/w1-pool.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN=60000, LEASE=60*MIN, CAP=10;
 const root=join(homedir(),'.tmp'), dir=mkdtempSync(join(root,'dalan-w1-pool-'));
@@ -189,4 +189,48 @@ try {
     s.db.close();
   }
   pass('existing worker cap, lane limit and pause refusals still apply when K has room');
+
+  // W1-05 (audit ruling): a retained charge counts exactly once toward K, while its run is held and after its job is
+  // cancelled with the stop still unproved. The worker holds a write tool acting outside the claim, so expiry holds.
+  {
+    const s=open('held-once');
+    s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
+      .run('fixture_publish','fixture tool','{}',JSON.stringify({kind:'command'}),'0'.repeat(64),s.stamp());
+    s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,?)').run('fixture_publish','dot',s.stamp(),null,null);
+    s.startedMs=now-LEASE;
+    submit(s,'h1','h2','h3');
+    s.setPoolCap('dot',2,pool(s).generation,'operator');
+    s.claim('h1','dot','subject_a',CAP);
+    now+=LEASE+MIN;
+    assert.deepEqual(s.sweepStaleLeases().held,['h1'],'expiry holds the run');
+    assert.equal(s.db.prepare('SELECT count(*) n FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL').get('h1').n,1);
+    assert.equal(pool(s).charges,1,'a held claim with an open hold is one charge, not two');
+    s.claim('h2','dot','subject_a',CAP);
+    assert.equal(pool(s).charges,2);
+    assert.throws(()=>s.claim('h3','dot','subject_b',CAP),refused('capacity_unavailable'),'the held seat still counts toward K');
+    s.cancel('h1');
+    assert.equal(s.get('h1').status,'cancelled');
+    assert.equal(pool(s).charges,2,'cancelled with its stop unproved, the job keeps exactly one charge');
+    assert.throws(()=>s.claim('h3','dot','subject_b',CAP),refused('capacity_unavailable'));
+    s.db.close();
+  }
+  pass('a retained charge counts once toward K while held and after cancel without stop proof');
+
+  // W1-05 (audit ruling): K is per pool, so a credential rotation (a new subject), a reconnect (a new run and acquisition
+  // under the same subject) or a bridge restart does not reset it.
+  {
+    const name='rotation';
+    let s=open(name);
+    submit(s,'r1','r2','r3');
+    s.setPoolCap('dot',2,pool(s).generation,'operator');
+    s.claim('r1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    s.claim('r2','dot-run-2','subject_rotated',CAP,null,'dot','run-2');
+    assert.throws(()=>s.claim('r3','dot-run-3','subject_a',CAP,null,'dot','run-3'),refused('capacity_unavailable'),'a reconnect gets no fresh K');
+    assert.throws(()=>s.claim('r3','dot-run-4','subject_next',CAP,null,'dot','run-4'),refused('capacity_unavailable'),'a rotated credential gets no fresh K');
+    s.db.close(); s=open(name);
+    assert.equal(pool(s).charges,2,'a restart keeps both charges');
+    assert.throws(()=>s.claim('r3','dot-run-5','subject_next',CAP,null,'dot','run-5'),refused('capacity_unavailable'),'a restart gets no fresh K');
+    s.db.close();
+  }
+  pass('credential rotation, reconnect and restart do not reset K');
 } finally { rmSync(dir,{recursive:true,force:true}); }

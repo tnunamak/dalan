@@ -18,6 +18,8 @@ function fixture(ids, settlement = {}) {
   const file = path.join(root, `b${++n}.db`), clock = { now: start };
   const open = (more = settlement) => new Store(file, { now: () => clock.now, settlement: { intervalMs: 0, ...more } });
   const store = open();
+  // v3 W1-03: an unqualified route starts one job per poll. These tests are about multi-job batches, so the owner records width 3.
+  store.setRouteWidth(worker, 3, { evidence: 'fixture: the batch slot tests start up to 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   for (const request_id of ids) store.submit({ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
   return { store, open, clock };
 }

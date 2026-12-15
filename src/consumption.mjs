@@ -54,15 +54,34 @@ export function settleConsumedWaitNotices(db, at, id = null) {
 const consumerKind = name => name === UNNAMED_LEGACY ? 'unnamed-legacy' : name.split(':')[0];
 // Finished results nobody has taken in, per consumer kind, with the oldest result's age. A count only, so a consumer that never
 // reads shows up. `now` is epoch ms.
-export function unreceiptedResults(db, now) {
-  const rows = db.prepare(`SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a JOIN reports r USING(request_id)
+const unreceiptedRows = db => db.prepare(`SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a JOIN reports r USING(request_id)
     WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)
     GROUP BY a.consumer`).all();
+const ageSeconds = (now, oldest) => { const age = Math.round((now - Date.parse(oldest)) / 1000); return Number.isFinite(age) ? Math.max(0, age) : 0; };
+const perKind = (rows, now) => {
   const out = {};
   for (const row of rows) {
-    const kind = consumerKind(row.consumer), age = Math.max(0, Math.round((now - Date.parse(row.oldest)) / 1000));
+    const kind = consumerKind(row.consumer), age = ageSeconds(now, row.oldest);
     const have = out[kind] ??= { count: 0, oldest_age_seconds: 0 };
-    have.count += row.n; have.oldest_age_seconds = Math.max(have.oldest_age_seconds, Number.isFinite(age) ? age : 0);
+    have.count += row.n; have.oldest_age_seconds = Math.max(have.oldest_age_seconds, age);
   }
   return out;
+};
+export const unreceiptedResults = (db, now) => perKind(unreceiptedRows(db), now);
+
+// The same unread results per named reader, so an owner can see whose results pile up and not only which kind. The readers with
+// the most unread results come first; past UNREAD_BY_READER_LIMIT (a default chosen where v3 is silent) the rest are one total.
+export const UNREAD_BY_READER_LIMIT = 10;
+const byReader = (rows, now, limit) => {
+  if (!Number.isInteger(limit) || limit < 0) throw new TypeError(`reader limit must be a whole number, not ${limit}`);
+  const all = rows.map(row => ({ consumer: row.consumer, kind: consumerKind(row.consumer), count: row.n, oldest_age_seconds: ageSeconds(now, row.oldest) }))
+    .sort((a, b) => b.count - a.count || b.oldest_age_seconds - a.oldest_age_seconds || a.consumer.localeCompare(b.consumer));
+  const rest = all.slice(limit);
+  return { readers: all.slice(0, limit), other: { readers: rest.length, count: rest.reduce((n, row) => n + row.count, 0) } };
+};
+export const unreceiptedByReader = (db, now, limit = UNREAD_BY_READER_LIMIT) => byReader(unreceiptedRows(db), now, limit);
+// Both views from one scan of the finished results, for /status.
+export function unreadStatus(db, now) {
+  const rows = unreceiptedRows(db);
+  return { unconsumed_results: perKind(rows, now), unconsumed_by_reader: byReader(rows, now, UNREAD_BY_READER_LIMIT) };
 }

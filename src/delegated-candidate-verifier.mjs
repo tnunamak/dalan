@@ -30,6 +30,10 @@ const RECEIPT_FACTS = Object.freeze({
   dependencies: value => ['none', 'owner_setup', 'base_lockfile'].includes(value),
   output_artifact_id: value => typeof value === 'string' && /^art_[A-Za-z0-9_-]{8,128}$/.test(value),
   output_sha256: sha256,
+  // The owner-approved companion a check read (check-companions.mjs companionReceipt): exactly these seven text fields.
+  companion: value => value && typeof value === 'object' && !Array.isArray(value) &&
+    JSON.stringify(Object.keys(value).sort()) === JSON.stringify(['algorithm', 'base_sha', 'digest', 'issuer', 'path', 'plan_digest', 'repo']) &&
+    Object.values(value).every(item => typeof item === 'string' && item.length <= 512),
   output_tail: value => typeof value === 'string' && value.length <= 8192
 });
 const receiptFacts = output => Object.fromEntries(Object.entries(RECEIPT_FACTS)

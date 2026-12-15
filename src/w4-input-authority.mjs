@@ -27,8 +27,9 @@ export const INPUT_RECOVERY_HORIZON_MS = DAY;
 export const INPUT_ARTIFACT_STORE = 'bridge-artifacts/v1';
 export const INPUT_REPO_STORE = 'git-commit/v1';
 export const INPUT_BLOCK_CODES = Object.freeze(['input_scope_revoked', 'input_bytes_unavailable']);
-// Where the bytes and authority are rechecked. 'revoke' marks jobs blocked by the owner's revoke itself.
-export const INPUT_CHECK_STAGES = Object.freeze(['admission', 'start', 'revoke']);
+// Where the bytes and authority are rechecked. 'read' is a worker's read inside an archive input (read_archive_input);
+// 'revoke' marks jobs blocked by the owner's revoke itself.
+export const INPUT_CHECK_STAGES = Object.freeze(['admission', 'start', 'read', 'revoke']);
 
 const sha = v => createHash('sha256').update(v).digest('hex');
 const typed = (code, detail) => Object.assign(new Error(refusalText(code, detail)), { code });
@@ -70,8 +71,7 @@ export function createInputAuthority(store, { horizonMs = INPUT_RECOVERY_HORIZON
   const db = store.db;
   const tx = () => { if (!db.isTransaction) throw new Error('transaction_required'); };
   const job = id => db.prepare('SELECT request_id,owner_hash,target_worker,relationship_id,status,payload FROM assignments WHERE request_id=?').get(id);
-  const artifact = id => db.prepare(`SELECT ar.*, a.owner_hash producer_owner FROM artifacts ar
-    LEFT JOIN assignments a ON a.request_id=ar.request_id WHERE ar.id=?`).get(id);
+  const artifact = id => db.prepare('SELECT * FROM artifacts WHERE id=?').get(id);
   const generationOf = id => store.inputs.generationOf(id);
   const revoked = id => db.prepare('SELECT * FROM input_artifact_revocations WHERE artifact_id=?').get(id);
   const attachmentRevoked = row => row?.kind === 'local_attachment' &&
@@ -148,7 +148,8 @@ export function createInputAuthority(store, { horizonMs = INPUT_RECOVERY_HORIZON
       const row = artifact(input.artifact_id);
       if (revoked(input.artifact_id) || attachmentRevoked(row) || generationOf(input.artifact_id) !== bound.generation) return 'input_scope_revoked';
       if (!row) return 'input_bytes_unavailable';
-      if (row.producer_owner !== bound.owner_hash) return 'input_scope_revoked';
+      // Owner scope is the tenant, as at admission (src/w4-inputs.mjs ownedArtifact).
+      if (store.settlement.tenantOf(row.request_id) !== store.settlement.tenantOf(a.request_id)) return 'input_scope_revoked';
       if (digestOf(a.request_id, input.alias, now) !== bound.binding_sha256) return 'input_scope_revoked';
       if (row.sealed !== 1 || row.sha256 !== bound.sha256 || row.size !== bound.size) return 'input_bytes_unavailable';
       const read = readConfinedFile(row.path, limits.maxFileBytes);

@@ -41,6 +41,8 @@ export function migrateW2Installation(db) {
     CREATE TABLE IF NOT EXISTS w2_installation_fences(
       installation_id TEXT NOT NULL, incarnation INTEGER NOT NULL, reason TEXT NOT NULL, fenced_at_ms INTEGER NOT NULL,
       PRIMARY KEY(installation_id,incarnation));
+    CREATE TABLE IF NOT EXISTS w2_installation_holds(
+      installation_id TEXT PRIMARY KEY, reason TEXT NOT NULL, effect_key TEXT, held_ms INTEGER NOT NULL);
   `);
 }
 
@@ -203,12 +205,28 @@ export function readInstallationState(dir) {
   return JSON.parse(fs.readFileSync(file,'utf8'));
 }
 
+/** Hold an installation unqualified after evidence that its wakes do not work (the first reason is kept). Wakes stop until the
+ *  owner runs `dalan wake on` again, which clears the hold. */
+export function holdInstallation(db,{installationId,reason,effectKey=null,now}) {
+  requireTransaction(db);
+  return db.prepare('INSERT OR IGNORE INTO w2_installation_holds VALUES(?,?,?,?)').run(installationId,reason,effectKey,now).changes===1;
+}
+export function clearInstallationHold(db,{installationId}) {
+  requireTransaction(db);
+  return db.prepare('DELETE FROM w2_installation_holds WHERE installation_id=?').run(installationId).changes===1;
+}
+export const installationHold=(db,installationId)=>db.prepare('SELECT * FROM w2_installation_holds WHERE installation_id=?').get(installationId)??null;
+
 /** What `dalan wake status` prints for an installation. */
 export function describeInstallation(db,{owner,harness}) {
   const row=activeRow(db,owner,harness);
   if(!row) return {paired:false};
+  const hold=installationHold(db,row.installation_id);
+  const isolated=row.isolation===ISOLATION.isolated;
   return {paired:true,installation_id:row.installation_id,incarnation:row.incarnation,isolation:row.isolation,
-    qualified:row.isolation===ISOLATION.isolated,
-    qualification:row.isolation===ISOLATION.isolated?'qualified: isolated owner OS account':
-      'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'};
+    qualified:isolated&&!hold,
+    qualification:hold?`unqualified: ${hold.reason}${hold.effect_key?` (${hold.effect_key})`:''}; wakes stop until dalan wake on`:
+      isolated?'qualified: isolated owner OS account':
+      'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused',
+    ...(hold?{hold:{reason:hold.reason,effect_key:hold.effect_key,held_ms:hold.held_ms}}:{})};
 }

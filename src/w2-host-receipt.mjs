@@ -5,9 +5,11 @@
 // is only ever a Store transaction, so nothing can accept it later.
 import {createHash,randomBytes} from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
-import {authenticateInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
+import {authenticateInstallation,holdInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
+import {priorUse} from './owner-use.mjs';
 
 /** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
 export const DELIVERY_ATTEMPTS=3;
@@ -31,7 +33,55 @@ export function migrateW2HostReceipt(db) {
     CREATE INDEX IF NOT EXISTS w2_host_receipts_effect ON w2_host_receipts(effect_key);
     CREATE TABLE IF NOT EXISTS w2_host_attempts(effect_key TEXT NOT NULL, attempt_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS w2_host_attempts_effect ON w2_host_attempts(effect_key,attempt_ms);
+    CREATE TABLE IF NOT EXISTS w2_resume_fetch_watch(
+      effect_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, installation_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
+      deadline_ms INTEGER NOT NULL, fetched_ms INTEGER, missed_ms INTEGER);
+    CREATE INDEX IF NOT EXISTS w2_resume_fetch_watch_open ON w2_resume_fetch_watch(request_id) WHERE fetched_ms IS NULL AND missed_ms IS NULL;
+    CREATE TABLE IF NOT EXISTS w2_resume_reads(request_id TEXT PRIMARY KEY, read_ms INTEGER NOT NULL);
   `);
+}
+
+/** How long a woken turn has to read the result or question it was woken for (named default; v3 is silent). */
+export const RESUME_FETCH_WINDOW_MS=10*60*1000;
+export const RESUME_NO_FETCH='resume_no_fetch';
+
+/** A verified turn_started starts a watch: the woken turn must read that request within RESUME_FETCH_WINDOW_MS. A fast turn,
+ *  or a receipt read back after a restart, may have read it already: a read since the reservation closes the watch at once. */
+function watchResumeFetch(db,row,now) {
+  const read=db.prepare('SELECT read_ms FROM w2_resume_reads WHERE request_id=?').get(row.request_id)?.read_ms;
+  db.prepare('INSERT OR IGNORE INTO w2_resume_fetch_watch VALUES(?,?,?,?,?,?,NULL)')
+    .run(row.effect_key,row.request_id,row.installation_id,now,now+RESUME_FETCH_WINDOW_MS,read>=row.reserved_ms?read:null);
+}
+
+/** An authorized owner read of a request (`/get`, including the recover read). Any reader of the id ends the watch: this proves
+ *  that a fetch was absent, not which turn fetched. The last read of a request that has a wake is kept for a watch not yet
+ *  open. Keeps no transcript text. */
+export function noteResumeFetch(db,{requestId,now}) {
+  db.prepare(`INSERT INTO w2_resume_reads SELECT ?,? WHERE EXISTS(SELECT 1 FROM w2_effects WHERE request_id=? AND action_kind='continue')
+    ON CONFLICT(request_id) DO UPDATE SET read_ms=excluded.read_ms`).run(requestId,now,requestId);
+  return db.prepare('UPDATE w2_resume_fetch_watch SET fetched_ms=? WHERE request_id=? AND fetched_ms IS NULL AND missed_ms IS NULL')
+    .run(now,requestId).changes;
+}
+// Equals MASTER_ROUTE of src/w2-wake-service.mjs (which imports this module; a test pins the two together).
+export const OWNER_SWITCH_ROUTE='harness:claude';
+
+/** Close every watch past its deadline with no fetch: the effect records the typed reason (its state stays turn_started) and
+ *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. A wake reserved before the
+ *  latest off-to-on switch still records its reason but does not hold again: the owner already decided after it. Both times
+ *  come from the effect ledger's clock (reserved_ms, the master binding's updated_ms), never the wall clock, which jumps when
+ *  the host resumes from sleep. `wake on` while wake is already on does not move that time, so a second turn that also read
+ *  nothing holds again: new evidence, and holding fails closed. */
+export function sweepResumeFetch(db,{now}) {
+  requireTransaction(db);
+  const missed=db.prepare(`SELECT w.*,e.reserved_ms FROM w2_resume_fetch_watch w JOIN w2_effects e ON e.effect_key=w.effect_key
+    WHERE w.fetched_ms IS NULL AND w.missed_ms IS NULL AND w.deadline_ms<=?`).all(now);
+  const lastOn=db.prepare("SELECT updated_ms FROM w2_bindings WHERE kind='continue' AND route=? AND enabled=1").get(OWNER_SWITCH_ROUTE)?.updated_ms??0;
+  for(const w of missed) {
+    db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
+    db.prepare("UPDATE w2_effects SET reason=?,updated_ms=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,now,w.effect_key);
+    if(w.reserved_ms>=lastOn) holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+  }
+  return missed.length;
 }
 
 /** The stop generation of a stopped session: its id and the uuid of its transcript's last record, as one digest. A session
@@ -130,7 +180,12 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
     payload.installation_id,payload.incarnation,payload.kid,payload.stage,source,signed.payload_b64,signed.signature,
     NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
   if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
-  applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
+  const promoted=applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
+  // The owner may record its use (Store.integrated) before this receipt arrives, while the effect was host_accepted or
+  // uncertain and markContinuationUsed had nothing to mark. Then the turn is used now, in this transaction, with no watch.
+  if(promoted&&payload.stage==='turn_started') {
+    if(priorUse(db,row.request_id)) markUsed(effects,effectRow(db,row.effect_key)); else watchResumeFetch(db,row,now);
+  }
   return {ok:true,replayed:false,stage:payload.stage,state:effectRow(db,row.effect_key).state};
 }
 
@@ -143,11 +198,19 @@ export function reconcileAfterRestart(db,effects,{now}) {
   return db.prepare("SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue'").all().map(r=>r.effect_key);
 }
 
-/** The owner opened or decided the continued result: a started turn is now used (v3:358 `used`). */
+/** The reason a turn becomes used: the owner use receipt (Store.integrated). A read is not use (v3:476). */
+export const USED_OWNER_INTEGRATED='used:owner_integrated';
+// turn_started -> used. A turn that never read its request keeps that fact next to the use.
+function markUsed(effects,row) {
+  return effects.transition(row.effect_key,'turn_started','used',
+    row.reason===RESUME_NO_FETCH?`${USED_OWNER_INTEGRATED};${RESUME_NO_FETCH}`:USED_OWNER_INTEGRATED);
+}
+
+/** The owner recorded its use of the continued result: a started turn is now used (v3:358 `used`, v3:476). */
 export function markContinuationUsed(db,effects,{requestId}) {
   requireTransaction(db);
-  return db.prepare("SELECT effect_key FROM w2_effects WHERE request_id=? AND action_kind='continue' AND state='turn_started'").all(requestId)
-    .filter(r=>effects.transition(r.effect_key,'turn_started','used','used:owner_read')).length;
+  return db.prepare("SELECT effect_key,reason FROM w2_effects WHERE request_id=? AND action_kind='continue' AND state='turn_started'").all(requestId)
+    .filter(r=>markUsed(effects,r)).length;
 }
 
 /** Count one delivery attempt; false when this effect already had 3 in the last 15 minutes. */
@@ -163,10 +226,14 @@ export function takeDeliveryAttempt(db,{effectKey,now}) {
 
 /** Where and how the runner runs. Isolated: the root-owned copy under the `dalan-wake` account, which starts the owner turn
  *  through the root-owned sudo helper. Same-UID: this bridge's own copy, visibly unqualified (v3:374). */
-export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath}) {
+export function runnerCommand({isolation,runnerFile,stateDir,resumeCli,execPath=process.execPath,home=os.homedir()}) {
   if(isolation==='isolated-account') return {argv:['sudo','-n','-u','dalan-wake','/opt/dalan-wake/bin/node','/opt/dalan-wake/w2-wake-runner.mjs'],
     tail:['--state-dir','/var/lib/dalan-wake'],ownerExec:'sudo',env:{}};
-  return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',env:{DALAN_RESUME_RUN_CLI:resumeCli}};
+  // The runner gets no other environment, so name this bridge's home: without it the woken turn reads the recorded default
+  // home, which is a different bridge whenever this one runs from another home, and finds no such session. The bridge's home
+  // is its HOME (src/server.mjs): the service unit sets HOME, and `dalan` sets HOME to DALAN_HOME before it starts a bridge.
+  return {argv:[execPath,runnerFile],tail:['--state-dir',stateDir],ownerExec:'direct',
+    env:{DALAN_RESUME_RUN_CLI:resumeCli,...(home?{DALAN_HOME:home}:{})}};
 }
 
 function lines(stream,onLine) {
@@ -262,7 +329,9 @@ export async function deliverContinuation({store,effects,command,installation,ex
     if(!row) {
       // The runner never got as far as a reservation (not paired, sudo refused, died). Nothing was accepted; try again.
       if(final?.stage==='not_observed'||final===null) continue;
-      return {state:'held',reason:`inbox_only:host_${final?.reason??final?.error??'refused'}`};
+      // A ledger refusal from the claim already carries its typed reason; only a runner-side failure is a host_ reason.
+      const why=String(final?.reason??final?.error??'refused');
+      return {state:'held',reason:/^(inbox_only|suppressed):/.test(why)?why:`inbox_only:host_${why}`};
     }
     if(row.state==='sending') {
       // The runner left without an accept. The Store is the only place acceptance happens, so this is a pre-accept negative.

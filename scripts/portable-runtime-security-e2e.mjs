@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import './runtime-loopback-guard.mjs';
 import { listenFixtureLoopback, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { openWitnessedDb } from './../src/test-support/witnessed-db.mjs';
 
 process.umask(0o077);
 assert.throws(() => net.connect({ host: '198.51.100.1', port: 9 }), /forbids non-loopback network/);
@@ -33,7 +34,7 @@ async function check(property, fn) {
   console.log(`${results.at(-1).status} ${property}${results.at(-1).error ? `: ${results.at(-1).error}` : ''}`);
 }
 const port = reservedPort;
-function sql(file, query, ...args) { const db = new DatabaseSync(file); db.exec('PRAGMA busy_timeout=5000'); try { const stmt = db.prepare(query); return /^\s*select/i.test(query) ? stmt.all(...args) : stmt.run(...args); } finally { db.close(); } }
+function sql(file, query, ...args) { const db = openWitnessedDb(file); db.exec('PRAGMA busy_timeout=5000'); try { const stmt = db.prepare(query); return /^\s*select/i.test(query) ? stmt.all(...args) : stmt.run(...args); } finally { db.close(); } }
 class Bridge {
   constructor(name) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); bridges.push(this); }
   async init() {
@@ -114,7 +115,7 @@ class Bridge {
   async rpc(access, method, params = {}) { const r = await fetch(this.resource, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` }, body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }) }); const text = await r.text(); return { status: r.status, body: text ? JSON.parse(text) : null }; }
   async tool(access, name, args = {}) { const r = await this.rpc(access, 'tools/call', { name, arguments: args }); if (r.status !== 200 || r.body?.error || r.body?.result?.isError) return { ok: false, status: r.status, error: r.body?.error?.message ?? r.body?.result?.content?.[0]?.text }; return { ok: true, value: JSON.parse(r.body.result.content[0].text) }; }
   submit(worker, { execution = 'none', implementation = false, base, queueAnyway = false } = {}) {
-    const request = id(); const assignment = { schema_version: 1, request_id: request, brief: 'Review the local fixture and report security observations.', inputs: base ? [{ github_repo: 'test/runtime', base_sha: base }] : [{ revision: 'local-fixture' }], expected_output: 'A report for owner review', execution_scope: implementation ? 'implementation' : 'read-only', ...(base ? { scope_paths: ['hello.txt'] } : {}) };
+    const request = id(); const assignment = { schema_version: 1, request_id: request, brief: 'Review the local fixture and report security observations.', inputs: base ? [{ github_repo: 'test/runtime', base_sha: base }] : [], expected_output: 'A report for owner review', execution_scope: implementation ? 'implementation' : 'read-only', ...(base ? { scope_paths: ['hello.txt'] } : {}) };
     const r = this.cli(['submit', '--stdin', '--json', '--worker', worker, '--execution', execution, ...(queueAnyway ? ['--queue-anyway'] : [])], JSON.stringify(assignment));
     must(r.code === 0, `submit failed for ${worker} (output withheld)`); return request;
   }

@@ -19,12 +19,15 @@ function effectLedger(gates={check:()=>null}) {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   const w2Effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
+  // The owner turned wake on (v3:434: only a job submitted after that derives a session binding).
+  w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   return {db,w2Effects,transaction};
 }
 function fixture({config={fixture:command},result={state:'delivered'},target,question,ledger=true,loseAck=false,effects=effectLedger()}={}) {
   const calls=[], held=new Map(), quieted=[], retired=[], released=[], entries=new Set();
   const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume:fixture:session-100',thread_id:null,
+    created_at:new Date(offeredAt+1).toISOString(),
     environment_id:null,target_worker:'fixture-worker',parent_generation:recordedParent,
     report:{outcome:'completed',summary:'Test result.'}};
   let reads=0;
@@ -36,7 +39,7 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
     heldDeliveries:()=>[...held.values()],
     retireHeld:(id,reason,opts)=>{retired.push([id,reason,opts]);held.delete(id);},
     releaseHeld:id=>{released.push(id);return held.delete(id);},
-    ...(effects?{w2Effects:effects.w2Effects,transaction:effects.transaction}:{}),
+    ...(effects?{db:effects.db,w2Effects:effects.w2Effects,transaction:effects.transaction}:{}),
   };
   const ackLedger=ledger?{
     key:(id,prompt,binding)=>JSON.stringify([id,prompt,binding]),has:key=>entries.has(key),record:key=>{

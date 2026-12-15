@@ -96,6 +96,8 @@ const pass = message => console.log(`PASS ${message}`);
   try {
     await b.submit('req_capped_batch_left');
     await b.submit('req_capped_batch_right');
+    // W1-03: record this route as starting two jobs from one poll (an unrecorded route starts one).
+    assert.equal((await b.admin('/pool',{op:'set_width',pool:'dot',width:2,evidence:'fixture: two jobs start from one poll',generation:0},b.operator)).status,200);
     const args={next:2,claimant:'fixture-worker',acquisition_id:'fixture-capped-batch'};
     const batch=await b.ok('claim',args);
     assert.equal(batch.claims.length,2);
@@ -859,6 +861,8 @@ try {
       await b.submit('req_pause_ready2');
       const paused = await b.finish(second);
       assert.equal(paused.next_job,undefined,'the automatic handoff is paused');
+      // W1-03: this route is recorded as starting three jobs from one poll (an unrecorded route starts one).
+      assert.equal((await b.admin('/pool',{op:'set_width',pool:'dot',width:3,evidence:'fixture: three jobs start from one poll',generation:0},b.operator)).status,200);
       const offer = await b.ok('list_pending',{free_slots:3});
       assert.equal(offer.claim_command.arguments.next,3);
       assert.equal(offer.claim_command.arguments.request_id,undefined);

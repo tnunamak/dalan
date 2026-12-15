@@ -17,12 +17,14 @@ import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheld
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
-import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead } from './host-execution-policy.mjs';
+import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
+import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
 import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
+import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
@@ -645,6 +647,19 @@ export async function restoreOutsideWritable({dir,scratch,preTree,writable}) {
   if(remaining===null) errors.push(`restore_unverified: ${after.reason||'diff_tree_failed'}`);
   else if(remaining.length) errors.push(`restore_incomplete: ${remaining.slice(0,10).join(', ')}`);
   return {paths:[...new Set(outside.map(e=>e.path))].sort(),error:errors.length?errors.join('; ').slice(0,500):null,before,after};
+}
+// v1 owner verification runs with no masks, so a checkout that tracks sensitive paths (hard-sensitive files, or paths in the
+// owner's sensitive-paths policy) cannot be verified, and no read grant changes that. Such a refusal has its own reason (v3 Amendment 3 item 4).
+// Masked owner verification is an open row after v1.
+export function ownerVerificationScopeReason(refusal,assignment) {
+  if(!refusal.startsWith('scope_paths')) return 'host_execution_unavailable';
+  // A scope that is not narrowed was refused for its scope_excluded entries, which the bridge adds only for sensitive paths.
+  return readScopeNarrowed(assignment)?'scope_paths_read_isolation_unavailable':OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT;
+}
+// sensitiveMasks throws when the policy is unavailable, so only the paths it found matter here.
+export function ownerVerificationMaskReason(mask) {
+  // A source exemption names a tracked sensitive path too; verification has no masks to apply it with.
+  return mask.paths.length||mask.sourceExemptions.length?OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT:null;
 }
 // Tracked (and untracked, not ignored) sensitive files in the checkout. The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
@@ -1860,12 +1875,13 @@ export class Workspace {
           cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
+        if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
       }
       assertCurrentAuthority();
-      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+      const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         onStarted:phase=>{
           if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
@@ -2210,12 +2226,17 @@ export class Workspace {
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
-  async prepareEnvironment(dir,baseSha,ownerSpec,spec,{repo=null,budgets,maskPaths=[],cancelled}={}) {
+  async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
+    const {repo=null,budgets,maskPaths=[],cancelled}=options;
+    // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
+    const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
+    const companion=verified?companionReceipt(verified.receipt,ownerSpec):null;
+    const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
-    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null};
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion,companionMount}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
       if(compared==='unchanged') continue;
@@ -2230,7 +2251,7 @@ export class Workspace {
     };
     const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
-    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath}};
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
@@ -2258,7 +2279,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,
+    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -2277,7 +2298,7 @@ export class Workspace {
     const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
-    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(check=>{
+    const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(check=>{
       const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
@@ -2341,7 +2362,7 @@ export class Workspace {
         const executionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution,spec);
         if(executionRefusal) return notRun(executionRefusal);
         const refusal=hostCheckRefusal(assignment,frozen.repo,check_id,spec);
-        if(refusal) return notRun(refusal.startsWith('scope_paths')?'scope_paths_read_isolation_unavailable':'host_execution_unavailable');
+        if(refusal) return notRun(ownerVerificationScopeReason(refusal,assignment));
         // What the result says about its dependencies (v3 Amendment 3 item 3) and where its output is kept.
         Object.assign(facts,{dependencies:spec.setup?VERIFICATION_DEPENDENCIES.owner_setup:VERIFICATION_DEPENDENCIES.none});
         const keepOutput=(phase,bytes,cap)=>{
@@ -2354,8 +2375,8 @@ export class Workspace {
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
         try {
           const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
-          if(mask.policyError||mask.paths.length||mask.sourceExemptions.length)
-            return notRun('scope_paths_read_isolation_unavailable');
+          const maskReason=ownerVerificationMaskReason(mask);
+          if(maskReason) return notRun(maskReason);
           const cancelled=()=>!stillPermitted(check_id)||
             readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
           const budgets=parseHostBudget(spec.host_budget);
@@ -2374,7 +2395,7 @@ export class Workspace {
           let hosted;
           try {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
-              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv},{
+              toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
           } catch(error) {
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
@@ -2383,6 +2404,7 @@ export class Workspace {
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
+          if(environment.companion) facts.companion=environment.companion;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
           const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
@@ -2665,7 +2687,8 @@ export class Workspace {
       verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
       this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
-      artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
+      // The listed artifact id (the one the requester reads with), not the worker's upload alias.
+      artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:row.id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
     }
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {

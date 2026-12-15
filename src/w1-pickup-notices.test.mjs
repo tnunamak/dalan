@@ -134,7 +134,7 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   const root=mkdtempSync(join(tmpdir(),'dalan-pickup-notice-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   let now=origin;
   const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
-  const job={schema_version:1,request_id:'job-wait',brief:'fixture waiting job',inputs:[],expected_output:'fixture'};
+  const job={schema_version:1,request_id:'job-wait',brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
   store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,'dot');
   const at=new Date(now).toISOString();
   // A pickup deadline for the queued job, as an accepted wake would open it.

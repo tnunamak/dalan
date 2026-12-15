@@ -14,6 +14,7 @@ import { createLentTools } from '../src/lent-tools.mjs';
 import { Store } from '../src/store.mjs';
 import { createToolRegistry } from '../src/tool-registry.mjs';
 import { createHostLentStopObserver, HOST_LENT_STOP_OBSERVER } from '../src/host-lent-stop-observer.mjs';
+import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
 
 const requestId = 'host_lent_stop_fixture', worker = 'dot', subject = 'local-principal';
 const command = { name: 'run_fixture', description: 'Run the fixture.', class: 'write',
@@ -143,9 +144,9 @@ test('only an open hold of the claim\'s current epoch is resolved', async t => {
   const f = await fixture(t, { start: false });
   f.expire();
   f.tick(1_000);
-  f.store.db.prepare('UPDATE stop_unproved_holds SET epoch=? WHERE request_id=?').run(f.claim.epoch + 1, requestId);
+  fixtureEdit(f.store.db, () => f.store.db.prepare('UPDATE stop_unproved_holds SET epoch=? WHERE request_id=?').run(f.claim.epoch + 1, requestId));
   assert.deepEqual(await f.observer.sweep(), [], 'a row of another epoch is not resolved');
-  f.store.db.prepare('UPDATE stop_unproved_holds SET epoch=? WHERE request_id=?').run(f.claim.epoch, requestId);
+  fixtureEdit(f.store.db, () => f.store.db.prepare('UPDATE stop_unproved_holds SET epoch=? WHERE request_id=?').run(f.claim.epoch, requestId));
   f.store.db.prepare("UPDATE stop_unproved_holds SET resolved_at=?,resolution='holder_returned' WHERE request_id=?").run(f.store.stamp(), requestId);
   assert.deepEqual(await f.observer.sweep(), [], 'a closed row is not resolved again');
   assert.equal(f.hold().resolution, 'holder_returned');

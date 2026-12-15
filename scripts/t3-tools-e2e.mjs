@@ -71,6 +71,8 @@ try {
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const scopedSynthetic=syntheticThreadList().threads.filter(t=>t.id.length<=128).slice(0,51);
   const store=new Store(join(home,'.local/share/dot-bridge/bridge.db'));
+  // Each destination keeps one claimed job open. The owner's worker cap sets the worker's pool cap K (src/w1-pool.mjs).
+  store.limits={...store.limits,workerMaxClaims:{dot:1000}};
   const destinations=['thread_a','thread_b','thread_fake','thread_epipe','thread_after_epipe','thread_fail','thread_after_failure',...scopedSynthetic.map(t=>t.id)];
   for(const [index,thread] of destinations.entries()) {
     const payload={schema_version:1,request_id:`req_fixture_${index}`,brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};

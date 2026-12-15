@@ -15,7 +15,7 @@ const digest=x=>createHash('sha256').update(x).digest('hex');
 function open(){store=new Store(file,{now:()=>now});workspace=new Workspace(store,false);}
 function setup(id) {
   const p={schema_version:1,request_id:id,brief:'Offline native artifact regression',inputs:[],scope_paths:[],
-    execution_scope:'analysis',expected_output:'evidence',
+    execution_scope:'read-only',expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+86400000}};
   store.submit(p,{mode:'none'},null,token,false,null,'normal',null,p,null,'dot','worker');
   return store.claim(id,'offline-claimant',subject,20,null,'dot','acquisition-'+id,1000,{key:'claim',revision:store.protocolRevision(id)});

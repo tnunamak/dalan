@@ -225,13 +225,16 @@ async function main() {
     DOT_ACP_WORKER: worker, DOT_ACP_TEXT_ONLY: '1', DOT_ACP_HEARTBEAT_MS: '1000',
   }));
   try {
-    const turns = await Promise.all(clients.map(async (client, i) => {
+    // One after the other: v3 W1.1 (line 104) grants the older of two same-kind jobs first, and the claims below take
+    // dec_bound_ack, then dec_peer_ack.
+    const turns = [];
+    for (const [i, client] of clients.entries()) {
       assert(await client.init(), 'requester initialization failed');
       const { sessionId } = await client.newSession(repo);
       const pending = client.prompt(sessionId, `[dot-decision:${workIds[i]}]\nWait for a small work message.`);
       await waitFor(() => client.rawText('agent_message_chunk').includes('Work ' + workIds[i]), 'native work admission');
-      return { pending };
-    }));
+      turns.push({ pending });
+    }
     const claim = await callTool(secret, 'claim', { request_id: workIds[0], claimant: 'ack-fixture' });
     const peerClaim = await callTool(secret, 'claim', { request_id: workIds[1], claimant: 'ack-peer' });
     const unauthorized = await new Promise((resolve, reject) => {
@@ -305,7 +308,7 @@ async function main() {
   assert(batch.db.prepare("SELECT count(*) n FROM notifications WHERE message_id IS NOT NULL").get().n===51,'subscription recovery skipped pending messages beyond inbox limit');
 
   const batchId='req_notes_batch';
-  batch.submit({request_id:batchId,brief:'batch'},'thread','env','owner');
+  batch.submit({request_id:batchId,brief:'batch',execution_scope:'read-only'},'thread','env','owner');
   const saved=batch.note(batchId,'kept');
   for(const sql of ['UPDATE owner_notes SET text=\'changed\'','DELETE FROM owner_notes']) {
     let rejected=false;try{batch.db.exec(sql);}catch(error){rejected=/append-only/.test(error.message);}

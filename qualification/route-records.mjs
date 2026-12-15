@@ -95,7 +95,8 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
   if (!T_ID.test(receipt.scenario_id ?? '') || (tId && receipt.scenario_id !== tId))
     out.push(`${tag}: scenario_id must be ${tId ?? 'a T-ID'} for ${receipt.scenario}, not ${receipt.scenario_id ?? 'missing'}`);
   const red = receipt.red_mutation;
-  if (red != null || receipt.outcome_kind === 'live') {
+  // A result that did not pass has no red run to show: it records a gap, and it still blocks qualification.
+  if (red != null || (receipt.outcome_kind === 'live' && receipt.outcome === 'passed')) {
     if (!red || typeof red.description !== 'string' || !red.description.trim() || typeof red.evidence_ref !== 'string' || !red.evidence_ref.trim())
       out.push(`${tag}: ${receipt.outcome_kind} receipt needs a red mutation with a description and the evidence_ref of its red run`);
     else if (red.evidence_ref === receipt.evidence_ref)
@@ -112,7 +113,7 @@ export function receiptProblems(record, receipt, {db = null, records = []} = {})
     else {
       if (receipt.attempt_id != null && !facts.attempts.has(receipt.attempt_id))
         out.push(`${tag}: attempt id ${receipt.attempt_id} does not belong to work ${receipt.work_id}`);
-      if (receipt.outcome_kind === 'live' && receipt.scenario === 'clarification' &&
+      if (receipt.outcome_kind === 'live' && receipt.outcome === 'passed' && receipt.scenario === 'clarification' &&
           !db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND answer IS NOT NULL').get(receipt.work_id))
         out.push(`${tag}: work ${receipt.work_id} has no answered question in the bridge database`);
       if (receipt.outcome_kind === 'live') {
@@ -295,11 +296,21 @@ export function parityRowProblems(markdown) {
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 // ---- release notes -------------------------------------------------------------------------------------------
-const ROUTE_NAMES = {
+export const ROUTE_NAMES = {
   'chatgpt-dots': /\bChat[\s-]?GPT\b|\bDots\b|\bDot\b|\bdots\b/i,
   'muse-hosted': /\bMuse\b/i,
   'claude-code-terminal': /\bClaude[\s-]*Code\b|\bClaude\b(?![\s-]*(?:Desktop|Opus|Sonnet|Haiku|Fable|\d))/i,
   'codex-lane': /\bCodex\b/i,
+};
+// v3:284: other surfaces (Cursor, Devin, other Claude and Codex modes, ChatGPT surfaces, the Muse gadget) stay unqualified
+// for this release unless a named route gets its own record. None has a record, so any present claim about one fails.
+// The list: every requester client `dalan setup` knows (src/requester-client-profile.mjs) that has no route record,
+// the surfaces v3:284 names and the hosts of v3 Rv3-A (v3:416). A test keeps the setup clients in this list.
+export const UNRECORDED_SURFACES = {
+  'cursor': /\bCursor\b/, 'claude-desktop': /\bClaude[\s-]*Desktop\b|\bclaude\.ai\b/i, 'vscode-copilot': /\bCopilot\b|\bVS[\s-]?Code\b/i,
+  'zed': /\bZed\b/, 'windsurf': /\bWindsurf\b|\bCascade\b/, 'gemini-cli': /\bGemini\b/i, 'opencode': /\bOpen[\s-]?Code\b/i,
+  'devin': /\bDevin\b/i, 'muse-gadget': /\bMuse[\s-]+gadget\b/i, 'goose': /\bGoose\b/, 'kiro': /\bKiro\b/i, 'factory': /\bFactory\b/,
+  'amp': /\bAmp\b/, 'pi': /\bPi\b/,
 };
 const CLAIM = /\b(support(?:s|ed|ing)?|qualif(?:ied|ies|y))\b/gi;
 const NEGATION = /\b(?:not|never|no|none|cannot|can't|isn't|aren't|wasn't|without|nor)\b|n't\b/i;
@@ -345,6 +356,9 @@ export function routeClaimViolations(markdown, records, opts = {}) {
       if (NEGATION.test(before) || /^\W*(?:is|are)?\s*(?:not|never)\b/i.test(after)) continue;
       for (const [id, name] of Object.entries(ROUTE_NAMES))
         if (name.test(text) && !earned.has(id)) out.push({line, route: id, text: text.slice(0, 160)});
+      for (const [id, name] of Object.entries(UNRECORDED_SURFACES))
+        if (name.test(text)) out.push({line, route: `unrecorded:${id}`, text: text.slice(0, 160),
+          message: `calls ${id} supported or qualified, but no route record exists for it (v3:284: other surfaces stay unqualified)`});
     }
   }
   return out;

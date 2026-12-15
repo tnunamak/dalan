@@ -1,6 +1,8 @@
 import {createHash} from 'node:crypto';
 
 const MAX_PAGE=64;
+/** Most parked entries one page lists (v3:411 "bounded"; v3 sets no number). */
+export const PARKED_LIST_LIMIT=MAX_PAGE;
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const pageLimit=value=>Number.isSafeInteger(value)&&value>=1&&value<=MAX_PAGE;
 const pageWitness=value=>typeof value==='string'&&/^[0-9a-f]{64}$/u.test(value);
@@ -85,7 +87,7 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
     const rows=all.slice(0,heldAt<0?limit:heldAt), through=rows.at(-1)?.sequence??start;
     // Held entries from earlier pages come back first, re-checked now; those that settled show once as normal items.
     const back=[], standing=[];
-    let moreHeld=false;
+    let moreHeld=false, parkedMore=false;
     if(ledger) {
       const kept=db.prepare(`SELECT seq,event_id,request_id FROM w2_inbox_dispositions WHERE ${where} AND disposition='held' ORDER BY seq LIMIT ?`)
         .all(...ledgerKey(fields),limit+1);
@@ -96,15 +98,19 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
         validRow(r,h.seq-1);
         back.push(r);
       }
-      for(const p of db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq DESC LIMIT ?`)
-        .all(...ledgerKey(fields),limit))
+      // v3:411 parks a bounded set: the oldest PARKED_LIST_LIMIT are listed on every page whatever its size, and
+      // parked_truncated says when more exist (all stay in the ledger and in the owner's held count).
+      const parked=db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq LIMIT ?`)
+        .all(...ledgerKey(fields),PARKED_LIST_LIMIT+1);
+      parkedMore=parked.length>PARKED_LIST_LIMIT;
+      for(const p of parked.slice(0,PARKED_LIST_LIMIT))
         standing.push({sequence:p.seq,eventId:p.event_id,reason:p.reason,...(p.request_id?{requestId:p.request_id}:{}),standing:true});
     }
     const all2=[...back,...rows];
     const mark=r=>[r.sequence,r.kind,r.eventId,r.visible!==false,...(r.gap?[r.gap]:[]),...(r.held?['held',r.held]:[])];
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,rows.map(mark),
       ...(held?[['held',held.sequence,held.eventId,held.held]]:[]),
-      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason])]:[])])).digest('hex');
+      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason]),parkedMore]:[])])).digest('hex');
     // An event the owner feed cannot project is passed over, never delivered; the page says why.
     // A typed gap is never skipped silently either: it is listed beside the events with its own reason.
     const gaps=[...all2.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})})),...standing];
@@ -116,6 +122,7 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       skipped:all2.filter(r=>r.visible===false&&!r.gap&&!r.held).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
       events:shown.map(project),
       ...(gaps.length?{gaps}:{}),
+      ...(parkedMore?{parked_truncated:true}:{}),
       ...(held?{held:[{request_id:held.requestId,reason:held.held}]}:heldList.length?{held:heldList}:{})};
     return {page,writes};
   }

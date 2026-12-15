@@ -40,7 +40,7 @@ async function cli(...args) {const r=await run([process.execPath,'bin/dalan.mjs'
 async function admin(route,headers={},method='GET',payload) {return new Promise((resolve,reject)=>{const body=payload?JSON.stringify(withConsumer(route,payload)):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{...headers,'content-length':Buffer.byteLength(body)}},res=>{let text='';res.on('data',x=>text+=x);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(text)}));});req.on('error',reject);req.end(body);});}
 async function rpc(secret,method,params={}) {const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method,params})});return response.json();}
 async function tool(secret,name,args) {const r=await rpc(secret,'tools/call',{name,arguments:args});return r.result.isError?{error:r.result.content[0].text}:JSON.parse(r.result.content[0].text);}
-function payload(id,brief='durability test') {return {schema_version:1,request_id:id,brief,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'};}
+function payload(id,brief='durability test') {return {schema_version:1,request_id:id,brief,inputs:[],expected_output:'one result',execution_scope:'read-only'};}
 async function submit(id,brief) {const r=await run([process.execPath,'bin/dalan.mjs','submit','--thread',thread,'--stdin','--json','--queue-anyway','--consumer','owner-digest'],JSON.stringify(payload(id,brief)));return {...r,value:r.stdout?JSON.parse(r.stdout):null};}
 async function db() {return new Store(join(home,'.local/share/dalan/bridge.db'));}
 try {

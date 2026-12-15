@@ -15,7 +15,7 @@ test('W2b-05: second ordinary clarification is refused before storage or wake',t
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   const id='req_w2b_one_open_question';
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const {claim_id:claim}=store.claim(id,'fixture-worker');
   store.askQuestion(id,claim,'first','Which first option?');
   const notices=()=>store.db.prepare('SELECT id,body FROM notifications WHERE request_id=? ORDER BY id').all(id);
@@ -161,7 +161,7 @@ function newQuestion(t,id,{leaseMs=100}={}){
   let now=Date.parse('2026-01-01T00:00:00.000Z');
   const store=new Store(':memory:',{now:()=>now,limits:{leaseMs},resumeIdleMs:0});
   t.after(()=>store.db.close());
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const grant=store.claim(id,'fixture-worker');
   store.askQuestion(id,grant.claim_id,'Q','Which synthetic option?');
   const read=()=>['assignments','claims','job_questions','notifications','question_answer_wakes','lifecycle_events','progress']
@@ -225,7 +225,7 @@ test('an exact stale CLI receipt remains stale and leaves no plaintext in the sa
 });
 
 function answerFixture(store,id) {
-  store.submit({schema_version:1,request_id:id,brief:'Synthetic answer fixture'},{mode:'none'},null,'synthetic-owner');
+  store.submit({schema_version:1,request_id:id,brief:'Synthetic answer fixture',execution_scope:'read-only'},{mode:'none'},null,'synthetic-owner');
   const {claim_id}=store.claim(id,'fixture-worker','local-principal',100);
   store.askQuestion(id,claim_id,'Q','Which fixture choice?');
   return claim_id;
@@ -278,4 +278,53 @@ test('W2b-17: an expired parked question refuses every late answer with the same
   const prior=store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id);
   assertStale();
   assert.deepEqual(store.db.prepare('SELECT * FROM job_questions WHERE request_id=?').get(id),prior);
+});
+
+// W2b-20: a human-only question refuses any answer that does not state operator authority, whichever Store path the caller takes.
+const rowsOf=(store,id)=>JSON.stringify(['job_questions','ordinary_question_answer_receipts','notifications','question_answer_wakes','question_parks','continuing_events','lifecycle_events']
+  .map(table=>store.db.prepare(`SELECT * FROM ${table} WHERE request_id=? ORDER BY rowid`).all(id)));
+for(const purpose of ['human_decision','authentication','tool_permission']) {
+  test(`W2b-20: a ${purpose} question needs operator authority on every ordinary answer path`,t=>{
+    const store=new Store(':memory:');
+    t.after(()=>store.db.close());
+    const id=`req_w2b_human_${purpose}`;
+    submit(store,id);
+    const claim=store.claim(id,'fixture-worker','local-principal',8).claim_id;
+    store.askQuestion(id,claim,'Q','Which fixture credential?','local-principal','dot',null,null,purpose);
+    const before=rowsOf(store,id);
+    const refused=run=>{assert.throws(run,err=>err.code==='FORBIDDEN'&&/^FORBIDDEN: .*reserved for a human/.test(err.message));assert.equal(rowsOf(store,id),before);};
+    // Stated nothing, stated owner: both are owner authority. Direct, keyed and in-transaction callers all refuse before any write.
+    refused(()=>store.answerQuestion(id,'Q','Synthetic answer'));
+    refused(()=>store.answerQuestion(id,'Q','Synthetic answer',null,null,'owner'));
+    refused(()=>store.answerQuestion(id,'Q','Synthetic answer',{key:'k1'}));
+    refused(()=>store.answerQuestion(id,'Q','Synthetic answer',{key:'k1'},null,'owner'));
+    refused(()=>store.transaction(()=>store.answerQuestionInTransaction(id,'Q','Synthetic answer')));
+    refused(()=>store.transaction(()=>store.answerQuestionInTransaction(id,'Q','Synthetic answer',false,'owner')));
+    assert.throws(()=>store.answerQuestion(id,'Q','Synthetic answer',null,null,'root'),/invalid answer authority/);
+    assert.equal(rowsOf(store,id),before);
+    const receipt=store.answerQuestion(id,'Q','Synthetic answer',{key:'k2'},null,'operator');
+    assert.equal(receipt.answered,true);
+    assert.equal(store.db.prepare('SELECT answer FROM job_questions WHERE request_id=?').get(id).answer,'Synthetic answer');
+  });
+}
+test('W2b-20: a clarification question stays answerable with no stated authority',t=>{
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const id='req_w2b_clarification_authority';
+  questionFixture(store,id);
+  assert.equal(store.answerQuestion(id,'waiting','Synthetic answer',{key:'k1'}).answered,true);
+});
+test('W2b-20: a stale human-only answer without operator authority is refused, not recorded as a stale receipt',t=>{
+  let now=1000000;
+  const store=new Store(':memory:',{now:()=>now,limits:{leaseMs:100},resumeIdleMs:0});
+  t.after(()=>store.db.close());
+  const id='req_w2b_human_stale';
+  submit(store,id);
+  const claim=store.claim(id,'fixture-worker','local-principal',8).claim_id;
+  store.askQuestion(id,claim,'Q','Which fixture credential?','local-principal','dot',null,null,'authentication');
+  now+=QUESTION_PARK_MAX_MS+200;
+  const before=rowsOf(store,id);
+  assert.throws(()=>store.answerQuestion(id,'Q','Synthetic late answer',{key:'k1'}),err=>err.code==='FORBIDDEN');
+  assert.equal(rowsOf(store,id),before);
+  assert.equal(store.answerQuestion(id,'Q','Synthetic late answer',{key:'k1'},null,'operator').disposition,'stale');
 });

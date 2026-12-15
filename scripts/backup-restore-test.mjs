@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
+import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -32,6 +33,14 @@ function addJobs(file, ids) {
 }
 const readUserVersion = file => { const d = new DatabaseSync(file, { readOnly: true }); try { return d.prepare('PRAGMA user_version').get().user_version; } finally { d.close(); } };
 const jobIds = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('SELECT request_id FROM assignments ORDER BY request_id').all().map(r => r.request_id); } finally { db.close(); } };
+// A backup is sealed to the owner's storage key: open it with that key to read the jobs it holds.
+const sealedJobIds = (file, db) => {
+  assert.ok(isSealed(file), `${file} is sealed`);
+  assert.ok(!fs.readFileSync(file).includes(Buffer.from('SQLite format 3')), 'no plain database bytes in the copy');
+  const plain = path.join(fs.mkdtempSync(path.join(scratch, 'opened-')), 'copy.db');
+  openSealed(file, snapshotKey(readOwnerKey(db)), plain);
+  return jobIds(plain);
+};
 function setVersion(file, version) { const db = new DatabaseSync(file); db.exec(`PRAGMA user_version=${version}`); db.close(); }
 const cli = (home, ...args) => new Promise(resolve => execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(repo, 'bin/dot-worker.mjs'), ...args],
   { env: { ...process.env, HOME: home, DALAN_HOME: home }, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
@@ -182,6 +191,11 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   fs.rmSync(path.join(dir, 'witness.key'));
   await restoreFail(home, second, 'restore_witness_invalid');
   fs.writeFileSync(path.join(dir, 'witness.key'), key, { mode: 0o600 });
+  // A checkpoint whose predecessor has gone cannot be shown to follow it, so it is not trusted either.
+  const firstCheckpoint = path.join(dir, 'checkpoint-0000000001.json'), firstText = fs.readFileSync(firstCheckpoint, 'utf8');
+  fs.rmSync(firstCheckpoint);
+  await restoreFail(home, second, 'restore_witness_invalid');
+  fs.writeFileSync(firstCheckpoint, firstText, { mode: 0o600 });
   // A copy made by an earlier Dalan has no checkpoint at all.
   const noWitness = fs.mkdtempSync(path.join(scratch, 'no-witness-'));
   fs.cpSync(witnessDir(home), path.join(noWitness, 'w'), { recursive: true });
@@ -242,12 +256,17 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   assert.equal(made.schema, SUPPORTED_SCHEMA_VERSION);
   assert.equal(made.size, fs.statSync(made.path).size);
   assert.equal(fs.statSync(made.path).mode & 0o777, 0o600);
-  assert.deepEqual(jobIds(made.path), ['live-1', 'live-2']);
+  assert.equal(made.encrypted, true);
+  assert.deepEqual(sealedJobIds(made.path, db), ['live-1', 'live-2']);
+  assert.deepEqual(fs.readdirSync(path.dirname(db)).filter(name => name.includes('sealing')), [], 'the plain scratch copy is removed');
   open.db.close();
   const other = fs.mkdtempSync(path.join(scratch, 'other-disk-'));
   const out = path.join(other, 'nightly.bak');
-  assert.equal((await cli(home, 'backup', '--out', out)).status, 0);
-  assert.deepEqual(jobIds(out), ['live-1', 'live-2']);
+  const written = await cli(home, 'backup', '--out', out);
+  assert.equal(written.status, 0);
+  assert.match(written.stdout, /encrypted to this bridge's storage key/);
+  assert.deepEqual(sealedJobIds(out, db), ['live-1', 'live-2']);
+  assert.deepEqual(fs.readdirSync(other), ['nightly.bak'], 'no plain copy, not even for a moment, on the other disk');
   const again = await cli(home, 'backup', '--out', out);
   assert.notEqual(again.status, 0);
   assert.match(again.stderr, /already exists/);
@@ -257,8 +276,56 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   // --list shows manual backups beside the database and, with --dir, those on another disk.
   const text = (await cli(home, 'restore', '--list', '--dir', other)).stdout;
   assert.match(text, /nightly\.bak/);
-  assert.match(text, /bridge\.db\.backup-/);
+  assert.match(text, /bridge\.db\.backup-.*\(encrypted\)|\(encrypted\).*bridge\.db\.backup-/);
+  // With no storage key there is no copy at all, never a plain one.
+  const keyFile = path.join(`${db}.secrets`, 'storage.key'), keyAside = `${keyFile}.aside`;
+  fs.renameSync(keyFile, keyAside);
+  const nokey = await cli(home, 'backup', '--out', path.join(other, 'no-key.bak'));
+  fs.renameSync(keyAside, keyFile);
+  assert.notEqual(nokey.status, 0);
+  assert.match(nokey.stderr, /owner_key_required: .*storage key .* is missing\. A backup is encrypted/);
+  assert.equal(fs.existsSync(path.join(other, 'no-key.bak')), false);
+  // The sealed header carries the schema, so the list can say this Dalan opens it.
+  const listed = JSON.parse((await cli(home, 'restore', '--list', '--dir', other, '--json')).stdout).copies.find(copy => copy.path === out);
+  assert.equal(listed.encrypted, true);
+  assert.equal(listed.schema, SUPPORTED_SCHEMA_VERSION);
+  assert.equal(listed.openable, true);
+  // A sealed backup opens as a read-only archive.
+  const archive = path.join(other, 'read.db');
+  const archived = await cli(home, 'restore', out, '--archive', archive);
+  assert.equal(archived.status, 0, archived.stderr + archived.stdout);
+  assert.deepEqual(jobIds(archive), ['live-1', 'live-2']);
+  // Its witness matches what restore hashes after opening it: the newest backup restores, and once a newer job exists it is refused.
+  const latest = path.join(other, 'latest.bak');
+  assert.equal((await cli(home, 'backup', '--out', latest)).status, 0);
+  const restored = await cli(home, 'restore', latest, '--yes');
+  assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+  assert.deepEqual(jobIds(db), ['live-1', 'live-2']);
+  addJobs(db, ['after-backup']);
+  await restoreFail(home, latest, 'rollback_past_new_commit');
+  assert.deepEqual(jobIds(db), ['after-backup', 'live-1', 'live-2']);
   void data;
+});
+
+test('a backup that cannot be written removes only its own files: a name taken by someone else stays, and no plain copy is left', () => {
+  const { home, db } = makeHome();
+  addJobs(db, ['keep-1']);
+  const opts = { witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') };
+  const other = fs.mkdtempSync(path.join(scratch, 'taken-'));
+  const leftovers = () => fs.readdirSync(path.dirname(db)).filter(name => name.includes('sealing'));
+  // A name that appears after the check (here a dangling link, as from a second backup made at the same moment) is not removed.
+  const taken = path.join(other, 'taken.bak');
+  fs.symlinkSync(path.join(other, 'not-yet'), taken);
+  assert.throws(() => backupDatabase(db, { out: taken, ...opts }), error => error.code === 'backup_failed' && /EEXIST/.test(error.message));
+  assert.ok(fs.lstatSync(taken).isSymbolicLink(), 'the file that took the name is still there');
+  assert.deepEqual(leftovers(), []);
+  // A folder that refuses the copy leaves no plain scratch beside the database.
+  const locked = fs.mkdtempSync(path.join(scratch, 'locked-'));
+  fs.chmodSync(locked, 0o500);
+  try { assert.throws(() => backupDatabase(db, { out: path.join(locked, 'x.bak'), ...opts }), error => error.code === 'backup_failed'); }
+  finally { fs.chmodSync(locked, 0o700); }
+  assert.deepEqual(fs.readdirSync(locked), []);
+  assert.deepEqual(leftovers(), []);
 });
 
 test('restore refuses a corrupt file, a too-new file and a non-bridge file, and changes nothing', async () => {
@@ -348,4 +415,42 @@ test('restore --archive never deletes a file that is already at OUT, and archive
   assert.match(listed.problem, /read-only archive, not restorable/);
   assert.throws(() => backupDatabase(archive, { out: path.join(elsewhere, 'b.bak') }), error => error.code === 'archive_not_writable');
   assert.ok(!fs.existsSync(path.join(elsewhere, 'b.bak')));
+});
+
+// A service stopped by a signal never closes its authorization store, so the folder it leaves has `-wal` and `-shm` beside `as.sqlite`. That is the normal
+// state after `systemctl stop`, and a restore that refuses it can never succeed on a real home.
+function addAuthStore(home, { sidecars }) {
+  const config = path.join(home, '.config/dalan');
+  const asFile = path.join(config, 'as.sqlite');
+  const db = new DatabaseSync(asFile);
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS probe(id INTEGER); PRAGMA wal_checkpoint(TRUNCATE);');
+  db.close();
+  for (const suffix of sidecars) fs.writeFileSync(`${asFile}${suffix}`, '', { mode: 0o600 });
+  return asFile;
+}
+
+test('a restore still works when the stopped service left -wal and -shm beside its own stores', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['job-1', 'job-2']);
+  const copy = path.join(scratch, `left-sidecars-${process.pid}.bak`);
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
+  addAuthStore(home, { sidecars: ['-wal', '-shm'] });
+  const done = await cli(home, 'restore', copy, '--yes');
+  assert.equal(done.status, 0, done.stderr + done.stdout);
+  assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
+  assert.deepEqual(jobIds(db), ['job-1', 'job-2']);
+  fs.rmSync(copy, { force: true });
+});
+
+test('an unfinished write beside a store (-journal) still stops a restore, and nothing changes', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['job-1']);
+  const copy = path.join(scratch, `left-journal-${process.pid}.bak`);
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
+  addAuthStore(home, { sidecars: ['-journal'] });
+  const before = fs.readFileSync(db);
+  await restoreFail(home, copy, 'restore_check_failed');
+  assert.ok(before.equals(fs.readFileSync(db)));
+  assert.deepEqual(asideFiles(data), []);
+  fs.rmSync(copy, { force: true });
 });

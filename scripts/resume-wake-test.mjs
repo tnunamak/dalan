@@ -143,7 +143,7 @@ function acquisitionRegressions() {
     migrating.db.close();
     const migrated=new Store(migratingFile,{workers,now:()=>now});
     try {
-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,86);
+      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,88);
       assert.equal(migrated.get('req_legacy').claim.activity.acquisition_id,null);
       assert.equal(migrated.get('req_legacy').claim.claim_id,legacyClaim.claim_id);
       assert.equal(migrated.progress('req_legacy',legacyClaim.claim_id,'still valid','sub',false,'lark').recorded,true);
@@ -282,10 +282,18 @@ try {
     assert.equal(r.resume,true); assert.equal(r.request_id,'req_a'); assert.equal(r.previous_epoch,1);
     assert.ok(r.idle_seconds>=120); assert.match(r.note,/prior lease expired.*Call claim\(request_id, claimant, acquisition_id\).*new epoch.*get first/i);
     assert.equal(s.listPending('other').some(x=>x.resume&&x.request_id==='req_a'),false,'only the owner sees its resume entries');
-    submit(s,'req_queued'); assert.equal(s.listPending('lark')[0].request_id,'req_a','resume entries come before queued work');
-    // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; cancel the queued probe so later fixtures claim the head of the queue.
+    assert.equal(entries.filter(x=>x.resume).length,1,'the resume entry is listed while nothing older waits');
+    // v3 W1.1 (lines 191, 193; audit ruling on W1-08): the resume is a new epoch with a new tail sequence, so a job queued
+    // before it is granted first, and the poll lists only what the claim would grant: the resume entry leaves the list.
+    submit(s,'req_queued');
+    if(process.env.DALAN_W1_LIVE==='1') {
+      assert.deepEqual(s.listPending('lark').filter(x=>x.resume),[],'no resume offer while older same-kind work waits');
+      assert.equal(s.listPending('lark')[0].request_id,'req_queued');
+    } else assert.equal(s.listPending('lark')[0].request_id,'req_a','with W1 off the resume entry still leads');
+    // Cancel the queued probe so later fixtures claim the head of the queue.
     s.cancel('req_queued');
-    pass('list_pending lists the resume entry first, for its own worker only');
+    assert.equal(s.listPending('lark')[0].request_id,'req_a','the resume entry returns once nothing older waits');
+    pass('list_pending lists the resume entry only when it would be granted, for its own worker only');
   }
 
   // ---- rotation: worktree + sealed uploads carry, unsealed does not; old claim fenced everywhere

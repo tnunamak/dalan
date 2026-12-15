@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 const home=fs.mkdtempSync(path.join(os.homedir(),'.tmp','dalan-move2-unit-'));
 process.env.HOME=home;
 const {compileWorkOrder,VERDICT_EXIT,formatVerdict,reasonsFromError}=await import('../src/work-order.mjs');
@@ -332,14 +333,17 @@ try {
       add('rank_same_before'); add('rank_subject'); add('rank_same_after');
       rank.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'rank_older_skipped');
       const order=rank.queuedRows().map(row=>row.request_id);
-      // Release cut 0.9.81 ships the W1 chooser off, so the previous order applies: a skipped mark sends the older row to the back.
-      assert.deepEqual(order,['rank_same_before','rank_subject','rank_same_after','rank_older_skipped']);
+      // v3 W1.1 (target-architecture-v3.md line 104): the queue follows the chooser's FIFO service order; a skipped mark no longer sends the older row to the back.
+      assert.deepEqual(order,['rank_older_skipped','rank_same_before','rank_subject','rank_same_after']);
       for(const createdBefore of [null,iso(at)]) {
         const result=rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_subject'],createdBefore});
-        assert.deepEqual(result.ahead,{count:1,oldest_age_ms:0});
+        // The skipped row keeps its FIFO place (line 104, W1-10), so it is ahead of rank_subject with rank_same_before.
+        assert.deepEqual(result.ahead,{count:2,oldest_age_ms:1000});
       }
-      assert.equal(rank.admissionAnswer('dot','review','background').ahead.count,4);
-      assert.equal(rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_older_skipped']}).ahead.count,3);
+      // A new background job is the fourth grant of the H,H,H,L ring (5b49394b, v3 W1.1), so three jobs are ahead of it, not four.
+      assert.equal(rank.admissionAnswer('dot','review','background').ahead.count,3);
+      // The skipped row is first in FIFO order (line 104, W1-10), so no job is ahead of it.
+      assert.equal(rank.admissionAnswer('dot','review','normal',{excludeIds:['rank_older_skipped']}).ahead.count,0);
     } finally {rank.db.close();}
   }
 
@@ -362,14 +366,15 @@ try {
       assert.deepEqual(normal.latency,snapshot.admissionEvidence('dot','review'));
       assert.deepEqual(snapshot.admissionAnswer('dot','review','background').ahead,{count:2,oldest_age_ms:3000});
       assert.deepEqual(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_normal']}).ahead,{count:0,oldest_age_ms:null});
-      // A job submitted in the same millisecond is ahead; a job the worker passed over is behind a new job of its class
-      // but still ahead of any background job.
+      // A job submitted in the same millisecond is ahead. A job the worker passed over keeps its FIFO place (v3 line 104,
+      // W1-10: no aging or demotion), so it stays ahead of a new job of its class.
       add('answer_same','normal');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').ahead.count,2);
       snapshot.db.prepare('UPDATE assignments SET skipped_at=? WHERE request_id=?').run(iso(at),'answer_normal');
-      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:1,oldest_age_ms:0});
+      assert.deepEqual(snapshot.admissionAnswer('dot','review','normal').ahead,{count:2,oldest_age_ms:2000});
       assert.equal(snapshot.admissionAnswer('dot','review','background').ahead.count,3);
-      assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,0);
+      // With answer_same excluded, the passed-over answer_normal is still ahead in FIFO order.
+      assert.equal(snapshot.admissionAnswer('dot','review','normal',{excludeIds:['answer_x','answer_same']}).ahead.count,1);
       snapshot.setPause('fixture pause');
       assert.equal(snapshot.admissionAnswer('dot','review','normal').worker_state,'paused');
     } finally { snapshot.db.close(); }
@@ -479,7 +484,8 @@ try {
       finish(otherWorker,'completed','done',900000,'muse');
       record.decide(otherWorker,'accepted');
       assert.equal(record.trackRecord('muse','review').accepted,1);
-      add('still_queued');
+      // Same rule as recent_still_queued (v3 line 104): this row stays queued in its own profile so later rows can be claimed.
+      record.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["w1-fixture-other"]',add('still_queued'));
       // Each finish above recorded a typed result that the bridge did not verify, so none counts as tested.
       const typed=record.trackRecord('dot','review');
       assert.equal(typed.check_passed,0);
@@ -522,9 +528,18 @@ try {
 
       // Seed the durable legacy shapes before any terminal events exist.
       // The event journal is append-only; never erase a real completion to fake one.
-      const legacyStatus=(id,status)=>record.db.prepare(
-        'UPDATE assignments SET status=?, cancelled_at=NULL WHERE request_id=?'
-      ).run(status,id);
+      // A real pre-W2 row has no W2 return binding, so the W2 journal skips it (a65d86e4, recordW2Lifecycle returns early);
+      // add() runs today's submit, which binds every row. Remove the binding so these rows look like real legacy rows. The
+      // no-delete guard is lifted for that one statement only and put back as it was.
+      const unbind=id=>{
+        const guard=record.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='w2_return_binding_no_direct_delete'").get().sql;
+        record.db.exec('DROP TRIGGER w2_return_binding_no_direct_delete');
+        try { record.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id); } finally { record.db.exec(guard); }
+      };
+      const legacyStatus=(id,status)=>{
+        unbind(id);
+        record.db.prepare('UPDATE assignments SET status=?, cancelled_at=NULL WHERE request_id=?').run(status,id);
+      };
       const legacyFinish=id=>legacyStatus(id,'finished');
       const legacyCancel=id=>legacyStatus(id,'cancelled');
       const measure=()=>record.trackRecord('dot','review');
@@ -533,9 +548,6 @@ try {
       nowTrack=cutoff-2;
       const completed=add('fixture_legacy_completed');legacyFinish(completed);
       const wrongEvent=add('fixture_legacy_wrong_event');legacyCancel(wrongEvent);
-      // These seeds stand for jobs sent before every job got an inbox return record (a967a429): they have none.
-      record.db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
-      for(const id of [completed,wrongEvent]) record.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
       const durable=add('fixture_durable_outcome');finish(durable,'completed','done',0);
       const older=add('fixture_legacy_older');legacyFinish(older);
       record.lifecycle(completed,'completed','system','older outcome');
@@ -544,6 +556,7 @@ try {
       nowTrack=latest;
       present(1); // exact boundary uses assignment time; one just outside does not
       record.lifecycle(wrongEvent,'completed','system','unrelated event for cancelled fixture');
+      // durable is a W2-bound row, so its journal entry joins a transaction, as Store.lifecycle's callers must provide.
       record.inTransaction(()=>record.lifecycle(durable,'completed','system','later lifecycle than durable report'));
       present(1); // an unrelated or lower-precedence timestamp cannot admit an outcome
       record.lifecycle(completed,'completed','system','most recent outcome');
@@ -603,7 +616,7 @@ try {
   assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('worker_sessions','worker_runs','worker_run_limits')").all(),[]);
   store.db.exec('DROP INDEX IF EXISTS assignments_worker_status; ALTER TABLE assignments DROP COLUMN valid_until_source; PRAGMA user_version=44;'); store.db.close();
   const upgraded=new Store(path.join(home,'queue.db'),{now:()=>now,capacity:50,backgroundMaxInFlight:50});
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,86); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,86);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,88); upgraded.migrate(); assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,88);
   assert.equal(upgraded.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='valid_until_source'").get().name,'valid_until_source');
   assert.ok(upgraded.db.prepare('SELECT request_id,valid_until FROM assignments LIMIT 1').get());
   assert.equal(upgraded.db.prepare('SELECT valid_until_source FROM assignments WHERE valid_until IS NOT NULL LIMIT 1').get().valid_until_source,null,'historical deadline provenance remains NULL');

@@ -1,3 +1,4 @@
+import { registerStoreWitness } from '../w1-store-witness.mjs';
 const post54Tables = [
   'relationships',
   'policy_work_orders',
@@ -42,6 +43,7 @@ function validateEmptyPost54State(db) {
 }
 
 export function dropEmptyPost54FixtureState(db,{requireEmptyLeaseDeadlines=false}={}) {
+  registerStoreWitness(db,{stamp:()=>new Date().toISOString()});
   const ownsTransaction = !db.isTransaction;
   if (ownsTransaction) db.exec('BEGIN IMMEDIATE');
   try {
@@ -72,6 +74,7 @@ export function dropEmptyPost54FixtureState(db,{requireEmptyLeaseDeadlines=false
 // Remove the worker-isolation marker too: retaining its marker while dropping an older table produces a schema no released build ever wrote.
 export function preWorkerFixture(store) {
   const db=store.db;
+  registerStoreWitness(db,{stamp:()=>new Date().toISOString()});
   // The historical schema predates persisted lease deadlines. Keep the claim's
   // activity and lease duration so the legacy fallback remains realistic.
   if(db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='lease_deadline_at'").get())
@@ -81,7 +84,7 @@ export function preWorkerFixture(store) {
   dropEmptyPost54FixtureState(db);
   db.prepare("DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1'").run();
   db.exec('DROP TRIGGER IF EXISTS subscriptions_encrypted_insert; DROP TRIGGER IF EXISTS subscriptions_encrypted_update');
-  for(const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE '%_immutable' OR name='claims_lane_key_epoch')").all()) db.exec(`DROP TRIGGER ${row.name}`);
+  for(const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE '%_immutable' OR name='claims_lane_key_epoch' OR name LIKE 'w1\\_claims\\_%' ESCAPE '\\' OR name LIKE 'w1\\_witness\\_claims\\_%' ESCAPE '\\')").all()) db.exec(`DROP TRIGGER ${row.name}`);
   db.exec(`DROP INDEX artifacts_alias;
     ALTER TABLE artifacts DROP COLUMN client_artifact_id;
     DROP TRIGGER lifecycle_events_no_update;

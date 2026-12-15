@@ -147,6 +147,26 @@ test('a parked job is not woken, offered as resume, or left open by a queued-onl
   assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id='w1' AND subscription_id='sub-park'").get().n, 0, 'subscribe replay does not wake a parked job');
   assert.equal(store.cancelIfQueued('w1').cancelled, true);
   assert.equal(park(store, 'w1').state, 'retired', 'the queued-only cancel retires the park');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM continuing_events WHERE request_id='w1' AND kind='question_retired'").get().n, 1,
+    'the queued-only cancel retires the question as an owner cancel does');
+  // The asking run's claim, still active with its lease ended, is never offered or taken back as a resume.
+  const idleClock = { t: 0 };
+  const idle = new Store(join(home, `p${++n}.db`), { elapsedNow: () => idleClock.t, capacity: 6, settlement: { intervalMs: 0 }, resumeIdleMs: 1 });
+  submit(idle, 'i1');
+  const asking = claim(idle, 'i1');
+  ask(idle, 'i1', asking, 'q1');
+  idleClock.t += 10; // past resumeIdleMs
+  assert.ok(!idle.idleClaims('dot').some(c => c.request_id === 'i1'), 'a parked claim is not an idle claim to resume');
+  assert.equal(code(refusal(() => idle.resume('i1'))), 'question_parked', 'resume refuses the run that asked');
+  // A keyed (conditional) withdrawal applies only to work no run has accepted (v3:387). The parked job was accepted, so
+  // the withdrawal declines and the question keeps waiting; an owner cancel is how to end it.
+  submit(store, 'k1');
+  const k = claim(store, 'k1');
+  ask(store, 'k1', k, 'q1');
+  store.releaseWorkerClaim('k1', k.claim_id, k.epoch);
+  const withdrawn = store.cancelIfQueued('k1', { key: 'withdraw-k1', owner: 'owner' });
+  assert.equal(withdrawn.disposition, 'already_accepted');
+  assert.equal(park(store, 'k1').state, 'parked');
 });
 
 test('answer and work deadline have two honest terminal orders', () => {

@@ -11,13 +11,14 @@ import { fileURLToPath } from 'node:url';
 // All reads from the diagnostic go to throwaway homes. This preload also
 // refuses database opens, connection attempts or handing the command to a
 // different executable, so the assertions are not just about its output.
+const sqliteGuard = new URL('./lib/sqlite-open-guard.mjs', import.meta.url).href;
 const tripwires = 'data:text/javascript,' + encodeURIComponent(`
   import { registerHooks, syncBuiltinESMExports } from 'node:module';
   import child from 'node:child_process';
   import fs from 'node:fs';
   import net from 'node:net';
   import os from 'node:os';
-  import sqlite from 'node:sqlite';
+  import { guardSqliteOpens } from ${JSON.stringify(sqliteGuard)};
   const trip = name => { throw Error('readiness unexpectedly invoked ' + name); };
   // The hosted uid may not have a passwd entry. Only unit generation needs
   // the operator home to choose a stable Node path; keep it in this fixture.
@@ -32,7 +33,7 @@ const tripwires = 'data:text/javascript,' + encodeURIComponent(`
     if (specifier === '@tnunamak/gozar' || specifier.startsWith('@tnunamak/gozar/')) return trip('provider import');
     return next(specifier, context);
   } });
-  sqlite.DatabaseSync = class { constructor() { trip('SQLite'); } };
+  guardSqliteOpens(() => trip('SQLite'));
   for (const operation of ['openSync', 'readFileSync']) {
     const actual = fs[operation];
     fs[operation] = (target, ...options) => {
@@ -118,18 +119,14 @@ const restoreTripwires = 'data:text/javascript,' + encodeURIComponent(`
   import fs from 'node:fs';
   import net from 'node:net';
   import path from 'node:path';
-  import sqlite from 'node:sqlite';
+  import { guardSqliteOpens } from ${JSON.stringify(sqliteGuard)};
   const trip = name => { throw Error('restore check unexpectedly invoked ' + name); };
-  const NativeDatabase = sqlite.DatabaseSync;
-  sqlite.DatabaseSync = class extends NativeDatabase {
-    constructor(file, options) {
-      if (process.env.DALAN_TEST_FORBID_RESTORE_OPEN === '1') trip('SQLite before refusing the archive');
-      if (file !== path.join(process.argv[2], 'bridge.db') || options?.readOnly !== true) {
-        trip('an unexpected or writable SQLite open');
-      }
-      super(file, options);
+  guardSqliteOpens((file, options) => {
+    if (process.env.DALAN_TEST_FORBID_RESTORE_OPEN === '1') trip('SQLite before refusing the archive');
+    if (file !== path.join(process.argv[2], 'bridge.db') || options?.readOnly !== true) {
+      trip('an unexpected or writable SQLite open');
     }
-  };
+  });
   for (const operation of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) child[operation] = () => trip(operation);
   for (const operation of ['appendFileSync', 'writeFileSync', 'mkdirSync', 'renameSync', 'rmSync', 'unlinkSync']) {
     fs[operation] = () => trip(operation);

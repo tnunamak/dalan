@@ -87,11 +87,13 @@ export function setRetirementPolicy(store,pool,{generation,actor,...changes}) {
     int('review_ms',60000,30*86400000); int('allowance_per_24h',0,24); int('max_pending',1,256);
     const unknown=Object.keys(changes).filter(k=>!['enabled','require_physical_headroom','cooling_ms','review_ms','allowance_per_24h','max_pending'].includes(k));
     if(unknown.length) throw new Error(`unknown retirement policy field: ${unknown.join(', ')}`);
-    store.db.prepare(`INSERT INTO w1_retirement_policy(pool,enabled,cooling_ms,review_ms,allowance_per_24h,max_pending,require_physical_headroom,generation,updated_at,updated_by)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pool) DO UPDATE SET enabled=excluded.enabled,cooling_ms=excluded.cooling_ms,review_ms=excluded.review_ms,
-      allowance_per_24h=excluded.allowance_per_24h,max_pending=excluded.max_pending,require_physical_headroom=excluded.require_physical_headroom,
-      generation=excluded.generation,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
-      .run(pool,(changes.enabled??(store.db.prepare('SELECT enabled FROM w1_retirement_policy WHERE pool=?').get(pool)?.enabled===1))?1:0,next.cooling_ms,next.review_ms,next.allowance_per_24h,next.max_pending,next.require_physical_headroom?1:0,current.generation+1,store.stamp(),actor);
+    store.withPoolWitness(()=>{
+      store.db.prepare(`INSERT INTO w1_retirement_policy(pool,enabled,cooling_ms,review_ms,allowance_per_24h,max_pending,require_physical_headroom,generation,updated_at,updated_by)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pool) DO UPDATE SET enabled=excluded.enabled,cooling_ms=excluded.cooling_ms,review_ms=excluded.review_ms,
+        allowance_per_24h=excluded.allowance_per_24h,max_pending=excluded.max_pending,require_physical_headroom=excluded.require_physical_headroom,
+        generation=excluded.generation,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
+        .run(pool,(changes.enabled??(store.db.prepare('SELECT enabled FROM w1_retirement_policy WHERE pool=?').get(pool)?.enabled===1))?1:0,next.cooling_ms,next.review_ms,next.allowance_per_24h,next.max_pending,next.require_physical_headroom?1:0,current.generation+1,store.stamp(),actor);
+    });
     return retirementPolicy(store,pool);
   });
 }
@@ -172,8 +174,7 @@ export function retirementDecisionInTransaction(store,hold,by) {
   // revoked), the sweep releases the lane on that basis (epoch_fenced_no_outside_effect, a release basis, never stop
   // proof); a retirement would spend the allowance for nothing.
   const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(hold.request_id,hold.claim_id);
-  // The lease owner is renaming expiredRunStopped to expiredEpochReleasable; this call works with either name.
-  if(live&&store.leaseExpired(live)&&(store.expiredEpochReleasable??store.expiredRunStopped).call(store,live))
+  if(live&&store.leaseExpired(live)&&store.expiredEpochReleasable(live))
     throw refuse('epoch_fenced_no_outside_effect','The old epoch is fenced and has no outside effect, so the bridge releases this lane on its next sweep. That release is not proof the run stopped. No retirement is needed.',fields);
   let review=openReviewFor(store,hold);
   if(!review) {

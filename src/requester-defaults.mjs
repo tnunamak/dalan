@@ -4,8 +4,10 @@
 // filled field is reported back to the caller; nothing here grants authority,
 // and the bridge still applies its own repository, scope and worker checks.
 import { execFile } from 'node:child_process';
+import { isCommitSha } from './assignment-input.mjs';
 
-const FULL_SHA = /^[a-f0-9]{40}$/i;
+// A full SHA in either case; the caller lowercases it to the one form the bridge accepts (isCommitSha).
+const fullShaAnyCase = value => typeof value === 'string' && isCommitSha(value.toLowerCase());
 const REPO = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const REF = /^(?:#\d{1,9}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/;
 
@@ -63,7 +65,7 @@ export async function resolveGithubCommit(repo, ref) {
     /^refs\/pull\/(\d{1,9})\/head$/.exec(ref ?? '')?.[1];
   const viaApi = await run('gh', pr ? ['api', `repos/${repo}/pulls/${pr}`, '--jq', '.head.sha'] : ['api', `repos/${repo}/commits/${ref ?? 'HEAD'}`, '--jq', '.sha']);
   const sha = viaApi?.trim();
-  if (sha && FULL_SHA.test(sha)) return sha.toLowerCase();
+  if (fullShaAnyCase(sha)) return sha.toLowerCase();
   const targets = gitFallbackTargets(ref, pr);
   if (targets) {
     const { head, tag } = targets;
@@ -73,6 +75,41 @@ export async function resolveGithubCommit(repo, ref) {
     if (found !== null) return found;
   }
   throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
+}
+
+// The bridge admits only typed inputs and refuses a repository named by a branch, tag or short name (src/w4-route.mjs).
+// Packaging is the caller's job (v3 "Portable context"), so the requester tools pin here, before anything is sent:
+// a pin whose base_sha or head_sha names a ref gets the commit that ref names now, and the older repository entry
+// {kind: 'repo', repo, ref} (kind optional, no other fields) becomes the pin {github_repo, base_sha}. A ref that cannot be
+// resolved throws (code base_unresolved) and nothing is sent. Any other entry is passed on unchanged for the bridge to judge.
+const ALIAS_KEYS = new Set(['kind', 'repo', 'ref']);
+const githubName = repo => repo.replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '').replace(/\/$/, '').replace(/\.git$/, '');
+export function repositoryAlias(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || input.github_repo !== undefined || typeof input.repo !== 'string') return null;
+  if ((input.kind !== undefined && input.kind !== 'repo') || (input.ref !== undefined && typeof input.ref !== 'string')) return null;
+  return Object.keys(input).every(key => ALIAS_KEYS.has(key)) ? { github_repo: githubName(input.repo), ref: input.ref } : null;
+}
+export async function pinRepositoryInputs(inputs, { resolve = resolveGithubCommit } = {}) {
+  const filled = [];
+  const commit = async (repo, ref, label) => {
+    if (fullShaAnyCase(ref)) return ref.toLowerCase();
+    const sha = await resolve(repo, ref);
+    filled.push(`${label}: ${ref ?? 'default branch'} -> ${sha}`);
+    return sha;
+  };
+  const out = await Promise.all(inputs.map(async input => {
+    const alias = repositoryAlias(input);
+    if (alias) return { github_repo: alias.github_repo, base_sha: await commit(alias.github_repo, alias.ref, `inputs: ${alias.github_repo} ref`) };
+    if (!input || typeof input.github_repo !== 'string') return input;
+    // A pin that is not a string is passed on unchanged for the bridge to refuse; one already in final form is kept as is.
+    if ((input.base_sha !== undefined && typeof input.base_sha !== 'string') || (input.head_sha !== undefined && typeof input.head_sha !== 'string')) return input;
+    if (isCommitSha(input.base_sha) && (input.head_sha === undefined || isCommitSha(input.head_sha))) return input;
+    const base = await commit(input.github_repo, input.base_sha, 'base_sha');
+    // A head equal to the old ref named the same commit.
+    const head = typeof input.head_sha !== 'string' ? undefined : input.head_sha === input.base_sha ? base : await commit(input.github_repo, input.head_sha, 'head_sha');
+    return { ...input, base_sha: base, ...(head !== undefined ? { head_sha: head } : {}) };
+  }));
+  return { inputs: out, filled };
 }
 
 // Returns {args, filled}. args is a new object; filled names each default used.
@@ -85,20 +122,16 @@ function bridgeWidensReadOnly(a) {
 export async function completeRequest(args, { resolve = resolveGithubCommit } = {}) {
   const filled = [];
   const out = { ...args, assignment: args.assignment === undefined ? undefined : { ...args.assignment } };
-  if (out.repo !== undefined && !FULL_SHA.test(out.base ?? '')) {
+  if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;
     out.base = await resolve(out.repo, ref);
     filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
-  }
+  } else if (out.repo !== undefined) out.base = out.base.toLowerCase();
   const a = out.assignment;
   if (a && Array.isArray(a.inputs)) {
-    a.inputs = await Promise.all(a.inputs.map(async input => {
-      if (!input || typeof input.github_repo !== 'string' || FULL_SHA.test(input.base_sha ?? '')) return input;
-      const sha = await resolve(input.github_repo, input.base_sha);
-      filled.push(`base_sha: ${input.base_sha ?? 'default branch'} -> ${sha}`);
-      // A head equal to the old ref named the same commit.
-      return { ...input, base_sha: sha, ...(input.head_sha !== undefined && input.head_sha === input.base_sha ? { head_sha: sha } : {}) };
-    }));
+    const pinned = await pinRepositoryInputs(a.inputs, { resolve });
+    a.inputs = pinned.inputs;
+    filled.push(...pinned.filled);
   }
   const pinned = out.repo !== undefined || (Array.isArray(a?.inputs) && a.inputs.some(input => input?.github_repo));
   // An offer that carries a selected local file keeps its explicit writable-scope rule.

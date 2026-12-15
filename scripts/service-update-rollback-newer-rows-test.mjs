@@ -51,7 +51,7 @@ function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false } =
       const version = JSON.parse(fs.readFileSync(path.join(selected, 'package.json'), 'utf8')).version;
       const expected = JSON.parse(fs.readFileSync(path.join(rcpt?.repo ?? path.join(h, 'current'), 'package.json'), 'utf8')).version;
       if (version !== expected) throw new Error('service self-check version does not match selected package');
-      return { version, catalogs };
+      return { version, catalogs, enable_workspace: false };
     },
     probeCandidate: async (_h, _r, repo) => ({ version: JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version, catalogs }),
     // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.

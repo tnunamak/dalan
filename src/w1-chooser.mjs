@@ -5,6 +5,10 @@ import { createHash } from 'node:crypto';
 import { DALAN_VERSION } from './contract-versions.mjs';
 import { UNNAMED_LEGACY } from './consumer.mjs';
 
+// W1 go-live switch (docs/w1-go-live.md). Off unless DALAN_W1_LIVE=1: claims keep the previous order and the existing
+// worker limits apply. On: the W1 chooser, the pool cap and the route-width cap all apply.
+export const w1Live = () => process.env.DALAN_W1_LIVE === '1';
+
 // Amendment 6 W1-10: H is ordinary work (priority 'normal'), L is 'background'.
 export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });
 // v3 W1.1: "One persisted H,H,H,L pointer per D".
@@ -17,11 +21,12 @@ export const W1_DISCOVERY_BOUND_SOURCE = 'w4_admission_bound';
 export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
 // Amendment 6 W1-19: legacy admission ends at the contract-v1 submit cutover (W2a-11; Amendment 5:
 // "a contract-v1 submit with no named consumer is refused"). That flip is not in 0.9.81 or the 0.9.82
-// hotfix, so the cutover is 0.9.83 (audit ruling (g): the cutover follows the flip). From that release a
+// hotfix, and moving it with 0.9.83 broke every test fixture that names no consumer, so the cutover is 0.9.84
+// (audit ruling (g): the cutover follows the flip; fallback (c), 12-15). From that release a
 // queued legacy job (consumer unnamed-legacy) gets no fresh grant. A held legacy claim keeps its
 // rights: held work never passes the chooser, and it leaves only by stop proof or retirement.
 // The signal is the running release (contract-versions.mjs DALAN_VERSION), not a clock.
-export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.83';
+export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.84';
 const releaseParts = v => String(v).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0);
 export function w1LegacyAdmissionClosed(release = DALAN_VERSION) {
   const have = releaseParts(release), cut = releaseParts(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
@@ -36,17 +41,38 @@ export const W1_DISCOVERY_MIN_SLICE_S = 1;
 // answers scan_in_progress. 16 x 64 positions keeps a normal queue to one call.
 export const W1_DISCOVERY_SLICES_PER_CALL = 16;
 
+// Amendment 6 W1-03: the authenticated worker poll's acquisition_id plus its declared count is the v1 reservation,
+// bound to the live connection; an unqualified route has width 1 per poll. v1 has no route qualification, so every
+// poll (a batch claim, or the claim advice of list_pending) grants at most this many fresh seats. An exact-ID claim is
+// one seat by construction.
+export const W1_UNQUALIFIED_RESERVATION_WIDTH = 1;
+// A qualified route's width (an integer of at least 1), or the unqualified width. `qualified` comes only from code
+// (the Store option w1QualifiedReservationWidth, used by fixtures that model a qualified route); no config sets it.
+export function w1ReservationWidth(worker, qualified = null) {
+  const width = typeof qualified === 'number' ? qualified : qualified?.[worker];
+  return Number.isSafeInteger(width) && width >= 1 ? width : W1_UNQUALIFIED_RESERVATION_WIDTH;
+}
+
 export const w1ClassOf = row => W1_PRIORITY_CLASS[row.priority === 'background' ? 'background' : 'normal'];
 
 // W1 v3-silent (owner default): pool = the target worker; profile = target worker + execution +
 // required-capabilities hash. Capabilities are hashed as stored, so differently spelled sets
 // split into separate profiles (v3: "if they differ, split profiles").
+// W1 v3-silent (audit ruling on W1 chooser routes): a native protocol job needs stop proof (v3 line 67), an effect
+// constraint ordinary work does not have, so it gets its own profile (v3 line 191: "if they differ, split profiles"). The
+// mark joins the hash only for protocol jobs, so every ordinary profile key is byte-identical to before. Protocol jobs share
+// the worker's canonical pool (and K) and keep their own FIFO and H,H,H,L ring. The caller supplies row.protocol_job.
+export const W1_PROTOCOL_PROFILE_MARK = 'protocol-v0';
 export function w1Domain(row) {
   const pool = row.target_worker ?? 'dot';
   const execution = row.execution ?? 'host';
   const capabilities = row.required_capabilities ?? null;
-  const profile = 'p_' + createHash('sha256').update(JSON.stringify([pool, execution, capabilities])).digest('hex').slice(0, 16);
-  return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities };
+  const protocol = !!row.protocol_job;
+  // W1 ruling (2b): a routed work order's child has its own profile (the pull mark), so its domain is split from ordinary work.
+  // Each mark joins the hash only for its own kind of job, so ordinary keys are unchanged.
+  const parts = [pool, execution, capabilities, ...(protocol ? [W1_PROTOCOL_PROFILE_MARK] : []), ...(row.work_order ? ['work_order'] : [])];
+  const profile = 'p_' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
+  return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities, protocol };
 }
 
 // v3 W1.1: FIFO by outstanding service sequence, then stable ID, within each class.

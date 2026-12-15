@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // Replays a synthetic queue sequence against a Store with an injected clock. Three claims
 // of later-listed work must mark the older queued item as skipped_by_worker.
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 // Scheduling cases: idle own claims would add resume entries to list_pending (covered by resume-wake-test).
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
@@ -14,7 +14,7 @@ const home = await mkdtemp(join(tmpdir(), 'dalan-bridge-skip-evidence-'));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const STUCK = 'synthetic-stuck-item', SUBJECT = 'local-principal', MIN = 60000;
 const fixture = JSON.parse(await readFile(new URL('./fixtures/skip-evidence-live.json', import.meta.url), 'utf8'));
-const payload = id => ({ schema_version: 1, request_id: id, brief: `replay ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = id => ({ schema_version: 1, request_id: id, brief: `replay ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const limits = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: 3600000, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 48 * 3600000, breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN };
 try {
   let now = Date.parse(fixture.events[0].at);

@@ -49,6 +49,7 @@ test('SubmitReservesEnvelopeInTheAdmittingTransaction', () => {
   submit(store, 'res-2');
   const full = refusal(() => submit(store, 'res-3'));
   assert.equal(full?.code, 'settlement_capacity_full');
+  assert.equal(full?.subreason, null, 'a bridge with no repair-held row gives no repair-held subreason');
   assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='res-3'").get(), undefined, 'a refused submit leaves no job');
   assert.equal(envelope(store, 'res-3'), undefined);
   assert.equal(submit(store, 'res-2').duplicate, true, 'an exact retry of an admitted job is not charged again');
@@ -99,6 +100,27 @@ test('PoisonRowIsIsolatedAndTheDrainContinues', () => {
   assert.equal(envelope(store, 'healthy-2').outcome, 'capacity_timeout');
   assert.equal(store.settlement.status().isolated, 1, 'an isolated job keeps its charge');
   assert.equal(store.settlement.drain().removed, 0, 'an isolated job is not drained again');
+  store.db.close();
+});
+
+test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
+  // v3 W4.1 line 225: when the bridge's own capacity fills with entries held for repair, the refusal is
+  // settlement_capacity_full with a repair-held-capacity subreason, and the held row keeps its charge.
+  const { store, clock } = open({ capacity: 3, horizonMs: 10 * MIN });
+  submit(store, 'held'); submit(store, 'gone');
+  store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
+  clock.t = 11 * MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(envelope(store, 'held').state, 'isolated');
+  assert.equal(envelope(store, 'gone').state, 'settled', 'a settled row releases its charge');
+  submit(store, 'after-1'); submit(store, 'after-2');
+  const full = refusal(() => submit(store, 'after-3'));
+  assert.equal(full?.code, 'settlement_capacity_full');
+  assert.equal(full?.subreason, 'repair_held_capacity');
+  assert.match(full.message, /^settlement_capacity_full: This bridge already holds 3 of 3 open obligations, 1 of them held for repair after a settlement fault\./);
+  assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='after-3'").get(), undefined, 'a refused submit leaves no job');
+  assert.equal(envelope(store, 'after-3'), undefined);
+  assert.deepEqual([store.settlement.status().open, store.settlement.status().isolated], [2, 1]);
   store.db.close();
 });
 

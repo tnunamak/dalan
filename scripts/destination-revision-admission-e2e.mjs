@@ -122,6 +122,20 @@ try {
     assert.equal(count('assignments',intent.request_id),0);
     assert.equal(count('notifications',intent.request_id),0);
   }
+  // A worker whose relationship ended is never an automatic choice: the refusal names the ended relationship, not a later check.
+  {
+    const ends=new DatabaseSync(path.join(data,'bridge.db'));
+    const setEnded=at=>ends.prepare("UPDATE relationships SET ended_at=? WHERE counterpart_ref='legacy'").run(at);
+    try {
+      setEnded(new Date().toISOString());
+      const intent=assignment('req_http_continuing_ended_relationship'),owner='owner-'+intent.request_id;
+      const denied=await admin('/submit',{assignment:intent,execution:'none',delivery:'none',owner_token:owner,
+        subagent_id:'sg_'+randomUUID().replaceAll('-',''),continuing_worker_selection:true},owner);
+      assert.equal(denied.body.code,'no_eligible_worker',JSON.stringify(denied));
+      assert.match(denied.body.detail,/legacy: relationship_ended/,JSON.stringify(denied));
+      assert.equal(count('assignments',intent.request_id),0);
+    } finally { setEnded(null); ends.close(); }
+  }
 
   const positive=assignment('req_http_destination_positive'),A=await accepted(positive);
   const assertNoActor=value=>{

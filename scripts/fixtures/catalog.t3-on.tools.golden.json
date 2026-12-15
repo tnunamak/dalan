@@ -132,7 +132,7 @@
  },
  {
   "name": "release",
-  "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Do not use for a provider safety refusal.",
+  "description": "Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -155,6 +155,52 @@
     "request_id",
     "claim_id",
     "epoch"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "checkpoint",
+  "description": "Save a named checkpoint of this job under your live grant: a short summary of what is done and what is next, plus up to 4 sealed artifact_ids you uploaded. Call it after each substantive step. A later run of this job at a new epoch receives the latest one as recovery.checkpoint; it never receives your conversation. The same key with the same content is a no-op; the same key with different content is refused.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "request_id": {
+     "type": "string"
+    },
+    "claim_id": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 80,
+     "pattern": "^[A-Za-z0-9_-]{1,80}$"
+    },
+    "summary": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 2048
+    },
+    "artifact_ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "maxItems": 4
+    }
+   },
+   "required": [
+    "request_id",
+    "claim_id",
+    "key",
+    "summary"
    ],
    "additionalProperties": false
   },

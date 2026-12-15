@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { WORKER_QUESTION_GUIDANCE } from '../src/worker-instructions.mjs';
+import { WORKER_QUESTION_GUIDANCE, CHECKPOINT_GUIDANCE } from '../src/worker-instructions.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
@@ -15,7 +15,7 @@ let port;
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const log=message=>console.log(`PASS ${message}`);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const payload=id=>({schema_version:1,request_id:id,brief:'liveness test',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=id=>({schema_version:1,request_id:id,brief:'liveness test',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const MIN=60000,key=`whsec_${randomBytes(32).toString('base64')}`;
 let service=null,ntfy=null;
 try {
@@ -233,7 +233,7 @@ try {
   assert(claimed.guidance.startsWith('If auto-review or Guardian denies'),'claim guidance missing');
   assert(claimed.guidance.includes('credential input field is ordinary UI work')&&claimed.guidance.includes('revealing, copying, changing or transmitting actual secret values'),'credential-input context missing from claim guidance');
   const questionGuidance=WORKER_QUESTION_GUIDANCE;
-  assert(claimed.guidance===`${side.guidanceFor('dot')} If free_lanes > 0 and work is queued, claim more now. ${questionGuidance}`,'claim guidance: '+claimed.guidance);
+  assert(claimed.guidance===`${side.guidanceFor('dot')} If free_lanes > 0 and work is queued, claim more now. ${CHECKPOINT_GUIDANCE} ${questionGuidance}`,'claim guidance: '+claimed.guidance);
   assert(claimed.guidance.includes('acquisition_id')&&claimed.guidance.includes('saved run state'),'legacy acquisition guidance missing');
   assert(claimed.free_lanes===2&&claimed.queued_after_claim===0,'claim lane fields: '+JSON.stringify({free_lanes:claimed.free_lanes,queued:claimed.queued_after_claim}));
   side.note(srvId,'please use the other branch');

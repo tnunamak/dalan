@@ -9,6 +9,7 @@ import {parseWorkers} from '../src/workers.mjs';
 import {routingPolicy} from '../src/pull-queue.mjs';
 import {fixtureEnv} from '../src/test-support/fixture-env.mjs';
 import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
+import {w1Live} from '../src/w1-chooser.mjs';
 
 const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pull-queue-'));
 const profile=parseWorkers({workers:{alpha:{unmediated_effects:false,repos:['acme/repo']},beta:{unmediated_effects:false,repos:['acme/repo']},stranger:{unmediated_effects:false,repos:[]}},default_execution:'worker'},{builtin:true});
@@ -136,6 +137,8 @@ try {
   store.db.prepare=sql=>sql.startsWith('UPDATE policy_work_orders SET state=')?{run(){throw new Error('injected before slot receipt');}}:originalUpdate(sql);
   assert.throws(()=>acquire('req_pull_rollback'),/injected/);store.db.prepare=originalUpdate;
   assert.equal(count(),before);assert.equal(store.db.prepare('SELECT count(*) n FROM claims WHERE request_id=?').get('req_pull_rollback').n,0);
+  // Done with it: with the W1 chooser on, a still-waiting older order would rightly hold the younger orders below behind it.
+  store.cancel('req_pull_rollback','rollback checks done');
   // Kill a real writer with uncommitted child/claim/parent changes. Reopening
   // SQLite must recover the entire transaction, including its winner binding.
   const crashFile=path.join(root,'crash.mjs');
@@ -170,9 +173,14 @@ try {
   put('req_pull_late_page');
   while(page.next_page_request_id){page=store.pullQueue.list('alpha',admit,page.next_page_request_id);all.push(...page.items);}
   assert.equal(new Set(all.map(item=>item.request_id)).size,all.length);assert.ok(!all.some(item=>item.request_id==='req_pull_late_page'));
-  assert.equal(all.at(-1).priority,'background');
+  // Before W1 the listing serves by priority, so the one background order comes last. With the W1 chooser it gets the ring's
+  // fourth turn (H,H,H,L), so it is listed among the first four instead of behind 104 normal orders.
+  if(w1Live())assert.ok(all.findIndex(item=>item.priority==='background')<4,'background order gets its ring turn');
+  else assert.equal(all.at(-1).priority,'background');
   // True contention: independent Node processes and SQLite connections start on
   // one signal file, and both acquire the same durable work order.
+  // The listing orders above are done; cancel them so the race order is the head the W1 chooser would grant next.
+  for(const {request_id} of store.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued'").all())store.cancel(request_id,'listing checks done');
   put('req_pull_race');
   const signal=path.join(root,'go'),workerFile=path.join(root,'racer.mjs');
   fs.writeFileSync(workerFile,`import fs from 'node:fs';import {Store} from ${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)};import {parseWorkers} from ${JSON.stringify(new URL('../src/workers.mjs',import.meta.url).href)};const worker=process.argv[2],profile=parseWorkers({workers:{alpha:{unmediated_effects:false},beta:{unmediated_effects:false}}},{builtin:true}),s=new Store(${JSON.stringify(path.join(root,'store.db'))},{workers:profile,destinationProfile:()=>profile});while(!fs.existsSync(${JSON.stringify(signal)}))await new Promise(r=>setTimeout(r,5));try{const g=s.pullQueue.acquire('req_pull_race',{worker,subject:worker,connectionId:null,claimant:worker,acquisitionId:'race_'+worker,capacity:50,preflight:null,admit:()=>{}});console.log(JSON.stringify({won:true,claim_id:g.claim_id}));}catch(e){console.log(JSON.stringify({won:false,error:e.message}));}finally{s.db.close();}`);

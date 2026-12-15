@@ -18,7 +18,8 @@ let store;
 try {
   store=open();
   // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; req_sweep is claimed before req_persist, so it is submitted before it.
-  for(const id of ['default','long','sweep','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
+  // A takeover takes a new tail sequence (line 193), so req_sweep and req_persist arrive after req_long's takeover below.
+  for(const id of ['default','long']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
   const defaultClaim=store.claim('req_default','default-worker','local-principal',6);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_default').lease_ms,2000,'omitted duration did not use configured default');
 
@@ -39,6 +40,7 @@ try {
   now+=1;
   const next=store.claim('req_long','rival','local-principal',6,null,'dot',null,100);
   assert.equal(next.epoch,2,'claim did not regrant at the stored deadline');
+  for(const id of ['sweep','persist']) store.submit(payload(`req_${id}`),{mode:'none'},null,'owner');
   assert.equal(store.leaseExpiresAt(store.db.prepare('SELECT * FROM claims WHERE request_id=?').get('req_long')),new Date(now+100).toISOString());
 
   // get uses the live grant's clock. A passive observation or the exact previous epoch cannot renew.
@@ -86,7 +88,7 @@ try {
   raw.exec('ALTER TABLE claims DROP COLUMN lease_ms; PRAGMA user_version=52;');
   raw.close();
   store=open(file,1800);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,86);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
   assert.equal(store.db.prepare('SELECT lease_ms FROM claims WHERE request_id=?').get('req_persist').lease_ms,1800,'schema-52 grant did not inherit prior configured lease');
 
   // A blocked regrant keeps the expired old claim and its epoch intact.

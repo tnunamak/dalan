@@ -16,7 +16,7 @@ const owner='offline-owner',subject='offline-subject';
 const open=()=>new Store(file,{now:()=>now});
 const body=JSON.stringify({source:'source',policy:'policy',deliverable:'offline result'});
 const context=(id,key,epoch,ids=[])=>({key,revision:store.protocolRevision(id),epoch,args:{artifact_ids:ids}});
-function submit(id,scope='analysis') {
+function submit(id,scope='read-only') {
   const p={schema_version:1,request_id:id,brief:'Offline finish regression',inputs:[],scope_paths:[],
     execution_scope:scope,expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+86400000}};

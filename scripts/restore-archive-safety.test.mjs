@@ -9,6 +9,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { createToolRegistry } from '../src/tool-registry.mjs';
+import { openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -150,7 +151,10 @@ test('restore --yes makes no grants: grant tables equal the copy and the authori
   const { home, config, db } = makeHome();
   seed(db);
   const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
-  const copyRows = rows(copy);
+  // A backup is sealed to the owner's storage key; read its rows from an opened scratch copy.
+  const opened = path.join(fs.mkdtempSync(path.join(scratch, 'ras-open-')), 'copy.db');
+  openSealed(copy, snapshotKey(readOwnerKey(db)), opened);
+  const copyRows = rows(opened);
   assert.equal(copyRows.tool_grants.length, 1);
   assert.equal(copyRows.relationships.length, 1);
   // The live database gains a tool and a grant after the copy; going back must not carry it, and must not invent anything.

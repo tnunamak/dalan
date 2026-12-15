@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { assignmentInput, validRepo } from './assignment-input.mjs';
+import { normalizeCompanion } from './check-companions.mjs';
 
 export { assignmentInput };
 
@@ -246,7 +247,7 @@ export function prepareGithubRepo(input,{worker}={}) {
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));
-      if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT'});
+      if(missing) throw Object.assign(new Error(`${missing[0]} SHA cannot be fetched from the GitHub repository`),{code:'DOT_BRIDGE_INVALID_INPUT',pinnedSourceUnavailable:true});
       const recovery = githubAuthRecovery(error);
       if (recovery) throw recovery;
       // Provider output can include private URLs, paths, or credentials. Keep
@@ -329,14 +330,16 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
       !Array.isArray(assignment.checks) || assignment.checks.length > 8) return null;
   const target = namedCheckPath(assignment.checks[Number(id.at(-1)) - 1]);
   if (!target) return null;
-  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget } = defaultSpec;
-  return normalizeCheck({
+  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion } = defaultSpec;
+  const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
     ...(install_argv ? { install_argv } : {}),
     ...(prerequisites ? { prerequisites } : {}),
     ...(host_budget ? { host_budget } : {}),
     test_paths: [target],
   }, id);
+  // The owner approved the companion for this repository's check; a test the requester names runs under the same approval, and prepareEnvironment verifies it the same way.
+  return companion ? { ...named, companion } : named;
 }
 
 const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
@@ -469,7 +472,8 @@ function normalizeSetup(setup,id) {
 
 export function normalizeOwnerCheck(check, id) {
   try {
-    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)})};
+    const companion=normalizeCompanion(check.companion);
+    const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
   }
@@ -481,7 +485,7 @@ export function normalizeOwnerCheck(check, id) {
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
-      ['invalid setup ', 'setup'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
+      ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
     const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';

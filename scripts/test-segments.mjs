@@ -32,6 +32,29 @@ const sqliteWarningFlag = '--disable-warning=ExperimentalWarning';
 if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
   process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, sqliteWarningFlag].filter(Boolean).join(' ');
 }
+// A suite started from a git hook or `git rebase --exec` inherits GIT_DIR (with GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS)
+// naming the caller's checkout. Git obeys GIT_DIR over a command's own directory, so each `git init --bare` or `git config user.name`
+// a test runs for its fixture repository then lands in the caller's shared config instead: 31 tests set core.bare=true or a fixture
+// author there that way. Drop every inherited GIT_* variable but the documented GIT_CONFIG_GLOBAL override before anything runs.
+export function withoutCallerGit(env) {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_') || key === 'GIT_CONFIG_GLOBAL'));
+}
+if (invoked) { const kept = withoutCallerGit(process.env); for (const key of Object.keys(process.env)) if (!(key in kept)) delete process.env[key]; }
+// The keys a leaked fixture write breaks for everyone using the checkout (a bare flag, a fixture author on every commit). Only these
+// are compared: other agents legitimately add branch and remote entries to a shared config while a suite runs.
+const callerGitKeys = ['core.bare','core.worktree','user.name','user.email'];
+export function callerGitIdentity(checkout) {
+  const git = args => spawnSync('git', args, {cwd:checkout,encoding:'utf8',env:{...withoutCallerGit(process.env),GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}});
+  const common = git(['rev-parse','--path-format=absolute','--git-common-dir']);
+  if (common.status !== 0) return null; // not a git checkout (an unpacked package): nothing to guard
+  const file = path.join(common.stdout.trim(), 'config');
+  return {file, values:Object.fromEntries(callerGitKeys.map(key => [key, git(['config','--file',file,'--get-all',key]).stdout.trim() || null]))};
+}
+export function callerGitChanges(before, after) {
+  if (!before) return [];
+  return callerGitKeys.filter(key => before.values[key] !== after?.values[key])
+    .map(key => `${key}: ${JSON.stringify(before.values[key])} -> ${JSON.stringify(after?.values[key] ?? null)}`);
+}
 // Tests make their own commits. A developer's global git config (commit signing with a key that this machine lacks, for
 // example) must not decide whether they pass. A caller can still set GIT_CONFIG_GLOBAL to use another file.
 if (invoked) process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
@@ -635,6 +658,8 @@ async function main() {
 }
 
 // Register the finalizer and signal handlers before allocating any suite state.
+// Read before any segment runs; compared after the last. Each qualification lane runs this runner in its own checkout and guards it.
+const callerGitBefore = invoked && !qualificationRequested ? callerGitIdentity(root) : null;
 if (invoked) try {
   // The qualification parent only coordinates. Allocate a private HOME and
   // short socket paths once in each lane, as in the original serial run.
@@ -646,5 +671,11 @@ if (invoked) try {
   process.exitCode = 1;
 } finally {
   await finalizeSuite();
+  const changed = callerGitChanges(callerGitBefore, callerGitBefore && callerGitIdentity(root));
+  if (changed.length) {
+    console.error(`SUITE CHANGED THE CALLER REPOSITORY'S GIT CONFIG ${callerGitBefore.file}: ${changed.join('; ')}. A test ran git against this `+
+      'checkout instead of its fixture repository. Every commit made from this checkout now carries the wrong setting until it is reset with git config.');
+    process.exitCode ||= 1;
+  }
   if (interrupted && !process.exitCode) process.exitCode = signalStatus(interrupted);
 }

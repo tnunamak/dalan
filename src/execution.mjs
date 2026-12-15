@@ -115,9 +115,15 @@ export function admitHostExecution(required, { readiness = hostReadiness(), back
 export const capabilityNotAvailable = (execution, reason) => ({ status: 'capability_not_available', capability: 'host_execution', reason: reason || `this job has execution=${execution}; run_check needs execution=host`, execution });
 
 // A check row as shown to the worker and the owner: the evidence JSON parsed, and trust taken from it (null when the bridge recorded none).
+// The stop proof comes from the check row itself, because an interrupted check writes no run record. stop_verified is
+// true when every ended phase stopped verifiably and false when one did not. null means not proven yet: no phase has
+// ended, or recovery has not reconciled an interrupted check. A worker must read null as not proven, never as stopped.
 export function withEvidence(row) {
   const evidence = row.evidence ? JSON.parse(row.evidence) : null;
-  return withCheckCoverage({ ...row, evidence, trust: evidence?.trust ?? null });
+  const stop = 'stop_verified' in row
+    ? { stop_verified: row.stop_verified == null ? null : row.stop_verified === 1, stop_evidence: row.stop_evidence ? JSON.parse(row.stop_evidence) : null }
+    : {};
+  return withCheckCoverage({ ...row, ...stop, evidence, trust: evidence?.trust ?? null });
 }
 
 // Committed adapter qualification is independent of per-worker authority grants.

@@ -1,14 +1,26 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
+import { withConsumer } from './lib/test-consumer.mjs';
+import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const a=new DotBridgeAdapter();
 const payload=id=>({schema_version:1,request_id:id,brief:'relationship lifetime',inputs:[],expected_output:'answer',execution_scope:'read-only'});
 const cli=(...args)=>{const p=spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{env:{...process.env,HOME:a.home},encoding:'utf8'});assert.equal(p.status,0,p.stderr);return JSON.parse(p.stdout);};
+// The full reply body of a submit, so a test can read request_certainty.
+function submitReply(id,cap){
+  return new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:a.socket,method:'POST',path:'/submit',headers:{'content-type':'application/json'}},res=>{
+      const chunks=[];res.on('data',c=>chunks.push(c));res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
+    });
+    req.on('error',reject);req.end(JSON.stringify(withConsumer('/submit',{consumer:'owner-digest',assignment:payload(id),delivery:'none',owner_token:cap})));
+  });
+}
 async function submit(id,cap,relationship_id){return a.admin('POST','/submit',{consumer:'owner-digest',assignment:payload(id),delivery:'none',owner_token:cap,...(relationship_id?{relationship_id}:{})});}
 try {
   await a.init();await a.reset();
@@ -44,7 +56,7 @@ try {
   // An expired lease refuses the worker's finish and keeps no report (a question would park the job instead, W2.3). Checked before the end, after a
   // restart so the lease sweep's post-start grace keeps the claim in place while the deadline is moved into the past.
   await a.control({op:'restart'});
-  const expireDb=new DatabaseSync(a.dbFile);
+  const expireDb=openWitnessedDb(a.dbFile);
   expireDb.prepare("UPDATE claims SET lease_deadline_at='2000-01-01T00:00:00.000Z',lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?").run(expiredRequest);
   expireDb.close();
   assert.match((await a.mcp('W1','finish',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,outcome:'completed',summary:'expired authority',result:'must be refused'})).error,/lease_expired/);
@@ -55,6 +67,10 @@ try {
   const afterEnd=receipts();
   assert.match((await submit(a.requestId('rel_after'),a.ownerToken('rel_after'))).error,/relationship_ended/);
   assert.match((await submit(a.requestId('rel_explicit'),a.ownerToken('rel_explicit'),'rel_fixture')).error,/relationship_ended/);
+  // The bridge refused before queueing anything, so the requester is told so (declined), not "maybe sent" (unconfirmed).
+  const definite=await submitReply(a.requestId('rel_certainty'),a.ownerToken('rel_certainty'));
+  assert.equal(definite.status,400);assert.match(definite.body.error,/relationship_ended/);
+  assert.equal(definite.body.request_certainty,'declined','a refusal with no stored job is definite');
   const preview=await a.admin('POST','/submit-preview',{assignment:payload(a.requestId('rel_preview')),delivery:'none',owner_token:a.ownerToken('rel_preview')});
   assert.notEqual(preview.value?.verdict,'admissible');assert.match(JSON.stringify(preview),/relationship_ended/);
   assert.equal((await submit(running,cap)).value.duplicate,true);

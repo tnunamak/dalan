@@ -407,7 +407,9 @@ git('add', 'README.md');
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
 const fixtureSha = git('rev-parse', 'HEAD');
 let port = null;
-const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo };
+const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo,
+  // The scrubbed bridge env carries the W1 go-live switch (src/w1-chooser.mjs w1Live) from this run, so a W1-on suite run tests W1 here too.
+  ...(process.env.DALAN_W1_LIVE === undefined ? {} : { DALAN_W1_LIVE: process.env.DALAN_W1_LIVE }) };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
 const log = path.join(home, 'server.log');
@@ -786,8 +788,9 @@ try {
   assert.notEqual(notFinished.isError, true);
   assert.notEqual(textOf(notFinished).status, 'finished');
 
-  // Claims follow one fair queue order. A claim of a job that is not next is refused as allocation_order;
-  // the owner settles the fixture jobs queued ahead of it, as a real owner would, until the queue serves it.
+  // With W1 on (DALAN_W1_LIVE=1), claims follow one fair queue order: a claim of a job that is not next is refused as
+  // allocation_order, and the owner settles the fixture jobs queued ahead of it, as a real owner would, until the queue serves it.
+  // With W1 off the first claim is granted. Either way, any other refusal fails the test.
   const claimAsNext = async id => {
     for (let round = 0; round < 32; round++) {
       try { return await workerCall('claim', { request_id: id, claimant: 'acme-agent' }); }

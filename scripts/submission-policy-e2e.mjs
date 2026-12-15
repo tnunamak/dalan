@@ -327,7 +327,9 @@ try {
   assert.equal((await submit(scoped({scope_paths:['concrete.filename'],brief:'Inspect concrete.filename'}))).code,200,'actual filename with unknown extension');
   await denied(assignment({brief:'Inspect '+'sk_'+'live_'+'abcdefghijklmnopqrstuvwx'}),/hard sensitive content/);
   assert.equal((await submit(assignment({objective:'Assess this idea',stop_rule:'Return findings',brief:undefined}))).code,200,'managed input-free task');
-  assert.equal((await submit(assignment({inputs:[{revision:'abc'}]}))).code,200,'opaque read-only input retained');
+  assert.equal((await submit(assignment({inputs:[]}))).code,200,'a read-only job with no inputs (the brief alone) is admitted');
+  // An opaque input is no longer carried (v3 Portable context: typed inputs only); it is refused with the fix.
+  await denied(assignment({inputs:[{revision:'abc'}]}),/immutable_input_unsupported: input_untyped/);
   await denied(assignment({execution_scope:'implementation',inputs:[{revision:'abc'}]}),/github_repo/);
   const managed=scoped({objective:'Inspect safe.txt',stop_rule:'Return when findings are complete',brief:'requester free text'});const managedResult=await submit(managed);assert.equal(managedResult.code,200);
   assert.equal((await submit(scoped({objective:'Inspect safe.txt',stop_rule:'Return findings',brief:undefined}))).code,200,'structured assignment may omit free-text brief');

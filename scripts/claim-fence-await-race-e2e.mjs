@@ -12,6 +12,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {adminSocketPath} from '../src/admin-socket.mjs';
 import {reservedPort} from '../src/test-support/port.mjs';
+import {until,directoryChanges} from '../src/test-support/until.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import os from 'node:os';
 import {spawn,execFileSync} from 'node:child_process';
@@ -20,6 +21,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import {AsStore} from '../src/as-store.mjs';
 import {fullSnapshot,fileSnapshot} from '../src/test-support/full-snapshot.mjs';
+import {notRunFix} from '../src/forge-verification.mjs';
 
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -41,14 +43,16 @@ const assignment=(id,{native,sha})=>({schema_version:1,request_id:id,brief:'fenc
   scope_paths:['README.md'],prepared_at:new Date(Date.now()-1000).toISOString(),valid_until:new Date(Date.now()+3600000).toISOString(),
   ...(native?{protocol:{profile:'job-v0',source:'fixture',scope:'fixture',policy:'fixture',destination:'fixture',retain_until_ms:Date.now()+3600000}}:{})});
 
+// AsStore.reserve and commitApproval recompute the owner-approved plan digest; this fixture fixes it so it always matches.
+const plan={expected:'plan',digestOf:()=>'plan'};
 function approve(auth,name,replace,resource) {
   auth.closeWindow();const window=auth.openWindow('dot',10),client_id='client-'+name,grantId='grant-'+name;
   auth.admission.run(window.generation,()=>auth.upsert('Client',client_id,{client_id}));
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}}),grantId,client_id};
+  if(!auth.reserve(pairing.code,plan))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker:'dot',grantId,snapshot,replace,plan}),grantId,client_id};
 }
 
 async function fixture(t,{native=false}={}) {
@@ -128,7 +132,12 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     assert.ok(!result.error&&result.verdict!=='reject',JSON.stringify(result));
   }
   const db=()=>new DatabaseSync(path.join(data,'bridge.db'),{readOnly:true});
-  const snapshot=id=>{const d=db();try {return {tables:fullSnapshot(d,id),files:fileSnapshot(home,id)};}finally{d.close();}};
+  // A refused call by a holder whose connection is no longer live records one credential_revoked fact after the
+  // rollback, by design (store.assertMutationConnection). It observes the refusal; it is not a change the call made.
+  const snapshot=id=>{const d=db();try {const tables=fullSnapshot(d,id);
+    tables.continuing_events=tables.continuing_events.filter(e=>e.kind!=='credential_revoked');
+    return {tables,files:fileSnapshot(home,id)};}finally{d.close();}};
+  const revokedFacts=id=>{const d=db();try {return d.prepare("SELECT reason FROM continuing_events WHERE request_id=? AND kind='credential_revoked'").all(id).map(e=>e.reason);}finally{d.close();}};
   // Pause the next makeRoom call at its await. `fire` starts the call and returns its pending result. `change` runs while the
   // call is paused; the snapshot is taken at that moment, after the dispatch-time activity touch, before `change`.
   async function held(fire,change,id) {
@@ -141,10 +150,10 @@ childProcess.execFile=fixtureExec;syncBuiltinESMExports();
     change();
     fs.writeFileSync(hold+'.release','');
     const reply=await pending;
-    return {reply,before,after:snapshot(id)};
+    return {reply,before,after:snapshot(id),revoked:revokedFacts(id)};
   }
   const claimArgs=id=>({request_id:id,claimant:'run',acquisition_id:'acq',...(native?{command_key:'claim-'+id,expected_revision:1}:{})});
-  return {connect,submit,rpc,snapshot,held,claimArgs,auth,native,
+  return {connect,submit,rpc,snapshot,held,claimArgs,auth,native,data,
     row:(sql,...p)=>{const d=db();try {return d.prepare(sql).get(...p);}finally{d.close();}}};
 }
 
@@ -160,13 +169,10 @@ const finishArgs=(id,claim,native)=>({request_id:id,claim_id:claim.claim_id,outc
   result:native?JSON.stringify({source:'fixture',policy:'fixture'}):'held result',
   ...(native?{command_key:'finish-'+id,expected_revision:claim.revision,artifact_ids:[]}:{})});
 const changer=(f,a,change)=>()=>{if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('held-b',true);};
-function assertRefused({reply,before,after},label) {
+function assertRefused({reply,before,after,revoked},label) {
   assert.match(String(reply.error),/connection_not_live/,label+': '+JSON.stringify(reply));
-  // The refusal records exactly one credential_revoked fact (834c64c7, v3 line 390: a separately observed fact); nothing else may change.
-  const revoked=after.tables.continuing_events.filter(e=>e.kind==='credential_revoked');
-  assert.equal(revoked.length,1,label+': one credential_revoked fact');
-  assert.equal(revoked[0].reason,'connection_not_live');
-  assert.deepEqual({...after,tables:{...after.tables,continuing_events:after.tables.continuing_events.filter(e=>e.kind!=='credential_revoked')}},before,label+': the refused call changed state');
+  assert.deepEqual(after,before,label+': the refused call changed state');
+  assert.deepEqual(revoked,['connection_not_live'],label+': the refusal records one revoked-connection fact');
 }
 
 for(const native of [false,true]) {
@@ -189,6 +195,69 @@ for(const native of [false,true]) {
     assert.ok(Object.keys(attempt.after.files).length>0,'the snapshot covers the worktree files');
   });
 }
+
+// v3:195 and v3:412: a native implementation job past its fixed deadline, held by the server's own sweep, does not continue,
+// but its holder's terminal finish through the real MCP finish is still accepted at its epoch. The finish runs no check and
+// applies no uploaded patch: those would act under a grant that ended at the deadline.
+test('a held native implementation job past its deadline cannot continue but its MCP finish is accepted',{timeout:90000},async t=>{
+  const f=await fixture(t,{native:true}),id='req_native_late_finish',a=f.connect('held-a');await f.submit(id);
+  // A short fixed grant runs out on its own; the server's own sweep then holds it.
+  const claim=await f.rpc(a,'claim',{...f.claimArgs(id),lease_ms:3000});assert.ok(claim.claim_id,JSON.stringify(claim));
+  assert.equal((await f.rpc(a,'list_files',{request_id:id,claim_id:claim.claim_id})).error,undefined);
+  const patch='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+late work\n';
+  const applied=await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch});
+  assert.equal(applied.error,undefined,JSON.stringify(applied));
+  const held=()=>f.row('SELECT resolved_at,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
+  // The server's lease sweep writes the hold; every bridge database write changes the data directory.
+  await until(()=>held(),directoryChanges(f.data),{timeoutMs:15000,label:'the server sweep to hold the expired native epoch'});
+  assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
+  const revision=()=>f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
+  const progress=await f.rpc(a,'progress',{request_id:id,claim_id:claim.claim_id,note:'still here',command_key:'late-progress',expected_revision:revision()});
+  assert.match(String(progress.error),/lease_expired/,JSON.stringify(progress));
+  const reply=await f.rpc(a,'finish',finishArgs(id,{...claim,revision:revision()},true));
+  assert.ok(reply.receipt_id,JSON.stringify(reply));
+  assert.equal(f.row('SELECT status FROM assignments WHERE request_id=?',id).status,'finished');
+  assert.equal(f.row('SELECT claim_id FROM reports WHERE request_id=?',id).claim_id,claim.claim_id);
+  assert.ok(held().resolved_at,'the finish ends the hold');
+  assert.equal(f.row('SELECT count(*) n FROM check_runs WHERE request_id=?',id).n,0,'no check runs for an ended grant');
+  // Nothing the run made is discarded: the report and its change, as a sealed patch artifact bound to the ended epoch.
+  const report=f.row('SELECT summary,workspace_evidence FROM reports WHERE request_id=?',id);
+  assert.equal(report.summary,'held finish');
+  const kept=JSON.parse(report.workspace_evidence).patch_artifact;
+  const artifact=f.row('SELECT kind,sealed,origin_claim_id,origin_epoch,sha256 FROM artifacts WHERE id=?',kept.artifact_id);
+  assert.deepEqual({...artifact},{kind:'patch',sealed:1,origin_claim_id:claim.claim_id,origin_epoch:claim.epoch,sha256:kept.sha256});
+  // The requester is told plainly that the work came after the deadline, so nothing was applied or checked.
+  const result=JSON.parse(f.row('SELECT fields FROM delegated_results WHERE request_id=?',id).fields);
+  assert.equal(result.result_outcome,'completed');
+  assert.deepEqual([result.verification.state,result.verification.reason],['not_run','grant_ended_before_finish']);
+  assert.match(notRunFix(result.verification.reason,{id})[0],/arrived after the job's deadline.*kept the report and its change as a sealed patch, but applied and checked nothing/);
+  // The owner sees the same in the hold and the progress notes.
+  assert.match(f.row('SELECT resolved_by FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id).resolved_by,/^late_finish: worker:/);
+  const notes=JSON.parse(f.row("SELECT json_group_array(note) notes FROM progress WHERE request_id=?",id).notes);
+  assert.ok(notes.includes("[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked"),JSON.stringify(notes));
+  assert.ok(!notes.some(n=>/holds this job again/.test(n)),JSON.stringify(notes));
+});
+
+// The same late finish with a failed outcome. A run cap that ended the grant: scripts/protocol-stop-observer-test.mjs.
+test("a held native implementation job's late finish is accepted with a failed outcome",{timeout:90000},async t=>{
+  const f=await fixture(t,{native:true}),id='req_native_late_failed',outcome='failed',a=f.connect('held-a');await f.submit(id);
+  const claim=await f.rpc(a,'claim',{...f.claimArgs(id),lease_ms:3000});assert.ok(claim.claim_id,JSON.stringify(claim));
+  const patch='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+late work\n';
+  assert.equal((await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch})).error,undefined);
+  const held=()=>f.row('SELECT resolved_at,resolved_by,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
+  // The server's lease sweep writes the hold; every bridge database write changes the data directory.
+  await until(()=>held(),directoryChanges(f.data),{timeoutMs:15000,label:'the server sweep to hold the expired native epoch'});
+  assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
+  const revision=f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
+  const reply=await f.rpc(a,'finish',{...finishArgs(id,{...claim,revision},true),outcome});
+  assert.ok(reply.receipt_id,JSON.stringify(reply));
+  assert.equal(f.row('SELECT status FROM assignments WHERE request_id=?',id).status,'finished');
+  assert.equal(f.row('SELECT outcome FROM reports WHERE request_id=?',id).outcome,outcome);
+  assert.match(held().resolved_by,/^late_finish: worker:/);
+  assert.equal(f.row('SELECT count(*) n FROM check_runs WHERE request_id=?',id).n,0,'no check runs for an ended grant');
+  const result=JSON.parse(f.row('SELECT fields FROM delegated_results WHERE request_id=?',id).fields);
+  assert.deepEqual([result.verification.state,result.verification.reason],['not_run','grant_ended_before_finish']);
+});
 
 // A workspace tool awaits makeRoom (here a held one stands in for a statfs under disk pressure) before its fence.
 for(const change of ['revoke','replace'])

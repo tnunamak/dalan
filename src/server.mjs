@@ -4,6 +4,7 @@ import {skippedCheckActivity} from './check-response.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute } from './requester-route.mjs';
+import { publicationRequestOf } from './publication-operations.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
@@ -28,9 +29,12 @@ import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
+import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
+import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
@@ -107,19 +111,19 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
-import { observeHomeStorage, homeStorageRefusal } from './home-storage.mjs';
+import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { w1LegacyAdmissionClosed } from './w1-chooser.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
-import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+import { WORKER_QUESTION_GUIDANCE, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
 import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
@@ -154,7 +158,7 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
 }
 {
   // Refuse a synced or network-mounted home before any state is written; an unobservable home starts but is not treated as proof.
-  const storage=observeHomeStorage(dataDir);
+  const storage=worstObservation([dataDir,configDir,stateDir]);
   const refusal=homeStorageRefusal(storage);
   if(refusal) throw new Error(refusal);
   if(storage.supported==='unknown') console.error(`dalan: startup: home storage could not be observed (${process.platform}); not treated as isolation evidence`);
@@ -302,6 +306,7 @@ const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
 store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
+  statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
@@ -435,6 +440,29 @@ const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironmen
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
   ...lentTools.handlers,
   t3_post:t3PostHandler,
+  // v3 W4.3 bounded_archive_read/v1: the one fixed, pinned reader that looks inside a job's archive input. It reads only
+  // the bytes the job's manifest names by alias, under the caller's live current claim, after the input authority
+  // recheck; it takes no path and runs no command. Unqualified or unknown scope refuses; nothing falls back.
+  bounded_archive_read:{
+    effectClass:'read',
+    requireCurrentRead:true,
+    validateConfig(_config,{name}) {
+      if(name!==archiveReadRegistration.name) throw new RegistryError('invalid_tool','unknown archive read tool');
+    },
+    authorizeReplay({args,context}) { return archiveReadClaim(args,context); },
+    run({args,context}) {
+      const requestId=id(args.request_id);
+      try {
+        // A revoked, regranted or changed input stops the read with its typed block, as it stops a start.
+        store.transaction(()=>store.inputAuthority.assertUsableInTransaction(requestId,'read'));
+        return boundedArchiveRead({store,request_id:requestId,alias:args.alias,entry:args.entry,offset:args.offset,max_bytes:args.max_bytes,
+          scopeHolds:()=>{ try { archiveReadClaim(args,context); return true; } catch { return false; } }});
+      } catch(error) {
+        if(ARCHIVE_READ_CODES.has(error?.code)) throw new RegistryError(error.code,error.message);
+        throw assignmentRegistryRefusal(error);
+      }
+    },
+  },
   scoped_input_artifact:{
     effectClass:'read',
     requireCurrentRead:true,
@@ -660,7 +688,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
   if(workerSurface) for(const artifact of artifacts) delete artifact.origin_claim_id;
   if(!workerSurface) artifacts.push(...store.db.prepare("SELECT id,kind,size,sha256 FROM artifacts WHERE request_id=? AND sealed=1 AND kind='owner-report' ORDER BY created_at,id").all(response.request_id));
-  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
+  const checks=store.db.prepare("SELECT j.id check_run_id,j.check_id,CASE WHEN j.status='completed' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.status,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at").all(response.request_id).map(withEvidence).map(withCheckBusy);
   const blocker=workerSurface?null:queuedRepositoryBlocker(response);
   const questionGuidance=workerSurface&&response.claim_id&&response.assignment&&toolNames.has('list_tools')
     ? {guidance:[response.guidance,WORKER_QUESTION_GUIDANCE].filter(Boolean).join(' ')}:{};
@@ -810,13 +838,9 @@ const questionPurpose=value=>{
   if(!QUESTION_PURPOSES.includes(value)) throw new Error(`invalid purpose: use ${QUESTION_PURPOSES.join(' or ')}`);
   return value;
 };
-// Any question with a purpose other than clarification is answered by a person holding the operator key. The owner
-// capability alone, which a parent model may hold, is refused before anything is stored.
-function requireOperatorForHumanQuestion(req,requestId,questionId) {
-  const purpose=store.questionPurpose(requestId,questionId);
-  if(purpose===null||purpose==='clarification') return;
-  try { adminOperator(req); }
-  catch { throw new Error(`FORBIDDEN: question ${questionId} on ${requestId} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`); }
+// The Store refuses a human-only question unless the caller states operator authority; this says what the request holds.
+function answerAuthority(req) {
+  try { adminOperator(req); return 'operator'; } catch { return 'owner'; }
 }
 
 const event = {
@@ -847,7 +871,9 @@ const tools = [
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
-  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
+  // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
   ...questionDefinitions,
   { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
@@ -941,7 +967,7 @@ const READ={readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorl
 const WRITE=idempotentHint=>({readOnlyHint:false,destructiveHint:false,idempotentHint,openWorldHint:false});
 const toolAnnotations={
   list_pending:READ,get:READ,list_files:READ,read_file:READ,workspace_result:READ,t3_thread_list:READ,t3_thread_read:READ,t3_thread_wait:READ,t3_thread_create:WRITE(false),t3_thread_send:WRITE(false),t3_thread_set:WRITE(true),list_tools:READ,call_tool_read:READ,call_tool_write:WRITE(false),
-  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),release:WRITE(true),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
+  claim:WRITE(true),ack_message:WRITE(true),progress:WRITE(false),release:WRITE(true),checkpoint:WRITE(true),ask_question:WRITE(true),consume_answer:WRITE(true),finish:WRITE(true),
   apply_patch:WRITE(false),run_check:WRITE(false),artifact_chunk:WRITE(true),renew_claim:WRITE(true),
   notify_owner:{...WRITE(false),openWorldHint:true},
 };
@@ -951,6 +977,8 @@ if(catalogProfile!=='legacy-v46') for(const item of tools) {
 }
 // Hidden tools also stay out of validation, so knowing a name cannot bypass the profile.
 const toolNames=new Set(tools.map(item=>item.name));
+// Every reply that hands a worker an ordinary job tells it to checkpoint, where the tool is offered.
+const checkpointHint=protocol=>!protocol&&toolNames.has('checkpoint')?' '+CHECKPOINT_GUIDANCE:'';
 const disabled=new Set(['list_files','read_file','apply_patch','run_check','workspace_result','artifact_chunk']);
 const readTools=new Set(['list_pending','get','list_files','read_file','workspace_result','list_tools','call_tool_read']);
 const t3ReadTools=new Set(['t3_thread_list','t3_thread_read','t3_thread_wait']);
@@ -990,6 +1018,29 @@ const refusalRegistration={
 const refusalFinish={inputSchema:schema({
   ...refusalRegistration.inputSchema.properties,result:message,summary:message,outcome:{type:'string',enum:[PROVIDER_REFUSAL]},
 },['request_id','claim_id','result','outcome'])};
+const archiveReadRegistration={
+  name:'read_archive_input',
+  description:`${BOUNDED_ARCHIVE_READ}: list the files inside a tar archive input of your claimed job, or read one bounded window of one of them. Name the input by its alias from the brief ([[input:ALIAS]]). Omit entry to list. Pass entry, offset and max_bytes (at most ${ARCHIVE_LIMITS.maxReadBytes}) to read; decode data_base64. Omit idempotency_key.`,
+  class:'read',handler:{kind:'bounded_archive_read'},
+  inputSchema:schema({request_id:string,claim_id:string,alias:{type:'string',minLength:1,maxLength:64,pattern:'^[a-z0-9_-]{1,64}$'},
+    entry:{type:'string',minLength:1,maxLength:ARCHIVE_LIMITS.maxNameBytes},offset:{type:'integer',minimum:0},
+    max_bytes:{type:'integer',minimum:1,maximum:ARCHIVE_LIMITS.maxReadBytes}},['request_id','claim_id','alias']),
+};
+const ARCHIVE_READ_CODES=new Set(['bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','input_unverified','input_scope_revoked','input_bytes_unavailable']);
+// The live current claim of the caller on this job: the same checks as every other claim-scoped registry read.
+function archiveReadClaim(args,{worker,subject,builtin,connection_id}) {
+  const connection=builtin?(connection_id??''):null;
+  const requestId=id(args.request_id),claimId=id(args.claim_id,'claim_id');
+  try {
+    if(!store.mayAct(worker,requestId)) throw new Error('assignment not found');
+    store.assertProtocolAvailable(requestId);
+    const row=store.get(requestId);
+    if(row.status!=='claimed'||row.cancelled_at) throw new Error('assignment is not claimed');
+    const claim=store.assertClaim(requestId,claimId,subject,worker);
+    store.assertMutationConnection(requestId,claim,connection);
+    return [requestId,claim.claim_id,claim.epoch,subject,connection];
+  } catch(error) { throw assignmentRegistryRefusal(error); }
+}
 const scopedInputRegistration={
   name:'fetch_scoped_input',
   description:'Read the approved pinned files for this live assignment. Concatenate decoded data_base64 chunks until next_offset is null. For later calls pass that offset and the first sha256. Verify the assembled artifact hash before using the files. Omit idempotency_key.',
@@ -998,7 +1049,7 @@ const scopedInputRegistration={
 };
 if(toolNames.has('list_tools')) {
   const specs=[...registryWorkerDefinitions.map(definition=>({...definition,class:'write',handler:{kind:'worker_question'}})),refusalRegistration];
-  for(const name of [...toolRegistry.initializeWorkerTools(specs,workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
+  for(const name of [...toolRegistry.initializeWorkerTools([...specs,archiveReadRegistration],workers.workers.keys()),...toolRegistry.initializeWorkerTools([scopedInputRegistration],[])])
     log({kind:'worker_tool_registration_conflict',tool:name});
 }
 function assignmentRegistryRefusal(error) {
@@ -1239,7 +1290,7 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const w2Wake=createW2Wake({store,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
-  stateDir:path.join(dataDir,'w2-installation')});
+  stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir))});
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
@@ -1248,6 +1299,9 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   wakeGate:createWakeGate({configDir,qualified:()=>w2Wake.live().ok})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
+// A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.
+setInterval(()=>{ try { const n=store.inTransaction(()=>sweepResumeFetch(store.db,{now:store.nowMs()})); if(n) log({kind:'w2_resume_no_fetch',effects:n}); }
+  catch(error) { log({kind:'w2_resume_fetch_sweep_failed',reason:error.message}); } },60000).unref();
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -1396,7 +1450,9 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
   const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-  const {next,evidence}=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+  const offer=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
+  // W1-03 (Amendment 6): one poll reserves at most the route's width, so the advice never asks for more than a batch grants.
+  const next=Math.min(offer.next,store.reservationWidth(worker)), evidence=offer.evidence;
   return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms,unstarted_claim_limited};
 }
 function compactPickupEntry(row) {
@@ -1683,7 +1739,7 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     const recovered=replays?.length?{handoff_replays:replays}:{};
     if(job) {
       const offers=jobs.map(j=>`${j.request_id} (lease ends ${j.lease_expires_at})`).join(', ');
-      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.`;
+      const guidance=`Already claimed for you: ${offers}. ${batchClaimProfile?'Use next_action only for additional work.':'Do not call claim again.'} Use the supplied claim_id and send progress before its lease expires to renew to the normal working lease. Start the offered work now in this turn and call finish for each job when done.${checkpointHint(jobs.every(j=>store.isProtocolJob(j.request_id)))}`;
       if(setting.maxJobs>1) {
         const handoff_claims=jobs.map(job=>({request_id:job.request_id,claim_id:job.claim_id,lease_expires_at:job.lease_expires_at,...runCapFields(job)}));
         const grants=workingBatch?jobs.map(grant=>({...compactClaimGrant(grant),already_claimed:true})):jobs;
@@ -2045,7 +2101,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     const claimed=store.pullQueue.acquire(a.request_id,{worker,subject:principal.subject,connectionId:principal.builtin?(principal.connection_id??''):null,
       claimant:str(a.claimant,'claimant',128),acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,capacity:claimCapacity,preflight,admit:admitPolicyWorker});
     const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
+    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
   }
   if(a&&typeof a==='object') {
     if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
@@ -2173,7 +2229,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
-        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}`},true,worker,subject,workspaceAllowed);
+        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed);
       },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
     }
     case 'renew_claim': {
@@ -2195,10 +2251,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // A claim row stays 'active' after finish; the grant ends when the job leaves 'claimed' or the claim is no longer active.
       const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
-      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      const slot=store.workerSlotFacts(row,worker,subject);
+      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:store.guidanceFor(worker,row.assignment)+(pendingCheck?
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+(pendingCheck?
           ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
@@ -2247,7 +2304,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
       { const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-        store.assertFinishClaim(requestId,claimId,subject,worker);
+        store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
@@ -2286,7 +2343,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
           workspaceFence();
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')) {
+          // A held native epoch past its deadline only reports: no check runs and no uploaded patch is applied, since either
+          // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
             try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
             catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
@@ -2295,7 +2354,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
             workspaceFence();
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
-              store.assertFinishClaim(requestId,claimId,subject,worker);
+              store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
               // A busy host or a check still running is not a failed worker: store the report now, once.
               // A proved busy no-start keeps its exact host_busy label; otherwise the Store's own check
               // facts name the check not run. Slot release still waits for verified stop of every check.
@@ -2861,6 +2920,8 @@ const adminServer=http.createServer(async(req,res)=>{
         try{
           assertTarget(repoPolicyFor(payload),name);
           assertRepoAllowed(name,payload);
+          // A worker whose relationship ended is not a candidate: picking it would only end in a relationship_ended refusal.
+          store.relationshipForSubmission(name);
           const snapshot=store.destinationSnapshot(name,jobExecution,payload);
           if(snapshot&&(!snapshot.policy.allowed||snapshot.revision!==destinationRevision)) {
             refusals.set(name,'The worker destination is not approved for this request.');
@@ -2974,7 +3035,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const kind=meta.task_kind??(body.review===true?'review':payload.execution_scope??'unknown');
         return store.admissionAnswer(storedTarget??target??'dot',kind,priority,
           // The job a supersede replaces leaves the queue when this one is stored, so it is not ahead.
-          {excludeIds:[payload.request_id,supersedes?.target_id??null],createdBefore:existingRequest?.created_at??null,callerWaiting:body.caller_waiting===true});
+          {excludeIds:[payload.request_id,supersedes?.target_id??null],createdBefore:existingRequest?.created_at??null,callerWaiting:body.caller_waiting===true,
+            execution:jobExecution,requiredCapabilities:requiredCapabilities?JSON.stringify(requiredCapabilities):null,
+            protocol:Object.hasOwn(payload,'protocol')});
       };
       // A retry of an older row is not judged again; only a new submission has to prove the source it claims.
       if(!store.hasAssignment(payload.request_id)) {const refused=unprovenSource({request_id:payload.request_id,payload,meta},body.background===true?'background':'normal'); if(refused) throw new Error(refused);}
@@ -3101,6 +3164,8 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
+        // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
+        try { if(!store.hasAssignment(payload.request_id)) mutationMayHaveCommitted=false; } catch { /* unreadable store: stay unconfirmed */ }
         throw error;
       }
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
@@ -3155,8 +3220,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      // An authorized owner read of this request, peek and recover reads included, ends a woken turn's fetch watch
+      // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
+      const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
       const heldRead=heldView(store.db,requestId);
-      if(heldRead) { adminOwner(req,requestId); return json(res,200,heldRead); }
+      if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res,json}))return;
       const offerFingerprint=url.searchParams.get('offer_fingerprint');
@@ -3177,7 +3245,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
       if(operatorPeek) adminOperator(req);
-      else adminOwner(req,requestId);
+      else { adminOwner(req,requestId); noteFetch(); }
       store.assertProtocolAvailable(requestId);
       // W4 lazy settle: this authorized read closes the exact due original through the normal or fault transition, granting nothing.
       const lazySettle=store.settlement.settleDueOriginal(requestId);
@@ -3209,6 +3277,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(offer)got.offer=offer;
       const finishExchange=store.w1Exchanges.viewFor(requestId);
       if(finishExchange)got.finish_exchange=finishExchange;
+      // W4.3: per input alias only bound or its typed block (input_scope_revoked, input_bytes_unavailable), never the bytes.
+      const inputBinding=store.inputAuthority.view(requestId);
+      if(inputBinding) got.input_binding=inputBinding;
       const manifests=store.scopedInputManifests(requestId);
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
@@ -3219,7 +3290,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).
       const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
         :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
-      if(received) { got.consumption=store.consumptionFor(requestId); got.decision=store.latestDecision(requestId); }
+      if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;
@@ -3350,7 +3421,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
-    if(url.pathname==='/status') return json(res,200,{...store.statusUnreceiptedResults(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:ownerNotices.status().channel,owner_attention:ownerNotices.status(),owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),w1_allocation:store.w1AllocationStatus(),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()});
+    // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
+    if(url.pathname==='/status') { const attention=ownerNotices.status(); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),routes:routeQualifications(),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...store.status({limits:redeliveryLimits,capacity:claimCapacity}),w1_allocation:store.w1AllocationStatus(),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3429,6 +3501,24 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       return json(res,200,store.decide(requestId,String(body.decision),{note:body.note===undefined||body.note===null?null:str(body.note,'note',4096),via,actor_kind,expected_result_digest}));
     }
+    // The publication ledger (v3 W3): the owner's own capability, one short Store transaction per call. A caller sends to the forge only
+    // after a positive reply from /publication/reserve.
+    if(url.pathname==='/publication/show'&&req.method==='GET') {
+      const opId=str(url.searchParams.get('op'),'op',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op');
+      adminOwner(req,requestId); const op=store.publication.show(opId);
+      if(!op) throw new Error('publication operation not found');
+      return json(res,200,{ok:true,op});
+    }
+    if(url.pathname==='/publication/reserve'&&req.method==='POST') {
+      const requestId=id(body.id); adminOwner(req,requestId);
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields}));
+    }
+    if(['/publication/settle','/publication/observe','/publication/complete','/publication/resolve'].includes(url.pathname)&&req.method==='POST') {
+      const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');
+      adminOwner(req,requestId);
+      const action=url.pathname.slice('/publication/'.length), ledger=store.publication;
+      return json(res,200,ledger[action]({...body,op_id:opId}));
+    }
     if(url.pathname==='/lifecycle'&&req.method==='POST') {
       adminOperator(req);
       if(body.type!=='integrated') throw new Error('only type integrated is accepted');
@@ -3440,9 +3530,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/note'&&req.method==='POST') { const requestId=id(body.id); adminOwner(req,requestId); return json(res,200,store.note(requestId,body.text)); }
     if(url.pathname==='/answer'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      const questionId=str(body.question_id,'question_id',128); requireOperatorForHumanQuestion(req,requestId,questionId);
+      const questionId=str(body.question_id,'question_id',128);
       const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
-        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+        {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req));
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
       return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
@@ -3524,7 +3614,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/reset'&&req.method==='POST') return json(res,200,ops.reset());
       if(url.pathname==='/connect/stop'&&req.method==='POST') return json(res,200,ops.stop());
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
-      if(url.pathname==='/connect/approved'&&req.method==='GET') return json(res,200,{approved:ops.approvedPairing({code:url.searchParams.get('code')})});
+      if(url.pathname==='/connect/approved'&&req.method==='POST') return json(res,200,{approved:ops.approvedPairing({code:body.code})});
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
         const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
         try {ensureWorkerRelationship(store.db,approval.worker);}
@@ -3589,13 +3679,19 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/claims'&&req.method==='GET') { adminOperator(req); return json(res,200,{lease_ms:store.limits.leaseMs,claims:store.claims()}); }
     // W1 pool cap K and the enrolled tenant: owner-only reads and generation-witnessed writes (src/w1-pool.mjs).
-    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,store.pools()); }
+    if(url.pathname==='/pool'&&req.method==='GET') { adminOperator(req); return json(res,200,{...store.pools(),route_widths:store.routeWidths()}); }
     if(url.pathname==='/pool'&&req.method==='POST') {
       adminOperator(req);
       const pool=str(body.pool,'pool',128), generation=body.generation;
+      // W1-03: the owner's route-width record for one worker (width null returns it to width 1). src/w1-route-width.mjs.
+      if(body.op==='set_width') {
+        const width=store.setRouteWidth(pool,body.width??null,{evidence:body.evidence,expectedGeneration:generation,actor:'operator'});
+        log({kind:'route_width_configured',pool,width:width.width,source:width.source,generation:width.generation});
+        return json(res,200,width);
+      }
       const result=body.op==='set_cap'?store.setPoolCap(pool,body.cap_k??null,generation,'operator'):
         body.op==='enroll_tenant'?store.enrollTenant(pool,str(body.tenant,'tenant',128),body.cap_c??null,generation,'operator'):null;
-      if(!result) throw new Error('pool op must be set_cap or enroll_tenant');
+      if(!result) throw new Error('pool op must be set_cap, enroll_tenant or set_width');
       log({kind:'pool_configured',op:body.op,pool,generation:result.generation});
       return json(res,200,result);
     }
@@ -3695,6 +3791,15 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
       if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
       throw new Error('settlement action must be ack, attest-clock or reconcile-version');
+    }
+    // W4 input revocation (v3 W4.3): the operator withdraws a sealed artifact as a job input, or grants it again as a new
+    // generation. Every open job bound to a revoked artifact is blocked at once and keeps its original deadline.
+    if(url.pathname==='/inputs'&&req.method==='POST') {
+      adminOperator(req);
+      const artifactId=id(body.artifact_id,'artifact_id');
+      if(body.action==='revoke') return json(res,200,store.transaction(()=>store.inputAuthority.revokeArtifactInTransaction(artifactId)));
+      if(body.action==='regrant') return json(res,200,store.transaction(()=>store.inputAuthority.regrantArtifactInTransaction(artifactId)));
+      throw new Error('inputs action must be revoke or regrant');
     }
     if(url.pathname==='/allocator-holds'&&req.method==='POST') {
       adminOperator(req);

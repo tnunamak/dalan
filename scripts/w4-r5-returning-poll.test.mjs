@@ -12,6 +12,7 @@ import { AsStore } from '../src/as-store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { pollGeneration, hintGeneration } from '../src/w4-returning-poll.mjs';
 import { approve } from './claim-statechart-fixture.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN = 60_000, LEASE = 10, SUBJECT = 'account';
 const scratch = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'dalan-w4-poll-'));
@@ -44,14 +45,16 @@ function fixture(t, { settlement = {}, returningPoll = {}, builtin = true } = {}
 test('RenewedBindingMissesBlockedRow', t => {
   const f = fixture(t);
   const a = f.pair('A');
-  f.submit('held'); f.submit('queued');
+  f.submit('held');
   const first = f.claim('held', a);
   const due = f.envelope('held').due_ms;
   f.clock(MIN);
-  // The same credential (a token refresh keeps the connection) finds its held claim and continues it.
+  // The same credential (a token refresh keeps the connection) finds its held claim and continues it. The continuation
+  // is a new epoch, so it passes the chooser with a new tail sequence (v3 W1.1 lines 191, 193): 'queued' arrives after it.
   assert.deepEqual(f.resumes(a), ['held']);
   const resumed = f.claim('held', a);
   assert.equal(resumed.resumed, true); assert.equal(resumed.epoch, first.epoch + 1);
+  f.submit('queued');
   f.clock(MIN);
   // A re-pairing is a new credential (new connection, new grant): no W6 attestation in v1, so no tuple survives it.
   const b = f.pair('B', true);
@@ -64,7 +67,10 @@ test('RenewedBindingMissesBlockedRow', t => {
   const listing = f.poll(b);
   assert.deepEqual(listing.filter(x => x.resume), [], 'the renewed credential is not offered the old tuple');
   assert.deepEqual(listing.map(x => x.request_id), ['queued'], 'ordinary queued work is still offered to the current credential');
-  // Its claim is never a resume of the old run: at most the ordinary takeover of a stopped run, with a new epoch.
+  // Its claim is never a resume of the old run: at most the ordinary takeover of a stopped run, with a new epoch. That
+  // takeover takes a new tail sequence, so the older queued job is granted first (v3 W1.1 line 193).
+  assert.equal(JSON.parse((() => { try { f.claim('held', b, 'acq-early'); } catch (error) { return error.message; } return '{}'; })()).error, 'allocation_order');
+  f.claim('queued', b, 'acq-queued');
   const taken = f.claim('held', b, 'acq-b');
   assert.notEqual(taken.resumed, true);
   assert.equal(f.lastClaimReason('held'), 'takeover');

@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
+import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
-import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,readBack,readStopGeneration,
-  reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
+import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
+  reconcileAfterRestart,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
 
 const sha=v=>createHash('sha256').update(v).digest('hex');
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -21,6 +22,8 @@ const STOP=sha('stop-1');
 function world(t,{quiet=[]}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
+  // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
+  db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   const clock={now:T0};
   const store={db,transaction(fn){ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } }};
   const tx=fn=>store.transaction(fn);
@@ -63,6 +66,7 @@ test('a stopped session is accepted once, started once, and its signed receipt p
   assert.equal((await deliver(w,runner)).state,'delivered'); assert.equal(runner.calls.talks,1);
   assert.equal(w.tx(()=>markContinuationUsed(w.db,w.effects,{requestId:'req1'})),1);
   assert.equal(w.row(w.keyFor('req1')).state,'used');
+  assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated','named for the owner use receipt, not a read');
 });
 
 test('quiet hours that begin between reservation and accept refuse the start; no owner turn', async t => {
@@ -184,3 +188,79 @@ function credentialFor(w) {
   const signature=sign(null,authMessage({nonce,installationId,incarnation,kid}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url');
   return authenticateInstallation(w.db,{installationId,incarnation,kid,nonce,signature,now:w.clock.now}).credential;
 }
+
+// The runner starts with only PATH and the command's own env, so the woken turn must be told which bridge home holds the
+// session record. Without it, `dalan resume-run` falls back to the recorded default home and finds no such session.
+test('a same-UID runner passes the bridge home on to the turn it starts',async()=>{
+  const command=runnerCommand({isolation:'same-uid',runnerFile:'/b/src/w2-wake-runner.mjs',stateDir:'/b/state',
+    resumeCli:'/b/bin/dalan.mjs',home:'/home/owner/.tmp/second-bridge'});
+  assert.deepEqual(command.env,{DALAN_RESUME_RUN_CLI:'/b/bin/dalan.mjs',DALAN_HOME:'/home/owner/.tmp/second-bridge'});
+  let spawnedEnv=null;
+  const spawnImpl=(_cmd,_args,options)=>{ spawnedEnv=options.env; throw new Error('not started'); };
+  await talkToRunner(command,['start'],()=>null,{spawnImpl});
+  assert.equal(spawnedEnv.DALAN_HOME,'/home/owner/.tmp/second-bridge');
+  assert.equal(spawnedEnv.DALAN_RESUME_RUN_CLI,'/b/bin/dalan.mjs');
+  // As createW2Wake builds it (no home given), under a service unit that sets only HOME: the bridge home is that HOME.
+  const saved={HOME:process.env.HOME,DALAN_HOME:process.env.DALAN_HOME};
+  try {
+    process.env.HOME='/home/owner/.local/share/service-bridge'; delete process.env.DALAN_HOME;
+    assert.equal(runnerCommand({isolation:'same-uid',runnerFile:'r',stateDir:'s',resumeCli:'c'}).env.DALAN_HOME,'/home/owner/.local/share/service-bridge');
+  } finally { for(const [k,v] of Object.entries(saved)) { if(v===undefined) delete process.env[k]; else process.env[k]=v; } }
+  // The isolated runner's root-owned helper sets its own home; nothing from this bridge reaches it.
+  assert.deepEqual(runnerCommand({isolation:'isolated-account',home:'/anything'}).env,{});
+});
+
+// The fetch watch opens when the signed turn_started receipt arrives. A fast turn can read its request before that.
+test('a read after the reservation but before the receipt closes the fetch watch as it opens; an older read does not', async t => {
+  const watch=w=>w.db.prepare('SELECT fetched_ms FROM w2_resume_fetch_watch WHERE request_id=?').get('req1');
+  let w=world(t);
+  const fast=fakeRunner(w,{before:{receipt:()=>noteResumeFetch(w.db,{requestId:'req1',now:w.clock.now})}});
+  assert.equal((await deliver(w,fast)).state,'delivered');
+  assert.equal(watch(w).fetched_ms,T0,'the read before the watch opened counts');
+  w=world(t);
+  w.db.prepare('INSERT INTO w2_resume_reads VALUES(?,?)').run('req1',T0-1);
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  assert.equal(watch(w).fetched_ms,null,'a read from before this wake was reserved does not count');
+});
+
+// v3:476: the owner use receipt (Store.integrated) can land before the turn's host receipt. markContinuationUsed then finds
+// nothing at turn_started; the receipt that writes turn_started must finish the job.
+const integrate=(w,requestId)=>{
+  w.db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor) VALUES(?,'integrated',?,'fix-loop')").run(requestId,new Date(w.clock.now).toISOString());
+  return markContinuationUsed(w.db,w.effects,{requestId});
+};
+test('an owner use recorded before the turn_started receipt makes the turn used when the receipt arrives, with no fetch watch', async t => {
+  const w=world(t); let marked=null;
+  const runner=fakeRunner(w,{before:{receipt:()=>{ marked=w.tx(()=>integrate(w,'req1')); }}});
+  assert.equal((await deliver(w,runner)).state,'delivered');
+  assert.equal(marked,0,'at integrate time the effect was host_accepted: nothing to mark then');
+  assert.deepEqual({...w.row(w.keyFor('req1'))}.state,'used');
+  assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch').get().n,0,'a used turn opens no fetch watch');
+});
+
+test('an owner use recorded while the start was uncertain makes the turn used when the readback settles it', async t => {
+  const w=world(t);
+  assert.equal((await deliver(w,fakeRunner(w,{dieAt:'after-accept'}))).state,'uncertain');
+  assert.equal(w.tx(()=>integrate(w,'req1')),0);
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now});
+  assert.equal(w.row(w.keyFor('req1')).state,'used');
+});
+
+// The host's wall clock jumps forward when it resumes from sleep; the effect ledger's clock does not. Whether a turn came
+// before the owner's latest off-then-on is read from the ledger alone (reserved_ms against the master's updated_ms).
+test('a missed fetch from a wake reserved before wake off then on does not hold again, even when the receipt time is far ahead', async t => {
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const {describeInstallation}=await import('../src/w2-installation.mjs');
+  const DAY=86_400_000, w=world(t);
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
+  // The receipt arrived after the host slept a day: the watch's wall-clock start and deadline are a day ahead.
+  w.db.prepare('UPDATE w2_resume_fetch_watch SET started_ms=started_ms+?,deadline_ms=deadline_ms+?').run(DAY,DAY);
+  w.clock.now+=1000; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:false,maxUnitCost:1}));
+  w.clock.now+=1000; w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1}));
+  assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now:T0+DAY+RESUME_FETCH_WINDOW_MS})),1);
+  assert.equal(w.row(w.keyFor('req1')).reason,'resume_no_fetch');
+  assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold,undefined,'the owner switched wake on after that wake was reserved');
+});

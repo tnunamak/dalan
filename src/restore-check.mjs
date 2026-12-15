@@ -11,8 +11,12 @@ import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME } from './lost-keys.mjs';
 
 const fail = message => { process.stderr.write(`restore-check: ${message}\n`); process.exit(1); };
-const [dataRoot, configRoot, requestId, extra] = process.argv.slice(2);
-if (!dataRoot || !configRoot || extra !== undefined || requestId?.startsWith('-')) fail('usage: restore-check.mjs DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
+// `--live-config` says CONFIG_ROOT is the owner's own config folder of a service that has been stopped, not a detached copy. A service stopped with a
+// signal leaves `-wal` and `-shm` beside its own stores; those are that store's normal state, so they are read (read-only) and not refused. A `-journal`
+// is an unfinished write and still is.
+const args = process.argv.slice(2), liveConfig = args.includes('--live-config');
+const [dataRoot, configRoot, requestId, extra] = args.filter(arg => arg !== '--live-config');
+if (!dataRoot || !configRoot || extra !== undefined || requestId?.startsWith('-')) fail('usage: restore-check.mjs [--live-config] DATA_ROOT CONFIG_ROOT [REQUEST_ID]');
 
 // Lost keys cannot be repaired by the operator: say what that means, and give scripts a field to branch on.
 const failLostKeys = detail => {
@@ -38,6 +42,7 @@ if (!fs.existsSync(file)) fail(`no bridge.db in ${dataRoot}`);
 for (const [root, basename] of [[dataRoot, 'bridge.db'], [configRoot, 'as.sqlite'], [configRoot, 'workers-audit-checkpoint.sqlite']]) {
   for (const suffix of ['-journal', '-wal', '-shm']) {
     const name = basename + suffix;
+    if (liveConfig && root === configRoot && suffix !== '-journal') continue;
     if (fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })) {
       fail(`archive-sqlite-sidecar: ${name}; use a fresh detached SQLite backup, not a live directory copy`);
     }

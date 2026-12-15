@@ -12,7 +12,7 @@ const CHILD = `
 import { pathToFileURL } from 'node:url';
 const { Store } = await import(pathToFileURL(process.argv[1]).href);
 const [copy, config, witness] = process.argv.slice(2);
-const store = new Store(copy, { allowDefaultHomeMigration: true, upgradeSnapshot: { configDir: config, witnessDir: witness } });
+const store = new Store(copy, { upgradeSnapshot: { configDir: config, witnessDir: witness } });
 const check = store.db.prepare('PRAGMA integrity_check').get().integrity_check;
 const schema = store.db.prepare('PRAGMA user_version').get().user_version;
 store.db.close();
@@ -22,16 +22,20 @@ process.exit(0);
 
 const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true }); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
 
-function runChild(node, args, timeout) {
+// The candidate must never read or write the owner's real home: its home is the rehearsal folder, so os.homedir() and XDG paths
+// resolve inside it. The copy sits outside the default database location, so the default-home migration guard does not apply.
+const privateHome = dir => ({ HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache') });
+
+function runChild(node, args, timeout, dir) {
   return new Promise((resolve, reject) => {
-    execFile(node, ['--input-type=module', '-e', CHILD, ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production' } },
+    execFile(node, ['--input-type=module', '-e', CHILD, ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
       (error, stdout, stderr) => error ? reject(new Error(`the candidate could not open a copy of your database: ${String(stderr || error.message).trim().slice(-600)}`)) : resolve(stdout));
   });
 }
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
 // has the candidate package migrate and check that copy, then deletes it. The live database and its folder are only read.
-// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true }, or throws.
+// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms }, or throws.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout = TIMEOUT_MS }) {
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
@@ -55,11 +59,28 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     }
     for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
     const schema_from = userVersion(copy);
-    const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout));
+    // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
+    const started = performance.now();
+    const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout, dir));
+    const migration_ms = Math.max(0, Math.round(performance.now() - started));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
-    return { schema_from, schema_to: out.schema_to, ok: true };
+    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+// A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
+// so no rehearsal is running: every rehearsal-* folder under update-backup/ is stale. The saved copy (snapshot) is left alone.
+export function removeStaleRehearsals(home) {
+  const backup = path.join(home, 'update-backup');
+  let names;
+  try { names = fs.readdirSync(backup); } catch { return 0; }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^rehearsal-[0-9a-f]+$/.test(name)) continue;
+    try { fs.rmSync(path.join(backup, name), { recursive: true, force: true }); removed++; } catch { /* retried at the next update */ }
+  }
+  return removed;
 }
 
 // What the old bridge already holds as unresolved, which stays fenced across the cutover: notifications whose delivery is uncertain.

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -45,7 +46,7 @@ try {
       if(r.status===0 && args.includes('push') && fs.existsSync(${JSON.stringify(path.join(root,'lost-push-reply'))})) process.exit(45);
       process.exit(r.status??1);
     }`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
+  executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);${ghTargetStub()}fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') process.exit(0);
     if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
       if(fs.existsSync(${JSON.stringify(path.join(root,'move-head'))})) {
@@ -66,6 +67,7 @@ try {
         mutation==='base-ref'?'other-base':'main',mutation==='closed'?'closed':'open',mutation==='ready'?'false':'true'].join(' '));
     } else process.exit(1);`);
   const installFile = path.join(process.env.HOME, 'install-grant.json');
+  installFixturePublisher(installFile);
   fs.writeFileSync(installFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
@@ -84,6 +86,7 @@ try {
 
   const ownerGrant=path.join(process.env.HOME,'.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(ownerGrant),{recursive:true});fs.copyFileSync(installFile,ownerGrant);
+  installFixturePublisher(ownerGrant);
 
   const beforeIdentity = [pushes(), drafts()];
   let identityDownloads = 0;
@@ -104,13 +107,13 @@ try {
   assert.equal(ok.verified_head_sha, pushed, 'published receipt identifies the verified remote commit');
   const originalWorkerReport = 'Changed a.txt. I did not publish anything. Apply this patch yourself.';
   const publishedText = buildResultText(makeRow('pubgrant_ok_1'), originalWorkerReport, patch, null, ok);
-  assert.match(publishedText, /^Published and verified by Dalan\./);
-  assert.ok(publishedText.indexOf('Verified head SHA:') < publishedText.indexOf(originalWorkerReport));
-  assert.match(publishedText, /Worker report \(before publication verification\):/);
+  assert.match(publishedText, /^Published by Dalan:/);
+  assert.ok(publishedText.indexOf('Published head SHA:') < publishedText.indexOf(originalWorkerReport));
+  assert.match(publishedText, /Worker report \(before publication readback\):/);
   assert.ok(publishedText.includes(originalWorkerReport), 'original worker evidence is preserved');
   assert.ok(publishedText.includes('Branch: ' + ok.branch));
   assert.ok(publishedText.includes('Draft PR: ' + ok.pr_url));
-  assert.ok(publishedText.includes('Verified head SHA: ' + pushed));
+  assert.ok(publishedText.includes('Published head SHA: ' + pushed));
   assert.doesNotMatch(publishedText, /git apply|push only|dalan apply/);
   assert.match(publishedText, /dalan decide pubgrant_ok_1/);
   assert.match(buildResultText(makeRow('pubgrant_unpublished'), 'Changed a.txt', patch, null,
@@ -162,7 +165,7 @@ try {
     assert.ok(text.includes(`Fetch: dalan get ${row.request_id} --json >/dev/null && dalan artifact ${sealed.artifact_id} --output <file>`));
     assert.ok(!text.includes(patch.toString('utf8')), 'the sealed patch is not copied into the transcript');
     assert.match(text, /Not published: no_work_grant/);
-    assert.doesNotMatch(text, /Published and verified by Dalan|^Branch:|^Draft PR:|^Verified head SHA:/m);
+    assert.doesNotMatch(text, /Published by Dalan|^Branch:|^Draft PR:|^Published head SHA:/m);
   };
   for (const worker of ['dot', 'muse']) {
     const id = `pubgrant_${worker}_outside_1`;
@@ -177,7 +180,7 @@ try {
       cwd: work, getCurrent: async () => row,
     });
     assertKeptWithoutPublication(text, row);
-    assert.throws(() => assertKeptWithoutPublication(`${text}\nPublished and verified by Dalan.`, row),
+    assert.throws(() => assertKeptWithoutPublication(`${text}\nPublished by Dalan.`, row),
       { name: 'AssertionError' }, `${worker}: the assertion detects a false publication claim`);
     assert.deepEqual([pushes(), drafts()], operationsBefore, `${worker}: no push or draft requested`);
     assert.equal(git(root, 'ls-remote', bare, 'refs/heads/*'), refsBefore, `${worker}: remote refs unchanged`);
@@ -220,7 +223,7 @@ try {
   assert.match(lostAuthorityReply, /Push command succeeded; remote head not independently verified: dalan\/v1\//);
   assert.match(lostAuthorityReply, /Check the existing branch and any draft before retrying/);
   assert.match(lostAuthorityReply, /patch: .*artifact artifact-test/);
-  assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Verified head SHA:/);
+  assert.doesNotMatch(lostAuthorityReply, /dalan apply|push only|Published head SHA:/);
   fs.writeFileSync(path.join(root,'lost-push-reply'),'fixture');
   const lostPush = makeRow('pubgrant_lost_push_1'), beforeLostPush = [pushes(), drafts()];
   const lostPushReply = await materializeBuildResult(lostPush, 'Changed a.txt', patch, null, {
@@ -232,7 +235,7 @@ try {
   assert.ok(lostBranch, 'the reply names the branch whose push was not confirmed');
   assert.match(git(root, 'ls-remote', bare, 'refs/heads/' + lostBranch), /^[a-f0-9]{40}/);
   assert.match(lostPushReply, /Check the existing branch and any draft before retrying/);
-  assert.doesNotMatch(lostPushReply, /dalan apply|push only|Verified head SHA:/);
+  assert.doesNotMatch(lostPushReply, /dalan apply|push only|Published head SHA:/);
 
   fs.writeFileSync(path.join(root,'move-head'),'fixture');
   await assert.rejects(publish(makeRow('pubgrant_moved_1')), /draft identity or state changed; publication not verified/);
@@ -247,7 +250,7 @@ try {
     assert.match(reply,/Publication unverified:.*draft identity or state changed/);
     assert.match(reply,/Check the existing branch and any draft before retrying/);
     assert.doesNotMatch(reply,/dalan apply|push only/);
-    assert.doesNotMatch(reply,/Verified head SHA:/);
+    assert.doesNotMatch(reply,/Published head SHA:/);
   }
   fs.unlinkSync(path.join(root,'pr-mutation'));
 
@@ -279,7 +282,7 @@ try {
   assert.match(timedText,/^Readback found the expected open draft at the time checked\.$/m);
   assert.match(timedText,/Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(timedText,/dalan apply|push only/);
-  assert.doesNotMatch(timedText,/Verified head SHA:/);
+  assert.doesNotMatch(timedText,/Published head SHA:/);
   assert(Date.now()-started<8500,'stalled verification returns a usable patch reply within the bound');
   fs.unlinkSync(path.join(root,'stall-verification'));
 
@@ -300,7 +303,7 @@ try {
   assert.match(authorityReply,/Publication unverified:.*deadline reached/);
   assert.match(authorityReply,/Push command succeeded; remote head not independently verified: dalan\/v1\/[a-f0-9]{40}/);
   assert.doesNotMatch(authorityReply,/draft pull request may already exist|dalan apply|push only/);
-  assert.doesNotMatch(authorityReply,/Verified head SHA:/);
+  assert.doesNotMatch(authorityReply,/Published head SHA:/);
 
   fs.writeFileSync(path.join(root,'remove-denied'),'fixture');
   for(const verified of [false,true]) {
@@ -313,7 +316,7 @@ try {
     assert.match(reply,/Temporary checkout cleanup is pending/);
     assert.doesNotMatch(reply,/synthetic local cleanup detail|dalan-materialize-/);
     if(verified) {
-      assert.match(reply,/Published and verified by Dalan\./);
+      assert.match(reply,/Published by Dalan:/);
       assert.doesNotMatch(reply,/dalan apply/);
     } else {
       assert.match(reply,/Publication unverified: publication authority changed/);

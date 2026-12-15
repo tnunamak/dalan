@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
 import { readPublication, verificationEvidence } from '../src/forge-verification.mjs';
 import { readMaterializeGrant, materializeDecision } from '../src/patch-apply.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-draft-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -37,7 +38,7 @@ try {
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root,'two-logins'))})) console.error('  ✓ Logged in to github.com account one (keyring)\\n  ✓ Logged in to github.com account two (keyring)'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
@@ -49,6 +50,7 @@ try {
       console.log(['example-owner/example-repo',sha,name,'example-owner/example-repo','main','open','true'].join(' '));
     } else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
+  installFixturePublisher(grantFile);
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };

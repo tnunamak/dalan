@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { materialize, materializeDecision, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { callTool, TOOLS } from '../src/mcp-stdio.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publish-any-client-')));
 const saved = { ...process.env };
@@ -52,7 +53,7 @@ try {
   executable(process.env.DALAN_SSH, `const fs=require('node:fs');
     const alias=process.argv.at(-1);
     console.log('hostname '+(alias!=='work-gh'?alias:fs.existsSync(${JSON.stringify(aliasHost)})?fs.readFileSync(${JSON.stringify(aliasHost)},'utf8'):'github.com'));`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root, 'signed-out'))})) { console.error('You are not logged into any GitHub hosts. To log in, run: gh auth login'); process.exit(1); } process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') { fs.writeFileSync(${JSON.stringify(path.join(root, 'pull'))},a[a.indexOf('--head')+1]); console.log('https://github.com/example-owner/example-repo/pull/1'); }
@@ -64,6 +65,7 @@ try {
     } else process.exit(1);`);
 
   const grantFile = path.join(process.env.HOME, 'materialize.json');
+  installFixturePublisher(grantFile, [repoName]);
   fs.writeFileSync(grantFile, JSON.stringify({ mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const row = id => ({ request_id: id, status: 'finished', publication_authority: authority,
@@ -77,7 +79,7 @@ try {
   await reject(publish('anyclient_ghmissing'), 'gh_missing', 'https://cli.github.com', 'gh auth login');
   process.env.DALAN_GH = realGh;
   fs.writeFileSync(path.join(root, 'signed-out'), '');
-  await reject(publish('anyclient_signedout'), 'gh_not_signed_in', 'not logged into any GitHub hosts', 'run gh auth login');
+  await reject(publish('anyclient_signedout'), 'gh_not_signed_in', 'not logged into any GitHub hosts', 'gh auth login --insecure-storage --with-token');
   fs.unlinkSync(path.join(root, 'signed-out'));
 
   // No matching push URL: name the repo and the remotes, and give the exact command.

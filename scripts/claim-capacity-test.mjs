@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, countReserveIdleMinutes, loadRedeliveryLimits } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const MIN=60000, LEASE=60*MIN, CAP=2, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-claim-capacity-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
@@ -252,12 +253,20 @@ try {
         assert.deepEqual(current(),before,mode+' refusal must not mutate the old grant');
         assert.equal(s.liveWorkerClaims('dot'),1,mode+' refusal must leave the occupant holding the slot');
         s.finish('occupying_b',b.claim_id,'completed','done','done','subject_b');
+        if(mode==='regrant') {
+          // v3 W1.1 (lines 191, 193; audit ruling): the expired grant used up its queue position, so its rotation takes a
+          // new tail sequence and the older waiting job is served first.
+          assert.equal(JSON.parse((()=>{ try { reactivate(); } catch(error) { return error.message; } return '{}'; })()).error,'allocation_order');
+          assert.deepEqual(current(),before,'a chooser refusal must not mutate the old grant');
+          const c=grant(s,'waiting_c','subject_c','served-first');
+          s.finish('waiting_c',c.claim_id,'completed','done','done','subject_c');
+        }
         const renewed=reactivate();
         assert.equal(renewed.epoch,a.epoch+1);
         if(mode==='regrant') assert.equal(renewed.resumed,true,'exercise rotateIdleClaim, not plain reclaim');
         assert.notEqual(renewed.claim_id,a.claim_id);
         assert.equal(s.liveWorkerClaims('dot'),1);
-        assert.throws(()=>grant(s,'waiting_c','subject_c','when-a-occupies'),full);
+        if(mode==='resume') assert.throws(()=>grant(s,'waiting_c','subject_c','when-a-occupies'),full);
         s.finish('expired_a',renewed.claim_id,'completed','done','done','subject_a');
         assert.equal(s.liveWorkerClaims('dot'),0);
         assert.equal(s.laneState('subject_c','dot',6,CAP).free_lanes,1,'finish frees exactly one lane');

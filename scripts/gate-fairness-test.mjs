@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-process.env.DALAN_W1_LIVE = '1'; // Release cut 0.9.81 ships W1 off; this test exercises it on.
 // Scheduling under the rolling-usage estimates, store level with an injected clock. No estimate (claims, tool calls,
 // response bytes; hourly or 24 h; configured or learned) holds either class of work: reaching one is reported as
 // over_estimate and changes no re-wake, list_pending entry or submit event. What remains is ordering: agent-requested
@@ -13,12 +12,13 @@ import { Store } from '../src/store.mjs';
 // Scheduling cases: idle own claims would add resume entries to list_pending (covered by resume-wake-test).
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 import { explainStatus } from '../src/status-evidence.mjs';
+process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 const home = await mkdtemp(join(tmpdir(), 'dalan-bridge-fairness-'));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const MIN = 60000, HOUR = 3600000, key = `whsec_${randomBytes(32).toString('base64')}`;
 let now = Date.parse('2026-10-09T00:00:00.000Z');
-const payload = id => ({ schema_version: 1, request_id: id, brief: `fairness ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = id => ({ schema_version: 1, request_id: id, brief: `fairness ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const base = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: HOUR, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 48 * HOUR, breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN, maxClaimsPerHour: 30, maxToolCallsPerHour: 1000, maxResponseBytesPerHour: 2500000 };
 const fresh = (name, limits = base) => { const s = new Store(join(home, `${name}.db`), { now: () => now, capacity: 100, limits, backgroundMaxInFlight: 10 }); s.subscribe('sub_a', 'http://127.0.0.1/hook', key, new Date(now + 480 * HOUR).toISOString()); return s; };
 const submit = (s, id, priority) => s.submit(payload(id), 'thread-x', 'e', 'owner', false, null, priority);

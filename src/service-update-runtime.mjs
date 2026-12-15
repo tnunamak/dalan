@@ -18,6 +18,8 @@ const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const TIMEOUT = 30_000;
 const fail = message => { throw new Error(message); };
+// A request or probe that ran out of time; callers tell a slow service from a broken one by this code.
+const timedOut = message => Object.assign(new Error(message), { code: 'ETIMEDOUT' });
 const MAX_TARBALL_BYTES = 200 * 1024 * 1024;
 
 function splitSystemdWords(value) {
@@ -145,9 +147,9 @@ function requestJson(url, { timeout = TIMEOUT, socketPath, headers = {}, allowHt
         try { finish(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { finish(reject, new Error('invalid JSON response')); }
       });
     });
-    req.on('timeout', () => req.destroy(new Error('request timed out')));
+    req.on('timeout', () => req.destroy(timedOut('request timed out')));
     req.on('error', error => finish(reject, error));
-    absoluteTimer = setTimeout(() => req.destroy(new Error('request timed out')), timeout);
+    absoluteTimer = setTimeout(() => req.destroy(timedOut('request timed out')), timeout);
     req.end();
   });
 }
@@ -253,12 +255,12 @@ export async function probeService(home, _receipt, options = {}) {
     // the updater stops it, switches the package and starts it again. Its catalogs are unknown, so none are compared.
     if (error.statusCode !== 404 || !_receipt?.port) throw error;
     const left = deadline - performance.now();
-    if (left <= 0) fail('service probe timed out');
+    if (left <= 0) throw timedOut('service probe timed out');
     await checkLoopback(_receipt.port, left);
     return { legacy: true, version: expected.expectedVersion, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
   }
   const remaining = deadline - performance.now();
-  if (remaining <= 0) fail('service probe timed out');
+  if (remaining <= 0) throw timedOut('service probe timed out');
   await checkLoopback(value.port, remaining);
   return value;
 }
@@ -292,13 +294,28 @@ function checkLoopback(port, timeout = 1500) {
 
 // The candidate runs before promotion and may be incompatible or hostile. It receives configuration shape (workers, public origin)
 // but never a live secret: signing keys, cookie keys, the storage key and the operator key are generated fresh for each probe.
+// The owner files that shape a worker's tool catalog. limits.json sets the claim lease, which bounds lease_ms and
+// run_timeout_ms in the claim tools: a candidate run without it advertises a different catalog than the live service.
+export const CANDIDATE_CONFIG_FILES = Object.freeze(['workers.json', 'workers-repos.json', 'limits.json']);
 function prepareProbeConfig(from, to) {
   const source = defaultPath(from, '.config/dot-bridge'), target = defaultPath(to, '.config/dot-bridge');
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
-  for (const name of ['workers.json', 'workers-repos.json']) {
+  for (const name of CANDIDATE_CONFIG_FILES) {
     const a = path.join(source, name); if (!fs.existsSync(a)) continue;
     const stat = fs.lstatSync(a); if (!stat.isFile() || stat.isSymbolicLink()) continue;
-    fs.copyFileSync(a, path.join(target, name), fs.constants.COPYFILE_EXCL); fs.chmodSync(path.join(target, name), stat.mode & 0o777);
+    const b = path.join(target, name);
+    if (name === 'limits.json') {
+      // The candidate must not bind owner attention to the owner's real thread: the copy drops owner_thread_id.
+      // A file that is not valid JSON is copied as is, so the candidate fails on it exactly as the live service would.
+      let value = null;
+      try { value = JSON.parse(fs.readFileSync(a, 'utf8')); } catch { /* copied unchanged below */ }
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        delete value.owner_thread_id;
+        fs.writeFileSync(b, JSON.stringify(value), { mode: stat.mode & 0o777, flag: 'wx' }); fs.chmodSync(b, stat.mode & 0o777);
+        continue;
+      }
+    }
+    fs.copyFileSync(a, b, fs.constants.COPYFILE_EXCL); fs.chmodSync(b, stat.mode & 0o777);
   }
   const origin = JSON.parse(fs.readFileSync(path.join(source, 'as.json'), 'utf8'));
   initAsFiles(target, { publicUrl: origin.public_url });

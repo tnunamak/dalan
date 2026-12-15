@@ -114,8 +114,9 @@ export function latestWitness(witnessRoot, homeId) {
   const key = witnessKey(dir, false);
   const newest = key ? readRecord(dir, names.at(-1), key) : null;
   if (!newest) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is missing its signing key, damaged or not signed by it; it is not trusted. Nothing was changed.`);
-  if (newest.record.prev !== null && names.length > 1) {
-    const before = readRecord(dir, names.at(-2), key);
+  // A checkpoint with a predecessor is trusted only with that predecessor present, because writing keeps far more than two. Only the first one has none.
+  if (newest.record.prev !== null) {
+    const before = names.length > 1 ? readRecord(dir, names.at(-2), key) : null;
     if (!before || sha(before.text) !== newest.record.prev || before.record.witness_generation + 1 !== newest.record.witness_generation) throw unverifiedRestore('restore_witness_invalid', `the witness checkpoints in ${dir} do not chain (one is missing or changed); the newest is not trusted. Nothing was changed.`);
   }
   return newest.record;

@@ -20,7 +20,8 @@ const git=(...args)=>{const result=spawnSync('git',args,{cwd:repo,encoding:'utf8
 git('init','-q');git('config','user.email','test@example.com');git('config','user.name','Test');fs.writeFileSync(path.join(repo,'hello.txt'),'workspace fixture\n');git('add','.');git('commit','-qm','base');const base=git('rev-parse','HEAD');
 seedPinnedFixtureMirror(repo,path.join(home,'work'),'dot','example-owner/fixture');
 const workersFile=path.join(config,'workers.json');
-const writeWorkers=workspaceAllowed=>fs.writeFileSync(workersFile,JSON.stringify({workers:{dot:{connections:[{issuer,subject:'dot',client_id:'test-client'}],repos:['example-owner/fixture'],workspaceAllowed}}}),{mode:0o600});
+// unmediated_effects:false makes an expired claim releasable by the fence, so its expiry ends it (v3 Amendment 6).
+const writeWorkers=workspaceAllowed=>fs.writeFileSync(workersFile,JSON.stringify({workers:{dot:{connections:[{issuer,subject:'dot',client_id:'test-client'}],repos:['example-owner/fixture'],workspaceAllowed,unmediated_effects:false}}}),{mode:0o600});
 const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048}),jwk={...publicKey.export({format:'jwk'}),kid:'test',use:'sig'};
 const jwks=http.createServer((_req,res)=>res.end(JSON.stringify({keys:[jwk]})));await new Promise(resolve=>jwks.listen(0,'127.0.0.1',resolve));
 const jwksPort=jwks.address().port;issuer=`http://127.0.0.1:${jwksPort}/realm`;
@@ -47,7 +48,7 @@ async function rawTool(name,args){const secret=fs.readFileSync(path.join(config,
 async function tool(name,args){const result=await rawTool(name,args);if(result.isError)throw new Error(result.content?.[0]?.text??'tool failed');return JSON.parse(result.content[0].text);}
 const {Store}=await import('../src/store.mjs');
 const receipts=path.join(home,'.local/share/dot-bridge/receipts'),ownerToken=randomUUID();
-function submit(execution_scope,inputs=[{revision:'fixture'}],fields={}){const request_id=`req_${randomUUID()}`,assignment={schema_version:1,request_id,brief:'workspace policy fixture',inputs,expected_output:'report',execution_scope,...fields},store=new Store(dbFile);store.submit(assignment,'thread','env',ownerToken);store.db.close();fs.mkdirSync(receipts,{recursive:true});fs.writeFileSync(path.join(receipts,`${createHash('sha256').update(request_id).digest('hex')}.json`),JSON.stringify({request_id,token:ownerToken,body:JSON.stringify(assignment),thread:'thread'}),{mode:0o600});return request_id;}
+function submit(execution_scope,inputs=[],fields={}){const request_id=`req_${randomUUID()}`,assignment={schema_version:1,request_id,brief:'workspace policy fixture',inputs,expected_output:'report',execution_scope,...fields},store=new Store(dbFile);store.submit(assignment,'thread','env',ownerToken);store.db.close();fs.mkdirSync(receipts,{recursive:true});fs.writeFileSync(path.join(receipts,`${createHash('sha256').update(request_id).digest('hex')}.json`),JSON.stringify({request_id,token:ownerToken,body:JSON.stringify(assignment),thread:'thread'}),{mode:0o600});return request_id;}
 function withStore(fn){const store=new Store(dbFile);try{return fn(store);}finally{store.db.close();}}
 function activeClaims(request_id){return withStore(store=>store.db.prepare("SELECT count(*) n FROM claims WHERE request_id=? AND state='active'").get(request_id).n);}
 function stateOf(request_id){return withStore(store=>({

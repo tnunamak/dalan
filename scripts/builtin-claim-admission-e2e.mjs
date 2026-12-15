@@ -13,6 +13,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import os from 'node:os';
 import {AsStore} from '../src/as-store.mjs';
+import {openWitnessedDb} from '../src/test-support/witnessed-db.mjs';
 const code=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const root=fs.mkdtempSync(path.join(scratch,'builtin-claim-http-'));
@@ -20,14 +21,16 @@ after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const declaration={operator:'Fixture',provider:'Fixture',data_categories:['assignment','results'],retention:'30 days',training:'none',terms:'v1'};
 const assignment=id=>({schema_version:1,request_id:id,brief:'claim fixture',inputs:[],expected_output:'report',execution_scope:'read-only'});
 
+// AsStore.reserve and commitApproval recompute the owner-approved plan digest; this fixture fixes it so it always matches.
+const plan={expected:'plan',digestOf:()=>'plan'};
 function approve(auth,name,worker='dot',replace=false,grantId='grant-'+name,resource='https://fixture.invalid/mcp') {
   auth.closeWindow();const window=auth.openWindow(worker,10),client_id='client-'+name;
   auth.admission.run(window.generation,()=>auth.upsert('Client',client_id,{client_id}));
   if(!auth.find('Grant',grantId))auth.upsert('Grant',grantId,{clientId:client_id},3600);
   const snapshot={client_id,client_name:name,redirect_uri:'https://fixture.invalid/callback',resource,scopes:'dot-bridge.read dot-bridge.work',interaction_expires_at:Date.now()+600000};
   const pairing=auth.pairingFor('interaction-'+name,snapshot,window);
-  if(!auth.reserve(pairing.code,{expected:'fixture-plan',digestOf:()=>'fixture-plan'}))throw new Error('reserve failed');
-  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan:{expected:'fixture-plan',digestOf:()=>'fixture-plan'}}),grantId,client_id};
+  if(!auth.reserve(pairing.code,plan))throw new Error('reserve failed');
+  return {...auth.commitApproval({code:pairing.code,worker,grantId,snapshot,replace,plan}),grantId,client_id};
 }
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -152,7 +155,8 @@ test('built-in revoke during awaited claim quiesce prevents a successor grant',{
   const f=await fixture(t),id='req_http_revoke_claim';await f.submit(id);
   const args={request_id:id,claimant:'run',acquisition_id:'acq'};
   assert.ok((await f.rpc(f.a,'claim',args)).claim_id);
-  const db=new DatabaseSync(f.dbFile);db.exec('PRAGMA busy_timeout=5000');t.after(()=>db.close());
+  // Aging the lease edits claims from outside the Store, so the connection needs the Store's write witness.
+  const db=openWitnessedDb(f.dbFile);db.exec('PRAGMA busy_timeout=5000');t.after(()=>db.close());
   db.prepare("UPDATE claims SET last_claim_activity_at='2000-01-01T00:00:00.000Z',lease_deadline_at='2000-01-01T00:00:00.000Z',lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id=?").run(id);
   const before=db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
   const gate=once(f.child,'message');

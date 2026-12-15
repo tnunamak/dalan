@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
+import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-'));
 const git = (dir, ...a) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -253,6 +254,11 @@ const server = http.createServer((req, res) => {
     if (corrected) return refuse();
     decided.push({ ...body, token: req.headers['x-owner-capability'] }); json(200, { request_id: RID, decision: body.decision });
   }); return; }
+  // The publication record the CLI reserves with before it sends anything: this stand-in always answers positively.
+  if (url.pathname.startsWith('/publication/') && req.method === 'POST') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
+    const body = JSON.parse(b || '{}'); res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(url.pathname === '/publication/reserve' ? { ok: true, claim: 'claim-' + body.stage, epoch: 1, op: { op_id: body.id + '~1' } } : { ok: true, recorded: true, op: { op_id: body.op_id } }));
+  }); return; }
   res.statusCode = 404; res.end('{"error":"nope"}');
 });
 await new Promise(r => server.listen(path.join(root, 'admin.sock'), r));
@@ -268,6 +274,7 @@ try {
   // Materialize is a dry-run even when the fixture owner has a standing grant.
   const fixtureConfig = path.join(home, '.config/dot-bridge/materialize.json');
   fs.mkdirSync(path.dirname(fixtureConfig), {recursive: true});
+  installFixturePublisher(fixtureConfig);
   const grantFile = (text, mode=0o600) => {
     fs.writeFileSync(fixtureConfig, text, {mode});
     fs.chmodSync(fixtureConfig, mode);
@@ -315,7 +322,7 @@ try {
   `);
   executable(ghBin,`
     const fs=require('node:fs'),{execFileSync}=require('node:child_process');
-    const args=process.argv.slice(2);
+    const args=process.argv.slice(2);${ghTargetStub('args')}
     if(args[0]==='auth') process.exit(0);
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {

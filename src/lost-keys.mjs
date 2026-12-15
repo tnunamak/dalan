@@ -8,8 +8,9 @@ export const RECOVERY_NEW_HOME = 'new_home_required';
 
 const hasTable = (db, name) => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;
 
-// Read-only. Returns a short reason when a database that needs a key has no key file, otherwise null.
-// It never creates, repairs or opens for writing anything, and it does not guess: a database it cannot read gives null.
+// Read-only. Returns { lost, detail } when a database that needs a key has no key file, otherwise null. `lost` is false when the key file is
+// missing and the database cannot be read to tell whether it needs one: that is not proof keys are lost, but it is not safe to go on either.
+// It never creates, repairs or opens for writing anything.
 export function findLostKeys({ dataRoot, configRoot }) {
   const probes = [
     [path.join(configRoot, 'as.sqlite'), path.join(configRoot, 'as-storage.key'), 'authorization storage key', db => hasTable(db, 'as_storage_meta')],
@@ -26,8 +27,8 @@ export function findLostKeys({ dataRoot, configRoot }) {
     let db;
     try {
       db = new DatabaseSync(file, { readOnly: true });
-      if (needsKey(db)) return `${what} is missing: ${keyFile}`;
-    } catch { /* an unreadable database is not evidence that keys are lost */ }
+      if (needsKey(db)) return { lost: true, detail: `${what} is missing: ${keyFile}` };
+    } catch (error) { return { lost: false, detail: `cannot verify the ${what}: the database is unreadable (${error.message}); the key file is missing: ${keyFile}` }; }
     finally { db?.close(); }
   }
   return null;

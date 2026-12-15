@@ -57,6 +57,29 @@ async function check(name, fn) {
 }
 
 try {
+  await check('a suite run from a git hook keeps fixture git writes out of the caller checkout, and fails when one lands there', async () => {
+    const git = (cwd, ...args) => execFileSync('git', args, {cwd, encoding:'utf8', env:{...process.env, GIT_DIR:undefined, GIT_CONFIG_GLOBAL:'/dev/null'}}).trim();
+    const identity = main => ['core.bare','user.name'].map(key => spawnSync('git',['config','--file',path.join(main,'.git/config'),'--get',key],{encoding:'utf8'}).stdout.trim());
+    // The caller is a linked worktree, as when a pre-commit hook or `git rebase --exec` runs the suite: git exports GIT_DIR there.
+    const caller = async name => {
+      const main = path.join(root, `${name}-main`); await fs.mkdir(main);
+      git(main, 'init', '-q'); git(main, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'base');
+      git(main, 'worktree', 'add', '-q', '--detach', path.join(root, name));
+      const gitDir = path.join(main, '.git/worktrees', name);
+      return {main, env:{GIT_DIR:gitDir, GIT_INDEX_FILE:path.join(gitDir,'index'), GIT_PREFIX:''}};
+    };
+    // What 31 suite tests do for their fixture repositories. With GIT_DIR inherited, both commands would rewrite the caller's config.
+    const fixtureWrites = `cd "$TMPDIR" && git init -q --bare fixture.git && git init -q work && git -C work config user.name Test`;
+    const hook = await caller('hook-run');
+    const clean = await (await fixture('hook-run', [fixtureWrites], hook.env)).ended;
+    assert.equal(clean.code, 0, clean.output);
+    assert.deepEqual(identity(hook.main), ['false', ''], 'a fixture write reached the caller config');
+    // A test that runs git in the checkout itself is caught after the run, so it cannot land silently.
+    const stray = await caller('stray-run');
+    const caught = await (await fixture('stray-run', ['git config user.name Test'], stray.env)).ended;
+    assert.equal(caught.code, 1, caught.output);
+    assert.match(caught.output, /SUITE CHANGED THE CALLER REPOSITORY'S GIT CONFIG .*user\.name: null -> "Test"/);
+  });
   await check('qualification executes exact original ordinals across isolated lanes and serial fallback', async () => {
     const {runTestQualification, runQualificationLane, validateQualificationReceipts} = await import('./test-segments.mjs?qualification-fixture');
     const {createHash} = await import('node:crypto');

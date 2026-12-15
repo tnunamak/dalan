@@ -11,21 +11,16 @@ import { initAsFiles } from '../src/as-files.mjs';
 import { buildDoctorLayers } from '../src/doctor-layers.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
+const sqliteGuard=new URL('./lib/sqlite-open-guard.mjs',import.meta.url).href;
 const tripwire='data:text/javascript,'+encodeURIComponent(`
-  import sqlite from 'node:sqlite';
   import fs from 'node:fs';
-  import { syncBuiltinESMExports } from 'node:module';
-  const Original=sqlite.DatabaseSync;
-  sqlite.DatabaseSync=class extends Original {
-    constructor(file,...options) {
-      if(String(file).endsWith('/bridge.db')) {
-        fs.writeFileSync(process.env.DOCTOR_DB_OPENED,'attempted');
-        throw Error('plain doctor tried to open Store');
-      }
-      super(file,...options);
+  import { guardSqliteOpens } from ${JSON.stringify(sqliteGuard)};
+  guardSqliteOpens(file=>{
+    if(String(file).endsWith('/bridge.db')) {
+      fs.writeFileSync(process.env.DOCTOR_DB_OPENED,'attempted');
+      throw Error('plain doctor tried to open Store');
     }
-  };
-  syncBuiltinESMExports();
+  });
 `);
 const args=['--import',tripwire,cli,'doctor','--json'], plainArgs=['--import',tripwire,cli,'doctor'];
 function fixture(t) {
@@ -121,13 +116,13 @@ async function withSnapshot(t,reply,run) {
   fs.writeFileSync(path.join(f.config,'operator.key'),'doctor-fixture-operator\n',{mode:0o600});
   const srv=http.createServer((req,res)=>{
     res.setHeader('Content-Type','application/json');
-    if(typeof reply==='function'){const r=reply(req);res.statusCode=r.status??200;return res.end(JSON.stringify(r.body));}
+    if(typeof reply==='function'){const r=reply(req);if(r.hang)return;res.statusCode=r.status??200;return res.end(JSON.stringify(r.body));}
     res.end(JSON.stringify(reply));
   });
   const socket=adminSocketPath(f.data);
   fs.mkdirSync(path.dirname(socket),{recursive:true,mode:0o700});
   await new Promise((resolve,reject)=>{srv.once('error',reject);srv.listen(socket,resolve);});
-  try { return await run(f); } finally { await new Promise(resolve=>srv.close(resolve)); }
+  try { return await run(f); } finally { srv.closeAllConnections(); await new Promise(resolve=>srv.close(resolve)); }
 }
 const goodSnapshot=(extra={})=>({schema_version:1,captured_at_ms:Date.now(),resource_origin:'https://doctor.invalid',
   owner_attention:{channel:'t3',state:'ready',reason:null},workers:[{name:'fixture',last_activity_age_ms:5}],port_bound:true,update_restore_marker:false,...extra});
@@ -180,6 +175,26 @@ test('P2-4: a refusal during an update or restart is named, not snapshot_unavail
       assert.equal(getLayer(report,'w2_readiness').facts.reason,reason);
     });
   }
+});
+
+test('a running service that does not answer in time is named snapshot_timed_out, and doctor does not tell the owner to update',async t=>{
+  await withSnapshot(t,()=>({hang:true}),async f=>{
+    const report=JSON.parse((await runAsync(f.env)).stdout);
+    const found=report.layers.flatMap(l=>l.findings??[]).find(x=>x.id==='snapshot_unavailable');
+    assert.equal(found?.reason,'snapshot_timed_out');
+    assert.doesNotMatch(found.remedy,/service update/,'a busy service is not an older release');
+    assert.match(found.remedy,/did not answer in time/);
+    assert.equal(report.owner_attention.reason,'snapshot_timed_out');
+    assert.equal(getLayer(report,'w2_readiness').facts.reason,'snapshot_timed_out');
+    assert.match((await runAsync(f.env,plainArgs)).stdout,/the service did not answer in time/);
+  });
+  // An older release that has no snapshot route still gets the update remedy.
+  await withSnapshot(t,()=>({status:404,body:{error:'not found'}}),async f=>{
+    const report=JSON.parse((await runAsync(f.env)).stdout);
+    const found=report.layers.flatMap(l=>l.findings??[]).find(x=>x.id==='snapshot_unavailable');
+    assert.equal(found?.reason,'snapshot_unavailable');
+    assert.match(found.remedy,/service update/);
+  });
 });
 
 // The real service: authentication, redaction, the update-window exemption and the audit line.
