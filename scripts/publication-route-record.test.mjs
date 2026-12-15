@@ -76,6 +76,14 @@ test('a record with no receipts refuses publication with route_unqualified and m
   assert.equal(sh(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '', 'nothing on the remote');
 });
 
+test('W3-02 an unqualified route refuses a branch-only publication too, with zero writes', async () => {
+  const pushesBefore = pushes(), ghBefore = ghCalls();
+  const result = await publish(recordFile('none-branch', route([], 'not_run')), {publication: 'branch'});
+  assert.equal(result.published, false); assert.equal(result.reason, 'route_unqualified'); assert.equal(result.refusal, 'route_unqualified');
+  assert.equal(result.patch_available, true);
+  assert.equal(pushes(), pushesBefore, 'no push'); assert.equal(ghCalls(), ghBefore, 'no gh call');
+});
+
 test('an amendment receipt qualifies and fences the route, and a draft opens', async () => {
   const record = route([amendment], 'qualified_fenced');
   assert.deepEqual(publicationRouteDecision(record), {qualified: true, fenced: true, reasons: []});
