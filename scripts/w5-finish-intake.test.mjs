@@ -9,6 +9,11 @@ import { constants as sqlite } from 'node:sqlite';
 const root='/fixture-w5-artifacts';
 process.env.DALAN_WORKSPACE_ROOT=root;
 const { Workspace }=await import('../src/workspace.mjs');
+// Load every module before the first test runs. Earlier tests mock fs, and on Node 24 a later top-level import
+// would run its module body (contract-versions.mjs reads package.json) while such a mock is still active.
+const { Store }=await import('../src/store.mjs');
+const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
+const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const folder=join(root,'artifacts'), id='art_00000000';
 const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
 
@@ -81,9 +86,6 @@ for(const cut of ['write','file sync','link','artifact dir sync','workspace dir 
 
 // All check facts are inserted as fictional DB observations. Nothing launches a
 // subprocess, talks to a supervisor, reads real credentials, or opens a socket.
-const { Store }=await import('../src/store.mjs');
-const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
-const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
 const BASE='1'.repeat(40), DIFF='2'.repeat(64), SEAL='art_fixture_patch';
 const SUBJECT='fixture-subject';
 const STAMP='2026-01-01T00:00:00.000Z';
