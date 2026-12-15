@@ -580,6 +580,15 @@ function refuseDefaultHomeMigration(file, authorized) {
 // A claim refused for lack of lanes: the typed JSON refusal every capacity throw shares, with the fix in it.
 const capacityFull=(worker,message,fix)=>Object.assign(new Error(JSON.stringify({error:'capacity_full',worker,message,fix})),{code:'capacity_full'});
 
+// Delivered named wakes for still-queued jobs inside the cadence window. It runs on every drain tick (500 ms) while the
+// queue is non-empty, so it must read only the window. The repeated wake_kind term is not redundant for SQLite: a partial
+// index is usable only when the query repeats its WHERE terms, and notifications_wake_time (the index with the time
+// column) is partial on IN ('submit','rewake','owner_note'). Without it the planner walks every delivered wake of the
+// subscription (100k rows on the live store, about 80 ms per tick). scripts/wake-test.mjs holds the plan.
+export const RECENT_NAMED_WAKES_SQL=`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id)
+  WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
+    AND n.wake_kind IN ('submit','rewake','owner_note')
+    AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`;
 export class Store {
   // Workers whose questions stay inside their claim instead of parking the job (v3 W2.3): a relay adapter bound to a remote
   // task registers itself here, because the remote task, not a new claim, continues after the answer.
@@ -4170,9 +4179,7 @@ export class Store {
     const probed=new Set();
     let probe=false,heldBreak=false,heldCapacity=false;
     const outstanding=this.db.prepare("SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN ('pending','sending','failed') AND wake_kind IN ('submit','rewake')");
-    const recentNamedWakes=this.db.prepare(`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id)
-      WHERE n.subscription_id=? AND n.state='delivered' AND n.wake_kind IN ('submit','rewake')
-        AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`);
+    const recentNamedWakes=this.db.prepare(RECENT_NAMED_WAKES_SQL);
     const lastWake=this.db.prepare(`SELECT max(at) at FROM (SELECT max(COALESCE(attempt_started_at,created_at)) at FROM notifications WHERE subscription_id=?1 AND state='delivered' AND wake_kind IN ('submit','rewake','owner_note')
       UNION ALL SELECT max(COALESCE(attempt_started_at,created_at)) FROM notifications WHERE subscription_id=?1 AND state='sending' AND wake_kind IN ('submit','rewake','owner_note'))`);
     let announced=0;
