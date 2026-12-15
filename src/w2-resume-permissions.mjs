@@ -1,0 +1,156 @@
+// Can a woken Claude Code turn read its Dalan result? The turn runs `claude --resume -p`, without a terminal, so a tool that
+// would ask for approval is denied. Dalan never grants a permission (no --allowedTools): it reads the owner's own Claude Code
+// settings files and says whether they already allow the one tool the wake prompt names. Fail closed: a source it cannot read,
+// a server it cannot name or a rule it cannot place means "not permitted". Sources that exist but are not files (a macOS
+// managed-preferences plist, a policyHelper program) are named in the qualification as unverified, never silently passed.
+import fs from 'node:fs';
+import path from 'node:path';
+
+/** The tool the wake prompt tells the turn to call (src/destinations/resume.mjs promptFor). */
+export const RESUME_TOOL='dalan_work_recover';
+/** The Dalan plugin's MCP server as Claude Code names it: plugin `dalan`, server `dalan`. */
+export const PLUGIN_SERVER='plugin_dalan_dalan';
+export const NOT_PERMITTED='resume_tools_not_permitted';
+export const SERVER_UNKNOWN='resume_tool_server_unknown';
+
+/** Claude Code's managed settings directories (managed-settings.json, managed-settings.d/, managed-mcp.json). */
+export function managedSettingsDirs(platform=process.platform) {
+  if(platform==='linux') return ['/etc/claude-code'];
+  if(platform==='darwin') return ['/Library/Application Support/ClaudeCode'];
+  return null; // not a platform whose managed sources this reads
+}
+const MAC_PLISTS=['/Library/Managed Preferences/com.anthropic.claudecode.plist'];
+
+class Unreadable extends Error { constructor(file) { super(`unreadable: ${file}`); this.file=file; } }
+function readJson(file) {
+  let text;
+  try { text=fs.readFileSync(file,'utf8'); } catch(error) { if(error.code==='ENOENT'||error.code==='ENOTDIR') return null; throw new Unreadable(file); }
+  try { const value=JSON.parse(text); if(value&&typeof value==='object'&&!Array.isArray(value)) return value; } catch {}
+  throw new Unreadable(file);
+}
+function listJson(dir) {
+  try { return fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort().map(name=>path.join(dir,name)); }
+  catch(error) { if(error.code==='ENOENT') return []; throw new Unreadable(dir); }
+}
+const strings=value=>Array.isArray(value)?value.filter(v=>typeof v==='string'):[];
+const exists=file=>{ try { fs.statSync(file); return true; } catch(error) { return error.code!=='ENOENT'; } };
+
+/** A `dalan mcp` server entry: the dalan command (or a node script named dalan) with `mcp` as its subcommand. */
+export function isDalanServer(entry) {
+  if(!entry||typeof entry!=='object'||typeof entry.command!=='string') return false;
+  const argv=[entry.command,...strings(entry.args)];
+  const at=argv.findIndex(a=>/^dalan(\.mjs|\.js)?$/.test(path.basename(a)));
+  return at>=0&&argv[at+1]==='mcp';
+}
+
+// Rule matching (code.claude.com/docs/en/permissions): `mcp__s` and `mcp__s__*` match every tool of server s; a glob is honored
+// in an allow rule only after a literal `mcp__s__` prefix. Deny and ask rules are matched as plain globs, so a broad one counts.
+const glob=pattern=>new RegExp('^'+pattern.split('*').map(p=>p.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$');
+const ruleName=rule=>rule.replace(/\(.*\)$/,'');
+function allows(rule,server,tool) {
+  const r=ruleName(rule);
+  if(r===`mcp__${server}`) return true;
+  const prefix=`mcp__${server}__`;
+  return r.startsWith(prefix)&&glob(r.slice(prefix.length)).test(tool);
+}
+const blocks=(rule,server,tool)=>{ const r=ruleName(rule); return r===`mcp__${server}`||glob(r).test(`mcp__${server}__${tool}`); };
+
+/** Read every settings source Claude Code would use for a session in `cwd` (null: the user and managed scope only).
+ *  configDir/home/configExplicit come from the session record (src/wake.mjs). */
+function loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}) {
+  const managed=[], unverified=[];
+  for(const dir of managedDirs) {
+    for(const file of [path.join(dir,'managed-settings.json'),...listJson(path.join(dir,'managed-settings.d'))]) {
+      const value=readJson(file); if(value) managed.push({file,value});
+    }
+  }
+  if(managed.some(s=>Object.hasOwn(s.value,'policyHelper'))) unverified.push('policyHelper');
+  if(platform==='darwin'&&MAC_PLISTS.some(exists)) unverified.push('macOS managed preferences');
+  const managedMcp=managedDirs.map(dir=>{ const file=path.join(dir,'managed-mcp.json'); return {file,value:readJson(file)}; }).filter(s=>s.value);
+  const userFile=path.join(configDir,'settings.json'), user=readJson(userFile);
+  const claudeJsonFile=configExplicit?path.join(configDir,'.claude.json'):path.join(home,'.claude.json');
+  const claudeJson=readJson(claudeJsonFile)??{};
+  const local=cwd?claudeJson.projects?.[cwd]??null:null;
+  const trusted=local?.hasTrustDialogAccepted===true;
+  const project=cwd?['settings.json','settings.local.json'].map(name=>{ const file=path.join(cwd,'.claude',name); return {file,value:readJson(file)}; }).filter(s=>s.value):[];
+  const mcpJson=cwd&&trusted?readJson(path.join(cwd,'.mcp.json')):null;
+  return {managed,managedMcp,unverified,user:user?{file:userFile,value:user}:null,userFile,claudeJson,local,trusted,project,mcpJson};
+}
+
+/** The MCP server names under which the session can reach Dalan. */
+function dalanServers(src) {
+  // Precedence low to high: user, shared project, local project, managed. Project settings count only in a trusted folder.
+  const scopes=[src.user,...(src.trusted?src.project:[]),...src.managed].filter(Boolean).map(s=>s.value);
+  const plugins={}; for(const s of scopes) Object.assign(plugins,s.enabledPlugins&&typeof s.enabledPlugins==='object'?s.enabledPlugins:{});
+  const names=new Set();
+  if(Object.entries(plugins).some(([key,on])=>on===true&&/^dalan@/.test(key))) names.add(PLUGIN_SERVER);
+  const add=servers=>{ for(const [name,entry] of Object.entries(servers&&typeof servers==='object'?servers:{})) if(isDalanServer(entry)) names.add(name); };
+  for(const s of src.managedMcp) add(s.value.mcpServers);
+  add(src.claudeJson.mcpServers); add(src.local?.mcpServers);
+  if(src.mcpJson) {
+    const all=scopes.some(s=>s.enableAllProjectMcpServers===true)||src.local?.enableAllProjectMcpServers===true;
+    const on=new Set([...scopes.flatMap(s=>strings(s.enabledMcpjsonServers)),...strings(src.local?.enabledMcpjsonServers)]);
+    const off=new Set([...scopes.flatMap(s=>strings(s.disabledMcpjsonServers)),...strings(src.local?.disabledMcpjsonServers)]);
+    for(const [name,entry] of Object.entries(src.mcpJson.mcpServers??{})) if((all||on.has(name))&&!off.has(name)&&isDalanServer(entry)) names.add(name);
+  }
+  return [...names].sort();
+}
+
+const permissionsOf=s=>s?.value?.permissions&&typeof s.value.permissions==='object'?s.value.permissions:{};
+
+/** {ok:true, servers, unverified, qualification} when every Dalan server the session can reach lets the woken turn call
+ *  RESUME_TOOL without a prompt; else {ok:false, reason, detail, fix}. `fix` names the exact allow rule to add. */
+export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,platform=process.platform,
+  managedDirs=managedSettingsDirs(platform)}) {
+  if(!managedDirs) return {ok:false,reason:NOT_PERMITTED,detail:`managed settings on ${platform} are not read`,fix:null};
+  if(typeof configDir!=='string'||(!configExplicit&&typeof home!=='string'))
+    return {ok:false,reason:SERVER_UNKNOWN,detail:'no Claude Code config recorded for this session',fix:'Start a Claude Code session with Dalan, then try again.'};
+  let src;
+  try { src=loadSources({configDir,home,configExplicit,cwd,managedDirs,platform}); }
+  catch(error) { if(error instanceof Unreadable) return {ok:false,reason:NOT_PERMITTED,detail:error.message,fix:null}; throw error; }
+  const servers=dalanServers(src);
+  if(!servers.length) return {ok:false,reason:SERVER_UNKNOWN,detail:'no Dalan MCP server or plugin is enabled for this session',
+    fix:`Install the Dalan plugin, or run: claude mcp add --scope user dalan -- "$(command -v dalan)" mcp`};
+  const managedOnly=src.managed.some(s=>s.value.allowManagedPermissionRulesOnly===true);
+  const bypassDisabled=src.managed.some(s=>permissionsOf(s).disableBypassPermissionsMode==='disable');
+  const projects=src.project.map(s=>({...s,trusted:src.trusted}));
+  const ruleSources=[...src.managed.map(s=>({...s,managed:true,trusted:true})),...(src.user?[{...src.user,trusted:true}]:[]),...projects];
+  // Deny and ask hold from every readable source (an ask cannot be answered without a terminal); allow only where Claude Code
+  // would honor it: managed always, user and trusted project unless managed rules are the only ones.
+  const stop=[], allow=[];
+  for(const s of ruleSources) {
+    const p=permissionsOf(s);
+    for(const rule of [...strings(p.deny),...strings(p.ask)]) stop.push({rule,file:s.file});
+    if(s.trusted&&(s.managed||!managedOnly)) for(const rule of strings(p.allow)) allow.push({rule,file:s.file});
+  }
+  // defaultMode precedence: managed over project over user; bypassPermissions counts only from an honored source.
+  const modeSource=[...src.managed].reverse().find(s=>permissionsOf(s).defaultMode)??
+    [...(src.trusted&&!managedOnly?src.project:[])].reverse().find(s=>permissionsOf(s).defaultMode)??
+    (!managedOnly&&permissionsOf(src.user).defaultMode?src.user:null);
+  const bypass=!bypassDisabled&&permissionsOf(modeSource).defaultMode==='bypassPermissions';
+  const missing=[];
+  for(const server of servers) {
+    const denied=stop.find(r=>blocks(r.rule,server,RESUME_TOOL));
+    if(denied) return {ok:false,reason:NOT_PERMITTED,detail:`${denied.file} denies or asks for ${denied.rule}`,
+      fix:`Remove ${denied.rule} from ${denied.file}`};
+    if(!bypass&&!allow.some(r=>allows(r.rule,server,RESUME_TOOL))) missing.push(`mcp__${server}__${RESUME_TOOL}`);
+  }
+  if(missing.length) {
+    const where=managedOnly?'the managed settings':src.userFile;
+    return {ok:false,reason:NOT_PERMITTED,detail:managedOnly?'only managed permission rules apply':`no allow rule for ${missing.join(', ')}`,
+      fix:`Add ${missing.map(r=>JSON.stringify(r)).join(' and ')} to permissions.allow in ${where}`};
+  }
+  return {ok:true,servers,unverified:src.unverified,
+    qualification:src.unverified.length?`allowed by settings files; unverified: ${src.unverified.join(', ')}`:'allowed by settings files'};
+}
+
+/** The distinct Claude Code configs named in the session records (src/wake.mjs readRecords), for the `dalan wake on` check. */
+export function recordedClaudeConfigs(records) {
+  const seen=new Map();
+  for(const r of records??[]) {
+    if(typeof r?.config_dir!=='string') continue;
+    const c={configDir:r.config_dir,home:typeof r.home==='string'?r.home:null,configExplicit:r.config_explicit===true};
+    seen.set(JSON.stringify([c.configDir,c.configExplicit,c.configExplicit?null:c.home]),c);
+  }
+  return [...seen.values()];
+}

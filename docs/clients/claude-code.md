@@ -42,7 +42,7 @@ dalan wake on
 
 A job handed over from a session then resumes that session after it has ended, with a short message naming the job. It never resumes a session that is still open, and never more than 2 times per chain of jobs, and 4 per session and 8 in all per 24 hours. The result stays in the inbox either way, and a wake never marks it as read or decided. Pass `return_to: "none"` on a job to opt that job out. Turn it off with `dalan wake off`; `dalan status --json` shows the switch and the last wake.
 
-The resumed turn runs without a terminal, so allow `dalan_result` and `dalan_inbox` for that project, or the turn cannot read the result. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
+The resumed turn runs without a terminal, so your settings must already allow the tool the wake names: add `mcp__plugin_dalan_dalan__dalan_work_recover` (or, for a server you added yourself, `mcp__<name>__dalan_work_recover`) to `permissions.allow` in `~/.claude/settings.json`. Without it `dalan wake on` and each wake refuse with `resume_tools_not_permitted`, and the result waits in the inbox. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
 
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 

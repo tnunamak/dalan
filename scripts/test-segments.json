@@ -745,5 +745,7 @@
   "node --test src/w1-store-witness.test.mjs",
   "node --test src/w1-seats.test.mjs",
   "node scripts/status-read-cache-test.mjs",
-  "node scripts/status-query-plan-test.mjs"
+  "node scripts/status-query-plan-test.mjs",
+  "node --test scripts/w2-resume-permissions-test.mjs",
+  "node --test scripts/w2-resume-fetch-http-test.mjs"
 ]

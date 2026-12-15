@@ -7,7 +7,8 @@ import {W2_OWNER,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed}
   from './w2-host-receipt.mjs';
 import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
-import {ISOLATION,depairInstallation,describeInstallation,pairInstallation} from './w2-installation.mjs';
+import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,pairInstallation} from './w2-installation.mjs';
+import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
 
 export const WAKE_HARNESS='claude';
@@ -21,8 +22,10 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
 
 // `autoContinuationEnabled` is the release switch of src/w2-auto-continuation.mjs. Production passes nothing, so every
 // start path refuses while it is false; only a test's scratch store passes true to drive the start path.
+// `resumeConfigs()` lists the Claude Code configs the session records name; `checkResumeTools` reads their settings files.
 export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,resumeCli,stateDir,talk=talkToRunner,
-  bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED}) {
+  bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED,
+  resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings}) {
   const switchOn=autoContinuationEnabled===true;
   const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
   const binding=route=>db.prepare("SELECT * FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route=?").get(W2_OWNER,route);
@@ -91,11 +94,17 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const p=currentOwnerPolicy(db,W2_OWNER);
     if(!p||!canonicalTimeZone(p.timeZone)) return {ok:false,reason:'policy_missing',fix:'dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
     if(!installation()) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
+    // A woken turn has no terminal, so its settings must already allow the read the wake prompt names. Each recorded Claude
+    // config is checked on its own (user and managed scope); one that passes is enough here, and deliver checks each session.
+    const resumeTools=resumeConfigs().map(c=>({config_dir:c.configDir,...checkResumeTools({...c,cwd:null})}));
+    if(!resumeTools.some(r=>r.ok)) return {ok:false,reason:resumeTools[0]?.reason??SERVER_UNKNOWN,
+      fix:resumeTools[0]?.fix??'Start a Claude Code session with Dalan once, then run dalan wake on again.',resume_tools:resumeTools};
     tx(()=>{
       effects.bind({owner:W2_OWNER,kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
       effects.bind({owner:W2_OWNER,kind:'continue',route:CLARIFY_ROUTE,enabled:clarify===true,maxUnitCost:1});
+      clearInstallationHold(db,{installationId:installation().installationId});
     });
-    return {ok:true,...status()};
+    return {ok:true,...status(),resume_tools:resumeTools};
   }
 
   /** `dalan wake off`: every binding off in one transaction. Each bump fences starts that are reserved but not yet accepted. */
@@ -133,6 +142,13 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const transcript=target?.state==='active'?target.record?.transcript_path:null;
     const stopGeneration=transcript?readStopGeneration(sessionId,transcript):null;
     if(!stopGeneration) return {state:'held',reason:'inbox_only:session_stop_unknown'};
+    // After the switch, policy and installation: a held installation, then this session's own settings files.
+    const hold=installationHold(db,l.installation.installationId);
+    if(hold) return {state:'held',reason:`inbox_only:${hold.reason}`};
+    const rec=target.record;
+    if(typeof rec.cwd!=='string') return {state:'held',reason:'inbox_only:resume_tool_server_unknown'};
+    const tools=checkResumeTools({configDir:rec.config_dir,home:rec.home,configExplicit:rec.config_explicit===true,cwd:rec.cwd});
+    if(!tools.ok) return {state:'held',reason:`inbox_only:${tools.reason}`};
     // The claim binds the route enabled at unit cost 1; the key names the generation that bind leaves.
     const b=binding(route);
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;

@@ -51,7 +51,7 @@ Not enabled in this release: `dalan wake on` is refused with `auto_continuation_
 
 One wake per result: the resume send and a native `dalan_delegate` follower reserve through the W2 ledger (`src/w2-effects.mjs`), which keeps one effect per occurrence; the loser does nothing. Caps are 2 wakes per chain of jobs, and 4 per session and 8 per owner in 24 hours (fixed in the ledger; an uncertain send counts); over a cap the job's delivery says so and the result waits in the inbox. A wake is delivery evidence only: it never marks a result consumed or decided.
 
-Gaps: the resumed turn runs non-interactively, so a tool that needs approval is denied until the owner allows `dalan_result` and `dalan_inbox` in that project.
+The resumed turn runs non-interactively, so a tool that needs approval is denied. Dalan never grants a permission: `dalan wake on` and each wake read the owner's Claude Code settings files (user, the session's project when its folder is trusted, and managed settings) and refuse unless they already allow the tool the wake prompt names, `mcp__<server>__dalan_work_recover` (`resume_tools_not_permitted`; `resume_tool_server_unknown` when no Dalan server or plugin is enabled). The refusal names the exact rule, for the plugin `mcp__plugin_dalan_dalan__dalan_work_recover`. A managed policyHelper or a macOS managed-preferences plist cannot be read, so the qualification names it as unverified. A woken turn that reads nothing for that request within 10 minutes leaves `resume_no_fetch` on its wake, and wakes stop until the owner runs `dalan wake on` again.
 
 ## Not built
 

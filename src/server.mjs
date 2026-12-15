@@ -32,7 +32,9 @@ import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
+import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
@@ -1287,7 +1289,7 @@ const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const w2Wake=createW2Wake({store,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
-  stateDir:path.join(dataDir,'w2-installation')});
+  stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir))});
 const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWaiter,log,crashAt,exit:code=>process.exit(code),
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
@@ -1296,6 +1298,9 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   wakeGate:createWakeGate({configDir,qualified:()=>w2Wake.live().ok})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
+// A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.
+setInterval(()=>{ try { const n=store.inTransaction(()=>sweepResumeFetch(store.db,{now:store.nowMs()})); if(n) log({kind:'w2_resume_no_fetch',effects:n}); }
+  catch(error) { log({kind:'w2_resume_fetch_sweep_failed',reason:error.message}); } },60000).unref();
 // Each worker notification has one durable delivery owner. Extra HTTP waits
 // observe the same terminal row without competing to settle that delivery.
 const terminalWaiters=new Map();
@@ -3212,6 +3217,8 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
+      // Any read of this request, peek and recover reads included, ends a woken turn's fetch watch (src/w2-host-receipt.mjs).
+      try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); }
       const heldRead=heldView(store.db,requestId);
       if(heldRead) { adminOwner(req,requestId); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,

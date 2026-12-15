@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
-import {authenticateInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
+import {authenticateInstallation,holdInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
 
 /** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
 export const DELIVERY_ATTEMPTS=3;
@@ -32,7 +32,41 @@ export function migrateW2HostReceipt(db) {
     CREATE INDEX IF NOT EXISTS w2_host_receipts_effect ON w2_host_receipts(effect_key);
     CREATE TABLE IF NOT EXISTS w2_host_attempts(effect_key TEXT NOT NULL, attempt_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS w2_host_attempts_effect ON w2_host_attempts(effect_key,attempt_ms);
+    CREATE TABLE IF NOT EXISTS w2_resume_fetch_watch(
+      effect_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, installation_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
+      deadline_ms INTEGER NOT NULL, fetched_ms INTEGER, missed_ms INTEGER);
+    CREATE INDEX IF NOT EXISTS w2_resume_fetch_watch_open ON w2_resume_fetch_watch(request_id) WHERE fetched_ms IS NULL AND missed_ms IS NULL;
   `);
+}
+
+/** How long a woken turn has to read the result or question it was woken for (named default; v3 is silent). */
+export const RESUME_FETCH_WINDOW_MS=10*60*1000;
+export const RESUME_NO_FETCH='resume_no_fetch';
+
+/** A verified turn_started starts a watch: the woken turn must read that request within RESUME_FETCH_WINDOW_MS. */
+function watchResumeFetch(db,row,now) {
+  db.prepare('INSERT OR IGNORE INTO w2_resume_fetch_watch VALUES(?,?,?,?,?,NULL,NULL)')
+    .run(row.effect_key,row.request_id,row.installation_id,now,now+RESUME_FETCH_WINDOW_MS);
+}
+
+/** An owner read of a request (`/get`, including the recover read). Any reader of the id ends the watch: this proves that a
+ *  fetch was absent, not which turn fetched. Keeps no transcript text. */
+export function noteResumeFetch(db,{requestId,now}) {
+  return db.prepare('UPDATE w2_resume_fetch_watch SET fetched_ms=? WHERE request_id=? AND fetched_ms IS NULL AND missed_ms IS NULL')
+    .run(now,requestId).changes;
+}
+
+/** Close every watch past its deadline with no fetch: the effect records the typed reason (its state stays turn_started) and
+ *  the installation is held unqualified, so wakes stop until the owner runs `dalan wake on` again. */
+export function sweepResumeFetch(db,{now}) {
+  requireTransaction(db);
+  const missed=db.prepare('SELECT * FROM w2_resume_fetch_watch WHERE fetched_ms IS NULL AND missed_ms IS NULL AND deadline_ms<=?').all(now);
+  for(const w of missed) {
+    db.prepare('UPDATE w2_resume_fetch_watch SET missed_ms=? WHERE effect_key=?').run(now,w.effect_key);
+    db.prepare("UPDATE w2_effects SET reason=? WHERE effect_key=? AND state='turn_started'").run(RESUME_NO_FETCH,w.effect_key);
+    holdInstallation(db,{installationId:w.installation_id,reason:RESUME_NO_FETCH,effectKey:w.effect_key,now});
+  }
+  return missed.length;
 }
 
 /** The stop generation of a stopped session: its id and the uuid of its transcript's last record, as one digest. A session
@@ -131,7 +165,8 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
     payload.installation_id,payload.incarnation,payload.kid,payload.stage,source,signed.payload_b64,signed.signature,
     NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
   if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
-  applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
+  const promoted=applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
+  if(promoted&&payload.stage==='turn_started') watchResumeFetch(db,row,now);
   return {ok:true,replayed:false,stage:payload.stage,state:effectRow(db,row.effect_key).state};
 }
 

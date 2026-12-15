@@ -16,7 +16,8 @@ const T0=Date.UTC(2026,11,15,3,0,0);
 const SESSION='11111111-2222-4333-8444-555555555555';
 
 // Tests that drive the start path pass the release switch on in their scratch store; production passes nothing (off).
-function bridge(t,runnerOpts={},{autoContinuationEnabled=true}={}) {
+// The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
+function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
@@ -29,7 +30,9 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true}={}) {
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
   const runner=fakeRunner(w,typeof runnerOpts==='function'?runnerOpts({transcript}):runnerOpts);
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
-    ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript}}:{state:'unknown'}});
+    ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
+    resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
+    inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
   const finished=(requestId,eventId)=>db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
@@ -206,4 +209,63 @@ test('after wake off then on, an older job of a session bound before off is not 
   assert.equal((await d.d.send(d.item,{started:{attempt_id:'x'}})).state,'delivered','a job submitted after wake on is woken');
   assert.equal(runner.calls.ownerTurns,2);
   assert.equal(sessionBinding().enabled,1,'derived again by the new job');
+});
+
+// P2: a woken turn has no terminal, so the owner's own settings must already allow the read the wake prompt names.
+test('wake on checks each recorded Claude config on its own: one that passes is enough, none or no record refuses', async t => {
+  const results={'/a/.claude':{ok:false,reason:'resume_tools_not_permitted',fix:'Add "mcp__dalan__dalan_work_recover" to permissions.allow in /a/.claude/settings.json'},
+    '/b/.claude':{ok:true,servers:['dalan']}};
+  let configs=[], seen=[];
+  const {wake,db}=bridge(t,{},{resume:{resumeConfigs:()=>configs,checkResumeTools:c=>{ seen.push(c);return results[c.configDir]; }}});
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'});
+  const master=()=>db.prepare("SELECT enabled FROM w2_bindings WHERE route='harness:claude'").get()?.enabled;
+  let out=wake.on();
+  assert.equal(out.ok,false); assert.equal(out.reason,'resume_tool_server_unknown'); assert.match(out.fix,/Start a Claude Code session/);
+  assert.equal(master(),undefined,'nothing bound');
+  configs=[{configDir:'/a/.claude',home:'/a'}];
+  out=wake.on();
+  assert.equal(out.ok,false); assert.equal(out.reason,'resume_tools_not_permitted'); assert.equal(out.fix,results['/a/.claude'].fix);
+  assert.equal(master(),undefined,'nothing bound');
+  configs=[{configDir:'/a/.claude',home:'/a'},{configDir:'/b/.claude',home:'/b'}];
+  out=wake.on();
+  assert.equal(out.ok,true,'a stale or unready config does not block the others');
+  assert.deepEqual(out.resume_tools.map(r=>[r.config_dir,r.ok]),[['/a/.claude',false],['/b/.claude',true]]);
+  assert.equal(master(),1);
+  assert.ok(seen.every(c=>c.cwd===null),'wake on reads the user and managed scope only');
+});
+
+test('deliver checks the session\'s own settings (its cwd, config and home) after the switch, policy and installation', async t => {
+  let verdict={ok:false,reason:'resume_tools_not_permitted'}, seen=null;
+  const {wake,deliver,runner,db}=bridge(t,{},{resume:{checkResumeTools:c=>{ if(c.cwd) seen=c;return c.cwd?verdict:{ok:true}; }}});
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const held=await deliver('req1','n1');
+  assert.equal(held.state,'held'); assert.equal(held.reason,'inbox_only:resume_tools_not_permitted');
+  assert.deepEqual(seen,{configDir:'/owner/.claude',home:'/owner',configExplicit:false,cwd:'/owner/proj'});
+  assert.equal(runner.calls.ownerTurns,0); assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing reserved');
+  verdict={ok:true};
+  assert.equal((await deliver('req2','n2')).state,'delivered');
+});
+
+test('a woken turn that never reads its request leaves resume_no_fetch on the effect and stops wakes until wake on', async t => {
+  const {wake,deliver,runner,db,store,w}=bridge(t);
+  const {noteResumeFetch,sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  const sweep=()=>store.inTransaction(()=>sweepResumeFetch(db,{now:w.clock.now}));
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  assert.equal((await deliver('req1','n1')).state,'delivered');
+  assert.equal((await deliver('req2','n2')).state,'delivered');
+  assert.equal(noteResumeFetch(db,{requestId:'req1',now:w.clock.now}),1,'the first turn read its result');
+  w.clock.now+=RESUME_FETCH_WINDOW_MS-1; assert.equal(sweep(),0,'inside the window nothing is decided');
+  w.clock.now+=1; assert.equal(sweep(),1,'only the turn that read nothing');
+  const effect=id=>db.prepare('SELECT state,reason FROM w2_effects WHERE request_id=?').get(id);
+  assert.deepEqual({...effect('req2')},{state:'turn_started',reason:'resume_no_fetch'});
+  assert.notEqual(effect('req1').reason,'resume_no_fetch');
+  assert.equal(wake.status().installation.qualified,false);
+  assert.match(wake.status().installation.qualification,/resume_no_fetch/);
+  assert.equal(noteResumeFetch(db,{requestId:'req2',now:w.clock.now}),0,'a late read does not reopen it');
+  const held=await deliver('req3','n3');
+  assert.equal(held.reason,'inbox_only:resume_no_fetch'); assert.equal(runner.calls.ownerTurns,2);
+  assert.equal(sweep(),0,'decided once');
+  wake.on();
+  assert.equal(wake.status().installation.qualified,true,'wake on clears the hold');
+  assert.equal((await deliver('req4','n4')).state,'delivered');
 });
