@@ -6,21 +6,38 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {attemptRef} from '../src/continuing-events.mjs';
 
+// The host caller packages under integrations/harnesses (claude and codex map to claude-code-terminal and codex-lane).
+// Each has a record that shows it unqualified and why (v3:337, v3:430). Like a reserved route, none is required of its
+// partners, so the wave plans no pairing for it until the owner has a real run to record. No host is ever qualified here.
+export const HOST_CALLER_ROUTES = {
+  gemini: 'missing actor: no signed-in Gemini CLI actor exists (a paid API key only)',
+  goose: 'missing receipt: no Goose caller run is recorded',
+  amp: 'missing receipt: no Amp caller run is recorded',
+  kiro: 'missing receipt: no Kiro caller run is recorded',
+  factory: 'missing receipt: no Factory caller run is recorded',
+  cursor: 'missing receipt: no Cursor caller run is recorded',
+  copilot: 'missing receipt: no Copilot CLI caller run is recorded',
+  opencode: 'observed, not qualified: the 2026-12-14 OpenCode v2.5.0 caller run passed load, offer and recover, and no qualification receipt exists',
+  pi: 'observed, not qualified: the 2026-12-14 Pi 1.10.0 caller run passed load, offer and recover, and no qualification receipt exists',
+};
 export const ROUTE_IDS = ['chatgpt-dots', 'muse-hosted', 'claude-code-terminal', 'codex-lane',
-  't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli'];
+  't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli', ...Object.keys(HOST_CALLER_ROUTES)];
 export const WORKER_ROUTES = ['chatgpt-dots', 'muse-hosted'];
 export const WORKER_NAMES = {'chatgpt-dots': 'dot', 'muse-hosted': 'muse'};
-export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane', 't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli'];
+export const REQUESTER_ROUTES = ['claude-code-terminal', 'codex-lane', 't3-child-worker-a', 't3-child-worker-b', 'mcp-stdio', 'cli',
+  ...Object.keys(HOST_CALLER_ROUTES)];
 // A route that may not be run is not required of its partners: each caller pairing qualifies its own route
 // (v3 Amendment 10). The reserved route itself stays unqualified, with this reason, until the owner allows a run.
 export const RESERVED_ROUTES = {
   'codex-lane': 'no Codex caller run is allowed while Codex is reserved for other work (v3 Amendment 10); the Codex caller proof (v3:337) stays open until the owner allows one small Codex run',
+  ...HOST_CALLER_ROUTES,
 };
 // The workers each requester route is paired with, pinned here so a record cannot shrink its own scope. A T3 child is
 // the ACP facade bound to one worker (DOT_ACP_WORKER), so it pairs with that worker only.
 export const REQUESTER_PAIRINGS = {
   'claude-code-terminal': WORKER_ROUTES, 'codex-lane': WORKER_ROUTES, 'mcp-stdio': WORKER_ROUTES, 'cli': WORKER_ROUTES,
   't3-child-worker-a': ['chatgpt-dots'], 't3-child-worker-b': ['muse-hosted'],
+  ...Object.fromEntries(Object.keys(HOST_CALLER_ROUTES).map(host => [host, WORKER_ROUTES])),
 };
 /** The routes a route is paired with: a requester's pinned workers, or every unreserved requester that names the worker. */
 export const partnersOf = (routeId, role) => role === 'worker'
@@ -34,6 +51,7 @@ const OWNER_API = ['submit_work', 'wait_for_result', 'read_result', 'question_an
 export const ROUTE_ADAPTER_IDS = {
   'chatgpt-dots': 'mcp', 'muse-hosted': 'mcp', 'claude-code-terminal': 'mcp', 'codex-lane': 'mcp', 'mcp-stdio': 'mcp',
   'cli': 'cli', 't3-child-worker-a': 't3-acp-facade', 't3-child-worker-b': 't3-acp-facade',
+  ...Object.fromEntries(Object.keys(HOST_CALLER_ROUTES).map(host => [host, 'mcp'])),
 };
 export const ROUTE_CAPABILITIES = {
   't3-child-worker-a': ACP, 't3-child-worker-b': ACP, 'cli': OWNER_API, 'mcp-stdio': [...OWNER_API, 'native_tasks_delegate'],
@@ -303,7 +321,8 @@ export const ROUTE_NAMES = {
   'codex-lane': /\bCodex\b/i,
 };
 // v3:284: other surfaces (Cursor, Devin, other Claude and Codex modes, ChatGPT surfaces, the Muse gadget) stay unqualified
-// for this release unless a named route gets its own record. None has a record, so any present claim about one fails.
+// for this release unless a named route gets its own record. A host caller record shows it unqualified, so any present
+// claim about one still fails.
 // The list: every requester client `dalan setup` knows (src/requester-client-profile.mjs) that has no route record,
 // the surfaces v3:284 names and the hosts of v3 Rv3-A (v3:416). A test keeps the setup clients in this list.
 export const UNRECORDED_SURFACES = {
