@@ -74,7 +74,8 @@ test('the opt-in never widens a read-only grant or a paged read', () => {
 
 test('withheld sensitive files stay refused with the opt-in until they are proven absent', () => {
   plan({ checks: {}, check_read_scope: 'repository' });
-  // A hard-sensitive file and an owner sensitive_paths entry are both recorded as scope_excluded at admission.
+  // Inside a build's scope, a hard-sensitive file and an owner sensitive_paths entry are recorded as scope_excluded at
+  // admission. Outside the scope the check sandbox masks them instead (host-check-withheld-claim-test section 3b).
   for (const withheld of ['.env', 'plans/pricing.csv']) {
     const assignment = build({ scope_excluded: [{ path: withheld }] });
     assert.match(String(hostCheckRefusal(assignment, null, null, null, false)), ISOLATION, withheld);

@@ -51,6 +51,10 @@ fs.mkdirSync(path.join(repo, 'keys'));
 fs.writeFileSync(path.join(repo, 'keys/server.pem'), 'PEM-BODY\n');
 git('add', '.'); git('commit', '-qm', 'second sensitive file');
 const baseTwo = git('rev-parse', 'HEAD');
+fs.mkdirSync(path.join(repo, 'cert.pem'));
+fs.writeFileSync(path.join(repo, 'cert.pem/inner.txt'), 'ANCESTOR_SECRET\n');
+git('add', '.'); git('commit', '-qm', 'a file under a directory named like a key');
+const baseThree = git('rev-parse', 'HEAD');
 writeOwnerHostChecks(home, 'example-owner/fixture', { default: { argv: [NODE, 'test/probe.js'], timeout_ms: 30000, output_bytes: 65536 } });
 fs.writeFileSync(path.join(config, 'oauth.env'), `OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${jwksPort}/jwks\nOAUTH_ALLOWED_SUBJECTS=dot\n`, { mode: 0o600 });
 fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ default_execution: 'host', workers: { dot: { workspaceAllowed: true, connections: [{ issuer, subject: 'dot', client_id: 'fixture-client' }], repos: ['example-owner/fixture'] } } }), { mode: 0o600 });
@@ -96,6 +100,12 @@ try {
     const stored = mutate(admitted);
     submit(stored);
     return { id: request_id, admitted: stored };
+  };
+  const openScoped = (base, scope_paths) => {
+    const request_id = `req_${randomUUID()}`;
+    const admitted = validateSubmission({ schema_version: 1, request_id, brief: 'Run checks.', expected_output: 'Patch', execution_scope: 'implementation', scope_paths, inputs: [{ github_repo: 'example-owner/fixture', base_sha: base }] }, { worker: 'dot' });
+    submit(admitted);
+    return { id: request_id, admitted };
   };
 
   // Actual owner wire: only an opted-in, quiet continuing read-only job retains root scope.
@@ -236,6 +246,23 @@ try {
     assert.match(withheldRan.output_preview, /OUTSIDE_SCOPE_READ_OK/);
     assert.ok(!withheldRan.output_preview.includes('SECRET_A'));
     await finish(withheld.id, withheldClaim.claim_id);
+
+    // A real narrowed submission withholds nothing outside its scope; the check sandbox masks those sensitive files instead.
+    // The worker rewrites its in-scope test to print every file it can reach: the opt-in shows README.md and no secret.
+    const scoped = openScoped(baseThree, ['test']);
+    assert.deepEqual(scoped.admitted.scope_paths, ['test']);
+    const scopedClaim = await call('claim', { request_id: scoped.id, claimant: 'dot' });
+    assert.deepEqual(scopedClaim.available_checks, ['default'], `opted-in narrowed build advertises the check: ${scopedClaim.host_execution_unavailable_reason}`);
+    const LEAK = `const fs=require('fs');for(const p of ['README.md','.env','keys/server.pem','cert.pem/inner.txt'])try{console.log(p+'='+fs.readFileSync(p,'utf8').trim())}catch(e){console.log(p+'!'+e.code)}`;
+    const leakPatch = `diff --git a/test/probe.js b/test/probe.js\n--- a/test/probe.js\n+++ b/test/probe.js\n@@ -1 +1 @@\n-${PROBE}\n\\ No newline at end of file\n+${LEAK}\n`;
+    await call('apply_patch', { request_id: scoped.id, claim_id: scopedClaim.claim_id, patch: leakPatch });
+    const leaked = await call('run_check', { request_id: scoped.id, claim_id: scopedClaim.claim_id, check_id: 'default' });
+    assert.equal(leaked.exit_code, 0, JSON.stringify(leaked));
+    assert.match(leaked.output_preview, /README\.md=readme/);
+    for (const secret of ['SECRET_A', 'PEM-BODY', 'ANCESTOR_SECRET']) assert.ok(!leaked.output_preview.includes(secret), `${secret} reached the check: ${leaked.output_preview}`);
+    // A job with a sealed patch stores a blocked finish only when it is sent again.
+    assert.equal((await finish(scoped.id, scopedClaim.claim_id)).reason, 'sealed_patch_is_completed');
+    await finish(scoped.id, scopedClaim.claim_id);
   } finally {
     fs.writeFileSync(checksFile, ownerPlan);
   }
