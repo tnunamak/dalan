@@ -210,9 +210,11 @@ try {
     const fakeGh = path.join(root, 'fake-gh');
     executable(fakeGh, `require('node:fs').appendFileSync(${JSON.stringify(helperLog)},JSON.stringify([process.argv.slice(2),process.env.GH_CONFIG_DIR])+'\\n');if(process.argv[4]==='get'&&!require('node:fs').readFileSync(0,'utf8').includes('nothing-here'))console.log('username=x-access-token\\npassword=publisher-fixture');`);
     const credential = readPublisherCredential(grantFile);
-    const env = publisherGitEnv(credential, { ...process.env, HOME: home, GH_TOKEN: 'shared-login-fixture' }, fakeGh);
+    // The test runner sets GIT_CONFIG_GLOBAL=/dev/null; point it at the fixture's global config so git really reads the rewrite.
+    const callerEnv = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig') };
+    const env = publisherGitEnv(credential, { ...callerEnv, GH_TOKEN: 'shared-login-fixture' }, fakeGh);
     const realGit = (args, options = {}) => spawnSync('git', args, { encoding: 'utf8', env, ...options });
-    assert.equal(spawnSync('git', ['ls-remote', '--get-url', remote], { encoding: 'utf8', env: { ...process.env, HOME: home } }).stdout.trim(), 'git@github.com:example-owner/example-repo.git', 'the fixture global config does rewrite');
+    assert.equal(spawnSync('git', ['ls-remote', '--get-url', remote], { encoding: 'utf8', env: callerEnv }).stdout.trim(), 'git@github.com:example-owner/example-repo.git', 'the fixture global config does rewrite');
     assert.equal(realGit(['ls-remote', '--get-url', remote]).stdout.trim(), remote, 'the publisher env ignores the global rewrite');
     assert.equal(spawnSync('git', ['init', '-q', clone]).status, 0);
     assert.equal(spawnSync('git', ['-C', clone, 'config', 'url.git@github.com:.insteadOf', 'https://github.com/']).status, 0);
