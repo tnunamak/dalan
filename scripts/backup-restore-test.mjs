@@ -182,6 +182,11 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   fs.rmSync(path.join(dir, 'witness.key'));
   await restoreFail(home, second, 'restore_witness_invalid');
   fs.writeFileSync(path.join(dir, 'witness.key'), key, { mode: 0o600 });
+  // A checkpoint whose predecessor has gone cannot be shown to follow it, so it is not trusted either.
+  const firstCheckpoint = path.join(dir, 'checkpoint-0000000001.json'), firstText = fs.readFileSync(firstCheckpoint, 'utf8');
+  fs.rmSync(firstCheckpoint);
+  await restoreFail(home, second, 'restore_witness_invalid');
+  fs.writeFileSync(firstCheckpoint, firstText, { mode: 0o600 });
   // A copy made by an earlier Dalan has no checkpoint at all.
   const noWitness = fs.mkdtempSync(path.join(scratch, 'no-witness-'));
   fs.cpSync(witnessDir(home), path.join(noWitness, 'w'), { recursive: true });
