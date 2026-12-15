@@ -44,7 +44,7 @@ const wakeOn=on=>wake.setWake(configDir,'claude',on);
 // in-memory database (the ledger's own gates are tested in w2-effects-test; here quiet hours and installation are open).
 function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const held=new Map(), retired=[], entries=new Set(), rows=new Map(), readyAt=new Map();
-  const db=new DatabaseSync(':memory:'); migrateW2Effects(db);
+  const db=new DatabaseSync(':memory:'); migrateW2Effects(db); db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
   // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).

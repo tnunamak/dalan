@@ -18,6 +18,7 @@ const recordedParent=JSON.stringify({harness:'fixture',session_id:'session-100',
 function effectLedger(gates={check:()=>null}) {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
   const w2Effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
   // The owner turned wake on (v3:434: only a job submitted after that derives a session binding).
   w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
@@ -202,4 +203,47 @@ test('without the effect ledger no wake starts',async()=>{
   const out=await dest.send(f.item,{started});
   assert.deepEqual([out.state,out.reason],['suppressed','inbox_only:ledger_unavailable']);
   assert.equal(f.calls.length,0);
+});
+
+const SUBAGENT='sg_'+'R'.repeat(26);
+const tail=(f,args)=>f.calls[0].prompt.endsWith(JSON.stringify(args)+'.');
+
+test('the wake prompt names the job\'s stored consumer, and none for an unnamed-legacy job',async()=>{
+  let f=fixture(); f.row.consumer='session:claude:woken-1';
+  assert.equal((await (await f.current()).send(f.item,{started})).state,'delivered');
+  assert.ok(tail(f,{request_id:'request-100',consumer:'session:claude:woken-1'}),f.calls[0].prompt);
+  f=fixture(); f.row.consumer='unnamed-legacy';
+  await (await f.current()).send(f.item,{started});
+  assert.ok(tail(f,{request_id:'request-100'}),f.calls[0].prompt);
+  assert.doesNotMatch(f.calls[0].prompt,/dalan get/);
+});
+
+test('continuing work finds its handle through the database, and a row handle that fails the pattern falls back to it',async()=>{
+  for(const own of [undefined,'not-a-handle']) {
+    const effects=effectLedger();
+    effects.db.prepare('INSERT INTO continuing_subagent_jobs(subagent_id,request_id) VALUES(?,?)').run(SUBAGENT,'request-100');
+    const f=fixture({effects}); f.row.consumer='session:claude:woken-1';
+    if(own!==undefined) f.row.subagent_id=own;
+    assert.equal((await (await f.current()).send(f.item,{started})).state,'delivered');
+    assert.ok(tail(f,{request_id:'request-100',subagent_id:SUBAGENT,consumer:'session:claude:woken-1'}),f.calls[0].prompt);
+  }
+  const f=fixture({effects:effectLedger()}); f.row.subagent_id='not-a-handle';
+  await (await f.current()).send(f.item,{started});
+  assert.doesNotMatch(f.calls[0].prompt,/subagent_id/,'no handle anywhere: plain work');
+});
+
+test('a wake acknowledged under the earlier prompt text reconciles as confirmed after the upgrade',async()=>{
+  const {legacyPromptFor}=await import('../src/destinations/resume.mjs');
+  const f=fixture(); f.row.consumer='session:claude:woken-1';
+  const dest=await f.current();
+  assert.equal((await dest.send(f.item,{started})).state,'delivered');
+  const [ack]=[...f.entries].filter(key=>JSON.parse(key)[2].includes('resume:ack'));
+  const old=JSON.parse(ack);
+  const legacy=legacyPromptFor(f.item,f.row);
+  assert.match(legacy,/dalan get request-100 --json\.$/);
+  assert.notEqual(old[1],legacy);
+  f.entries.clear(); f.entries.add(JSON.stringify([old[0],legacy,old[2]]));
+  assert.equal((await dest.reconcile(f.item,f.row)).state,'confirmed');
+  f.entries.clear();
+  assert.equal((await dest.reconcile(f.item,f.row)).state,'ambiguous');
 });
