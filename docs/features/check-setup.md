@@ -43,6 +43,18 @@ The sandbox points each package manager at `/cache`, so whatever setup installs 
 
 A check that picks its tests at run time, for example only the test files a change touched, can find none. Declare `"no_tests_exit_code": N` (1 to 124) on the check and make the command exit with N in that case: Dalan then reports the run as not run with reason `no_tests_selected` and keeps its output, instead of a failed test. Dalan never infers this from output; without the declaration, any non-zero exit is a failure.
 
+## A build that may change only some files
+
+A build whose `scope_paths` name only part of the repository can read and change only those paths. Its tests often import files outside them, and the worker can make a check print any file it reads. So by default the bridge refuses such a build when it would run checks on this machine (`scope_paths_read_isolation_unavailable`).
+
+To let those builds run their checks, set `"check_read_scope": "repository"` on the repository's entry in `checks.json`, next to its `checks`:
+
+```json
+{ "owner/name": { "check_read_scope": "repository", "checks": { "default": { "argv": ["npm", "test"] } } } }
+```
+
+The checks of a narrowed build then read the whole checkout at the job's base commit, and the build can still change only its `scope_paths`. Treat this as giving the worker read access to the whole repository. Sensitive files stay withheld either way: hard-sensitive files and the paths in your `sensitive_paths` policy. Any other value, or no value, keeps the refusal. The setting never widens a read-only job.
+
 ## Toolchains
 
 The sandbox sees `/usr`, `/lib` and `/etc/alternatives`, so it finds any command installed there. For any other command that a check or setup names (`uv`, `cargo`, `mvn`), the bridge searches `DALAN_TOOL_PATH` and then its own `PATH`. It then makes that command visible, read-only:

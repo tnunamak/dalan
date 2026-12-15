@@ -106,6 +106,7 @@
   "node --test scripts/check-skip-reporting-test.mjs",
   "node --test scripts/w5-budget-stop-typed-test.mjs",
   "node --test scripts/w5-no-tests-selected-test.mjs",
+  "node --test scripts/w5-check-read-scope-test.mjs",
   "node --test scripts/w5-inputs-withheld-test.mjs",
   "node --test scripts/armor-boundaries-test.mjs",
   "node scripts/check-skip-e2e.mjs",

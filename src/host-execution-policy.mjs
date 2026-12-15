@@ -1,7 +1,7 @@
 import { readEnv } from './env.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { isSensitiveRepoPath, sensitivePolicyPaths } from './submission-policy.mjs';
-import { assignmentNamedCheck, isNamedCheck, ownerCheck } from './projects.mjs';
+import { assignmentNamedCheck, isNamedCheck, ownerCheck, ownerCheckReadScope } from './projects.mjs';
 import { parseHostBudget } from './host-budget.mjs';
 import { hostCheckPairAllowed } from './host-check-allowlist.mjs';
 import fs from 'node:fs';
@@ -42,14 +42,22 @@ export function isFilteredHostRead(assignment) {
     typeof input?.github_repo==='string'&&/^[a-f0-9]{40}$/.test(input.base_sha??'')&&
     (!input.head_sha||input.head_sha===input.base_sha)&&input.input_patch===undefined;
 }
-// A scope that leaves out part of the repository. Every host check runs on the whole checkout, so a narrowed job can run none.
+// A scope that leaves out part of the repository. Every host check runs on the whole checkout, so a narrowed job can run none
+// unless the owner lets that repository's checks read past a build's scope (ownerWidensBuildReads).
 export function narrowScope(assignment) {
   const scope=assignment?.scope_paths;
   return Array.isArray(scope)&&scope.length>0&&!scope.some(p=>p.replace(/^\.\//,'').replace(/\/$/,'')==='.');
 }
+// A build's scope_paths limit what it may change. Its checks read past them only when the owner's check plan for the repository
+// says check_read_scope "repository" (v3 W5.1 and W5.2: the owner's plan authorizes a check's read scope, and missing or invalid
+// authority never falls through). Withheld sensitive files stay out either way. A read-only job's scope stays a read limit.
+export function ownerWidensBuildReads(assignment={}) {
+  const repo=assignment.inputs?.length===1?assignment.inputs[0]?.github_repo:null;
+  return assignment.execution_scope==='implementation'&&ownerCheckReadScope(repo)==='repository';
+}
 // A read scope that leaves out part of the checkout, other than the sensitive paths the bridge excluded.
 export function readScopeNarrowed(assignment={}) {
-  return assignment.paged_read_scope===true||narrowScope(assignment)||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment));
+  return assignment.paged_read_scope===true||(narrowScope(assignment)&&!ownerWidensBuildReads(assignment))||(assignment.filtered_host_read===true&&!isFilteredHostRead(assignment));
 }
 export function hostCheckRefusal(assignment={}, repo=null, checkId=null, expectedSpec=null,excludedPathsAbsent=false) {
   if(readScopeNarrowed(assignment)||(assignment.scope_excluded?.length&&!excludedPathsAbsent)) {

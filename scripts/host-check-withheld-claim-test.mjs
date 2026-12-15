@@ -38,10 +38,12 @@ const issuer = `http://127.0.0.1:${jwksPort}/realm`, audience = 'https://dot-bri
 const git = (...args) => { const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 git('init', '-q'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
 const NODE = '/runtime/node';
-const PROBE = `const fs=require('fs');for(const p of ['.env','keys/server.pem'])if(fs.existsSync(p))throw Error('withheld file present: '+p);console.log('WITHHELD_ABSENT_OK');`;
+const PROBE = `const fs=require('fs');for(const p of ['.env','keys/server.pem'])if(fs.existsSync(p))throw Error('withheld file present: '+p);console.log('WITHHELD_ABSENT_OK');if(fs.readFileSync('README.md','utf8')==='readme\\n')console.log('OUTSIDE_SCOPE_READ_OK');`;
 fs.mkdirSync(path.join(repo, 'test'));
 fs.writeFileSync(path.join(repo, 'test/probe.js'), PROBE);
 fs.writeFileSync(path.join(repo, 'README.md'), 'readme\n');
+git('add', '.'); git('commit', '-qm', 'no sensitive file');
+const baseZero = git('rev-parse', 'HEAD');
 fs.writeFileSync(path.join(repo, '.env'), 'SECRET_A=abc\n');
 git('add', '.'); git('commit', '-qm', 'one sensitive file');
 const baseOne = git('rev-parse', 'HEAD');
@@ -203,6 +205,41 @@ try {
   assert.equal(narrowClaim.host_execution_available, false);
   assert.match(narrowClaim.host_execution_unavailable_reason, /scope_paths_read_isolation_unavailable/);
   await finish(narrow.id, narrowClaim.claim_id);
+
+  // 3b. The owner's check plan lets this repository's checks read past a build's scope (check_read_scope "repository", ACC-06c).
+  // A narrowed build then runs its check on the whole pinned checkout: the test reads README.md, outside scope_paths.
+  // A withheld sensitive file stays out, and that run is not a test result.
+  const checksFile = path.join(home, '.config/dot-bridge/checks.json');
+  const ownerPlan = fs.readFileSync(checksFile, 'utf8');
+  const parsedPlan = JSON.parse(ownerPlan);
+  fs.writeFileSync(checksFile, JSON.stringify({ ...parsedPlan, 'example-owner/fixture': { ...parsedPlan['example-owner/fixture'], check_read_scope: 'repository' } }));
+  try {
+    const clean = open(baseZero, a => ({ ...a, scope_paths: ['test'] }));
+    assert.deepEqual(clean.admitted.scope_excluded ?? [], []);
+    const cleanClaim = await call('claim', { request_id: clean.id, claimant: 'dot' });
+    assert.deepEqual(cleanClaim.available_checks, ['default'], `opted-in narrowed build advertises the check: ${cleanClaim.host_execution_unavailable_reason}`);
+    assert.equal(cleanClaim.host_execution_available, true);
+    const cleanRan = await call('run_check', { request_id: clean.id, claim_id: cleanClaim.claim_id, check_id: 'default' });
+    assert.equal(cleanRan.status, 'completed', JSON.stringify(cleanRan));
+    assert.equal(cleanRan.exit_code, 0, JSON.stringify(cleanRan));
+    assert.match(cleanRan.output_preview, /OUTSIDE_SCOPE_READ_OK/);
+    await finish(clean.id, cleanClaim.claim_id);
+
+    const withheld = open(baseOne, a => ({ ...a, scope_paths: ['test'] }));
+    assert.deepEqual(withheld.admitted.scope_excluded.map(e => e.path), ['.env']);
+    const withheldClaim = await call('claim', { request_id: withheld.id, claimant: 'dot' });
+    assert.deepEqual(withheldClaim.available_checks, ['default'], `opted-in narrowed build advertises the check: ${withheldClaim.host_execution_unavailable_reason}`);
+    const withheldRan = await call('run_check', { request_id: withheld.id, claim_id: withheldClaim.claim_id, check_id: 'default' });
+    assert.equal(withheldRan.blocker, 'inputs_withheld', JSON.stringify(withheldRan));
+    assert.equal(withheldRan.outcome, 'not_run', JSON.stringify(withheldRan));
+    assert.match(withheldRan.output_preview, /WITHHELD_ABSENT_OK/);
+    assert.match(withheldRan.output_preview, /OUTSIDE_SCOPE_READ_OK/);
+    assert.ok(!withheldRan.output_preview.includes('SECRET_A'));
+    await finish(withheld.id, withheldClaim.claim_id);
+  } finally {
+    fs.writeFileSync(checksFile, ownerPlan);
+  }
+  console.log('PASS owner opt-in: a narrowed build runs its check on the whole checkout, and withheld files stay out');
 
   // 4. Negative: a malformed persisted exclusion entry refuses with the isolation reason; it does not fail the claim or get.
   for (const bad of [[{ path: '../escape' }], [{ path: 42 }], [null]]) {
