@@ -75,7 +75,7 @@ function fixture(name) {
     s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,'t','{}','write',?,?,1,?)")
       .run(tool, JSON.stringify({ kind: 'command' }), '0'.repeat(64), s.stamp());
     s.db.prepare("INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,?)")
-      .run(tool, '@dot', s.stamp(), JSON.stringify({ request_id: id, expires_at: new Date(clock.now + 30 * 86400000).toISOString() }));
+      .run(tool, '@' + worker, s.stamp(), JSON.stringify({ request_id: id, expires_at: new Date(clock.now + 30 * 86400000).toISOString() }));
     assert.equal(s.markWorkerExposure('dot', 'call_tool_write'), 1);
   };
   return { s, clock, claim, expose };
