@@ -17,10 +17,10 @@ import { defaultPath } from '../src/paths.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { until, childOutput, directoryChanges } from '../src/test-support/until.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const HOUR = 3_600_000;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 export async function startBridge(label) {
   const home = mkdtempSync(join(tmpdir(), `dalan-w4-http-${label}-`));
@@ -37,12 +37,10 @@ export async function startBridge(label) {
   const child = spawn(process.execPath, ['--import', './scripts/conformance/clock-preload.mjs', 'src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   child.stdout.on('data', b => out += b); child.stderr.on('data', b => out += b);
-  const end = Date.now() + 15_000;
-  while (!portFromListeningBanner(out) || !/admin socket /.test(out)) {
+  await until(() => {
     if (child.exitCode !== null) throw new Error('server exited: ' + out);
-    if (Date.now() > end) throw new Error('server not ready: ' + out);
-    await sleep(25);
-  }
+    return Boolean(portFromListeningBanner(out)) && /admin socket /.test(out);
+  }, childOutput(child), { timeoutMs: 15_000, label: 'the server to listen' });
   const socketPath = adminSocketPath(defaultPath(home, '.local/share/dot-bridge'));
   const operatorKey = readFileSync(join(config, 'operator.key'), 'utf8').trim();
   const dbFile = defaultPath(home, '.local/share/dot-bridge/bridge.db');
@@ -75,8 +73,7 @@ export async function startBridge(label) {
     async tick() {
       const before = Number(readFileSync(ackFile, 'utf8'));
       child.kill('SIGUSR2');
-      const stop = Date.now() + 5_000;
-      while (Number(readFileSync(ackFile, 'utf8')) !== before + 1) { if (Date.now() > stop) throw new Error('tick not acknowledged'); await sleep(10); }
+      await until(() => Number(readFileSync(ackFile, 'utf8')) === before + 1, directoryChanges(home), { timeoutMs: 5_000, label: 'the tick acknowledgement' });
     },
     // Read-only view of the bridge database (a second connection; the server keeps writing).
     write(sql, ...args) { const db = new DatabaseSync(dbFile); try { db.exec('PRAGMA busy_timeout=5000'); return db.prepare(sql).run(...args); } finally { db.close(); } },

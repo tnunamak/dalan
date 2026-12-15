@@ -11,6 +11,7 @@ import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs'
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { classifyThread, threadGeneration } from '../src/t3.mjs';
 import * as journal from '../src/answer-journal.mjs';
+import { until, directoryChanges } from '../src/test-support/until.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const threadId = '00000000-0000-4000-8000-000000000041';
@@ -182,9 +183,9 @@ if(args.includes('inspect')||args.includes('read')) {
     cut(mode, 'consume_answer', () => { assert.equal(consumed.answer, 'JSON'); assert.ok(question(job.id).consumed_at); });
     await finish(job); await adapter.tick(); await adapter.tick();
     if (mode === 't3') {
-      // The send runs in its own process; wait for the owner's result to land instead of assuming two ticks are enough.
+      // The send runs in its own process after the ticks above; wait for the stub to write the owner's result.
       const sent = () => messages(job.id).filter(row => row.text.includes('Fetch full report')).length;
-      for (const deadline = Date.now() + 15000; sent() === 0 && Date.now() < deadline;) { await new Promise(r => setTimeout(r, 100)); await adapter.tick(); }
+      await until(() => sent() > 0, directoryChanges(adapter.home), { timeoutMs: 15000, label: 'the result message' }).catch(() => {});
     }
     if (mode === 'cli') {
       const result = await cli(adapter, ['wait', job.id, '--timeout', '1', '--json']);

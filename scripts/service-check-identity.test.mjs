@@ -12,6 +12,7 @@ import { issuerGeneration } from '../src/restore-witness.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { probeService } from '../src/service-update-runtime.mjs';
 import { cutoverMismatch } from '../src/service-update.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const base = process.env.TMPDIR ?? path.join(os.homedir(), '.tmp');
@@ -33,15 +34,12 @@ async function withServer(workspace, fn) {
   let out = '';
   child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { out += c; });
   try {
-    for (let i = 0; i < 200 && !/MCP listening/.test(out); i++) {
+    // Both listeners print a line when ready; the probe uses the admin socket.
+    await until(() => {
       if (child.exitCode !== null) throw new Error(`server exited: ${out.slice(-800)}`);
-      await new Promise(r => setTimeout(r, 100));
-    }
-    assert.match(out, /MCP listening/, `server did not start: ${out.slice(-800)}`);
-    let live;
-    for (let i = 0; i < 100 && !live; i++) {
-      try { live = await probeService(home, { repo }); } catch (e) { if (i === 99) throw e; await new Promise(r => setTimeout(r, 100)); }
-    }
+      return /MCP listening/.test(out) && /admin socket /.test(out);
+    }, childOutput(child), { timeoutMs: 20_000, label: 'the server to listen' });
+    const live = await probeService(home, { repo });
     await fn({ live, configDir });
   } finally {
     const closed = new Promise(r => child.once('close', r));
