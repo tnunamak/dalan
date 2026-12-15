@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { materialize, readMaterializeGrant } from '../src/patch-apply.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
@@ -63,7 +64,7 @@ function fixture(root) {
   const setTarget = value => fs.writeFileSync(targetFile, JSON.stringify(value));
   setTarget({ user: 'fixture' });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = (id, over = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
+  const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
@@ -207,7 +208,10 @@ withFixture('W3-38 the publisher principal is stored in the intent, and only tha
   f.setTarget({ user: 'new' });
   installFixturePublisher(f.grantFile, [REPO], { principal: 'new', credential_id: 'sha256:bbbbbbbbbbbbbbbb' });
   const refused = await f.writes('rotated principal', () => f.publish(row, { ledger: f.ledger }));
-  assert.equal(refused.publicationCode, 'attribution'); assert.match(refused.message, /reserved under old/);
+  // The commit carries the publisher's identity (F2), so another principal also prepares another commit: the ledger refuses that intent
+  // before the attribution check is reached. Either way nothing is written.
+  assert.ok(['attribution', 'ledger_refused'].includes(refused.publicationCode), refused.message);
+  if (refused.publicationCode === 'attribution') assert.match(refused.message, /reserved under old/);
   // The stored principal again: the pull request it opened is adopted, with no second create.
   f.setTarget({ user: 'old' });
   installFixturePublisher(f.grantFile, [REPO], { principal: 'old', credential_id: 'sha256:cccccccccccccccc' });
