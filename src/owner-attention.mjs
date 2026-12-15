@@ -158,18 +158,18 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
   const accepted=new Set(['host_accepted','turn_started','used']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
-  async function effect(eventId,body,route=attentionRoute(threadId)) {
+  async function effect(eventId,body,route=attentionRoute(threadId),requestId='') {
     const eid=attentionEventId(eventId);
     const reservation=transact(()=>{
       // A definite non-send (rejected_before_accept) may be tried again as the next revision of the same occurrence; any other
       // existing row, uncertain included, is replayed and never sent again.
-      const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id='' AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,eid);
+      const last=db.prepare("SELECT revision,state,reason FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='attention' ORDER BY revision DESC LIMIT 1").get(owner,requestId,eid);
       // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
       if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
       // A cap-suppressed alert never reached the host: the ledger re-raises it as the next revision once the cap has room.
       const again=last&&(last.state==='rejected_before_accept'||(last.state==='suppressed'&&String(last.reason).startsWith('suppressed:attention_cap')));
       const revision=last?(again?last.revision+1:last.revision):0;
-      return effects.reserve({owner,requestId:'',revision,eventId:eid,kind:'attention',
+      return effects.reserve({owner,requestId,revision,eventId:eid,kind:'attention',
         route,caller:'receiver',bodyDigest:digest(eid),cost:0});
     });
     if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
@@ -191,12 +191,13 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     return {ok:true,disposition:'host_accepted'};
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
-  async function alertResult(title,text,idempotencyKey,{logged=false}={}) {
+  /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind. */
+  async function alertResult(title,text,idempotencyKey,{logged=false,requestId=''}={}) {
     const fields=sanitize(title,text);
     if(!logged)log({kind:'alert',...fields});
     // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
     if(!threadId||!available()) return {ok:false,disposition:'no_channel'};
-    return effect(idempotencyKey,`${fields.title}\n${fields.message}`);
+    return effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId);
   }
   async function alert(title,text,idempotencyKey,options) { return (await alertResult(title,text,idempotencyKey,options)).ok; }
   async function notify(worker,text,key) {

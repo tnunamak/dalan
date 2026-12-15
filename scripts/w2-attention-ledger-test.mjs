@@ -6,13 +6,13 @@ import {migrateW2Effects,createW2Effects} from '../src/w2-effects.mjs';
 import {ownerAttention,backfillAttentionReceipts,bindOwnerAttention,NOTE_DEDUPE_WINDOW_MS} from '../src/owner-attention.mjs';
 
 const sha=text=>createHash('sha256').update(text).digest('hex');
-function setup(t) {
+function setup(t,rootOf=id=>id) {
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
   db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
   migrateW2Effects(db);
   const clock={now:Date.now()};
-  const effects=createW2Effects({db,clock:()=>clock.now,rootOf:id=>id,readyOf:()=>null,gates:{check:()=>null}});
+  const effects=createW2Effects({db,clock:()=>clock.now,rootOf,readyOf:()=>null,gates:{check:()=>null}});
   const transact=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}};
   const sent=[];
   let answer={state:'accepted'};
@@ -64,6 +64,19 @@ test('the 3rd attention effect in one job chain is suppressed with the chain rea
   const third=reserve('e3');
   assert.equal(third.state,'suppressed');
   assert.equal(third.reason,'suppressed:attention_cap_chain');
+});
+
+test('W2a-34: the 3rd alert about jobs in one chain is suppressed through ownerAttention.alert',async t=>{
+  const h=setup(t,id=>id.startsWith('job-')?'chain-root':id);
+  optIn(h,'thread-a');
+  const a=h.attention('thread-a');
+  assert.equal(await a.alert('Notice','x','c1',{requestId:'job-1'}),true);
+  assert.equal(await a.alert('Notice','x','c2',{requestId:'job-2'}),true);
+  assert.equal(await a.alert('Notice','x','c3',{requestId:'job-3'}),false);
+  assert.equal(h.sent.length,2);
+  assert.equal(h.db.prepare("SELECT reason FROM w2_effects WHERE event_id='c3'").get().reason,'suppressed:attention_cap_chain');
+  // An alert that names no job stays its own chain.
+  assert.equal(await a.alert('Notice','x','c4'),true);
 });
 
 test('an unconfirmed send stays uncertain, counts, and is never sent again; a definite refusal may retry',async t=>{

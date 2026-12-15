@@ -2351,7 +2351,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       notifyAttachedWaiter(requestId);
       // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
       if(purpose!=='clarification'&&receipt?.duplicate===false)
-        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`));
+        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`,{requestId}));
       // v3 W2.3 / V2-85: the worker is told the limit and what remains, counted exactly as the refusal counts.
       const advertised=receipt&&typeof receipt==='object'?store.advertisedQuestionLimit(requestId):null;
       return advertised?{...receipt,question_limit:advertised}:receipt;
