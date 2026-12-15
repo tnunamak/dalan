@@ -35,9 +35,11 @@ function readGeneration(row) {
 // The Store writes a finished job's result notification with its legacy routed-result kind for every routed delivery, resume
 // routes included (store.deliveryKind). Questions arrive as 'blocker'. Matching any other kind would suppress every real result wake.
 export const RESUME_RESULT_KIND='t3';
-function promptFor(item,row) {
+export function promptFor(item,row,subagentId=row?.subagent_id) {
   if(!eventId(item?.request_id)||!eventId(item?.id)||item.request_id!==row.request_id) return null;
-  const recover=`Recover the original work with dalan_work_recover or dalan get ${item.request_id} --json.`;
+  const args={request_id:item.request_id,
+    ...(typeof subagentId==='string'&&/^sg_[A-Za-z0-9_-]{22,80}$/.test(subagentId)?{subagent_id:subagentId}:{})};
+  const recover=`Call dalan_work_recover with ${JSON.stringify(args)}.`;
   if(item.kind==='blocker') {
     if(row.status==='finished'||typeof item.body!=='string'||item.body.length>16384) return null;
     try {
@@ -134,6 +136,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!time(target.createdAt)) return held('resume generation unavailable');
     return target.createdAt>saved.offered_at?held('resume binding changed'):{...bound,createdAt:target.createdAt};
   }
+  const recoverPrompt=(item,row)=>promptFor(item,row,row?.subagent_id??
+    store.db?.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(item.request_id)?.subagent_id);
   const effectFor=item=>JSON.stringify([item.request_id,item.id]);
   const ackKey=(item,row,prompt)=>ledger.key(item.id,prompt,
     JSON.stringify(['resume:ack',row.target_worker,row.environment_id,resumeRouteOf(row),row.parent_generation]));
@@ -144,7 +148,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   function localFence(item,row,started) {
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(row.status==='cancelled'||!promptFor(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(row.status==='cancelled'||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
@@ -152,7 +156,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   const uncertain=sendStarted=>answer('uncertain','resume send unconfirmed; recover the original work from the inbox',sendStarted);
   async function reconcile(item,row) {
     try {
-      const latest=store.get(item.request_id), prompt=promptFor(item,latest);
+      const latest=store.get(item.request_id), prompt=recoverPrompt(item,latest);
       if(ledger&&prompt&&sameRow(row,latest)&&binding(latest).ok&&ledger.has(ackKey(item,latest,prompt))) return {state:'confirmed'};
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
@@ -200,7 +204,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       try {
         const row={...store.get(item.request_id)};
         const firstStop=localFence(item,row,started); if(firstStop) return firstStop;
-        const prompt=promptFor(item,row);
+        const prompt=recoverPrompt(item,row);
         const bound=binding(row); if(!bound.ok) return hold(item,bound.reason);
         if(!ledger) return hold(item,'durable resume acknowledgment ledger unavailable');
         const ack=ackKey(item,row,prompt), attempt=attemptKey(item);
@@ -211,7 +215,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         const current=store.get(item.request_id);
         if(!sameRow(row,current)) return hold(item,'resume binding changed before send');
         const finalStop=localFence(item,current,started); if(finalStop) return finalStop;
-        if(promptFor(item,current)!==prompt) return hold(item,'resume notification changed before send');
+        if(recoverPrompt(item,current)!==prompt) return hold(item,'resume notification changed before send');
         if(!latest.ok) return hold(item,latest.reason);
         if(initial.createdAt!==latest.createdAt) return hold(item,'resume binding changed before send');
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
@@ -265,10 +269,10 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           const row={...store.get(item.request_id)};
           if(!resumeRouteOf(row)||muted(row)||!ledger||ledger.has(attemptKey(item))) continue;
           const original={...item,kind:item.held_kind};
-          if(row.status==='cancelled'||!promptFor(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
+          if(row.status==='cancelled'||!recoverPrompt(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
           const target=await inspect(row), current=store.get(item.request_id);
           if(!sameRow(row,current)||muted(current)) continue;
-          if(current.status==='cancelled'||!promptFor(original,current)) store.retireHeld(item.id,'request resolved');
+          if(current.status==='cancelled'||!recoverPrompt(original,current)) store.retireHeld(item.id,'request resolved');
           else if(target.retire) store.retireHeld(item.id,target.reason,{keepWait:true});
           else if(target.ok&&store.releaseHeld(item.id)) released.push(item.id);
         } catch {} // An unavailable read never authorizes a send or removes an inbox item.

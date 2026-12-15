@@ -243,8 +243,8 @@ const FOLLOW_CARRIES_PRIOR_RESULT = true;
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
-  workTool('dalan_work_recover','Recover continuing work','Read authenticated job history, or the original result for a specified request ID. After an unconfirmed offer, use the complete recovery arguments from its reply.',
-    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},['subagent_id'],true),
+  workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput},[],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
@@ -704,6 +704,18 @@ function rememberContinuingReceipt(directory, requestId, token, delivery='none')
   }
 }
 
+function savedWorkOwnerCredential(directory,id) {
+  let fd;
+  try {
+    fd=fs.openSync(ownerReceiptFile(directory,id),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()||(stat.mode&0o777)!==0o600||stat.size>2*1024*1024)return null;
+    const receipt=JSON.parse(fs.readFileSync(fd,'utf8'));
+    return receipt?.request_id===id&&typeof receipt.token==='string'&&receipt.token?receipt.token:null;
+  } catch { return null; }
+  finally { if(fd!==undefined)fs.closeSync(fd); }
+}
+
 // No raw owner credential crosses stdio.
 function localWorkLink() {
   const home=serviceHomeFor();
@@ -717,6 +729,7 @@ function localWorkLink() {
     remember:(id,token,delivery)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token,delivery),
     returnRoute:wakeRoute,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
+    savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -765,7 +778,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
@@ -922,6 +935,29 @@ export function createRequesterWorkRoute({call, credential, homeCredential, capt
             ? `Select Markdown or text up to ${maxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
             : 'The selected local text could not be shared. No request was submitted.');
         }
+      }
+      // Recover plain work with the original saved owner authority, never a
+      // guessed continuing handle or an operator capability.
+      if(name==='dalan_work_recover'&&args.subagent_id===undefined) {
+        if(args.request_id===undefined)throw fail('give subagent_id or request_id');
+        if(args.offer_fingerprint!==undefined)throw fail('offer_fingerprint requires subagent_id');
+        if(args.after!==undefined)throw fail('after requires subagent_id');
+        const work=args.request_id, owner=savedOwnerCredential?.(work);
+        if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
+        const reader=consumerCandidates({explicit:args.consumer,env:process.env}).join(',');
+        let result;
+        try { result=await send('/get?id='+esc(work)+'&peek=1&receive=recover&reader='+esc(reader),owner); }
+        catch(e) {
+          if(e?.code!=='unknown_request')throw e;
+          return asResult({value:{request_id:work,status:'not_found',request_certainty:'absent',
+            requester_advice:[adviceFor('unknown_request')]}});
+        }
+        if(result?.request_id!==work)throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
+        const advice=safeRequesterAdvice(result.requester_advice);
+        const readable=advice.length?advice:lifecycleAdvice(result);
+        const notice=newSessionNotice(result.delivery_mode,readingSession());
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact','consumption']),
+          ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
       const handle=args.subagent_id??'sg_'+createHash('sha256').update(root).digest('base64url');
