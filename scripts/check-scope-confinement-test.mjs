@@ -73,6 +73,8 @@ const OWNER_CHECKS = {
 const setOwnerChecks = overrides => writeOwnerHostChecks(home, 'example-owner/fixture', { ...OWNER_CHECKS, ...overrides });
 setOwnerChecks({});
 const store = new Store(path.join(home, 'db.sqlite'));
+// The scenarios keep every job claimed; the owner raises pool cap K above the default 8 (v3 W1.1, 8911ae83) so all of them fit.
+store.setPoolCap('dot', 64, 1, 'operator');
 const ws = new Workspace(store);
 
 function open(extra, review = false) {
