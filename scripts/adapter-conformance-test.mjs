@@ -158,7 +158,8 @@ try {
     const url = new URL(req.url, 'http://x'); let body = ''; for await (const c of req) body += c; const parsed = body ? JSON.parse(body) : {};
     fake.calls.push(`${req.method} ${url.pathname}${url.searchParams.get('dry_run') ? '?dry_run' : ''}`);
     const rid = url.searchParams.get('id');
-    if (url.pathname === '/status') return json(res, 200, { paused: false, counts: [] });
+    // A current bridge always reports its default worker; the ACP adapter no longer assumes one (resolveAcpDefaultWorker).
+    if (url.pathname === '/status') return json(res, 200, { paused: false, counts: [], default_worker: 'dot' });
     if (url.pathname === '/submit-preview') return fake.previewUnsupported?json(res,404,{error:'not found'}):json(res, 200, fake.dryRun ?? { dry_run: true, verdict: 'admissible', reasons: [] });
     if (url.pathname === '/submit') {
       const n = ++fake.submitSeen;
