@@ -8,7 +8,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
-import { parsePrompt, mentionedRepos, prepareAssignmentWithContext, isBuild } from '../src/acp-bridge.mjs';
+import { parsePrompt, mentionedRepos, buildIneligible, prepareAssignmentWithContext, isBuild } from '../src/acp-bridge.mjs';
 import { envelope } from './acp-t3-fixtures.mjs';
 import { promptText } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 
@@ -70,6 +70,36 @@ function resolver() {
 }
 const prepare = (cwd, brief, options = {}) => prepareAssignmentWithContext({ cwd, requestId: 'build_route_1', brief, validUntil: '2099-01-01T00:00:00Z' }, { repoOf, ...options }, env);
 const refused = code => error => { assert.equal(error.code, code, error.message); assert.equal(error.failure_type, 'admission_refused'); return true; };
+
+test('operator name terms can vary by repository without changing the default', async () => {
+  const file = join(root, 'producer-repo-terms.json');
+  const scopedEnv = {...env, DALAN_ACP_REPO_CONFIG: file};
+  const config = {repo_selection: {exclude: ['acme/excluded']}, deny_path_terms: ['secret']};
+  // The paths below are inert names; no file is opened or added to a repository.
+  const hint = 'src/secret-store.mjs';
+  const settings = terms => fs.writeFileSync(file, JSON.stringify({...config, deny_path_terms_by_repo: terms}));
+  const {resolveCommit} = resolver();
+  for (const key of ['acme/open', 'Acme/Open']) {
+    settings({[key]: []});
+    assert.equal(buildIneligible('acme/open', [hint], scopedEnv), null);
+    assert.match(buildIneligible('acme/other', [hint], scopedEnv), /matches a credential path term/);
+    const {assignment} = await prepareAssignmentWithContext({
+      cwd: own.work, requestId: 'build_repo_terms_1',
+      brief: `[dot-build] ${hint}\nRepository: github.com/acme/open\nReview the synthetic source module.`,
+      validUntil: '2099-01-01T00:00:00Z',
+    }, {repoOf, resolveCommit}, scopedEnv);
+    assert.deepEqual(assignment.deny_path_terms, []);
+    assert.ok(assignment.brief.startsWith(`[dot-build] ${hint}\n`), 'ordinary file hint remains');
+  }
+
+  for (const bad of [null, [], 'invalid', {'acme/open': 'secret'}, {'acme/open': ['']},
+    {'acme/*': []}, {'acme/open': [], 'Acme/Open': ['secret']}]) {
+    settings(bad);
+    assert.match(buildIneligible('acme/open', [hint], scopedEnv), /repo exclusion config is malformed/);
+  }
+  fs.writeFileSync(file, JSON.stringify(config));
+  assert.match(buildIneligible('acme/open', [hint], scopedEnv), /matches a credential path term/);
+});
 
 test('a build from a clean pushed checkout works in that checkout', async () => {
   const { calls, resolveCommit } = resolver();
