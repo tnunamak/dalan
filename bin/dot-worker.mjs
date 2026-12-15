@@ -61,7 +61,7 @@ import { publicationLedgerOver } from '../src/publication-operations-client.mjs'
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -825,7 +825,7 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
         if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
@@ -857,7 +857,7 @@ async function main() {
           const policy=profile.repoPolicy(worker);
           const changes=history.events.filter(event=>event.worker===worker),changeCount=history.complete?changes.length:null;
           const unaudited=unauditedGrants.find(item=>item.worker===worker)?.repos;
-          return {worker,...policy,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
+          return {worker,...policy,worker_push:profile.workers.get(worker).workerSelfPush===true,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
         if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}; wake ${policy.wake_mode.evidenced_mode}${policy.wake_mode.declared_mode?` (declared ${policy.wake_mode.declared_mode})`:''}${policy.wake_mode.unattended?'':', not unattended'}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
@@ -870,7 +870,14 @@ async function main() {
         if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
-      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
+      if(action==='push') {
+        // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
+        if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
+        const set=setWorkerSelfPush(file,name,repo==='on');
+        result=json?set:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; restart the service for it to apply':' (already so)'}`;
+        break;
+      }
+      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
       if(action==='allow'&&fs.existsSync(path.join(root,'bridge.db'))) {
         const db=new DatabaseSync(path.join(root,'bridge.db'));

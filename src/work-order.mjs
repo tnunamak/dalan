@@ -120,6 +120,10 @@ export function reasonsFromError(error) {
   if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'return_mode',message,
       fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];
+  // v3 Amendment 12: only the requester (or, for an owner job, the owner) may ask for worker push, and only as true or false.
+  if(['worker_push_invalid','worker_push_not_requester','worker_push_not_owner','worker_push_changed','worker_push_misplaced','worker_push_route_unsupported'].includes(error?.code))
+    return [{verdict:'reject',code:error.code,field:'worker_push',message,
+      fix:'Set worker_push to true or false on your own job when you submit it, or leave it unset to get the sealed patch back.'}];
   // A pin the repository or this worker's mirror cannot provide is the requester's input to fix, whichever check found it.
   if(error?.pinnedSourceUnavailable===true)
     return [{verdict:'clarify',code:'pinned_source_unavailable',field:'inputs',message,

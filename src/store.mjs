@@ -1628,6 +1628,11 @@ export class Store {
       // alert_retry_after: a notice the owner channel did not take is retried after this time, so undeliverable rows never
       // hold the per-pass limit against later holds.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='alert_retry_after'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN alert_retry_after TEXT');
+      // v3 Amendment 12: the job's ask for worker push (who set it) and the mark written when push guidance was actually given
+      // to a worker. The mark is the job's outside-effects record (Amendment 6): it is set only for a job that asked AND whose
+      // guidance let the worker push. alerted_at: when the owner was told its lane stayed held past the cooling floor.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_push_jobs(request_id TEXT PRIMARY KEY, asked_by TEXT NOT NULL CHECK(asked_by IN ('owner','requester')),
+        asked_at TEXT NOT NULL, guided_at TEXT, guided_worker TEXT, guided_branch TEXT, alerted_at TEXT);`);
       // W1-20 (v3 W1.2): the disclosure mark, written in the claim transaction before any reply carries the grant.
       // exposed_at: every grant is exposed_unproven from its grant transaction (Amendment 1 item 3). effect_exposed_at/basis: the
       // refinement that holds a lapsed epoch: effect-capable authority (a write or command tool) was disclosed at that edge.
@@ -5218,6 +5223,13 @@ export class Store {
     const heartbeat=this.workerHeartbeatMs(worker);
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
       {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment)});
+  }
+  // v3 Amendment 12 item 3a: the job's own ask for worker push, recorded once at submit by whoever may set it.
+  workerPushAsk(id) {
+    return this.db.prepare('SELECT * FROM worker_push_jobs WHERE request_id=?').get(id)??null;
+  }
+  recordWorkerPushAsk(id,askedBy) {
+    this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());
   }
   publicationGuidanceOptions(worker,assignment) {
     const publish=this.workers.workers.get(worker)?.publish;

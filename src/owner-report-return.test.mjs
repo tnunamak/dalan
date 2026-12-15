@@ -206,6 +206,52 @@ test('worker publish preference validates and reaches store claim guidance',()=>
   assert.doesNotMatch(Store.prototype.guidanceFor.call(facade,'helper',assignment),/open a draft pull request/);
 });
 
+import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker} from './worker-self-push.mjs';
+import {setWorkerSelfPush} from './workers.mjs';
+
+test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
+  const make=push=>parseWorkers({workers:{helper:{repos:['owner/example'],...(push===undefined?{}:{worker_push:push})}}},{builtin:true});
+  assert.equal(make().workers.get('helper').workerSelfPush,false,'default off');
+  assert.equal(make(false).workers.get('helper').workerSelfPush,false);
+  assert.equal(make(true).workers.get('helper').workerSelfPush,true);
+  for(const bad of ['yes',1,null,'true']) assert.throws(()=>make(bad),/helper\.worker_push must be boolean/);
+  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','a12-setting-'));
+  try {
+    const file=path.join(dir,'workers.json');
+    fs.writeFileSync(file,JSON.stringify({workers:{helper:{repos:['owner/example'],connections:[{issuer:'https://i.invalid',subject:'s',client_id:'c'}]}}}),{mode:0o600});
+    assert.deepEqual(setWorkerSelfPush(file,'helper',true),{worker:'helper',worker_push:true,changed:true});
+    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+    assert.equal(raw.workers.helper.worker_push,true);
+    assert.deepEqual(raw.workers.helper.repos,['owner/example'],'the allowlist is untouched');
+    assert.equal(fs.statSync(file).mode&0o777,0o600);
+    assert.equal(setWorkerSelfPush(file,'helper',true).changed,false);
+    assert.throws(()=>setWorkerSelfPush(file,'nobody',true),/unknown worker/);
+    assert.throws(()=>setWorkerSelfPush(file,'helper','on'),/on or off/);
+    fs.chmodSync(file,0o644);
+    assert.throws(()=>setWorkerSelfPush(file,'helper',false),/0600/,'a file others can write is refused');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('A12-1 the ask for worker push is refused at submit unless the job\'s own asker names it',()=>{
+  assert.equal(parseWorkerPushAsk(undefined),undefined);
+  assert.equal(parseWorkerPushAsk(true),true);
+  for(const bad of ['true',1,null,{}]) assert.throws(()=>parseWorkerPushAsk(bad),{code:'worker_push_invalid'});
+  assert.equal(workerPushAsker(true),'owner');
+  assert.equal(workerPushAsker(false),'requester');
+  const check=o=>checkWorkerPushAsk({asker:'requester',stored:null,assignment:{},...o});
+  assert.deepEqual(check({wanted:true}),{asked_by:'requester'},'a requester asks on its own job');
+  assert.deepEqual(check({wanted:true,asker:'owner'}),{asked_by:'owner'},'the owner asks on an owner job');
+  assert.equal(check({wanted:undefined}),null);
+  assert.equal(check({wanted:false}),null,'false asks for nothing');
+  assert.throws(()=>check({wanted:true,existing:true,stored:{asked_by:'owner'}}),{code:'worker_push_not_owner'},'a requester cannot set it on an owner job');
+  assert.throws(()=>check({wanted:true,asker:'owner',existing:true,stored:{asked_by:'requester'}}),{code:'worker_push_not_requester'},'the owner cannot set it on a requester\'s job');
+  assert.throws(()=>check({wanted:true,existing:true,stored:null}),{code:'worker_push_changed'},'a retry cannot add the ask');
+  assert.throws(()=>check({wanted:false,existing:true,stored:{asked_by:'requester'}}),{code:'worker_push_changed'},'a retry cannot drop the ask');
+  assert.deepEqual(check({wanted:true,existing:true,stored:{asked_by:'requester'}}),{asked_by:'requester'},'an exact retry is accepted');
+  assert.throws(()=>check({wanted:true,routed:true}),{code:'worker_push_route_unsupported'});
+  assert.throws(()=>check({wanted:undefined,assignment:{worker_push:true}}),{code:'worker_push_misplaced'},'the field is not part of the assignment text');
+});
+
 function reportFinishFixture(t,id) {
   const store=new Store(':memory:');
   t.after(()=>store.db.close());

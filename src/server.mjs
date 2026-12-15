@@ -84,6 +84,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+import { parseWorkerPushAsk, checkWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
@@ -2901,6 +2902,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    // v3 Amendment 12: a routed policy job and a held --after job have no requester of their own at this step; the field is refused, never dropped.
+    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.worker_push!==undefined&&(body.routing!==undefined||body.after!==undefined)) {
+      parseWorkerPushAsk(body.worker_push);
+      checkWorkerPushAsk({wanted:body.worker_push,asker:'requester',stored:null,assignment:null,routed:true});
+    }
     if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
     if(url.pathname==='/submit'&&body.after!==undefined) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
@@ -3041,6 +3047,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
+      // v3 Amendment 12 item 3a: the ask for worker push is checked here, before any guidance exists and before anything is stored.
+      const workerPushWanted=parseWorkerPushAsk(body.worker_push);
+      const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented),
+        stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       if(requesterScope) {
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
@@ -3254,6 +3264,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(targetId)); }
       }
+      if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
       log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:order?.bytes??null});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
@@ -3954,6 +3965,8 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
+    if(!rejected&&typeof e.code==='string'&&e.code.startsWith('worker_push_'))return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
+
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.
     const pinRefusal=e.pinnedSourceUnavailable===true&&rejected;
     if(pinRefusal) { e.reasons=[{code:'pinned_source_unavailable',field:'inputs',message:'the exact pinned revision is not available to this worker',fix:'pin a base_sha that exists in the repository and is available to the approved worker'}]; e.verdict='clarify'; }
