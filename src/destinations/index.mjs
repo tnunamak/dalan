@@ -1,6 +1,6 @@
 import { createNoneDestination } from './none.mjs';
 import { refusalText } from '../requester-advice.mjs';
-import { t3RouteState } from '../../qualification/route-decision.mjs';
+import { t3Pairings } from '../../qualification/route-decision.mjs';
 
 const t3ThreadIdPattern = /^[A-Za-z0-9._:%-]+$/;
 export const maxT3ThreadIdLength = 1024;
@@ -37,15 +37,14 @@ export function registerDestination(name,{parse,load,version='1',qualification,r
 const routeSummary={none:'inbox only: the result waits in your inbox, nothing is sent',
   transport:'notification only: shows the message was sent, never that a turn started',
   turn:'turn readback: shows the receiving turn started'};
-// The t3 route is two pairings (worker `dot` with t3-child-worker-a, worker `muse` with t3-child-worker-b). It reads qualified only when both
-// are proven on the serving release the caller names in `evidence` ({serving_release_id, db, records}); otherwise it stays
-// the visible compatibility route, with each pairing's state listed.
+// A destination that is a set of caller pairings lists them through `adapter.pairings` and reads qualified only when every pairing is
+// proven on the serving release the caller names in `evidence` ({serving_release_id, db, records}); otherwise it stays the visible
+// compatibility route, with each pairing's state listed.
 const qualificationRecord=(name,adapter,evidence)=>{
   const result={name,form:adapter.form??`${name}:<address>`,qualification:adapter.qualification,
     readback:adapter.readback,notification_only:adapter.readback!=='turn',summary:routeSummary[adapter.readback]};
-  if(name!=='t3') return result;
-  const pairings=['dot','muse'].map(worker=>({worker,...t3RouteState(worker,evidence?.records,evidence)}))
-    .map(({worker,route_id,decision})=>({worker,route_id,decision}));
+  if(!adapter.pairings) return result;
+  const pairings=adapter.pairings(evidence);
   return {...result,qualification:pairings.every(pair=>pair.decision==='qualified')?'qualified':'compatibility',pairings};
 };
 export const routeQualification=(name,evidence)=>destinations.has(name)?qualificationRecord(name,destinations.get(name),evidence):null;
@@ -73,6 +72,7 @@ registerDestination(legacyThreadDestination,{
   // Persisted rows predate strict admission parsing and can carry an opaque short ID.
   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
   parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
+  pairings:evidence=>t3Pairings(evidence?.records,evidence),
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
 

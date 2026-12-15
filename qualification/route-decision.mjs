@@ -64,5 +64,11 @@ export function t3RouteState(worker, records, evidence = {}) {
   return {route_id: pairing.route_id, decision: answer.qualified ? 'qualified' : 'unqualified'};
 }
 
+/** The t3 route's two pairings with their decisions, for the destination list: [{worker, route_id, decision}]. */
+export const t3Pairings = (records, evidence) => Object.keys(T3_PAIRINGS).map(worker => {
+  const {route_id, decision} = t3RouteState(worker, records, evidence);
+  return {worker, route_id, decision};
+});
+
 /** Whether a t3:THREAD consumer is reachable for a job whose target worker is `worker` (Amendment 5). */
 export const t3ConsumerReachable = (worker, records, evidence) => t3RouteState(worker, records, evidence).decision === 'qualified';
