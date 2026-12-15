@@ -14,8 +14,8 @@ Most work is more than one job: investigate, then fix, then review. Dalan has fo
 Submit the first job as usual. Then submit the second one with `--after`, naming the first. You can do this at once, while the first job is still queued or running:
 
 ```sh
-dalan submit --worker investigator --file investigate.json --json
-dalan submit --worker fixer --after investigate-login-1 --pass-result --file fix.json --json
+dalan submit --worker investigator --consumer owner-digest --file investigate.json --json
+dalan submit --worker fixer --consumer owner-digest --after investigate-login-1 --pass-result --file fix.json --json
 ```
 
 From an MCP agent, call `dalan_submit` twice. The second call carries `after` set to the first request ID and `pass_result` set to `true`.
