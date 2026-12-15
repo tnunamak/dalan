@@ -649,10 +649,11 @@ export class Store {
     this.dbPath=databasePath(file);
     let storage;
     try {
+      // Wait for short-lived SQLite locks before the first catalog read, including the archive guard.
+      this.db.exec('PRAGMA busy_timeout=30000');
       // v3 W1.3: the connection-local witness the protected-write triggers call (src/w1-store-witness.mjs).
       registerStoreWitness(this.db,{stamp:()=>this.stamp()});
       if(isArchive(this.db)) throw archiveRefusal();
-      this.db.exec('PRAGMA busy_timeout=30000');
       const version = this.db.prepare('PRAGMA user_version').get().user_version;
       if (version > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
       // An upgrade of an existing database keeps a consistent pre-upgrade copy first, encrypted to the owner's storage key; a new or in-memory one has nothing to keep.

@@ -62,6 +62,8 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   if (fs.existsSync(dest)) throw fail('backup_exists', `${dest} already exists; choose another --out so an earlier backup is not overwritten`);
   if (!fs.statSync(path.dirname(dest), { throwIfNoEntry: false })?.isDirectory()) throw fail('backup_failed', `the folder ${path.dirname(dest)} does not exist; create it first`);
   const source = new DatabaseSync(dbFile);
+  try { source.exec('PRAGMA busy_timeout=30000'); }
+  catch (error) { source.close(); throw error; }
   // A read-only archive is not a database to back up: its copy would carry no history a restore could trust, and a checkpoint of it would mislead.
   let archived = false;
   try { archived = isArchive(source); } catch { /* an unreadable file fails below, in VACUUM */ }
@@ -77,7 +79,6 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   let info, state, issuer, scratchMade = false;
   try {
     try {
-      source.exec('PRAGMA busy_timeout=30000');
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
       fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
       scratchMade = true;
