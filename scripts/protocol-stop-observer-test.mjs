@@ -107,5 +107,42 @@ try {
   assert.equal(observer.getObservation(next.id),null);
   now+=100001;
   await assert.rejects(()=>observer.observeStop(id,authority,cmd),/tombstone|retention|expired/i);
+  // v3:195 and v3:412: a native holder past its fixed deadline never revives, before or after the lease sweep.
+  // Its confirmed stop is still stop proof, and that frees the lane.
+  {
+    const late=job('late-holder');
+    now+=1001;
+    const progress=key=>store.progress(late.id,late.c.claim_id,'still here','subject',false,'dot',null,{key,revision:store.protocolRevision(late.id)});
+    const renew=key=>store.renewClaim(late.id,late.c.claim_id,1000,{key,revision:store.protocolRevision(late.id)},'subject','dot');
+    const stillExpired=phase=>{
+      assert.throws(()=>progress(phase+'-progress'),/lease_expired/,phase+': continue');
+      assert.throws(()=>renew(phase+'-renew'),/lease_expired/,phase+': renew');
+      const claim=store.db.prepare("SELECT claim_id,epoch,state FROM claims WHERE request_id=?").get(late.id);
+      assert.deepEqual({...claim},{claim_id:late.c.claim_id,epoch:late.c.epoch,state:'active'},phase+': the grant is neither reopened nor freed');
+    };
+    stillExpired('before the sweep');
+    assert.ok(!store.stopUnprovedHold(late.id,late.c.claim_id),'no sweep has held it yet');
+    assert.ok(store.sweepStaleLeases().held.includes(late.id));
+    stillExpired('after the sweep');
+    const hold=store.stopUnprovedHold(late.id,late.c.claim_id);
+    assert.equal(hold.fence_refused,'native_protocol_job');assert.equal(hold.resolved_at,null,'a refused call is not the holder returning');
+    evidence.set('late-stop',valid(late.b));
+    await observer.observeStop(late.id,authority,input(late.id,'late-stop','confirmed','late-stop'));
+    assert.equal(store.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=?').get(late.id).resolution,'stop_proved');
+    assert.ok(store.sweepStaleLeases().includes(late.id),'stop proof frees the lane');
+    assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(late.id).status,'queued');
+  }
+  // The held native holder's terminal finish is still accepted at its own epoch while no newer epoch exists (V08).
+  {
+    const ends=job('late-finish');
+    now+=1001;
+    assert.ok(store.sweepStaleLeases().held.includes(ends.id));
+    assert.throws(()=>store.renewClaim(ends.id,ends.c.claim_id,1000,{key:'late-renew',revision:store.protocolRevision(ends.id)},'subject','dot'),/lease_expired/);
+    store.finish(ends.id,ends.c.claim_id,'completed','Finished',JSON.stringify({source:'source',policy:'policy'}),'subject',null,'dot',
+      {key:'late-finish',revision:store.protocolRevision(ends.id),epoch:ends.c.epoch,args:{artifact_ids:[]}});
+    assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(ends.id).status,'finished');
+    assert.equal(store.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(ends.id).claim_id,ends.c.claim_id);
+    assert.ok(store.stopUnprovedHold(ends.id,ends.c.claim_id)?.resolved_at??store.db.prepare('SELECT resolved_at FROM stop_unproved_holds WHERE request_id=?').get(ends.id).resolved_at,'the finish ends the hold');
+  }
   console.log('PASS inert native stop observer authority, evidence, CAS, restart, rollback and retention; no physical cessation claim');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

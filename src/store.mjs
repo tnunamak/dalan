@@ -3938,14 +3938,17 @@ export class Store {
   }
   // The held run's own call can arrive after its lease expired but before the lease sweep wrote the hold. Apply the
   // sweep's own expiry here, so whether the holder gets back in does not depend on the sweep's timing (v3:193).
-  // A native protocol grant is left alone: its fixed deadline ends its authority until the sweep holds it.
+  // A native protocol grant is left alone: it never revives (reviveHeldClaim).
   holdExpiredForHolder(c) {
     if(!this.clockAllowsRelease()||!this.leaseExpired(c)||this.isProtocolJob(c.request_id)||this.expiredEpochReleasable(c)||
       this.stopUnprovedHold(c.request_id,c.claim_id)) return;
     this.inTransaction(()=>this.abandonInTransaction(c.request_id,leaseExpiry(c)));
   }
   // The held run comes back under its own claim: it is the only run of this job, so it continues under the same epoch.
-  reviveHeldClaim(c) {
+  // A native protocol grant never comes back to continue or renew: its fixed deadline ends its rights (v3:195, v3:412).
+  // Its run can still send stop evidence or its terminal finish (finishing), which ends the epoch in the same transaction.
+  reviveHeldClaim(c,{finishing=false}={}) {
+    if(this.isProtocolJob(c.request_id)&&!finishing) return false;
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
     if(this.workerRunCapEnded(c)||this.hardDeadlineReached(c)) return false;
     return this.inTransaction(()=>{
@@ -6207,7 +6210,7 @@ export class Store {
     return true;
   }
   // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
-  assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true}={}) {
+  assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true,finishing=false}={}) {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!c||c.subject!==subject||c.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);
@@ -6218,7 +6221,9 @@ export class Store {
     if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
       if(release) return c;
-      if(revive&&this.reviveHeldClaim(c)) return this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+      // A finish precheck outside the finish transaction changes nothing; the finish transaction ends the epoch.
+      if(finishing&&this.isProtocolJob(id)&&!this.db.isTransaction) return c;
+      if(revive&&this.reviveHeldClaim(c,{finishing})) return this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     }
     if(this.leaseExpired(c)) {
       const silence=this.workerRunCapEnded(c)||this.deadlineExpired(c)?null:this.silence(c);
@@ -6411,14 +6416,15 @@ export class Store {
     return done;
   }
   // A committed report retry reads its receipt; the original grant still binds worker and subject, but needs no live lease.
-  assertFinishClaim(id,claimId,subject='local-principal',worker='dot') {
+  // finishing: this call is the terminal finish (or its precheck). Only a finish may end a held native epoch.
+  assertFinishClaim(id,claimId,subject='local-principal',worker='dot',{finishing=false}={}) {
     const report=this.db.prepare('SELECT claim_id,worker FROM reports WHERE request_id=?').get(id);
     if(!report&&this.db.prepare(`SELECT 1 FROM assignments a WHERE a.request_id=? AND ${Store.EXECUTION_UNKNOWN_JOB}`).get(id)) {
       // v3:108 (W1-23): the held epoch of an execution_unknown job may still finish. finishOnce keeps it as late evidence only.
       const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
       if(c&&c.subject===subject&&c.worker===worker&&this.stopUnprovedHold(id,claimId)&&this.mayAct(worker,id)) return c;
     }
-    if(!report) return this.assertClaim(id,claimId,subject,worker);
+    if(!report) return this.assertClaim(id,claimId,subject,worker,{finishing});
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!claim||claim.subject!==subject||claim.worker!==worker||report.claim_id!==claimId||report.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);

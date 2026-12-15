@@ -2297,7 +2297,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
       { const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-        store.assertFinishClaim(requestId,claimId,subject,worker);
+        store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
@@ -2345,7 +2345,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
             workspaceFence();
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
-              store.assertFinishClaim(requestId,claimId,subject,worker);
+              store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
               // A busy host or a check still running is not a failed worker: store the report now, once.
               // A proved busy no-start keeps its exact host_busy label; otherwise the Store's own check
               // facts name the check not run. Slot release still waits for verified stop of every check.

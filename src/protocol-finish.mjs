@@ -36,7 +36,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId);
   const rollback=[];
   try {return store.transaction(()=>{
-    const claim=store.assertFinishClaim(id,claimId,subject,worker);
+    const claim=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
     // Commit-time authority gates both a fresh finish and a stored receipt replay.
     store.assertMutationConnection(id,claim,connectionId);
     if(!store.isProtocolJob(id))fail('protocol_required');
@@ -73,7 +73,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
         if(byId.size!==refs.length)fail('duplicate_artifact_reference');
         const bindings=createResultBindings({db:store.db,
           authorize:c=>{
-            const current=store.assertFinishClaim(id,claimId,subject,worker);
+            const current=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
             return c.job===id&&c.subject===subject&&c.worker===worker&&c.claim===claimId&&c.epoch===current.epoch;
           },
           readIntent:job=>store.getProtocol(job),
