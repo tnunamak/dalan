@@ -152,7 +152,7 @@ await withServer({ port: 0, workersFile: { workers: dotWorker, default_execution
   const home = makeHome(); process.env.HOME = home;
   const { Store } = await import('../src/store.mjs');
   const store = new Store(path.join(home, 'db.sqlite'));
-  const id = `req_${randomUUID()}`, payload = { schema_version: 1, request_id: id, brief: 'research', inputs: [{ revision: 'abc' }], expected_output: 'report', execution_scope: 'read-only' };
+  const id = `req_${randomUUID()}`, payload = { schema_version: 1, request_id: id, brief: 'research', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
   store.submit(payload, 'none', 'environment', 'owner', false, null, 'normal', null, payload, null, null, 'worker');
   const claim = store.claim(id, 'dot', 'subject', 99).claim_id;
   store.finish(id, claim, 'completed', 'done; all my tests passed', 'report', 'subject');

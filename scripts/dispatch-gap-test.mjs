@@ -15,7 +15,7 @@ const home=await mkdtemp(join(tmpdir(),'dalan-bridge-dispatch-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const log=message=>console.log(`PASS ${message}`);
 const SEC=1000,MIN=60000,HOUR=3600000,key=`whsec_${randomBytes(32).toString('base64')}`;
-const payload=(id,brief=`dispatch test ${id}`)=>({schema_version:1,request_id:id,brief,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=(id,brief=`dispatch test ${id}`)=>({schema_version:1,request_id:id,brief,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:3,rewakeMs:90*SEC,rewakeWindowMs:2*HOUR,rewakeStaleMs:20*MIN};
 let now=Date.parse('2026-10-09T00:00:00.000Z');
 const fresh=name=>{const s=new Store(join(home,`${name}.db`),{now:()=>now,capacity:3,limits});s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+480*HOUR).toISOString());return s;};

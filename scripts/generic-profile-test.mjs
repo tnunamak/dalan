@@ -53,7 +53,7 @@ class Host {
     this.child = started.value;
   }
   async stop() { if (this.child && this.child.exitCode === null && this.child.signalCode === null) { this.child.kill('SIGTERM'); await new Promise(resolve => this.child.once('exit', resolve)); } }
-  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `profile-test ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
+  submit(id, worker) { return this.cli(['submit', '--stdin', '--json', ...(worker ? ['--worker', worker] : [])], JSON.stringify({ schema_version: 1, request_id: id, brief: `profile-test ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' })); }
 }
 
 const hosts = [];

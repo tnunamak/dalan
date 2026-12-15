@@ -13,7 +13,7 @@ const home = await mkdtemp(join(tmpdir(), 'dalan-bridge-skip-evidence-'));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const STUCK = 'synthetic-stuck-item', SUBJECT = 'local-principal', MIN = 60000;
 const fixture = JSON.parse(await readFile(new URL('./fixtures/skip-evidence-live.json', import.meta.url), 'utf8'));
-const payload = id => ({ schema_version: 1, request_id: id, brief: `replay ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = id => ({ schema_version: 1, request_id: id, brief: `replay ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const limits = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: 3600000, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 48 * 3600000, breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN };
 try {
   let now = Date.parse(fixture.events[0].at);

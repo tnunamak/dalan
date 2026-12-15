@@ -17,7 +17,7 @@ const home = await mkdtemp(join(tmpdir(), 'dalan-bridge-fairness-'));
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const MIN = 60000, HOUR = 3600000, key = `whsec_${randomBytes(32).toString('base64')}`;
 let now = Date.parse('2026-10-09T00:00:00.000Z');
-const payload = id => ({ schema_version: 1, request_id: id, brief: `fairness ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = id => ({ schema_version: 1, request_id: id, brief: `fairness ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const base = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: HOUR, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 48 * HOUR, breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN, maxClaimsPerHour: 30, maxToolCallsPerHour: 1000, maxResponseBytesPerHour: 2500000 };
 const fresh = (name, limits = base) => { const s = new Store(join(home, `${name}.db`), { now: () => now, capacity: 100, limits, backgroundMaxInFlight: 10 }); s.subscribe('sub_a', 'http://127.0.0.1/hook', key, new Date(now + 480 * HOUR).toISOString()); return s; };
 const submit = (s, id, priority) => s.submit(payload(id), 'thread-x', 'e', 'owner', false, null, priority);

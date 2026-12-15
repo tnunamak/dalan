@@ -53,11 +53,11 @@ store.submit(body('t-many', { execution_scope: 'implementation', scope_paths: ma
   log('output paths are capped with a total; non-string paths are dropped');
 }
 {
-  store.submit(body('t-two', { inputs: [{ github_repo: 'a/b', base_sha: SHA }, { github_repo: 'c/d' }, { revision: 'x' }] }), 't', 'e', 'owner', true);
+  store.submit(body('t-two', { inputs: [{ github_repo: 'a/b', base_sha: SHA }, { github_repo: 'c/d' }] }), 't', 'e', 'owner', true); // a non-pin entry is no longer admitted (W4-52)
   const w = item('t-two');
   assert(JSON.stringify(w.repos) === JSON.stringify([{ github_repo: 'a/b', base_sha: SHA }, { github_repo: 'c/d' }]), 'repos: ' + JSON.stringify(w.repos));
   assert(w.review === true, 'review true expected: ' + JSON.stringify(w));
-  store.submit({ schema_version: 1, request_id: 't-norepo', brief: 'no repo', inputs: [{ revision: 'abc' }], expected_output: 'x', execution_scope: 'read-only' }, 't', 'e', 'owner');
+  store.submit({ schema_version: 1, request_id: 't-norepo', brief: 'no repo', inputs: [], expected_output: 'x', execution_scope: 'read-only' }, 't', 'e', 'owner');
   assert(!('repos' in item('t-norepo')), 'repos must be absent without a repository input');
   log('several repositories, a review job and a job without a repository');
 }

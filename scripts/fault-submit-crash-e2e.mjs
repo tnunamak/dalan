@@ -178,8 +178,8 @@ try {
     const expected = new Map(), acknowledged = new Set();
     function payload(index) {
       const value = { schema_version: 1, request_id: 'req_crash_' + seed + '_' + round + '_' + index,
-        brief: 'submit crash round ' + round + ' item ' + index,
-        inputs: [{ round, index, nested: { seed, unicode: 'durable λ' } }],
+        brief: 'submit crash round ' + round + ' item ' + index + ' seed ' + seed + ' durable λ',
+        inputs: [],
         expected_output: 'immutable result', execution_scope: 'read-only' };
       expected.set(value.request_id, value);
       return value;

@@ -123,7 +123,7 @@ try {
   try {
     credit.subscribe('fixture-reservation','http://127.0.0.1:1/hook','local fixture material',
       new Date(now+60_000).toISOString(),identity.subject,'dot',identity);
-    const waiting={...payload(caller),inputs:[{repo:'fixture/project',ref:pin,base_sha:pin}]};
+    const waiting={...payload(caller),inputs:[{github_repo:'fixture/project',base_sha:pin}]};
     credit.submit(waiting,none,'','owner',false,null,'normal',null,waiting,null,'dot',null,'none',...Array(10).fill(null),true);
     credit.submit(payload(filler),none,'','owner',false,null,'background');
     assert.equal(credit.admissionReservation('dot')?.request_id,caller);

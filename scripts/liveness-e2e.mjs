@@ -15,7 +15,7 @@ let port;
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const log=message=>console.log(`PASS ${message}`);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const payload=id=>({schema_version:1,request_id:id,brief:'liveness test',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=id=>({schema_version:1,request_id:id,brief:'liveness test',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const MIN=60000,key=`whsec_${randomBytes(32).toString('base64')}`;
 let service=null,ntfy=null;
 try {

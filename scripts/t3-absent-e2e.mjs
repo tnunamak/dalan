@@ -27,7 +27,7 @@ async function check(name, fn) {
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const rid = label => `req_${label}_${randomUUID().slice(0, 8)}`;
-const assignment = id => ({ schema_version: 1, request_id: id, brief: `Read-only review ${id}: summarize the change.`, inputs: [{ revision: 'abc' }], expected_output: 'one short result', execution_scope: 'read-only' });
+const assignment = id => ({ schema_version: 1, request_id: id, brief: `Read-only review ${id}: summarize the change.`, inputs: [], expected_output: 'one short result', execution_scope: 'read-only' });
 const t3Words = /t3/i;
 
 // A PATH with only what the bridge needs. The t3 command (and the retired t3code name) must not resolve in it.

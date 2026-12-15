@@ -19,7 +19,7 @@ const assert=(ok,message)=>{if(!ok) throw new Error(message);};
 const SEC=1000,MIN=60000,HOUR=3600000,key=`whsec_${randomBytes(32).toString('base64')}`;
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR,laneCapacity:6,rewakeMs:90*SEC,rewakeWindowMs:2*HOUR,breakSilenceMs:20*MIN,breakProbeMs:30*MIN};
 let now=Date.parse('2026-10-11T21:00:00.000Z');
-const payload=id=>({schema_version:1,request_id:id,brief:`task ${id}`,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=id=>({schema_version:1,request_id:id,brief:`task ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const fresh=name=>{const s=new Store(join(home,`${name}.db`),{now:()=>now,capacity:6,limits});s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+480*HOUR).toISOString());return s;};
 const deliverAll=s=>s.db.prepare("UPDATE notifications SET state='delivered',attempt_started_at=COALESCE(attempt_started_at,?) WHERE kind='event' AND state IN ('pending','sending','failed')").run(s.stamp());
 const named=s=>s.rewakeCandidates('sub_a',limits).map(r=>r.request_id);

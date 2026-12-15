@@ -45,7 +45,7 @@ async function historicalCheck(name, revisions, fn) {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const workersModule = () => import('../src/workers.mjs'); // absent before the change: checks that need it fail, the rest still run
 const hours = n => n * 3600000;
-const assignment = (id, brief = `isolation ${id}`) => ({ schema_version: 1, request_id: id, brief, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const assignment = (id, brief = `isolation ${id}`) => ({ schema_version: 1, request_id: id, brief, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const rid = label => `req_${label}_${randomUUID().slice(0, 8)}`;
 
 // ---------------------------------------------------------------- Part 1: the Store, with an injected profile and clock

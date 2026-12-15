@@ -86,7 +86,7 @@ async function tool(name, args) {
 const dbFile = join(home, '.local/share/dalan/bridge.db');
 function query(sql, ...params) { const db = new DatabaseSync(dbFile, { readOnly: true }); try { return db.prepare(sql).all(...params).map(r => ({ ...r })); } finally { db.close(); } }
 const notices = id => query('SELECT id,kind,state,last_error,attempts,body FROM notifications WHERE request_id=? ORDER BY rowid', id);
-const payload = (id, brief = 'wake fence e2e') => ({ schema_version: 1, request_id: id, brief, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' });
+const payload = (id, brief = 'wake fence e2e') => ({ schema_version: 1, request_id: id, brief, inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 async function submit(id) {
   const r = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--thread', thread, '--stdin', '--json', '--queue-anyway'], JSON.stringify(payload(id)));
   assert(r.code === 0, `submit ${id}: ${r.stderr}`);

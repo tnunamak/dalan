@@ -71,7 +71,7 @@ import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
-import {admitWholeRoute} from './w4-route.mjs';
+import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -2663,6 +2663,7 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
+    admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
     if(inheritedOwnerHash) {

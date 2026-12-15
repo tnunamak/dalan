@@ -16,7 +16,7 @@ const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(jo
 let port=null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const pass=message=>console.log(`PASS ${message}`);
-const payload=id=>({schema_version:1,request_id:id,brief:'claims admin test',inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=id=>({schema_version:1,request_id:id,brief:'claims admin test',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const env={...process.env,HOME:home, DALAN_LEGACY_PROFILE: '1', DALAN_CATALOG_PROFILE:'batch-claim-v1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',DOT_BRIDGE_T3_DRY_RUN:'1'};
 const cli=(...args)=>new Promise(done=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let out='',err='';c.stdout.on('data',b=>out+=b);c.stderr.on('data',b=>err+=b);const parse=t=>{try{return JSON.parse(t);}catch{return t.trim();}};c.on('close',code=>done({code,out,err,value:out.trim()?parse(out):parse(err)}));});
 const admin=(route,method='GET',body=null,headers={})=>new Promise((done,fail)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dalan/admin.sock'),path:route,method,headers:{'content-type':'application/json','content-length':Buffer.byteLength(bytes),...headers}},res=>{let t='';res.on('data',b=>t+=b);res.on('end',()=>done({status:res.statusCode,value:JSON.parse(t)}));});req.on('error',fail);req.end(bytes);});

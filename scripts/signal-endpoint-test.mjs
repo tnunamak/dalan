@@ -106,7 +106,7 @@ class Bridge {
     const body = await res.json();
     return body.result.isError ? { ok: false, error: body.result.content[0].text } : { ok: true, value: JSON.parse(body.result.content[0].text) };
   }
-  submit(id, worker = 'muse') { return this.cli(['submit', '--stdin', '--json', '--worker', worker], JSON.stringify({ schema_version: 1, request_id: id, brief: `signal-test ${id}`, inputs: [{ revision: 'abc' }], expected_output: 'one result', execution_scope: 'read-only' })); }
+  submit(id, worker = 'muse') { return this.cli(['submit', '--stdin', '--json', '--worker', worker], JSON.stringify({ schema_version: 1, request_id: id, brief: `signal-test ${id}`, inputs: [], expected_output: 'one result', execution_scope: 'read-only' })); }
 }
 
 const main = await new Bridge('main', 'builtin').init();

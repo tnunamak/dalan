@@ -8,7 +8,7 @@ test('a note explicitly saying a claim was not denied does not suppress pickup',
     for (const id of ['active-note-1', 'queued-note-2']) {
       store.submit({
         schema_version: 1, request_id: id, brief: 'Review the change',
-        inputs: [{ revision: 'abc' }], expected_output: 'one report', execution_scope: 'read-only',
+        inputs: [], expected_output: 'one report', execution_scope: 'read-only',
       }, 'thread-test', 'env-test', 'owner');
     }
     const active = store.claim('active-note-1', 'dot', 'local-principal', 6);

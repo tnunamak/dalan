@@ -19,7 +19,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const REWAKE=30000,baseMs=Date.now();
 const clockFile=join(home,'clock'),ackFile=join(home,'tick-ack');
 let now=0;
-const payload=id=>({schema_version:1,request_id:id,brief:`queue wake ${id}`,inputs:[{revision:'abc'}],expected_output:'one result',execution_scope:'read-only'});
+const payload=id=>({schema_version:1,request_id:id,brief:`queue wake ${id}`,inputs:[],expected_output:'one result',execution_scope:'read-only'});
 let service=null,webhook=null,side=null;
 async function waitFor(fn,label,timeout) { const start=Date.now();while(Date.now()-start<timeout){if(await fn()) return;await sleep(10);}throw new Error(`timeout: ${label}`); }
 try {

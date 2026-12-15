@@ -167,7 +167,7 @@ try {
   const issuer=`http://127.0.0.1:${jwks.address().port}/realm`;
   let portServer;
   const httpOwner='http-owner-capability',httpId='owner-report-http-case';
-  const httpAssignment={schema_version:1,request_id:httpId,brief:'Read-only Mac first-open research',inputs:[{revision:'pinned'}],expected_output:'owner research report',execution_scope:'read-only'};
+  const httpAssignment={schema_version:1,request_id:httpId,brief:'Read-only Mac first-open research',inputs:[],expected_output:'owner research report',execution_scope:'read-only'};
   const env={...process.env,HOME:httpRoot, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_AUTH_MODE:'oauth',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_T3_DRY_RUN:'1',DOT_BRIDGE_ENABLE_WORKSPACE:'',DOT_BRIDGE_WORKSPACE_ROOT:join(httpRoot,'workspace'),OAUTH_ISSUER:issuer};
   fs.mkdirSync(config,{recursive:true});
   fs.writeFileSync(join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=https://dot-bridge.test\nOAUTH_JWKS_URI=http://127.0.0.1:${jwks.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=worker-subject\n`,{mode:0o600});
