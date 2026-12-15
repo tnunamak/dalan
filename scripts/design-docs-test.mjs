@@ -94,9 +94,10 @@ for (const core of guardedCore) {
     if (core === assignmentInput) fail(core + ': pinned input validation must not import ' + target);
   }
 }
-if (legacyStoreEdges.size > legacyStoreEdgeCeiling) {
-  fail('legacyStoreEdges has ' + legacyStoreEdges.size + ' entries, above the ratchet ceiling ' + legacyStoreEdgeCeiling +
-    ': the legacy store edge count may only go down (v3 dependency direction; A-09)');
+// The ceiling must equal the allowlist size, so a removed edge lowers the ceiling for good and cannot be traded for a new one later.
+if (legacyStoreEdges.size !== legacyStoreEdgeCeiling) {
+  fail('legacyStoreEdges has ' + legacyStoreEdges.size + ' entries but the ratchet ceiling is ' + legacyStoreEdgeCeiling +
+    ': the legacy store edge count may only go down; set legacyStoreEdgeCeiling to the new, lower count (v3 dependency direction; A-09)');
 }
 for (const edge of legacyStoreEdges) {
   if (!seenLegacyStoreEdges.has(edge)) {
