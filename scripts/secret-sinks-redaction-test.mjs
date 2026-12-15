@@ -146,6 +146,7 @@ test('pending-delivery alert log is sanitised like emit',async() => {
   const logs=[];
   const store={
     pendingDeliveryAlerts:()=>[{request_id:HEX,notification_id:'n1',reason:'whsec_fixture9',logged_at:null}],
+    settlement:{unalertedFaults:()=>[],pendingIncidentNotices:()=>[]},
     deliveryAlertLogged(){},deliveryAlertPublished(){},
     pruneWorkerCalls(){},inferBreak(){},hasQueuedFor:()=>false,breakAlertsDue:()=>[],sweepDispatchDeadlines(){},
     status:()=>{throw new Error('stop after pending alerts');},
