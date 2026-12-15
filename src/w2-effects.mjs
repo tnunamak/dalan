@@ -35,7 +35,7 @@ export const ALLOWED_TRANSITIONS=Object.freeze({
 /** v3:Amendment 5 item 2: `host_accepted` and `turn_started` are claimed to the owner only once host receipt is live (a verified
  *  host receipt for the route). Until then the owner-facing display shows `sent_unconfirmed` for both. The ledger itself keeps its
  *  states; this constant gates only what is displayed. */
-export const HOST_RECEIPT_LIVE=false;
+export const HOST_RECEIPT_LIVE=true;
 export const UNCLAIMED_STAGE='sent_unconfirmed';
 export const displayStage=(state,live=HOST_RECEIPT_LIVE)=>!live&&(state==='host_accepted'||state==='turn_started')?UNCLAIMED_STAGE:state;
 /** v3:471: bound report text to 64 KiB. A start read above it holds with this typed reason and leaves the result in the inbox. */

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {ALLOWED_TRANSITIONS,DAY_MS,W2_LIMITS,createW2Effects,migrateW2Effects,w2EffectFence,w2Gates} from '../src/w2-effects.mjs';
+import {ALLOWED_TRANSITIONS,DAY_MS,HOST_RECEIPT_LIVE,displayStage,W2_LIMITS,createW2Effects,migrateW2Effects,w2EffectFence,w2Gates} from '../src/w2-effects.mjs';
 import {ISOLATION,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,pairInstallation,depairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2ReturnJournal} from '../src/w2-return-journal.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
@@ -279,7 +279,7 @@ test('a job sealed native_followed never gets a receiver continuation, on any bi
   assert.equal(reserve({job:'plain',requestId:'job-plain'}).state,'reserved','an inbox_only job is unaffected');
 });
 
-test('the owner display claims no host_accepted or turn_started stage until host receipt is live (W2a-63)', t => {
+test('the owner display shows host_accepted and turn_started only while host receipt is live (W2a-63)', t => {
   const {effects,state,reserve}=ledger(t,{root:id=>id});
   const a=reserve({job:1}), b=reserve({job:2}), c=reserve({job:3});
   for(const r of [a,b,c]) assert.equal(effects.markSending(r.effectKey),true);
@@ -287,8 +287,13 @@ test('the owner display claims no host_accepted or turn_started stage until host
   assert.equal(effects.transition(b.effectKey,'sending','host_accepted'),true);
   assert.equal(effects.transition(b.effectKey,'host_accepted','turn_started'),true);
   assert.equal(effects.get(b.effectKey).state,'turn_started','the ledger keeps its real state');
-  const shown=JSON.stringify(effects.status('o',state.now));
-  assert.doesNotMatch(shown,/host_accepted|turn_started/);
-  assert.equal(effects.status('o',state.now).recent.filter(r=>r.state==='sent_unconfirmed').length,2);
-  assert.equal(effects.status('o',state.now).recent.find(r=>r.state==='sending')!==undefined,true,'other stages show as they are');
+  // Host receipt is live in this release (signed turn_started receipts verified by the bridge), so the display claims the stages.
+  assert.equal(HOST_RECEIPT_LIVE,true);
+  const recent=effects.status('o',state.now).recent;
+  assert.equal(recent.filter(r=>r.state==='host_accepted').length,1);
+  assert.equal(recent.filter(r=>r.state==='turn_started').length,1);
+  assert.equal(recent.find(r=>r.state==='sending')!==undefined,true,'other stages show as they are');
+  // With the switch off the same states are shown as unconfirmed, never claimed.
+  for(const stage of ['host_accepted','turn_started']) assert.equal(displayStage(stage,false),'sent_unconfirmed');
+  assert.equal(displayStage('sending',false),'sending');
 });
