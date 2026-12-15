@@ -150,9 +150,8 @@ export function depairInstallation(db,{installationId,now,fence=noFence}) {
   return {ok:true};
 }
 
-export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
-  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
-  if(!checked.ok) return checked;
+// The one rotation: the old key keeps verifying for the declared overlap window and then stops; the new key verifies at once.
+function rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now}) {
   const key=receiptKey(receiptPublicKeyPem);
   if(!key) return {ok:false,reason:'receipt_key_invalid'};
   if(db.prepare('SELECT 1 FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,key.kid))
@@ -161,6 +160,27 @@ export function rotateReceiptKey(db,{installationId,incarnation,credential,recei
     .run(now+KEY_OVERLAP_MS,installationId,incarnation);
   db.prepare('INSERT INTO w2_installation_keys VALUES(?,?,?,?,?,NULL)').run(installationId,incarnation,key.kid,key.pem,now);
   return {ok:true,kid:key.kid};
+}
+
+export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
+  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
+  if(!checked.ok) return checked;
+  return rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now});
+}
+
+/** The owner's `wake pair` (v3:374, audit ruling W2a-50). Pairing an installation that is already paired in the same isolation
+ *  rotates its receipt key under the one declared overlap window (KEY_OVERLAP_MS): the old kid still verifies until then and the
+ *  incarnation holds. Everything else is a new pairing with no overlap: a first pair, a change of isolation, or a restore
+ *  (pairInstallation fences the predecessor at once). De-pair and a lost machine never get an overlap. */
+export function repairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid=null,now,fence=noFence}) {
+  requireTransaction(db);
+  const prior=typeof owner==='string'&&typeof harness==='string'?activeRow(db,owner,harness):null;
+  if(!prior||prior.isolation!==isolation||!NAT(now)||(osUid!==null&&!NAT(osUid)))
+    return pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid,now,fence});
+  const rotated=rotateKey(db,{installationId:prior.installation_id,incarnation:prior.incarnation,receiptPublicKeyPem,now});
+  if(!rotated.ok) return rotated;
+  db.prepare('UPDATE w2_installations SET os_uid=? WHERE installation_id=?').run(osUid,prior.installation_id);
+  return {ok:true,installationId:prior.installation_id,incarnation:prior.incarnation,kid:rotated.kid,isolation,rotated:true};
 }
 
 /** Verify a receipt signed by the installation's current-incarnation key over the exact payload bytes. */
