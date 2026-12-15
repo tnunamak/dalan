@@ -46,6 +46,9 @@ try {
   assert.equal(routeDecision({route_id: 't3-child-worker-a', paired_route: 'chatgpt-dots', serving_release_id: RELEASE, records: committed}).qualified, false);
   assert.match(routeDecision({route_id: 't3-child-worker-a', paired_route: 'muse-hosted', serving_release_id: RELEASE, records: committed}).reasons.join(), /not a pairing/);
   assert.equal(routeDecision({route_id: 'chatgpt-dots', paired_route: 'cli', serving_release_id: RELEASE}).qualified, false, 'default records: nothing is qualified yet');
+  // A reserved caller (Codex lane) is never a qualified pairing, even from a hand-edited record that carries its receipts.
+  const reservedReceipts = fixtures.map(r => r.route.route_id !== 'chatgpt-dots' ? r : {...r, receipts: r.receipts.map(x => ({...x, paired_route: 'codex-lane'}))});
+  assert.equal(routeDecision({route_id: 'chatgpt-dots', paired_route: 'codex-lane', serving_release_id: RELEASE, records: reservedReceipts}).qualified, false);
   // It never throws, whatever it is given.
   for (const bad of [null, 5, 'x', {records: 'nope'}, {route_id: 'chatgpt-dots', paired_route: 'cli', serving_release_id: RELEASE, records: [null]}])
     assert.doesNotThrow(() => routeDecision(bad));

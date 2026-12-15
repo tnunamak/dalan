@@ -22,7 +22,16 @@ export function routeDecision(input) {
       return no(`record ${route_id} is for serving release ${route.serving_release_id ?? 'none'}, not ${serving_release_id}`);
     let decision;
     if (WORKER_ROUTES.includes(route_id)) decision = pairingQualified(record, paired_route, opts);
-    else decision = qualificationDecision(record, opts);
+    else {
+      decision = qualificationDecision(record, opts);
+      // A requester pairing is two-sided: the worker route must also be qualified for this requester (its own receipts, and its activation receipt when it claims one).
+      const worker = all.find(r => r.route?.route_id === paired_route);
+      if (decision.qualified && !worker) decision = {qualified: false, reasons: [`no route record for ${paired_route}`]};
+      else if (decision.qualified) {
+        const other = pairingQualified(worker, route_id, opts);
+        if (!other.qualified) decision = {qualified: false, reasons: other.reasons.map(x => `${paired_route} side: ${x}`)};
+      }
+    }
     if (!decision.qualified) return {qualified: false, reasons: decision.reasons, receipt_refs: []};
     const refs = (record.receipts ?? []).filter(r => r.paired_route === paired_route && r.outcome_kind === 'live' && r.outcome === 'passed' && !/^fixture/i.test(r.issuer)).map(ref);
     if (!refs.length) return no('qualified without a live receipt for this pairing');

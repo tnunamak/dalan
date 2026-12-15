@@ -229,7 +229,8 @@ function judgeWaves(route, receipts, judge) {
   const qualifying = judged.filter(w => !w.reasons.length);
   const chosen = qualifying.at(-1) ?? judged.at(-1);
   const blocking = [...chosen.reasons];
-  if (qualifying.length && route.serving_release_id !== chosen.receipts[0].serving_release_id)
+  if (!chosen.receipts.length) blocking.push('no live receipt in any wave');
+  if (qualifying.length && chosen.receipts.length && route.serving_release_id !== chosen.receipts[0].serving_release_id)
     blocking.push(`route ${route.route_id} serving release ${route.serving_release_id} differs from the serving release ${chosen.receipts[0].serving_release_id} of its latest qualifying wave ${chosen.id}`);
   const history = judged.filter(w => w !== chosen).flatMap(w => w.reasons.map(x => `history: wave ${w.id}: ${x}`));
   return {blocking, history};
@@ -332,6 +333,7 @@ export function pairingQualified(record, partnerRoute, opts = {}) {
   const route = record.route, reasons = [];
   if (route.role !== 'worker' || !WORKER_ROUTES.includes(route.route_id)) return {qualified: false, reasons: [`${route.route_id} is not a selected worker route`]};
   if (!REQUESTER_ROUTES.includes(partnerRoute)) return {qualified: false, reasons: [`${partnerRoute} is not a selected requester route`]};
+  if (RESERVED_ROUTES[partnerRoute]) return {qualified: false, reasons: [`reserved: ${RESERVED_ROUTES[partnerRoute]}`]};
   if (!DIGEST.test(route.serving_release_id ?? '')) reasons.push('no exact serving release id');
   if (route.worker_name !== workerNameFor(route.route_id)) reasons.push(`worker_name must be ${workerNameFor(route.route_id)}`);
   if (route.activation_claimed && record.activation === 'poll') reasons.push('a poll-only route cannot claim activation');

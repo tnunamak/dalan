@@ -49,7 +49,7 @@ test('the t3 route reads qualified only when both pairings are proven on the nam
   const RELEASE='a'.repeat(64);
   const dir=mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP||os.homedir()+'/.tmp','t3-route-'));
   try {
-    const records=callers=>loadRouteRecords(new URL(`file://${writeRouteRecords(path.join(dir,callers.join('-')||'none'),{callers:['cli'],requesters:callers})}/`));
+    const records=callers=>loadRouteRecords(new URL(`file://${writeRouteRecords(path.join(dir,callers.join('-')||'none'),{callers:['cli',...callers],requesters:callers})}/`));
     const both=records(['t3-child-worker-a','t3-child-worker-b']);
     assert.equal(routeQualification('t3',{records:both}).qualification,'compatibility','no release named: unqualified');
     assert.equal(routeQualification('t3',{records:both,serving_release_id:'b'.repeat(64)}).qualification,'compatibility','another release');
@@ -61,6 +61,10 @@ test('the t3 route reads qualified only when both pairings are proven on the nam
     assert.equal(onlyDot.qualification,'compatibility','one pairing is not enough');
     assert.equal(t3ConsumerReachable('dot',records(['t3-child-worker-a']),{serving_release_id:RELEASE}),true);
     assert.equal(t3ConsumerReachable('muse',records(['t3-child-worker-a']),{serving_release_id:RELEASE}),false);
+    // Two-sided: a requester record that is qualified while the worker side is not proven for that requester says no.
+    const oneSided=loadRouteRecords(new URL(`file://${writeRouteRecords(path.join(dir,'one-sided'),{callers:['cli'],requesters:['t3-child-worker-a','t3-child-worker-b']})}/`));
+    assert.equal(t3ConsumerReachable('dot',oneSided,{serving_release_id:RELEASE}),false,'the worker side has no receipts for the t3 caller');
+    assert.equal(routeQualification('t3',{records:oneSided,serving_release_id:RELEASE}).qualification,'compatibility');
     assert.equal(t3ConsumerReachable('someone-else',both,{serving_release_id:RELEASE}),false,'a worker no route names has no t3 route');
     assert.equal(t3ConsumerReachable('dot',loadRouteRecords(),{serving_release_id:RELEASE}),false,'committed records qualify nothing');
   } finally { rmSync(dir,{recursive:true,force:true}); }

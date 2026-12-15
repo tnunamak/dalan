@@ -740,7 +740,7 @@ test('(a) a later wave that passes everything qualifies the route, and the earli
   const first = wave1Failed();
   assert.equal(byId(first, failedPair.requester).qualification.state, 'failed');
   const out = secondWave(first);
-  for (const id of ROUTE_IDS.filter(id => id !== 'codex-lane')) {
+  for (const id of ROUTE_IDS.filter(id => !RESERVED_ROUTES[id])) {
     const r = byId(out.records, id), d = out.decisions.find(d => d.route === id);
     assert.equal(d.qualified, true, `${id}: ${d.reasons}`);
     assert.equal(r.qualification.state, 'passed_for_declared_scope');
