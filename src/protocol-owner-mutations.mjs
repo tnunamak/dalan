@@ -12,12 +12,19 @@ export function requesterCancelReason(value) {
 
 const flatten=receipt=>({...receipt.value,revision:receipt.revision});
 export function answerProtocolQuestion(store,id,questionId,text,ownerToken,ctx,authority) {
-  return store.transaction(()=>flatten(executeProtocolOwnerCommand(store,id,ownerToken,
+  return store.transaction(()=>{
+    // A human-only question needs operator authority before anything, including a keyed replay of the operator's own
+    // receipt: the command ledger returns a prior receipt before the mutation (and its check) runs. Owner first, so a
+    // caller without the owner capability learns nothing about the question.
+    store.owner(id,ownerToken);
+    store.assertAnswerAuthority(id,questionId,authority);
+    return flatten(executeProtocolOwnerCommand(store,id,ownerToken,
     {...ctx,operation:'answer',args:{questionId,text}},()=>{
       const value=store.answerQuestionInTransaction(id,questionId,text,false,authority);
       store.protocolEventInTransaction(id,'answered',{question_id:questionId});
       return value;
-    })));
+    }));
+  });
 }
 export function cancelProtocolJob(store,id,reason,ownerToken,ctx) {
   return store.transaction(()=>flatten(executeProtocolOwnerCommand(store,id,ownerToken,

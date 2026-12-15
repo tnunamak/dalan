@@ -69,6 +69,10 @@ try {
   unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'owner'),/FORBIDDEN/);
   unchanged(humanId,()=>store.answerQuestion(humanId,'secret','yes',humanCommand,token),/FORBIDDEN/);
   assert.equal(answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'operator').answered,true);
+  // A keyed replay of the operator's answer by an owner-only caller is refused too, not handed the operator's receipt.
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand),/FORBIDDEN/);
+  unchanged(humanId,()=>answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'owner'),/FORBIDDEN/);
+  assert.equal(answerProtocolQuestion(store,humanId,'secret','yes',token,humanCommand,'operator').answered,true);
   const command=context(id,'answer-key');
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes','wrong',command),/owner/);
   unchanged(id,()=>answerProtocolQuestion(store,id,'question','yes',token,{...command,revision:0}),/revision_conflict/);
