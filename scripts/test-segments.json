@@ -764,5 +764,6 @@
   "node --test scripts/w2-start-read-test.mjs",
   "node --test scripts/w2-native-exclusive-test.mjs",
   "node --test scripts/w2b-resume-gates-test.mjs",
-  "node --test scripts/w2b-artifact-seal-test.mjs"
+  "node --test scripts/w2b-artifact-seal-test.mjs",
+  "node --test scripts/w2b-waiter-disconnect-test.mjs"
 ]
