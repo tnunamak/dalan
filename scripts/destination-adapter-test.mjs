@@ -358,6 +358,7 @@ await row('generation drift: another thread or fewer runs than at submit holds t
   assert.match(generationDrift(recorded,at(2)),/went back since submit \(run 3 to 2\)/);
   assert.match(generationDrift(recorded,{...at(3),ordinal:null}),/went back since submit \(run 3 to none\)/);
   assert.match(generationDrift(recorded,{...at(3),threadId:'other'}),/thread or environment changed/);
+  assert.match(generationDrift(recorded,{...at(3),runId:'run:3:replaced'}),/parent run changed since submit/);
   assert.equal(generationDrift({...recorded,ordinal:null},{...at(1),ordinal:null}),null,'a thread with no runs at submit has no ordinal to compare');
   const drifted=await run({kind:'blocker',rows:[baseRow({status:'claimed',parent_generation:JSON.stringify(recorded)})],inspect:[{state:'active',generation:at(2)}]});
   assert.equal(drifted.result.state,'pending'); assert.match(drifted.seen.held[0][1],/went back since submit/); expectNoSend(drifted.seen);

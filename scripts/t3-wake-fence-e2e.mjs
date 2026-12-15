@@ -319,6 +319,68 @@ if(sub==='inspect'||sub==='read') {
   await assertExactRoute(refusedBlind, blindNotice, 'uncertain refusal');
   log('refusal cut, no readback: the accepted refusal stays uncertain and inbox-recoverable with zero resends at the exact target');
 
+  // T14, completion: the same no-readback cut. The host recorded the completion and the response was lost.
+  const doneBlind = `req_${randomUUID()}`;
+  await submit(doneBlind);
+  const doneBlindClaim = await tool('claim', { request_id: doneBlind, claimant: 'dot' });
+  await writeFile(join(home, 'drop-receipt'), '1');
+  ticketLimit = tickets + 1;
+  await tool('finish', { request_id: doneBlind, claim_id: doneBlindClaim.claim_id, outcome: 'completed', summary: 'QRECEIPT done', result: 'QRECEIPT done' });
+  await waitFor(async () => { const n = resultNotice(doneBlind); return n && (await marked(n.id)).length === 1; }, 'destination accepted the completion without returning a response');
+  await stop();
+  const doneBlindNotice = resultNotice(doneBlind);
+  assert(doneBlindNotice.state !== 'delivered', 'the bridge recorded a completion receipt it never received');
+  ticketLimit = Infinity;
+  await start();
+  const afterCompletion = `req_${randomUUID()}`;
+  await submit(afterCompletion);
+  const ticketsBeforeLater = tickets;
+  await ask(afterCompletion, 'QAFTERDONE', 'Question after the completion restart?');
+  await waitFor(() => questionNotice(afterCompletion)?.state === 'delivered', 'a wake after the restart is delivered');
+  assert(tickets === ticketsBeforeLater + 1, `restart resent the unacknowledged completion (${tickets - ticketsBeforeLater} dispatches for one later wake)`);
+  assert(resultNotice(doneBlind)?.state === 'uncertain', `an unacknowledged accepted completion must stay uncertain: ${JSON.stringify(resultNotice(doneBlind))}`);
+  assert((await marked(doneBlindNotice.id)).length === 1, 'restart sent the unacknowledged completion a second time');
+  assert(notices(doneBlind).filter(n => n.kind === 't3').length === 1 && resultNotice(doneBlind).id === doneBlindNotice.id, 'restart changed the completion event identity');
+  assert((await cli('inbox', '--all', '--json')).value.items.some(i => i.request_id === doneBlind), 'the uncertain completion is not recoverable from the inbox');
+  assert((await cli('get', doneBlind)).value.report?.outcome === 'completed', 'the completion report is not readable');
+  await assertExactRoute(doneBlind, doneBlindNotice, 'uncertain completion');
+  log('completion cut, no readback: the accepted completion stays uncertain and inbox-recoverable with zero resends at the exact target');
+
+  // T14, wake off: with delivery paused, a question, a completion and a refusal each leave one event, no wake is sent, and
+  // the owner recovers every one through the ordinary inbox and get tools. Resuming sends each once under the same key.
+  const offQuestion = `req_${randomUUID()}`, offDone = `req_${randomUUID()}`, offRefused = `req_${randomUUID()}`;
+  for (const id of [offQuestion, offDone, offRefused]) await submit(id);
+  const offQuestionClaim = await tool('claim', { request_id: offQuestion, claimant: 'dot', acquisition_id: 'run-QOFF' });
+  const offDoneClaim = await tool('claim', { request_id: offDone, claimant: 'dot' });
+  const offRefusedClaim = await tool('claim', { request_id: offRefused, claimant: 'dot' });
+  assert(offQuestionClaim.claim_id && offDoneClaim.claim_id && offRefusedClaim.claim_id, 'wake-off claims');
+  assert((await cli('pause', '--reason', 'wake off cut')).code === 0, 'pause');
+  const offLines = (await transcript()).length, offTickets = tickets;
+  const offAsked = await tool('ask_question', { request_id: offQuestion, claim_id: offQuestionClaim.claim_id, question_id: 'QOFF', text: 'Question while wake is off?' });
+  assert(!offAsked.error, `ask while paused: ${JSON.stringify(offAsked)}`);
+  const offFinished = await tool('finish', { request_id: offDone, claim_id: offDoneClaim.claim_id, outcome: 'completed', summary: 'off done', result: 'off done' });
+  assert(!offFinished.error, `finish while paused: ${JSON.stringify(offFinished)}`);
+  await finishRefused(offRefused, offRefusedClaim.claim_id, 'off');
+  await sleep(600);
+  const offKeys = { question: questionNotice(offQuestion)?.id, completion: resultNotice(offDone)?.id, refusal: resultNotice(offRefused)?.id };
+  assert(Object.values(offKeys).every(Boolean), `an event was not recorded while the wake was off: ${JSON.stringify(offKeys)}`);
+  assert(tickets === offTickets && (await transcript()).length === offLines, 'a wake was sent while delivery was paused');
+  const offInbox = (await cli('inbox', '--all', '--json')).value.items;
+  for (const [kind, id] of [['question', offQuestion], ['completion', offDone], ['refusal', offRefused]]) {
+    assert(offInbox.some(i => i.request_id === id), `${kind}: not in the inbox while the wake is off`);
+    const got = (await cli('get', id)).value;
+    assert(got.request_id === id, `${kind}: get did not return the job`);
+    if (kind !== 'question') assert(got.report?.outcome === (kind === 'completion' ? 'completed' : 'refused_by_provider'), `${kind}: report not readable while the wake is off`);
+  }
+  assert(query('SELECT answer FROM job_questions WHERE request_id=?', offQuestion)[0].answer === null && offInbox.some(i => i.request_id === offQuestion && i.group === 'question'), 'question: not recoverable from the inbox as an open question');
+  assert(tickets === offTickets && (await transcript()).length === offLines, 'reading the events sent a wake');
+  assert((await cli('resume')).code === 0, 'resume');
+  await waitFor(async () => (await Promise.all(Object.values(offKeys).map(async id => (await marked(id)).length))).every(n => n === 1), 'each event is delivered once after resume');
+  assert(questionNotice(offQuestion).id === offKeys.question && resultNotice(offDone).id === offKeys.completion && resultNotice(offRefused).id === offKeys.refusal, 'resume changed an event key');
+  await sleep(300);
+  assert(tickets === offTickets + 3, `resume dispatched ${tickets - offTickets} times for three events`);
+  log('wake off: question, completion and refusal are each recoverable from inbox and get with zero wakes; resume sends each once under its original key');
+
   // 4. F21/F22/F05: a parent whose latest run is interrupted holds the wake. Stop and interrupt look the same.
   let heldJobs = 0;
   for (const state of ['interrupted', 'stopped']) {
@@ -419,6 +481,27 @@ if(sub==='inspect'||sub==='read') {
   assert(/went back since submit \(run 7 to 1\)/.test(questionNotice(rewound).last_error), questionNotice(rewound).last_error);
   log('a thread whose runs went back since submit holds the wake');
 
+  // T14, stale generation: the key is presented again after a restart while the parent is still on a superseded
+  // generation. The wake stays held under the same key and nothing reaches the thread.
+  const staleTickets = tickets, staleLines = (await transcript()).length, staleNotice = questionNotice(rewound);
+  await stop(); await start();
+  await sleep(800);
+  assert(questionNotice(rewound).id === staleNotice.id && questionNotice(rewound).kind === 'wait' && questionNotice(rewound).state === 'pending' && tickets === staleTickets && (await transcript()).length === staleLines, 'a stale generation was woken after a restart');
+  assert((await marked(staleNotice.id)).length === 0, 'the held wake reached the thread');
+  // The same run count with a different run id is a superseded generation too (the thread was rewound, then run again).
+  await setState('finished');
+  const replaced = `req_${randomUUID()}`;
+  await submit(replaced);
+  const otherRun = { ...r4ThreadStates.finished.latestRun, runId: `run:thread:${thread}:ordinal:1:replaced` };
+  await setState('finished', { latestRun: otherRun });
+  const replacedTickets = tickets, replacedLines = (await transcript()).length;
+  await ask(replaced, 'QREPLACED', 'Question after the run was replaced?');
+  await waitFor(() => questionNotice(replaced)?.kind === 'wait', 'replaced run held');
+  assert(/parent run changed since submit/.test(questionNotice(replaced).last_error), questionNotice(replaced).last_error);
+  await sleep(500);
+  assert(tickets === replacedTickets && (await transcript()).length === replacedLines && (await marked(questionNotice(replaced).id)).length === 0, 'a replaced run was woken');
+  log('stale generation: a rewound or replaced parent run holds the wake under the same key; a restart sends nothing');
+
   // 5. F20: cancelling one job leaves its sibling's result queued under its own identity.
   await setState('finished');
   const [a, b] = [`req_${randomUUID()}`, `req_${randomUUID()}`];
@@ -447,6 +530,27 @@ if(sub==='inspect'||sub==='read') {
 
   // Route-wave evidence (dry run): the request ids this fixture used for each packet scenario.
   emitFixtureEvidence({ fixture: 'scripts/t3-wake-fence-e2e.mjs', dbFile, scenarios: { submit: first, end_turn: first, recover: parked, clarification: first, restart_recovery: lost } });
+
+  // T14, one key, one request. The key is derived from the request and the event, so another request has another command id
+  // and the receiver cannot tell it is a replay. Dalan itself must refuse: a settled event key presented under another
+  // request sends nothing. The delivery code runs against the real store, with the bridge stopped.
+  await stop();
+  const keyStore = new Store(dbFile);
+  try {
+    const { createT3Destination } = await import('../src/destinations/t3.mjs');
+    const t3api = await import('../src/t3.mjs');
+    const destination = createT3Destination({ store: keyStore, callT3: t3api.callT3, inspectThread: async () => ({ state: 'active' }), quiet: () => null, mainThreadIds: () => [], env: {} });
+    const settled = query('SELECT * FROM notifications WHERE id=?', doneNotice.id)[0];
+    assert(settled.state === 'delivered' && settled.request_id === doneLost, `settled completion setup: ${JSON.stringify(settled)}`);
+    const otherJob = doneBlind;
+    const keyTickets = tickets, keyLines = (await transcript()).length;
+    for (const attempt of [settled.attempt_id ?? 'attempt-replayed', 'attempt-forged']) {
+      const outcome = await destination.send({ ...settled, request_id: otherJob }, { started: { attempts: 0, attempt_id: attempt } });
+      assert(outcome.state !== 'delivered' && outcome.sendStarted !== true, `a settled key was sent again under another request: ${JSON.stringify(outcome)}`);
+    }
+    assert(tickets === keyTickets && (await transcript()).length === keyLines && (await marked(doneNotice.id)).length === 1, 'a replayed key under another request added a message');
+    log('one key, one request: a settled event key presented under another request is refused and adds nothing to the thread');
+  } finally { keyStore.db.close(); }
 
   // 7. Migration: the column is nullable and idempotent. A database without it gains it and reads NULL.
   await stop();
