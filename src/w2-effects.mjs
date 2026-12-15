@@ -287,6 +287,12 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
         if(refusal) return {state:'refused',reason:refusal,replayed:false};
       }
     }
+    // v3:356: a job sealed `native_followed` (the MCP Tasks route) is exclusive native compatibility: no receiver continuation is
+    // ever armed for it, whatever binding or route asks. The mark is the immutable return record sealed at admission.
+    if(kind==='continue'&&caller==='receiver'&&requestId!==''&&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_return_binding'").get()&&
+      db.prepare("SELECT 1 FROM w2_return_binding WHERE request_id=? AND mode='native_followed'").get(requestId))
+      return {state:'inbox_only',reason:'inbox_only:native_followed_exclusive',replayed:false};
     // 2. default zero.
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};
     const limits=W2_LIMITS[kind];
