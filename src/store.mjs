@@ -3950,14 +3950,16 @@ export class Store {
   reviveHeldClaim(c,{finishing=false}={}) {
     if(this.isProtocolJob(c.request_id)&&!finishing) return false;
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
-    if(this.workerRunCapEnded(c)||this.hardDeadlineReached(c)) return false;
     // A native run's late finish: the result keeps grant_ended_before_finish as its reason (delegated-results-store.mjs).
+    // It runs only inside the finish transaction (assertClaim), which commits the report or rolls back. So an ended run cap
+    // or hard deadline does not refuse it, and the lease set here never outlives that transaction.
     const late=finishing&&this.isProtocolJob(c.request_id);
+    if(!late&&(this.workerRunCapEnded(c)||this.hardDeadlineReached(c))) return false;
     return this.inTransaction(()=>{
       const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(c.request_id,c.claim_id);
       if(!live||!this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'holder_returned',`${late?'late_finish: ':''}worker:${c.subject}`)) return false;
       this.observeClaimActivity(c.request_id,c.claim_id);
-      this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),live.run_timeout_ms??null,null,this.workerRunCap(live));
+      this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),late?null:live.run_timeout_ms??null,null,late?null:this.workerRunCap(live));
       this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
         .run(c.request_id,late?"[bridge] the run's final report arrived after its deadline; it was kept, but its change was not applied or checked":
           `[bridge] run returned after its lease expired; epoch ${c.epoch} holds this job again`,this.stamp(),c.worker);

@@ -144,5 +144,19 @@ try {
     assert.equal(store.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(ends.id).claim_id,ends.c.claim_id);
     assert.ok(store.stopUnprovedHold(ends.id,ends.c.claim_id)?.resolved_at??store.db.prepare('SELECT resolved_at FROM stop_unproved_holds WHERE request_id=?').get(ends.id).resolved_at,'the finish ends the hold');
   }
+  // The same when the worker's run cap ended the grant: the finish ends the epoch, so the cap does not refuse it.
+  {
+    store.limits.workerRunCapMs={dot:60000};
+    const capped=job('late-finish-cap',200000);
+    assert.ok(store.db.prepare('SELECT run_cap_deadline_at FROM claims WHERE request_id=?').get(capped.id).run_cap_deadline_at,'the claim has a run cap');
+    now+=60001;
+    assert.ok(store.sweepStaleLeases().held.includes(capped.id));
+    store.finish(capped.id,capped.c.claim_id,'completed','Finished',JSON.stringify({source:'source',policy:'policy'}),'subject',null,'dot',
+      {key:'late-finish-cap',revision:store.protocolRevision(capped.id),epoch:capped.c.epoch,args:{artifact_ids:[]}});
+    assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(capped.id).status,'finished');
+    const hold=store.db.prepare('SELECT resolution,resolved_by FROM stop_unproved_holds WHERE request_id=?').get(capped.id);
+    assert.deepEqual([hold.resolution,hold.resolved_by],['holder_returned','late_finish: worker:subject']);
+    store.limits.workerRunCapMs={};
+  }
   console.log('PASS inert native stop observer authority, evidence, CAS, restart, rollback and retention; no physical cessation claim');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

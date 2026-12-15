@@ -236,6 +236,26 @@ test('a held native implementation job past its deadline cannot continue but its
   assert.ok(!notes.some(n=>/holds this job again/.test(n)),JSON.stringify(notes));
 });
 
+// The same late finish with a failed outcome. A run cap that ended the grant: scripts/protocol-stop-observer-test.mjs.
+test("a held native implementation job's late finish is accepted with a failed outcome",{timeout:90000},async t=>{
+  const f=await fixture(t,{native:true}),id='req_native_late_failed',outcome='failed',a=f.connect('held-a');await f.submit(id);
+  const claim=await f.rpc(a,'claim',{...f.claimArgs(id),lease_ms:3000});assert.ok(claim.claim_id,JSON.stringify(claim));
+  const patch='diff --git a/out.txt b/out.txt\nnew file mode 100644\n--- /dev/null\n+++ b/out.txt\n@@ -0,0 +1 @@\n+late work\n';
+  assert.equal((await f.rpc(a,'apply_patch',{request_id:id,claim_id:claim.claim_id,patch})).error,undefined);
+  const held=()=>f.row('SELECT resolved_at,resolved_by,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
+  for(let i=0;i<600&&!held();i++)await delay(25);
+  assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
+  const revision=f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
+  const reply=await f.rpc(a,'finish',{...finishArgs(id,{...claim,revision},true),outcome});
+  assert.ok(reply.receipt_id,JSON.stringify(reply));
+  assert.equal(f.row('SELECT status FROM assignments WHERE request_id=?',id).status,'finished');
+  assert.equal(f.row('SELECT outcome FROM reports WHERE request_id=?',id).outcome,outcome);
+  assert.match(held().resolved_by,/^late_finish: worker:/);
+  assert.equal(f.row('SELECT count(*) n FROM check_runs WHERE request_id=?',id).n,0,'no check runs for an ended grant');
+  const result=JSON.parse(f.row('SELECT fields FROM delegated_results WHERE request_id=?',id).fields);
+  assert.deepEqual([result.verification.state,result.verification.reason],['not_run','grant_ended_before_finish']);
+});
+
 // A workspace tool awaits makeRoom (here a held one stands in for a statfs under disk pressure) before its fence.
 for(const change of ['revoke','replace'])
 test('legacy list_files refuses '+change+' during a held makeRoom and creates no worktree',{timeout:90000},async t=>{
