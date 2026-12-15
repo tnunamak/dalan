@@ -56,12 +56,11 @@ export function migrateW1Pools(db,witness) {
       BEGIN SELECT RAISE(ABORT,'w1_tenants generation must advance'); END;`);
 }
 
-// Hook for retained charges with no claim row of their own (for example a retired-risk review). Held claims whose stop
-// is unproved stay live claims and are counted in poolCharges.
-export function retainedChargeCount(store,pool) { return 0; }
-
-// Every charge of the pool across subjects, aliases, connections and legacy claims: live claims (a held claim counts
-// once) plus charges whose stop is unproved (Store.chargesWithoutStopProof). Request id -> claim subject.
+// Every charge of the pool across subjects, aliases, connections and legacy claims, each counted once by request id
+// (audit ruling W1-05). Retained charges (v3 lines 211, 480: a seat still charged after its run ended without stop
+// proof) all come from rows read here: a held claim stays a live claim; a cancelled job with an open stop_unproved hold
+// and a check run without stop proof come from Store.chargesWithoutStopProof; an open hold row is read directly. There is
+// no other retained-charge source, so K needs no separate count. Request id -> claim subject.
 function poolCharges(store,pool) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
@@ -110,7 +109,7 @@ export function recordDefaultPools(store) {
 // Free charges in a pool, read only. Keeps worker lane advice (Store.freeLanes) within K.
 // With one tenant enrolled, K is the only cap (Amendment 1): a recorded C_t partitions nothing.
 export function poolRoom(store,pool) {
-  return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size-retainedChargeCount(store,pool));
+  return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size);
 }
 
 // The K gate for a new charge. A request that already holds a charge (an exact retry, a held resume or a takeover of a
@@ -122,7 +121,7 @@ export function assertPoolCapacity(store,id,pool,subject,capacity) {
   if(status!=='queued'&&status!=='claimed') return;
   const charged=poolCharges(store,pool);
   if(charged.has(id)) return;
-  const state=readPool(store,pool), total=charged.size+retainedChargeCount(store,pool);
+  const state=readPool(store,pool), total=charged.size;
   if(total<state.cap_k) return;
   // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them
   // refuses this grant, its refusal (capacity_full) keeps its code and advice. The lane cap is consulted only for a
@@ -191,12 +190,12 @@ export function enrollTenant(store,pool,tenant,capC,expectedGeneration,actor) {
 }
 
 export function poolStatus(store,pool) {
-  const state=readPool(store,pool), charged=poolCharges(store,pool), retained=retainedChargeCount(store,pool);
+  const state=readPool(store,pool), charged=poolCharges(store,pool);
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
     profile:state.profile,enrolled_tenants:state.enrolled_tenants,updated_by:state.updated_by,updated_at:state.updated_at,
-    charges:charged.size,retained_charges:retained,over_cap:charged.size+retained>state.cap_k,tenants};
+    charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 
 export function poolsView(store) {
