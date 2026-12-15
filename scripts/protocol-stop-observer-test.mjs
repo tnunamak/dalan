@@ -151,6 +151,18 @@ try {
     assert.ok(store.db.prepare('SELECT run_cap_deadline_at FROM claims WHERE request_id=?').get(capped.id).run_cap_deadline_at,'the claim has a run cap');
     now+=60001;
     assert.ok(store.sweepStaleLeases().held.includes(capped.id));
+    // A finish that fails after the in-transaction revive rolls it back: the job stays held, its lease and cap unchanged.
+    const state=()=>JSON.stringify({claim:{...store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(capped.id)},
+      hold:{...store.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=?').get(capped.id)},
+      status:store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(capped.id).status,
+      progress:store.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(capped.id).n,
+      reports:store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(capped.id).n});
+    const before=state();
+    assert.throws(()=>store.finish(capped.id,capped.c.claim_id,'completed','Finished','not json','subject',null,'dot',
+      {key:'late-finish-cap-bad',revision:store.protocolRevision(capped.id),epoch:capped.c.epoch,args:{artifact_ids:[]}}),/invalid_result_json/);
+    assert.equal(state(),before,'a rolled-back late finish leaves the job held with its lease and run cap unchanged');
+    assert.equal(JSON.parse(before).status,'claimed');assert.equal(JSON.parse(before).hold.resolved_at,null);
+    assert.ok(JSON.parse(before).claim.run_cap_deadline_at,'the ended run cap is still on the claim');
     store.finish(capped.id,capped.c.claim_id,'completed','Finished',JSON.stringify({source:'source',policy:'policy'}),'subject',null,'dot',
       {key:'late-finish-cap',revision:store.protocolRevision(capped.id),epoch:capped.c.epoch,args:{artifact_ids:[]}});
     assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(capped.id).status,'finished');
