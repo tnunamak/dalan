@@ -182,7 +182,24 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   const ackKey=(item,row,prompt)=>ledger.key(item.id,prompt,
     JSON.stringify(['resume:ack',row.target_worker,row.environment_id,resumeRouteOf(row),row.parent_generation]));
   // Different namespace and payload from positive ACK. Never claim the dispatch marker is delivery.
-  const attemptKey=item=>ledger.key(item.id,effectFor(item),'resume:dispatch-started');
+  // The marker is per delivery attempt. Attempt 1 keeps the original key. After a pre-accept refusal that the ledger scheduled for
+  // retry (state `reserved` again with attempts made), the next attempt has a fresh marker; every other state keeps the marker of
+  // the attempt that already started, so an unknown or refused-and-exhausted effect is never sent again.
+  const occurrence=(row,item)=>{
+    try {
+      const e=store.db?.prepare("SELECT effect_key,state,next_attempt_ms FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' ORDER BY revision DESC LIMIT 1")
+        .get(W2_OWNER,row.request_id,item.id);
+      if(!e) return null;
+      const made=store.db.prepare(`SELECT count(*) n FROM w2_attempts a JOIN w2_effects x ON x.effect_key=a.effect_key
+        WHERE x.owner_ref=? AND x.request_id=? AND x.event_id=? AND x.action_kind='continue'`).get(W2_OWNER,row.request_id,item.id).n;
+      return {...e,made};
+    } catch { return null; }
+  };
+  const attemptKey=(item,row)=>{
+    const e=row&&occurrence(row,item);
+    const n=e?Math.max(0,e.made-(e.state==='reserved'?0:1)):0;
+    return ledger.key(item.id,effectFor(item),n===0?'resume:dispatch-started':`resume:dispatch-started:${n}`);
+  };
   const answer=(state,reason='',sendStarted=false)=>({state,reason,sendStarted});
   function hold(item,reason) { store.holdDelivery(item.id,reason);notify(item.request_id);return answer('pending',reason); }
   function localFence(item,row,started) {
@@ -250,7 +267,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         const prompt=recoverPrompt(item,row);
         const bound=binding(row); if(!bound.ok) return hold(item,bound.reason);
         if(!ledger) return hold(item,'durable resume acknowledgment ledger unavailable');
-        const ack=ackKey(item,row,prompt), attempt=attemptKey(item);
+        const ack=ackKey(item,row,prompt), attempt=attemptKey(item,row);
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
         if(ledger.has(attempt)) return uncertain(false);
         const initial=await inspect(row); if(!initial.ok) return hold(item,initial.reason);
@@ -309,6 +326,10 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           effectKey=claimed.effectKey; sendStarted=true;
           return {state:'sending',effectKey};
         };
+        // A retry scheduled after a pre-accept refusal waits for its backoff; the delivery stays pending, nothing is sent early.
+        const waiting=occurrence(current,item);
+        if(waiting?.state==='reserved'&&waiting.made>0&&waiting.next_attempt_ms!==null&&now()<waiting.next_attempt_ms)
+          return answer('pending','delivery retry backoff');
         if(!runnerClaims) {
           const claimed=claim();
           if(claimed.state==='uncertain') return uncertain(false);
@@ -324,7 +345,16 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(store.w2Effects.get(effectKey)?.state==='sending')
           store.w2Effects.transition(effectKey,'sending',result?.state==='delivered'?'host_accepted':'uncertain',result?.state==='delivered'?null:'resume_unconfirmed');
         // Refused before the installation accepted it: no turn started. The attempt marker still stops any second try.
-        if(result?.state==='held') return answer('suppressed',typedReason(result.reason));
+        if(result?.state==='held') {
+          // v3:468: an authoritative pre-accept refusal (the installation or the Store said no turn started) may be tried again, within
+          // the ledger's 3 attempts, backoff, window and per-route share. The ledger decides; a refused retry ends the wake here.
+          const settled=store.w2Effects.get(effectKey);
+          if(settled?.state==='rejected_before_accept'&&String(settled.reason).startsWith('preaccept_rejected')) {
+            const again=store.transaction(()=>store.w2Effects.retry(effectKey,{needCredential:false}));
+            return again.ok?answer('pending','delivery rejected before accept; retry scheduled'):answer('suppressed',typedReason(again.reason));
+          }
+          return answer('suppressed',typedReason(result.reason));
+        }
         if(result?.state!=='delivered') return uncertain(true);
         ledger.record(ack);
         return ledger.has(ack)?answer('delivered','',true):uncertain(true);
@@ -342,7 +372,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
       for(const item of page) {
         try {
           const row={...store.get(item.request_id)};
-          if(!resumeRouteOf(row)||muted(row)||!ledger||ledger.has(attemptKey(item))) continue;
+          if(!resumeRouteOf(row)||muted(row)||!ledger||ledger.has(attemptKey(item,row))) continue;
           const original={...item,kind:item.held_kind};
           if(row.status==='cancelled'||!recoverPrompt(original,row)) { store.retireHeld(item.id,'request resolved');continue; }
           const target=await inspect(row), current=store.get(item.request_id);

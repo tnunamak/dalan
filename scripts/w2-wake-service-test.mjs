@@ -391,6 +391,59 @@ test('a woken turn that never reads its request leaves resume_no_fetch on the ef
   assert.equal((await deliver('req4','n4')).state,'delivered');
 });
 
+// v3:468 (W2a-40): a pre-accept refusal is the only thing that may be tried again, and only inside the cap of 3.
+async function resumeHarness(t,runnerOpts) {
+  const {wake,runner,db,store,dir,w,finished,transcript}=bridge(t,runnerOpts);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const {createDestinations,parseDelivery}=await import('../src/destinations/index.mjs');
+  const rows=new Map(), acks=new Set();
+  const dest=createDestinations({store:{...store,get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,
+    transaction:fn=>store.inTransaction(fn),holdDelivery(){},quietDelivery(){},heldDeliveries:()=>[],retireHeld(){}},
+    ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
+    wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
+    resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+  const route=`resume:claude:${SESSION}`, d=await dest.for(parseDelivery(route));
+  rows.set('req_r',{request_id:'req_r',status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(w.clock.now+1).toISOString(),
+    environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
+  finished('req_r','n_req_r'); w.clock.now+=1000;
+  const item={id:'n_req_r',request_id:'req_r',kind:'t3'};
+  const send=()=>d.send(item,{started:{attempt_id:'x'}});
+  const effect=()=>({...db.prepare("SELECT state,reason FROM w2_effects WHERE request_id='req_r'").get()});
+  const attempts=()=>db.prepare('SELECT count(*) n FROM w2_attempts').get().n;
+  return {send,effect,attempts,runner,w,db,transcript};
+}
+
+test('W2a-40: a pre-accept refusal is retried through the resume destination, counted, and a 4th attempt is refused', async t => {
+  let moves=0;
+  const h=await resumeHarness(t,({transcript})=>({before:{accept:()=>fs.appendFileSync(transcript,JSON.stringify({type:'user',uuid:`typed-${moves++}`})+'\n')}}));
+  const first=await h.send();
+  assert.equal(first.state,'pending'); assert.equal(first.reason,'delivery rejected before accept; retry scheduled');
+  assert.equal(h.effect().state,'reserved'); assert.equal(h.attempts(),1);
+  assert.equal((await h.send()).reason,'delivery retry backoff','no send before the bounded backoff has passed');
+  assert.equal(h.attempts(),1);
+  h.w.clock.now+=60_000;
+  assert.equal((await h.send()).state,'pending'); assert.equal(h.attempts(),2,'the second send is a counted attempt');
+  h.w.clock.now+=60_000;
+  const last=await h.send();
+  assert.equal(last.state,'suppressed'); assert.equal(last.reason,'inbox_only:retry_attempts_exhausted');
+  assert.equal(h.attempts(),3);
+  assert.equal(h.effect().state,'rejected_before_accept');
+  h.w.clock.now+=60_000;
+  const fourth=await h.send();
+  assert.notEqual(fourth.state,'delivered'); assert.equal(h.attempts(),3,'a 4th attempt is refused');
+  assert.equal(h.runner.calls.ownerTurns,0);
+});
+
+test('W2a-40: an unknown acceptance is never retried', async t => {
+  const h=await resumeHarness(t,{owner:'uncertain'});
+  const first=await h.send();
+  assert.equal(first.state,'uncertain'); assert.equal(h.effect().state,'uncertain');
+  h.w.clock.now+=600_000;
+  const again=await h.send();
+  assert.equal(again.state,'uncertain'); assert.equal(h.runner.calls.ownerTurns,1,'no second turn'); assert.equal(h.attempts(),1);
+});
+
 // v3:434: a continuation only for an explicitly enabled exact requester binding. A job submitted before the first `wake on`
 // was never enabled, so it stays in the inbox and creates no binding; the session's next job, after on, is woken.
 test('a job submitted before the first wake on stays in the inbox; one submitted after it wakes the session', async t => {

@@ -103,12 +103,15 @@ export function pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation
 function rollbackRefusal(reason) { const error=new Error(reason); error.code=reason; throw error; }
 
 /** Exact checks in a fixed order. Writes nothing. Every ack, reserve, accept and protected read calls this. */
-export function verifyInstallation(db,{installationId,incarnation,credential,now}) {
+export function verifyInstallation(db,{installationId,incarnation,credential,now,needCredential=true}) {
   requireTransaction(db);
   const row=typeof installationId==='string'?db.prepare('SELECT * FROM w2_installations WHERE installation_id=?').get(installationId):null;
   if(!row) return {ok:false,reason:'installation_unknown'};
   if(row.state!=='active') return {ok:false,reason:'installation_revoked'};
   if(incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
+  // A retry is scheduled between two attempts, when no credential is held; the next attempt proves the key again.
+  if(!needCredential) return {ok:true,installationId,owner:row.owner_ref,harness:row.harness,incarnation:row.incarnation,isolation:row.isolation,
+    qualified:row.isolation===ISOLATION.isolated};
   const cred=typeof credential==='string'?db.prepare('SELECT * FROM w2_installation_credentials WHERE credential_hash=?').get(sha(credential)):null;
   if(!cred||cred.installation_id!==installationId) return {ok:false,reason:'credential_invalid'};
   if(cred.incarnation!==row.incarnation) return {ok:false,reason:'incarnation_superseded'};
