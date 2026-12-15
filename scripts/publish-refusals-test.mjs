@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src/patch-apply.mjs';
+import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects } from '../src/patch-apply.mjs';
+import { gitEnv } from '../src/git-env.mjs';
 import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
@@ -229,6 +230,30 @@ try {
       assert.equal(token, false, 'no token from the environment'); assert.equal(agent, false, 'no ssh agent');
       if (tool === 'git') { assert.equal(gitGlobal, '/dev/null'); assert.equal(ssh, 'false'); assert.ok(args.includes(remote), 'git reaches GitHub by the HTTPS URL: ' + args.join(' ')); }
     }
+  }
+  // W3-27: the publish enumerated the objects the push discloses from the object graph, not only from the changed-path list.
+  {
+    const enumerated = fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["git"')).map(l => JSON.parse(l))
+      .filter(a => a.includes('rev-list') && a.includes('--objects'));
+    assert.ok(enumerated.some(a => a.includes(ok.verified_head_sha) && a[a.indexOf('--not') + 1] === base), 'rev-list --objects HEAD --not BASE ran for the published head');
+  }
+  // W3-27: an object reachable from the new commit but outside the changed-blob list is scanned like any other; one that cannot be
+  // qualified is content_unqualified and nothing is published. (Dalan's own commit never has one, so build one by hand.)
+  {
+    const disc = path.join(root, 'disclosed'), run = (...a) => { const r = spawnSync('git', ['-C', disc, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+    fs.mkdirSync(disc); run('init', '-q', '-b', 'main'); fs.writeFileSync(path.join(disc, 'a.txt'), 'one\n'); run('add', '.'); run('commit', '-qm', 'base');
+    const parent = run('rev-parse', 'HEAD'), budget = publicationBudget(20000), env = gitEnv();
+    const next = (name, body) => { fs.writeFileSync(path.join(disc, name), body); run('add', '-A'); run('commit', '-qm', name); return run('rev-parse', 'HEAD'); };
+    const clean = next('fine.txt', 'plain text\n');
+    const blob = run('rev-parse', clean + ':fine.txt');
+    assert.deepEqual(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [blob], budget, env }), { objects: 3, extra_blobs: 0 }, 'commit, tree and the one expected blob');
+    assert.equal(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [], budget, env }).extra_blobs, 1, 'a blob outside the list is found and scanned');
+    const leak = next('leak.txt', 'token ' + 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' + '\n');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: leak, parent, expectedBlobs: [], budget, env }), error => error.publicationCode === 'content_unqualified', 'an unlisted secret blob is refused');
+    const named = next('ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8', 'x\n');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: named, parent, expectedBlobs: [run('rev-parse', named + ':' + 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'), blob, run('rev-parse', named + ':leak.txt')], budget, env }), error => error.publicationCode === 'content_unqualified', 'a secret in a new tree entry name is refused');
+    fs.writeFileSync(path.join(disc, 'bin.dat'), Buffer.from([0, 1, 2, 3])); run('add', '-A'); run('commit', '-qm', 'bin');
+    assert.throws(() => verifyDisclosedObjects(disc, { head: run('rev-parse', 'HEAD'), parent, expectedBlobs: [], budget, env }), error => error.publicationCode === 'content_unqualified', 'unscannable bytes are content_unqualified');
   }
   // The publisher git environment on a real git: a url.insteadOf to ssh in the global config is not read, one in the checkout's own
   // config cannot reach ssh, and the publisher gh is the one credential helper, whatever helper the checkout names.

@@ -542,6 +542,50 @@ function verifyPreparedBlobs(worktree, objects, budget, env) {
   if(offset!==bytes.length) throw refuse();
 }
 
+// W3-27: every object this push would newly disclose, enumerated from the Git object graph (not from the changed-path list):
+// `rev-list --objects HEAD --not BASE`. Each is checked: the commit is the one verifyPreparedCommit read, every new tree's entry names
+// get the path scan, and every new blob not already scanned (`expectedBlobs`) gets the same LFS and secret scan as a changed blob.
+// Anything of another kind, or anything that cannot be read, is content_unqualified.
+export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budget,env}) {
+  const refuse=()=>publicationError('content_unqualified','materialize cannot qualify every object this push would disclose');
+  const local=localObjectReadEnvironment(env);
+  const listed=budget.git(worktree,['rev-list','--objects',head,'--not',parent],undefined,local);
+  if(listed.error || listed.status!==0 || typeof listed.stdout!=='string') throw refuse();
+  const ids=[];
+  for(const line of listed.stdout.split('\n')) {
+    if(!line) continue;
+    const id=/^([a-f0-9]{40})(?: |$)/u.exec(line)?.[1];
+    if(!id) throw refuse();
+    ids.push(id);
+  }
+  if(ids.length>8192 || new Set(ids).size!==ids.length) throw refuse();
+  const checked=budget.git(worktree,['cat-file','--batch-check'],Buffer.from(ids.join('\n')+'\n'),local,'buffer');
+  if(checked.error || checked.status!==0 || !Buffer.isBuffer(checked.stdout)) throw refuse();
+  const rows=checked.stdout.toString('latin1').split('\n');
+  if(rows.pop()!=='' || rows.length!==ids.length) throw refuse();
+  const known=new Set(expectedBlobs), extraBlobs=[];
+  rows.forEach((row,i)=>{
+    const match=/^([a-f0-9]{40}) (commit|tree|blob) (0|[1-9][0-9]*)$/u.exec(row);
+    if(!match || match[1]!==ids[i]) throw refuse();
+    if(match[2]==='commit') {
+      if(ids[i]!==head) throw refuse();
+    } else if(match[2]==='tree') {
+      const names=budget.git(worktree,['ls-tree','-z','--name-only',ids[i]],undefined,local,'buffer');
+      if(names.error || names.status!==0 || !Buffer.isBuffer(names.stdout)) throw refuse();
+      const entries=names.stdout.toString('latin1')===''?[]:names.stdout.toString('latin1').split('\0');
+      if(entries.pop()!=='') throw refuse();
+      for(let at=0,n=0;n<entries.length;n++) {
+        const length=Buffer.byteLength(entries[n],'latin1');
+        scanPublicationText(names.stdout.subarray(at,at+length),budget);
+        at+=length+1;
+      }
+    } else if(!known.has(ids[i])) extraBlobs.push(ids[i]);
+  });
+  if(!ids.includes(head)) throw refuse();
+  verifyPreparedBlobs(worktree,extraBlobs,budget,env);
+  return {objects:ids.length,extra_blobs:extraBlobs.length};
+}
+
 // Validate the exact object the private index produced. The reported tree and
 // parent are not enough: the commit can also carry different identity, text or
 // headers. This uses the publisher login's identity, not an enrolled signer.
@@ -835,6 +879,7 @@ async function materializePatch({ownerNarrowing=null, publisher, dir, temp, body
       throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
     }
     const outgoingDigest=verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
+    verifyDisclosedObjects(worktree,{head:preparedHead,parent:parentSha,expectedBlobs:prepared.objects,budget,env:privateEnv});
     return {preparedHead,preparedTree,outgoingDigest};
     };
     const {preparedHead,outgoingDigest}=prepare(baseSha);
