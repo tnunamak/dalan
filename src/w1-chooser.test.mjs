@@ -314,3 +314,30 @@ test('bound: a target with b ahead in its class is selected within 4(b+1) grants
   assert.ok(grants <= 4 * (b + 1));
   assert.equal(domainKey(store), pointers(store)[0].domain);
 });
+
+// W1-18 (v3 W1.1 "What the bound says"): a successful contender's retry joins behind the target, so it cannot restore b, and new
+// arrivals of either class do not either. Both classes, every target class, every b from 0 to 3, contenders requeued after each grant.
+for (const targetClass of ['H', 'L']) for (const b of [0, 1, 2, 3]) {
+  test(`bound with retries: a ${targetClass} target with b=${b} ahead in its class is selected within 4(b+1) grants`, t => {
+    const { open, tick } = fixture(t);
+    const store = open();
+    const priority = cls => cls === 'L' ? 'background' : 'normal';
+    let n = 0;
+    const add = cls => { const id = `${cls}${++n}`; submit(store, id, priority(cls)); tick(); return id; };
+    for (let i = 0; i < b; i++) add(targetClass);
+    const target = add(targetClass);
+    add(targetClass === 'H' ? 'L' : 'H'); add(targetClass === 'H' ? 'L' : 'H'); // the other class is always waiting too
+    let grants = 0, selected = false;
+    while (!selected && grants < 4 * (b + 1) + 4) {
+      const id = head(store);
+      claim(store, id);
+      grants++;
+      selected = id === target;
+      if (selected) break;
+      free(store, id); // the contender ends and its retry (a new request of the same class) takes a new tail sequence behind the target
+      add(classOf(id)); add(classOf(id) === 'L' ? 'H' : 'L'); // and new work of either class keeps arriving
+    }
+    assert.ok(selected, `target not selected within the bound`);
+    assert.ok(grants <= 4 * (b + 1), `selected after ${grants} grants, bound ${4 * (b + 1)}`);
+  });
+}
