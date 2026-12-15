@@ -7643,10 +7643,22 @@ export class Store {
     });
   }
   // An authenticated worker poll: records the poll stage and fresh capacity. It must never fail the poll.
+  // Poll-only is a qualified authenticated pull (v3 W1.3), so a poll that lists queued work with
+  // known free lanes opens the pickup rows a delivered push wake would have opened; otherwise a
+  // worker with no subscription could list forever without claiming and the owner is never told.
+  // Opening rows only records evidence: the due scan raises notices and never moves work.
   recordPickupPoll({worker,freeSlots}) {
     try {
-      if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
-      this.inTransaction(()=>this.deadlines.evidence.poll(worker,freeSlots,this.stamp()));
+      // Read first: a poll with nothing to record takes no write transaction (the poll path stays read-only).
+      const openRow=()=>this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker);
+      if(!openRow()) {
+        const capacity=this.deadlineCapacity(worker);
+        if(capacity.state!=='known'||!(capacity.free_lanes>0))return;
+      }
+      this.inTransaction(()=>{
+        if(!openRow()) this.openPickupDeadlines(worker,`poll:${worker}:${this.stamp()}`);
+        this.deadlines.evidence.poll(worker,freeSlots,this.stamp());
+      });
     } catch { /* evidence is observation, never admission */ }
   }
   dispatchDeadlineSettlementEvidence() { return this.deadlines.settlementEvidence(); }
