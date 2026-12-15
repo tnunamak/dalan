@@ -49,7 +49,6 @@ test('a deny or ask rule anywhere wins over an allow, including a broad deny', t
   for(const [where,rule] of [['user','deny'],['user','ask'],['project','deny'],['managed','deny']]) {
     for(const pattern of [RULE,`mcp__${PLUGIN_SERVER}`,'mcp__*']) {
       const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
-      o.claudeJson({projects:{[o.cwd]:{hasTrustDialogAccepted:false}}});
       const settings={permissions:{[rule]:[pattern]}};
       if(where==='user') o.user({...plugin,permissions:{allow:[RULE],[rule]:[pattern]}});
       if(where==='project') o.project(settings,'settings.local.json');
@@ -70,6 +69,33 @@ test('project settings count in a folder never trusted, as they do for the -p tu
   h.mcpJson({mcpServers:{'dalan-p':{command:'dalan',args:['mcp']}}});
   h.project({enabledPlugins:{'dalan@dalan-local':false},enabledMcpjsonServers:['dalan-p'],permissions:{allow:['mcp__dalan-p__dalan_work_recover']}});
   const out=h.check(); assert.equal(out.ok,true,JSON.stringify(out)); assert.deepEqual(out.servers,['dalan-p']);
+});
+
+test('a never-trusted project can enable the plugin but still needs the exact recover permission', t => {
+  const o=owner(t); o.user({}); o.project({enabledPlugins:{'dalan@x':true}});
+  const denied=o.check();
+  assert.equal(denied.ok,false); assert.equal(denied.reason,NOT_PERMITTED);
+  assert.ok(denied.detail.includes(RULE));
+  o.project({enabledPlugins:{'dalan@x':true},permissions:{allow:[RULE]}});
+  assert.deepEqual(o.check().servers,[PLUGIN_SERVER]);
+});
+
+test('a never-trusted project can allow recover in local project settings alone', t => {
+  const o=owner(t); o.user(plugin); o.project({permissions:{allow:[RULE]}},'settings.local.json');
+  assert.equal(o.check().ok,true);
+  assert.equal(o.check({cwd:null}).reason,NOT_PERMITTED);
+});
+
+test('a missing recorded cwd or a file cannot authorize a fallback folder', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  assert.equal(o.check().ok,true);
+  assert.equal(o.check({cwd:null}).ok,true);
+  fs.rmSync(o.cwd,{recursive:true});
+  const expected={ok:false,reason:NOT_PERMITTED,detail:`the session folder ${o.cwd} no longer exists`,
+    fix:'Start the session again from an existing folder.'};
+  assert.deepEqual(o.check(),expected);
+  fs.writeFileSync(o.cwd,'not a directory');
+  assert.deepEqual(o.check(),expected);
 });
 
 test('allowManagedPermissionRulesOnly ignores user and project allow rules', t => {

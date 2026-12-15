@@ -114,6 +114,14 @@ const permissionsOf=s=>s?.value?.permissions&&typeof s.value.permissions==='obje
  *  RESUME_TOOL without a prompt; else {ok:false, reason, detail, fix}. `fix` names the exact allow rule to add. */
 export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,platform=process.platform,
   managedDirs=managedSettingsDirs(platform)}) {
+  if(cwd!==null) {
+    // A missing/non-directory recorded cwd makes resume-run fall back to
+    // another folder, whose project permissions were not checked here.
+    let exists=false;
+    try { exists=fs.statSync(cwd).isDirectory(); } catch {}
+    if(!exists) return {ok:false,reason:NOT_PERMITTED,detail:`the session folder ${cwd} no longer exists`,
+      fix:'Start the session again from an existing folder.'};
+  }
   if(!managedDirs) return {ok:false,reason:NOT_PERMITTED,detail:`managed settings on ${platform} are not read`,fix:null};
   if(typeof configDir!=='string'||(!configExplicit&&typeof home!=='string'))
     return {ok:false,reason:SERVER_UNKNOWN,detail:'no Claude Code config recorded for this session',fix:'Start a Claude Code session with Dalan, then try again.'};
