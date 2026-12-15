@@ -16,10 +16,10 @@ const create=()=>createProtocolStopObserver(store,{
 // v3 W1.1 (line 191): protocol jobs are granted in their own FIFO, so a job this test left queued would hold the next
 // exact-ID claim back. Each new job starts with no older queued job: the earlier ones have served their checks.
 const clearQueued=()=>store.transaction(()=>{for(const {request_id} of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued'").all())store.cancelInTransaction(request_id,'fixture: checks done');});
-function job(id,retention=100000) {
+function job(id,retention=100000,{inputs=[],execution_scope='read-only'}={}) {
   clearQueued();
-  const p={schema_version:1,request_id:id,brief:'Inert observation fixture',inputs:[],
-    execution_scope:'read-only',expected_output:'evidence',
+  const p={schema_version:1,request_id:id,brief:'Inert observation fixture',inputs,
+    execution_scope,expected_output:'evidence',
     protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+retention}};
   store.submit(p,{mode:'none'},null,'owner',false,null,'normal',null,p,null,'dot','worker');
   const c=store.claim(id,'fixture','subject',20,null,'dot','acq-'+id,1000,
@@ -173,6 +173,58 @@ try {
     const hold=store.db.prepare('SELECT resolution,resolved_by FROM stop_unproved_holds WHERE request_id=?').get(capped.id);
     assert.deepEqual([hold.resolution,hold.resolved_by],['holder_returned','late_finish: worker:subject']);
     store.limits.workerRunCapMs={};
+  }
+  // A rejected report must not commit the revive needed to reach the terminal writer.
+  {
+    const failures=[];
+    const oldWorkspaceReads=store.workspaceReadsAvailable;
+    store.workspaceReadsAvailable=()=>true;
+    const input=[{github_repo:'acme/fixture',base_sha:'a'.repeat(40),head_sha:'a'.repeat(40)}];
+    const body=JSON.stringify({source:'source',policy:'policy'});
+    const sha='b'.repeat(64), patch={diff_bytes:1,diff_sha256:sha,patch_artifact:{kind:'patch',size:1,sha256:sha}};
+    const counts=(table,id)=>store.db.prepare(`SELECT count(*) n FROM ${table} WHERE request_id=?`).get(id).n;
+    const heldState=({id})=>JSON.stringify({
+      claim:store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),
+      hold:store.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=?').get(id),
+      assignment:store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id),
+      revision:store.protocolRevision(id), events:store.protocolFacts(id),
+      progress:counts('progress',id), reports:counts('reports',id),
+    });
+    const runFinish=(job,key,outcome,summary,finishEvidence=null,capture=null)=>store.finish(
+      job.id,job.c.claim_id,outcome,summary,body,'subject',finishEvidence,'dot',
+      {key,revision:store.protocolRevision(job.id),epoch:job.c.epoch,args:{artifact_ids:[]}},capture);
+    for(const [tag,scope,workspaceEvidence,notePrefix,pattern] of [
+      ['unread','read-only',null,'note_bridge_unread_',/workspace was never read/],
+      ['sealed','implementation',patch,'note_bridge_patch_',/has a sealed patch/],
+    ]) {
+      const item=job('held-'+tag,100000,{inputs:input,execution_scope:scope});
+      now+=1001; assert.ok(store.sweepStaleLeases().held.includes(item.id));
+      const before=heldState(item);
+      try {
+        const reply=runFinish(item,'turn-back','blocked','reason: tests_not_runnable, fixture checks unavailable',workspaceEvidence);
+        assert.equal(reply.terminal,false); assert.equal(reply.deferred,true); assert.match(reply.guidance,pattern);
+        assert.equal(heldState(item),before,'lease, cap, stop hold, journal, progress and report unchanged');
+        assert.equal(store.db.prepare('SELECT count(*) n FROM immutable_result_bindings WHERE job=?').get(item.id).n,0);
+        const note=store.db.prepare('SELECT text FROM owner_notes WHERE id=? AND request_id=?').get(notePrefix+item.c.claim_id,item.id);
+        assert.match(note?.text??'',pattern);
+      } catch(error) { failures.push(tag+': '+error.message); }
+      const terminal=runFinish(item,'corrected','completed','Finished after correcting the report');
+      assert.equal(terminal.terminal,true);
+      assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(item.id).status,'finished');
+    }
+    store.workspaceReadsAvailable=oldWorkspaceReads;
+
+    const late=job('held-facade-cutoff');
+    now+=1001; assert.ok(store.sweepStaleLeases().held.includes(late.id));
+    const due=now+5;
+    store.db.prepare('INSERT INTO facade_withdrawals(request_id,intent,due_ms) VALUES(?,?,?)').run(late.id,'fixture-cutoff',due);
+    try {
+      assert.throws(()=>runFinish(late,'cutoff','completed','Finished too late',null,()=>{ now=due; return null; }),/assignment_cancelled/);
+      assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(late.id).status,'cancelled');
+      assert.equal(counts('reports',late.id),0);
+      assert.equal(counts('late_evidence',late.id),1);
+    } catch(error) { failures.push('cutoff: '+error.message); }
+    assert.deepEqual(failures,[]);
   }
   console.log('PASS inert native stop observer authority, evidence, CAS, restart, rollback and retention; no physical cessation claim');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

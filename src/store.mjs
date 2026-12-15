@@ -72,7 +72,7 @@ import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.m
 import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
-import {finishProtocol} from './protocol-finish.mjs';
+import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
@@ -4987,8 +4987,7 @@ export class Store {
   }
   // The marker is a bridge note, so the turn-back happens once per claim and is visible in owner_notes.
   turnBackSealedPatch(id,claimId,subject,worker,connectionId) {
-    const claim=this.assertFinishClaim(id,claimId,subject,worker);
-    this.assertMutationConnection(id,claim,connectionId);
+    const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
     this.db.prepare('INSERT OR IGNORE INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(`note_bridge_patch_${claim.claim_id}`,id,this.stamp(),SEALED_PATCH_TURN_BACK);
     return {request_id:id,status:'claimed',terminal:false,deferred:true,reason:'sealed_patch_is_completed',guidance:SEALED_PATCH_TURN_BACK};
   }
@@ -6531,10 +6530,18 @@ export class Store {
     } catch(error) {
       for(const cleanup of rollback)cleanup();
       if(error instanceof SealedPatchTurnBack) return this.transaction(()=>this.turnBackSealedPatch(id,claimId,subject,worker,connectionId));
+      if(error instanceof ProtocolFinishTurnBack) return this.transaction(()=>{
+        const claim=this.assertFinishNoteClaim(id,claimId,subject,worker,connectionId);
+        const note=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
+        if(note)return note;
+        if(this.db.prepare('SELECT 1 FROM owner_notes WHERE id=? AND request_id=?').get(`note_bridge_unread_${claimId}`,id))return error.reply;
+        throw error;
+      });
       if(!(error instanceof FacadeFinishCutoff)) throw error;
       // Discard the attempted result and its artifacts before recording audit-only output.
       done=this.transaction(()=>{
-        const claim=this.assertFinishClaim(id,claimId,subject,worker);
+        // The cutoff retry commits only the withdrawal and late evidence, never a running revive.
+        const claim=this.assertFinishClaim(id,claimId,subject,worker,{finishing:protocol});
         this.assertMutationConnection(id,claim,connectionId);
         if(!this.applyFacadeWithdrawalInTransaction(id,error.at)) throw error;
         return writeReport(null);
@@ -6551,6 +6558,18 @@ export class Store {
     if(!this.isProtocolJob(id)) return false;
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     return !!c&&this.leaseExpired(c)&&!!this.stopUnprovedHold(id,claimId);
+  }
+  // Guidance is not a finish. Check the same holder without restoring an expired lease or resolving its stop hold.
+  assertFinishNoteClaim(id,claimId,subject,worker,connectionId) {
+    if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id)||
+      this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id))throw this.refuseClaim(id,claimId,subject,worker);
+    const claim=this.heldNativeEpoch(id,claimId)
+      ? this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId)
+      : this.assertFinishClaim(id,claimId,subject,worker);
+    if(!claim||claim.subject!==subject||claim.worker!==worker||!this.mayAct(worker,id))throw this.refuseClaim(id,claimId,subject,worker);
+    this.assertProtocolAvailable(id);
+    this.assertMutationConnection(id,claim,connectionId);
+    return claim;
   }
   // finishing: this call is the terminal finish (or its precheck). Only a finish may end a held native epoch.
   assertFinishClaim(id,claimId,subject='local-principal',worker='dot',{finishing=false}={}) {

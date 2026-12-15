@@ -29,6 +29,10 @@ function nativeArtifact(store,job,claimId,epoch,selectedId) {
   } finally {closeSync(fd);}
   return {id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size};
 }
+export class ProtocolFinishTurnBack extends Error {
+  constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
+}
+
 export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null) {
   // Parent never routes cancelled native finishes back here. Native finish owns
   // its late-evidence transaction and throws only after that audit commits.
@@ -93,6 +97,8 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             checkBlockedReportReason(effective.outcome,effective.summary);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
             const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids),acceptance:'unreviewed'};
+            // A turn-back cannot commit any part of the transactional late revive.
+            if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);
             return native;
           });
