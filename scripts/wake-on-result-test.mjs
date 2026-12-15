@@ -306,6 +306,16 @@ test('until the bridge reports continuation live, wake on is refused and a saved
   assert.equal(b.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
 });
 
+test('with the release switch off, dalan wake on fails with auto_continuation_not_enabled and saves no switch',async()=>{
+  const {wakeCommand}=await import('../src/wake-cli.mjs');
+  wakeOn(false);
+  const request=async route=>route==='/w2/wake/on'?{ok:false,reason:'auto_continuation_not_enabled',fix:'Results and questions wait in the inbox: run dalan inbox.'}:
+    route==='/w2/wake/status'?{live:false,reason:'auto_continuation_not_enabled',on:false}:{ok:true};
+  await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='auto_continuation_not_enabled'&&
+    e.message.startsWith('auto_continuation_not_enabled')&&e.fix.some(f=>/inbox/.test(f)));
+  assert.equal(wake.readWakeConfig(configDir).harnesses.claude?.enabled===true,false,'no switch was saved');
+});
+
 // --- review fixes (PR 981) ----------------------------------------------------------------------------------------------------
 const uid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const {parseResumeAddress}=await import('../src/destinations/index.mjs');

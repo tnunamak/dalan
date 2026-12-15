@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
+import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The caps are the
  *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
@@ -16,7 +17,10 @@ export function wakeStatus({configDir},bridge=null) {
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
-const unavailable=(reason,fix)=>Object.assign(new Error(`${continuationUnavailableReason} (${reason})`),{code:CONTINUATION_UNAVAILABLE,
+// The release switch is off (v3 Amendment 5 item 2): its own code, not "not set up here", since no setup lifts it.
+const unavailable=(reason,fix)=>Object.assign(new Error(reason===AUTO_CONTINUATION_REFUSAL
+  ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason})`),
+  {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });

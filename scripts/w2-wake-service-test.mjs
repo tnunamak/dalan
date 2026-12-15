@@ -49,6 +49,10 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true}={}) {
 
 test('with the release switch off (the shipped default), wake on, live, deliver and the claim all refuse; nothing is bound or reserved', async t => {
   const {wake,db,deliver,store}=bridge(t,{},{autoContinuationEnabled:null});
+  // The switch is the first reason, before any missing policy or installation (Amendment 5 item 5 falsifier).
+  assert.equal(wake.on().reason,'auto_continuation_not_enabled','no policy, no installation: still the switch first');
+  assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal(wake.on().reason,'auto_continuation_not_enabled','policy but no installation: still the switch first');
   assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
   assert.equal((await wake.pair({isolation:'same-uid'})).ok,true,'every other part is in place');
   const on=wake.on({clarify:true});

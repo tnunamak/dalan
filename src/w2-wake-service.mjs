@@ -121,7 +121,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   async function deliver({harness,sessionId,prompt,effectId,kind='resume',route,revision=0,claim}) {
     const l=live();
     if(!l.ok||harness!==WAKE_HARNESS) return {state:'held',reason:`inbox_only:${l.reason??'harness'}`};
-    // The single interim refusal (W2b): lifted here, and only here, by the live W2 parts.
+    // The single interim refusal (W2b): lifted only by the release switch, never by the live W2 parts. live() above
+    // already refuses while the switch is off; this call keeps the start path on the one shared refusal.
     try { assertAutoContinuationEnabled(null,{kind},{enabled:switchOn}); }
     catch { return {state:'held',reason:'inbox_only:auto_continuation_not_enabled'}; }
     if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'held',reason:'inbox_only:clarify_off'};
