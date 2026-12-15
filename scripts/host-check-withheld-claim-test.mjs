@@ -147,6 +147,8 @@ try {
   assert.deepEqual(claim.available_check_details, { default: 'node test/probe.js (limit 30 s)' });
   assert.match(claim.check_guidance, /bridge sandbox/);
   assert.match(claim.check_guidance, /check_id \(not check or name\)/);
+  assert.match(claim.check_guidance, /cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive/);
+  assert.match(claim.check_guidance, /Finish blocked with tests_not_runnable only if run_check is not offered, no listed check covers the test, or its receipt is not run/);
   const got = await call('get', { request_id: one.id });
   assert.deepEqual(got.available_check_details, claim.available_check_details, 'get describes the same checks as claim');
   assert.deepEqual(got.available_checks, ['default'], `get must advertise the check: ${got.host_execution_unavailable_reason}`);
