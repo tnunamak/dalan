@@ -72,6 +72,7 @@
   "scripts/full-lanes-held-work-test.mjs": [1,25],
   "scripts/full-lanes-server-test.mjs": [1,25],
   "scripts/pull-width-unchanged-test.mjs": [1,25],
+  "scripts/advice-not-authority-test.mjs": [1,25],
   "scripts/generic-client-journey-e2e.mjs": [1,50],
   "scripts/gozar-installed-journey-test.mjs": [2,125],
   "scripts/gozar-installed-service-origin-test.mjs": [2,150],

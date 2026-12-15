@@ -237,9 +237,7 @@
   "node --test scripts/target-holds-listener-test.mjs",
   "node scripts/claim-hint-test.mjs",
   "node scripts/claim-hint-server-test.mjs",
-  "node scripts/advice-not-authority-test.mjs",
   "node scripts/full-lanes-server-test.mjs",
-  "node scripts/pull-width-unchanged-test.mjs",
   "node scripts/worker-starvation-live-test.mjs",
   "node scripts/post-start-hold-test.mjs",
   "node scripts/claim-throttle-test.mjs",
@@ -760,5 +758,7 @@
   "node --test src/w1-pull-order.test.mjs",
   "node --test scripts/status-attention-once-test.mjs",
   "node scripts/restore-check-live-config-test.mjs",
-  "node scripts/batch-claim-question-test.mjs"
+  "node scripts/batch-claim-question-test.mjs",
+  "node scripts/advice-not-authority-test.mjs",
+  "node scripts/pull-width-unchanged-test.mjs"
 ]
