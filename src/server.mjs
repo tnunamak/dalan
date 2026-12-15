@@ -1140,6 +1140,7 @@ function repairArguments(name,args) {
   marks.summary_derived=true;
   return {args:{...args,summary:Store.clipBytes(first,SUMMARY_MAX)},marks};
 }
+const finishAllowsEmpty=outcome=>outcome==='blocked'||outcome==='failed';
 function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!definition) throw new Error('unknown tool');
   const refuse=(kind,field)=>{
     const fix=argumentFixes[name]?.[field];
@@ -1149,7 +1150,8 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   };
   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
   const s=definition.inputSchema;
-  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true});
+  const finishMayBeEmpty=name==='finish'&&finishAllowsEmpty(args.outcome);
+  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true,allowExplicitEmpty:finishMayBeEmpty});
   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) {
     if(name==='finish') throw finishUnknownFieldError(field);
     // This error text passes the server's error redaction (scripts/redaction-matrix-test.mjs, http sink). The field ends the
@@ -1169,7 +1171,8 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   if(name==='finish'&&(args.summary===undefined||typeof args.summary==='string'&&!args.summary.trim())) throw refuse('missing','summary');
   for(const [field,value] of Object.entries(args)) {
     const rule=s.properties[field];
-    if(rule.type==='string'&&value===''&&argumentFixes[name]?.[field]) throw refuse('invalid',field);
+    // The finish helper already checked the summary and explicit-empty rule above.
+    if(rule.type==='string'&&value===''&&argumentFixes[name]?.[field]&&!(finishMayBeEmpty&&field==='result')) throw refuse('invalid',field);
     if(rule.type==='string'&&(typeof value!=='string'||Buffer.byteLength(value)> (rule.maxLength||256*1024))) throw refuse('invalid',field);
     if(rule.type==='integer'&&(!Number.isInteger(value)||(rule.minimum!==undefined&&value<rule.minimum)||(rule.maximum!==undefined&&value>rule.maximum))) throw refuse('invalid',field);
     if(rule.type==='boolean'&&typeof value!=='boolean') throw refuse('invalid',field);
@@ -2382,7 +2385,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const existing=findExisting();
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
         // Historical exact repeats still take the stored-result comparator in Store.finish.
-        if(!existing) checkFinishResult(a.result,a.summary);
+        if(!existing) checkFinishResult(a.result,a.summary,{allowExplicitEmpty:finishAllowsEmpty(a.outcome)});
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
         let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null;
@@ -2464,7 +2467,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
-        const storeFinish=()=>store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+        const storeFinish=()=>{
+          const result=a.result===''&&finishAllowsEmpty(a.outcome)?'':str(a.result,'result',256*1024);
+          return store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),result,subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+        };
         let receipt;
         try { receipt=storeFinish(); }
         catch(error) {
