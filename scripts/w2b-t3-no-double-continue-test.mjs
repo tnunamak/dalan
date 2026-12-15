@@ -18,6 +18,7 @@ const generation={threadId:'thread-1',environmentId:'env-1',runId:'r1',ordinal:1
 function fixture() {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)'); // the resume prompt reads it
   const effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates:{check:()=>null}});
   // The owner turned wake on, and a continue binding for the master route and for a session is enabled.
   effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
