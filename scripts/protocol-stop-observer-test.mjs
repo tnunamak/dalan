@@ -3,6 +3,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
+import {parkQuestionInTransaction} from '../src/w2-question-park.mjs';
 import {migrateProtocolStopObserver,createProtocolStopObserver} from '../src/protocol-stop-observer.mjs';
 
 const dir=mkdtempSync(join(tmpdir(),'protocol-observer-')),file=join(dir,'store.sqlite');
@@ -189,6 +190,7 @@ try {
       assignment:store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id),
       revision:store.protocolRevision(id), events:store.protocolFacts(id),
       progress:counts('progress',id), reports:counts('reports',id),
+      receipts:store.db.prepare('SELECT * FROM claim_command_receipts WHERE job=? ORDER BY command_key').all(id),
     });
     const runFinish=(job,key,outcome,summary,finishEvidence=null,capture=null)=>store.finish(
       job.id,job.c.claim_id,outcome,summary,body,'subject',finishEvidence,'dot',
@@ -212,6 +214,21 @@ try {
       assert.equal(terminal.terminal,true);
       assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(item.id).status,'finished');
     }
+    // The same command key repeated after a turn-back: the first attempt stored no receipt, so there is nothing to replay
+    // and no identity to conflict with. The guidance marker is once per claim, so the repeat is accepted as the worker's answer.
+    for(const [tag,scope,workspaceEvidence] of [['unread','read-only',null],['sealed','implementation',patch]]) {
+      const item=job('retry-'+tag,100000,{inputs:input,execution_scope:scope});
+      now+=1001; assert.ok(store.sweepStaleLeases().held.includes(item.id));
+      const before=heldState(item);
+      const args=['turn-back','blocked','reason: tests_not_runnable, fixture checks unavailable',workspaceEvidence];
+      assert.equal(runFinish(item,...args).terminal,false);
+      assert.equal(heldState(item),before,'turned back: held state and receipts unchanged');
+      const keys=()=>store.db.prepare('SELECT command_key FROM claim_command_receipts WHERE job=? AND command_key=?').all(item.id,'turn-back').length;
+      assert.equal(keys(),0,'no stored receipt for the turned-back key');
+      const repeat=runFinish(item,...args);
+      assert.equal(repeat.terminal,true,'the repeated key is accepted, not replayed or refused');
+      assert.equal(keys(),1);
+    }
     store.workspaceReadsAvailable=oldWorkspaceReads;
 
     const late=job('held-facade-cutoff');
@@ -223,8 +240,32 @@ try {
       assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(late.id).status,'cancelled');
       assert.equal(counts('reports',late.id),0);
       assert.equal(counts('late_evidence',late.id),1);
+      assert.equal(store.db.prepare('SELECT count(*) n FROM immutable_result_bindings WHERE job=?').get(late.id).n,0,'no result binding');
+      assert.equal(store.db.prepare('SELECT count(*) n FROM claim_command_receipts WHERE job=? AND command_key=?').get(late.id,'cutoff').n,0,'no receipt for the finish key');
+      assert.ok(store.protocolFacts(late.id).some(e=>e.type==='cancelled'),'the cancel is journalled');
+      assert.equal(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(late.id).status,'cancelled','terminal, so no revived lease sits on a live job');
     } catch(error) { failures.push('cutoff: '+error.message); }
     assert.deepEqual(failures,[]);
+
+    // A held epoch that is also park-held meets the park refusal, not turn-back guidance, and nothing changes.
+    for(const [tag,scope,workspaceEvidence] of [['unread','read-only',null],['sealed','implementation',patch]]) {
+      store.workspaceReadsAvailable=()=>true;
+      const parked=job('held-parked-'+tag,100000,{inputs:input,execution_scope:scope});
+      // The park is what an asking run leaves behind: its lease ends now and the stop hold carries the park reason.
+      store.transaction(()=>parkQuestionInTransaction(store,store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(parked.id),{questionId:'q1'}));
+      assert.equal(store.stopUnprovedHold(parked.id,parked.c.claim_id)?.reason,'question_parked');
+      assert.ok(store.heldNativeEpoch(parked.id,parked.c.claim_id));
+      const before=heldState(parked);
+      assert.throws(()=>runFinish(parked,'parked-finish','blocked','reason: tests_not_runnable, fixture checks unavailable',workspaceEvidence),/question_parked/);
+      assert.equal(heldState(parked),before,'park-held state unchanged');
+      assert.equal(store.db.prepare("SELECT count(*) n FROM owner_notes WHERE request_id=? AND id LIKE 'note_bridge_%'").get(parked.id).n,0,'no guidance note');
+      // The turn-back writers check the holder themselves, so a park-held epoch is refused there too and no note is written.
+      assert.throws(()=>store.transaction(()=>store.assertFinishNoteClaim(parked.id,parked.c.claim_id,'subject','dot',null)),/question_parked/);
+      assert.throws(()=>store.transaction(()=>store.turnBackSealedPatch(parked.id,parked.c.claim_id,'subject','dot',null)),/question_parked/);
+      assert.equal(store.db.prepare("SELECT count(*) n FROM owner_notes WHERE request_id=? AND id LIKE 'note_bridge_%'").get(parked.id).n,0,'no guidance note');
+      assert.equal(heldState(parked),before,'park-held state unchanged after the direct checks');
+    }
+    store.workspaceReadsAvailable=oldWorkspaceReads;
   }
   console.log('PASS inert native stop observer authority, evidence, CAS, restart, rollback and retention; no physical cessation claim');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

@@ -6338,6 +6338,10 @@ export class Store {
     continuingEvent(this.db,id,kind,this.stamp(),{claim_id:claim.claim_id,epoch:claim.epoch??null},detail);
     return true;
   }
+  // The run asked a question and is over: every call but its release meets this refusal.
+  parkFenceRefusal(id,claimId) {
+    return runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
+  }
   // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
   assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true,finishing=false}={}) {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
@@ -6345,7 +6349,7 @@ export class Store {
     this.assertProtocolAvailable(id);
     if(this.isProtocolJob(id)&&this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='finished'").get(id)) throw questionError('TERMINAL','assignment is terminal');
     const parkHold=this.stopUnprovedHold(id,claimId);
-    if(parkHold?.reason===PARK_HOLD_REASON&&!release) throw runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
+    if(parkHold?.reason===PARK_HOLD_REASON&&!release) throw this.parkFenceRefusal(id,claimId);
     if(revive||release) this.holdExpiredForHolder(c);
     if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
@@ -6563,10 +6567,14 @@ export class Store {
   assertFinishNoteClaim(id,claimId,subject,worker,connectionId) {
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(id)||
       this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id))throw this.refuseClaim(id,claimId,subject,worker);
-    const claim=this.heldNativeEpoch(id,claimId)
+    const held=this.heldNativeEpoch(id,claimId);
+    const claim=held
       ? this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId)
       : this.assertFinishClaim(id,claimId,subject,worker);
     if(!claim||claim.subject!==subject||claim.worker!==worker||!this.mayAct(worker,id))throw this.refuseClaim(id,claimId,subject,worker);
+    // A held epoch is read directly (assertClaim would revive it), so assertClaim's park fence is applied here, after the
+    // same holder check, as in assertClaim.
+    if(held&&this.stopUnprovedHold(id,claimId)?.reason===PARK_HOLD_REASON)throw this.parkFenceRefusal(id,claimId);
     this.assertProtocolAvailable(id);
     this.assertMutationConnection(id,claim,connectionId);
     return claim;
