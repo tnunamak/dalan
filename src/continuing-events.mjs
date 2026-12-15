@@ -6,6 +6,9 @@ const artifactReason=/^artifact:(art_[A-Za-z0-9_-]{8,128}):([a-f0-9]{64}):(\d+):
 // Facts observed on their own, apart from the job's lifecycle: the requester's use of a result, a provider call that timed out,
 // and a claim holder's connection that was revoked. They carry a short typed detail and are not part of the W2 return stream.
 const factKinds=['requester_use','provider_timeout','credential_revoked','publication_evidence'];
+// Amendment 5, item 2: the owner-event adapter on a one-owner bridge is the existing resume route, and its event source is this
+// table. It is the default and has this one name; the owner inbox stream reads it and nothing else.
+export const OWNER_EVENT_SOURCE='continuing_events';
 export const SUBAGENT_OFFER_UNRESOLVED='subagent_offer_unresolved', OVERLAP_REASON='overlap';
 export const SUBAGENT_OFFER_REMEDIES=Object.freeze(['wait','stop','overlap']);
 const mapped=(row,id)=>{

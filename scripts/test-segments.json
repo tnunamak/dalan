@@ -762,5 +762,7 @@
   "node scripts/batch-claim-question-test.mjs",
   "node --test scripts/plain-recover-wake-test.mjs",
   "node --test scripts/consumer-reachable-test.mjs",
-  "node --test scripts/inbox-owner-unread-test.mjs"
+  "node --test scripts/inbox-owner-unread-test.mjs",
+  "node --test scripts/w2-inbox-installation-fence-test.mjs",
+  "node --test scripts/w2-owner-event-source-test.mjs"
 ]

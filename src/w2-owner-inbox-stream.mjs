@@ -1,10 +1,11 @@
 // The owner's inbox as one server-side stream (v3 line 366, Amendment 5). The bridge, not a client receipt file,
 // remembers how far the owner has read. A position acknowledges reading only: it never records consumption.
 import {createHash} from 'node:crypto';
-import {continuingKindOf} from './continuing-events.mjs';
+import {continuingKindOf,OWNER_EVENT_SOURCE} from './continuing-events.mjs';
 import {inboxItem} from './inbox.mjs';
 import {createW2InboxPositions,INBOX_DISPOSITION_MAP} from './w2-inbox-question.mjs';
 import {readW2Return} from './w2-return-journal.mjs';
+import {W2_OWNER} from './w2-effects.mjs';
 
 // One-owner bridge: the local operator-authenticated admin is the owner of the stream.
 export const OWNER_INBOX_OWNER='bridge-local-admin';
@@ -43,9 +44,17 @@ function classify(store,row) {
   return {...base,kind,visible:item!==null};
 }
 
+// v3:482: the position is keyed on the paired receiver installation and its active incarnation. A restore advances the
+// incarnation, so a cursor read under the older one can no longer acknowledge (its witness binds this key). With no
+// installation paired, the one-owner label stays. Perfect clones are not claimed (v3:482).
+export const inboxInstallationRef=db=>{
+  const row=db.prepare("SELECT installation_id,incarnation FROM w2_installations WHERE owner_ref=? AND state='active' ORDER BY paired_at_ms DESC,installation_id LIMIT 1").get(W2_OWNER);
+  return row?`${row.installation_id}_i${row.incarnation}`:OWNER_INBOX_INSTALLATION;
+};
+
 export function ownerInboxStream(store) {
-  const scope={owner:OWNER_INBOX_OWNER,installation:OWNER_INBOX_INSTALLATION,stream:createHash('sha256').update(STREAM).digest('hex').slice(0,40),filter:'*'};
-  const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
+  const scope={owner:OWNER_INBOX_OWNER,installation:inboxInstallationRef(store.db),stream:createHash('sha256').update(STREAM).digest('hex').slice(0,40),filter:'*'};
+  const sql=`SELECT seq,request_id,kind,reason FROM ${OWNER_EVENT_SOURCE}
       WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
   const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound===scope,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
@@ -54,7 +63,7 @@ export function ownerInboxStream(store) {
       if(row?.seq!==sequence) return {sequence,kind:'unknown',eventId:'event_'+createHash('sha256').update(JSON.stringify(['gone',sequence])).digest('hex'),visible:false,gap:'job_expired'};
       return classify(store,row);
     },
-    readRows:(_,{after,limit})=>store.db.prepare(`SELECT seq,request_id,kind,reason FROM continuing_events
+    readRows:(_,{after,limit})=>store.db.prepare(`SELECT seq,request_id,kind,reason FROM ${OWNER_EVENT_SOURCE}
       WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`)
       .all(after,limit).map(row=>classify(store,row))});
   return {
