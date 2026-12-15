@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// Patch join (v3 H-42, H-15): per job, request -> sealed artifact -> eligible host selector -> actual run -> verified
+// candidate -> push -> use, each link present, missing or not_applicable, with the first missing link and a summary.
+// Store-level fixture; no service. The last test asks SQLite for the plan of every statement the join runs.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Store } from '../src/store.mjs';
+import { QUERIES } from '../src/patch-join.mjs';
+
+const T = n => new Date(Date.parse('2026-12-15T17:00:00Z') + n * 60000).toISOString();
+function fixture() {
+  const s = new Store(':memory:', { now: () => Date.parse('2026-12-15T18:00:00Z'), capacity: 8 });
+  const d = s.db;
+  const job = (id, { scope = 'implementation', execution = 'host', worker = 'host-a', review = 0, at = 0 } = {}) => {
+    d.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,review,target_worker,execution)
+      VALUES(?,?,'h','t','e','finished',?,?,?,?)`).run(id, JSON.stringify({ execution_scope: scope }), T(at), review, worker, execution);
+    d.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES(?,'queued',?,'owner','live')").run(id, T(at));
+  };
+  const artifact = (id, at) => d.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at) VALUES(?,?,?,'patch',?,1,1,?)").run(`art-${id}`, id, `c-${id}`, `/p/${id}`, T(at));
+  const claim = (id, at) => d.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'w', `c-${id}`, T(at));
+  const report = (id, at, verification = 'passed') => {
+    d.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,worker) VALUES(?,?,'completed','s','r',?,?,0,'w')").run(id, `c-${id}`, `rcpt-${id}`, T(at));
+    d.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(`rcpt-${id}`, id,
+      JSON.stringify({ verification: { state: verification, checks: [{ check_run_id: `chk-${id}` }] }, landing: { state: 'not_requested' } }));
+  };
+  const push = (id, at) => d.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,stage,terminal,terminal_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms)
+    VALUES(?,?,1,'o/r',?,'{}',?, 'abc','observed_draft','published',?,1,1,?)`).run(`op-${id}`, id, 'a'.repeat(64), `refs/heads/${id}`, Date.parse(T(at)), Date.parse(T(at)));
+  const integrated = (id, at) => d.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES(?,'integrated',?,'owner','live')").run(id, T(at));
+  return { s, d, job, artifact, claim, report, push, integrated };
+}
+
+test('a job with every link is a complete chain and is counted as verified then used', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  f.job('full'); f.artifact('full', 1); f.claim('full', 1); f.report('full', 2); f.push('full', 3); f.integrated('full', 4);
+  const out = f.s.patchJoin({ requestIds: ['full'] });
+  const j = out.jobs[0];
+  assert.equal(j.complete, true); assert.equal(j.first_missing, null);
+  for (const l of ['request', 'artifact', 'selector', 'run', 'verified', 'push', 'use']) assert.equal(j.links[l].state, 'present', l);
+  assert.equal(j.links.run.evidence.id, 'c-full'); assert.equal(j.links.run.evidence.at, T(1));
+  assert.deepEqual(j.links.verified.check_run_ids, ['chk-full']);
+  assert.equal(j.links.use.evidence.kind, 'integrated_event');
+  assert.deepEqual(out.summary, { jobs: 1, complete_chains: 1, verified: 1, verified_then_used: 1, first_missing: {} });
+});
+
+test('a verified patch nobody used reports use as the first missing link', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  f.job('unused'); f.artifact('unused', 1); f.claim('unused', 1); f.report('unused', 2); f.push('unused', 3);
+  const j = f.s.patchJoin({ requestIds: ['unused'] }).jobs[0];
+  assert.equal(j.complete, false); assert.equal(j.first_missing, 'use'); assert.equal(j.use_state, 'unread');
+});
+
+test('summary counts chains, verified, verified then used, and the first missing link per job', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  f.job('a'); f.artifact('a', 1); f.claim('a', 1); f.report('a', 2); f.push('a', 3); f.integrated('a', 4);   // complete, used after verified
+  f.job('b'); f.artifact('b', 1); f.claim('b', 1); f.report('b', 2); f.push('b', 3);                          // verified, not used
+  f.job('c'); f.artifact('c', 1); f.claim('c', 1); f.report('c', 2, 'failed');                                  // verification not passed
+  f.job('d'); f.integrated('d', 4);                                                                            // used with no artifact
+  f.job('ro', { scope: 'read-only' }); f.claim('ro', 1); f.integrated('ro', 2);                               // read-only: no patch links
+  const out = f.s.patchJoin({ since: T(0), limit: 10 });
+  assert.deepEqual(out.summary, { jobs: 5, complete_chains: 2, verified: 2, verified_then_used: 1, first_missing: { use: 1, verified: 1, artifact: 1 } });
+  const byId = Object.fromEntries(out.jobs.map(x => [x.request_id, x]));
+  assert.equal(byId.ro.links.verified.state, 'not_applicable'); assert.equal(byId.ro.complete, true);
+  assert.equal(byId.c.first_missing, 'verified'); assert.equal(byId.d.first_missing, 'artifact');
+});
+
+test('an unknown request id is a missing request, not an error', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  const j = f.s.patchJoin({ requestIds: ['nope'] }).jobs[0];
+  assert.equal(j.first_missing, 'request');
+});
+
+test('every statement the join runs searches an index; none scans a table', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  const seen = [];
+  for (const [name, sql] of Object.entries(QUERIES)) {
+    const params = name === 'drive' ? ['x', 5] : ['x'];
+    const plan = f.d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(r => r.detail);
+    seen.push(name);
+    assert.ok(plan.some(p => /^SEARCH /.test(p)), `${name} has no SEARCH: ${plan.join(' | ')}`);
+    assert.ok(!plan.some(p => /^SCAN /.test(p)), `${name} scans: ${plan.join(' | ')}`);
+  }
+  assert.ok(seen.length >= 12, seen.join());
+});
