@@ -14,14 +14,14 @@ const tmp=fs.mkdtempSync(path.join(process.env.TMPDIR??os.tmpdir(),'dalan-w2-fet
 process.on('exit',()=>fs.rmSync(tmp,{recursive:true,force:true}));
 const job=id=>({schema_version:1,request_id:id,brief:'fetch fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 
-async function bridgeUp(prepare) {
+async function bridgeUp(prepare,{execArgv=[]}={}) {
   const home=path.join(tmp,'home'); fs.mkdirSync(path.join(home,'.local/share/dalan'),{recursive:true});
   const env={...process.env,HOME:home,NO_COLOR:'1',DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',
     DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_T3_DRY_RUN:'1',DALAN_HOST_CHECKS:'0'};
   for(const k of ['DALAN_HOME','DALAN_WORKERS_FILE','CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
   const dbFile=path.join(home,'.local/share/dalan/bridge.db');
   const prepared=new Store(dbFile); prepare(prepared); prepared.db.close();
-  const service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+  const service=spawn(process.execPath,[...execArgv,'src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
   let output='', errors='';
   await new Promise((resolve,reject)=>{
     service.stdout.on('data',b=>{ output+=b; if(output.includes('admin socket')) resolve(); });
@@ -29,15 +29,16 @@ async function bridgeUp(prepare) {
     service.on('exit',()=>reject(new Error(`server exited early: ${errors}`)));
   });
   const socket=path.join(home,'.local/share/dalan/admin.sock');
-  const call=(route,capability='owner-x')=>new Promise((resolve,reject)=>{
-    const req=http.request({socketPath:socket,path:route,method:'GET',headers:{'x-owner-capability':capability}},res=>{
+  const call=(route,capability='owner-x',{method='GET',body=null,headers={}}={})=>new Promise((resolve,reject)=>{
+    const req=http.request({socketPath:socket,path:route,method,headers:{'x-owner-capability':capability,...headers}},res=>{
       let text=''; res.on('data',b=>{ text+=b; }); res.on('end',()=>resolve({status:res.statusCode,body:text}));
     });
-    req.on('error',reject); req.end();
+    req.on('error',reject); req.end(body);
   });
   const stop=()=>new Promise(resolve=>{ service.once('exit',resolve); service.kill('SIGTERM'); setTimeout(()=>service.kill('SIGKILL'),3000).unref(); });
   const watches=()=>{ const s=new Store(dbFile); try { return Object.fromEntries(s.db.prepare('SELECT request_id,fetched_ms FROM w2_resume_fetch_watch').all().map(r=>[r.request_id,r.fetched_ms])); } finally { s.db.close(); } };
-  return {call,stop,watches};
+  const read=sql=>{ const s=new Store(dbFile); try { return s.db.prepare(sql).get(); } finally { s.db.close(); } };
+  return {call,stop,watches,read,home};
 }
 
 test('the recover read of a request ends its fetch watch; a refused read or a read of another request does not', async () => {
@@ -61,5 +62,24 @@ test('the recover read of a request ends its fetch watch; a refused read or a re
     const after=bridge.watches();
     assert.equal(typeof after[ids.woken],'number','the recover read counts');
     assert.equal(after[ids.other],null,'another request stays open');
+  } finally { await bridge.stop(); }
+});
+
+// The wake service and the Store must read one clock: the fetch sweep compares a watch's start (wake service) with the
+// latest wake on (Store ledger). The Store's clock is monotonic; the wall clock jumps forward when the host resumes from a
+// suspend. A preload makes this server's Date.now jump a day as it reports ready, as a resume would.
+test('after the wall clock jumps (host resume), the wake service stamps with the Store clock', async () => {
+  const DAY=86_400_000, preload=path.join(tmp,'wall-jump.mjs');
+  fs.writeFileSync(preload,['const real=Date.now, write=process.stdout.write.bind(process.stdout); let offset=0;',
+    `process.stdout.write=(chunk,...rest)=>{ if(String(chunk).includes('admin socket')) offset=${DAY}; return write(chunk,...rest); };`,
+    'Date.now=()=>real()+offset;',''].join('\n'));
+  const bridge=await bridgeUp(()=>{},{execArgv:['--import',preload]});
+  try {
+    const operator=fs.readFileSync(['dalan','dot-bridge'].map(d=>path.join(bridge.home,'.config',d,'operator.key')).find(f=>fs.existsSync(f)),'utf8').trim();
+    const out=await bridge.call('/w2/wake/policy','owner-x',{method:'POST',body:JSON.stringify({time_zone:'UTC'}),
+      headers:{'x-operator-key':operator,'content-type':'application/json'}});
+    assert.equal(out.status,200,out.body);
+    const sealed=bridge.read('SELECT sealed_at_ms FROM w2_owner_policy ORDER BY generation DESC LIMIT 1').sealed_at_ms;
+    assert.ok(Math.abs(sealed-Date.now())<DAY/2,`stamped ${new Date(sealed).toISOString()}, not the jumped wall clock`);
   } finally { await bridge.stop(); }
 });

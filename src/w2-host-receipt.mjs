@@ -9,6 +9,7 @@ import os from 'node:os';
 import {spawn} from 'node:child_process';
 import {continuationPolicyGate} from './w2-owner-policy.mjs';
 import {authenticateInstallation,holdInstallation,verifyInstallation,verifyReceiptSignature} from './w2-installation.mjs';
+import {priorUse} from './owner-use.mjs';
 
 /** v3:373: delivery to the host is capped at 3 attempts per 15 minutes, and only while the Store proves no acceptance. */
 export const DELIVERY_ATTEMPTS=3;
@@ -178,7 +179,11 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
     NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
   if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
   const promoted=applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
-  if(promoted&&payload.stage==='turn_started') watchResumeFetch(db,row,now);
+  // The owner may record its use (Store.integrated) before this receipt arrives, while the effect was host_accepted or
+  // uncertain and markContinuationUsed had nothing to mark. Then the turn is used now, in this transaction, with no watch.
+  if(promoted&&payload.stage==='turn_started') {
+    if(priorUse(db,row.request_id)) markUsed(effects,effectRow(db,row.effect_key)); else watchResumeFetch(db,row,now);
+  }
   return {ok:true,replayed:false,stage:payload.stage,state:effectRow(db,row.effect_key).state};
 }
 
@@ -191,11 +196,19 @@ export function reconcileAfterRestart(db,effects,{now}) {
   return db.prepare("SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue'").all().map(r=>r.effect_key);
 }
 
-/** The owner opened or decided the continued result: a started turn is now used (v3:358 `used`). */
+/** The reason a turn becomes used: the owner use receipt (Store.integrated). A read is not use (v3:476). */
+export const USED_OWNER_INTEGRATED='used:owner_integrated';
+// turn_started -> used. A turn that never read its request keeps that fact next to the use.
+function markUsed(effects,row) {
+  return effects.transition(row.effect_key,'turn_started','used',
+    row.reason===RESUME_NO_FETCH?`${USED_OWNER_INTEGRATED};${RESUME_NO_FETCH}`:USED_OWNER_INTEGRATED);
+}
+
+/** The owner recorded its use of the continued result: a started turn is now used (v3:358 `used`, v3:476). */
 export function markContinuationUsed(db,effects,{requestId}) {
   requireTransaction(db);
-  return db.prepare("SELECT effect_key FROM w2_effects WHERE request_id=? AND action_kind='continue' AND state='turn_started'").all(requestId)
-    .filter(r=>effects.transition(r.effect_key,'turn_started','used','used:owner_read')).length;
+  return db.prepare("SELECT effect_key,reason FROM w2_effects WHERE request_id=? AND action_kind='continue' AND state='turn_started'").all(requestId)
+    .filter(r=>markUsed(effects,r)).length;
 }
 
 /** Count one delivery attempt; false when this effect already had 3 in the last 15 minutes. */

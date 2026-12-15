@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
+import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
@@ -21,6 +22,8 @@ const STOP=sha('stop-1');
 function world(t,{quiet=[]}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
+  // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
+  db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   const clock={now:T0};
   const store={db,transaction(fn){ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } }};
   const tx=fn=>store.transaction(fn);
@@ -63,6 +66,7 @@ test('a stopped session is accepted once, started once, and its signed receipt p
   assert.equal((await deliver(w,runner)).state,'delivered'); assert.equal(runner.calls.talks,1);
   assert.equal(w.tx(()=>markContinuationUsed(w.db,w.effects,{requestId:'req1'})),1);
   assert.equal(w.row(w.keyFor('req1')).state,'used');
+  assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated','named for the owner use receipt, not a read');
 });
 
 test('quiet hours that begin between reservation and accept refuse the start; no owner turn', async t => {
@@ -217,4 +221,29 @@ test('a read after the reservation but before the receipt closes the fetch watch
   w.db.prepare('INSERT INTO w2_resume_reads VALUES(?,?)').run('req1',T0-1);
   assert.equal((await deliver(w,fakeRunner(w))).state,'delivered');
   assert.equal(watch(w).fetched_ms,null,'a read from before this wake was reserved does not count');
+});
+
+// v3:476: the owner use receipt (Store.integrated) can land before the turn's host receipt. markContinuationUsed then finds
+// nothing at turn_started; the receipt that writes turn_started must finish the job.
+const integrate=(w,requestId)=>{
+  w.db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor) VALUES(?,'integrated',?,'fix-loop')").run(requestId,new Date(w.clock.now).toISOString());
+  return markContinuationUsed(w.db,w.effects,{requestId});
+};
+test('an owner use recorded before the turn_started receipt makes the turn used when the receipt arrives, with no fetch watch', async t => {
+  const w=world(t); let marked=null;
+  const runner=fakeRunner(w,{before:{receipt:()=>{ marked=w.tx(()=>integrate(w,'req1')); }}});
+  assert.equal((await deliver(w,runner)).state,'delivered');
+  assert.equal(marked,0,'at integrate time the effect was host_accepted: nothing to mark then');
+  assert.deepEqual({...w.row(w.keyFor('req1'))}.state,'used');
+  assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch').get().n,0,'a used turn opens no fetch watch');
+});
+
+test('an owner use recorded while the start was uncertain makes the turn used when the readback settles it', async t => {
+  const w=world(t);
+  assert.equal((await deliver(w,fakeRunner(w,{dieAt:'after-accept'}))).state,'uncertain');
+  assert.equal(w.tx(()=>integrate(w,'req1')),0);
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now});
+  assert.equal(w.row(w.keyFor('req1')).state,'used');
 });

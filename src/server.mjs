@@ -1286,7 +1286,7 @@ store.onRepeatedExpiry=(requestId,receiptId)=>{
 // through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
 // owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
-const w2Wake=createW2Wake({store,
+const w2Wake=createW2Wake({store,clock:()=>store.nowMs(),
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
   stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir))});

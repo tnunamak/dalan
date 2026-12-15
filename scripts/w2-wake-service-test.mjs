@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
+import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
 import {migrateW2Installation} from '../src/w2-installation.mjs';
@@ -21,6 +22,8 @@ const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
+  // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
+  db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
   const w={clock:{now:T0}};
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
@@ -273,6 +276,8 @@ test('a woken turn that never reads its request leaves resume_no_fetch on the ef
   const held=await deliver('req3','n3');
   assert.equal(held.reason,'inbox_only:resume_no_fetch'); assert.equal(runner.calls.ownerTurns,2);
   assert.equal(sweep(),0,'decided once');
+  assert.equal(wake.used('req2'),1,'the owner uses the result later');
+  assert.equal(effect('req2').reason,'used:owner_integrated;resume_no_fetch','the use keeps the missed fetch');
   wake.on();
   assert.equal(wake.status().installation.qualified,true,'wake on clears the hold');
   assert.equal((await deliver('req4','n4')).state,'delivered');
