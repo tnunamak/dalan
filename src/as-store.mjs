@@ -14,7 +14,6 @@ import { refusalText } from './requester-advice.mjs';
 //   pairings      one row per browser interaction that wants a connection
 //   windows       the open pairing window (at most one row)
 // Statements are synchronous, so a single statement or a BEGIN IMMEDIATE block is atomic inside this process.
-const CLOCK_TOLERANCE_S = 15; // the provider's default clockTolerance; consumed and expired records live this much longer
 export const LIMITS = Object.freeze({ clients: 100, staleClientMs: 24 * 3600 * 1000 });
 const GRANTABLE = ['AccessToken', 'AuthorizationCode', 'RefreshToken'];
 const ATTEMPT_WINDOW_MS = 3600 * 1000; // the per-worker and service-wide attempt ceilings count this far back
@@ -254,7 +253,7 @@ export class AsStore {
     const grant = this.find('Grant', grantId);
     const token = this.find('RefreshToken', successor);
     return !!(connection && connection.revoked_at === null && connection.client_id === clientId && grant &&
-      grant.clientId === clientId && grant.exp * 1000 > Date.now() && token && !token.consumed && token.grantId === grantId && token.clientId === clientId && token.exp * 1000 > Date.now());
+      grant.clientId === clientId && grant.exp * 1000 > this.now() && token && !token.consumed && token.grantId === grantId && token.clientId === clientId && token.exp * 1000 > this.now());
   }
   commitFailedRefresh(exchange) {
     this.tx(() => {
@@ -297,7 +296,7 @@ export class AsStore {
       if (model === 'Client' && this.clientCount() >= LIMITS.clients) throw new errors.InvalidClientMetadata('the client registration limit is reached');
       if (model === 'Interaction' && (this.interactionsFull() || !this.#recordAttempt('interaction', window.worker))) throw new errors.InvalidRequest('Too many connection attempts are waiting. Ask the owner to run dalan connect reset, then retry.', 503);
     }
-    const expires = typeof expiresIn === 'number' ? now + (expiresIn + CLOCK_TOLERANCE_S) * 1000 : null;
+    const expires = typeof expiresIn === 'number' ? now + expiresIn * 1000 : null; // the exact recorded expiry, no grace: a record is dead at expires_at
     const grantId = GRANTABLE.includes(model) || model === 'Grant' ? payload.grantId ?? null : null;
     this.db.prepare(`INSERT INTO oidc(model,id,payload,grant_id,uid,user_code,consumed,created_at,expires_at) VALUES(?,?,?,?,?,?,NULL,?,?)
       ON CONFLICT(model,id) DO UPDATE SET payload=excluded.payload,grant_id=excluded.grant_id,uid=excluded.uid,user_code=excluded.user_code,expires_at=excluded.expires_at`)

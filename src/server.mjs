@@ -618,7 +618,8 @@ if(builtinMode) {
   const mcpUrl=oauth.OAUTH_AUDIENCE;
   as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
-    onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`)});
+    onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
+    clockState:()=>store.settlement.readClock()});
   oauth.OAUTH_ISSUER=as.issuer; oauth.OAUTH_AUDIENCE=as.resource;
   store.connectionIsLive=connectionId=>as.store.connectionIsLive(connectionId);
 }
