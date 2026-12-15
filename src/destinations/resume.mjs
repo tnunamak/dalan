@@ -153,8 +153,14 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   }
   const recoverPrompt=(item,row)=>{
     const own=row?.subagent_id;
-    return promptFor(item,row,typeof own==='string'&&HANDLE.test(own)?own:
-      store.db?.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(item.request_id)?.subagent_id);
+    let handle;
+    if(typeof own==='string'&&HANDLE.test(own)) handle=own;
+    else {
+      // A bridge home with no continuing-work table has no handle to name: plain work, never a throw.
+      try { handle=store.db?.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(item.request_id)?.subagent_id; }
+      catch { handle=undefined; }
+    }
+    return promptFor(item,row,handle);
   };
   const effectFor=item=>JSON.stringify([item.request_id,item.id]);
   const ackKey=(item,row,prompt)=>ledger.key(item.id,prompt,

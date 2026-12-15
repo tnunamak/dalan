@@ -38,7 +38,7 @@ import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-ca
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
-import { consumerCandidates, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
+import { consumerCandidates, isConsumerName, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -950,6 +950,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(args.request_id===undefined)throw fail('give subagent_id or request_id');
         if(args.offer_fingerprint!==undefined)throw fail('offer_fingerprint requires subagent_id');
         if(args.after!==undefined)throw fail('after requires subagent_id');
+        if(args.consumer!==undefined&&args.consumer!==null&&args.consumer!==''&&!isConsumerName(args.consumer))
+          throw unavailable('consumer_invalid','That consumer name is not valid, so no receipt could be recorded for it. Nothing was read.');
         const work=args.request_id, owner=savedOwnerCredential?.(work);
         if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
         const reader=consumerCandidates({explicit:args.consumer,env:process.env}).join(',');

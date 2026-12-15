@@ -68,6 +68,31 @@ test('plain recovery through the real /get records one receipt for the stored co
     assert.deepEqual(bridge.receipts(id),[consumer]);
     await invoke(route('owner-x'),{request_id:id,consumer});
     assert.deepEqual(bridge.receipts(id),[consumer],'a second read adds no second receipt');
+    // The woken process's own environment names a different session. It still gets no receipt: the stored consumer is the only reader.
+    const other='woken-env-2';
+    process.env.CLAUDE_CODE_SESSION_ID=other;
+    try { await invoke(route('owner-x'),{request_id:id,consumer}); } finally { delete process.env.CLAUDE_CODE_SESSION_ID; }
+    assert.deepEqual(bridge.receipts(id),[consumer],'a conflicting woken environment records no receipt of its own');
+    assert.ok(!bridge.receipts(id).includes(`session:claude:${other}`));
+  } finally { await bridge.stop(); }
+});
+
+test('a consumer argument that is not a valid name is refused with a typed error and reads nothing',async()=>{
+  const id='req_plainrecover_02';
+  const bridge=await bridgeUp(store=>{
+    const t=new Date().toISOString();
+    store.submit(job(id),'none',null,'owner-x',false,null,'normal',null,undefined,null,'dot',null,'none',null,null,null,null,null,null,null,null,null,null,undefined,undefined,false,undefined,null,'session:claude:woken-1');
+    store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
+    store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id,'dot','claim_q',t);
+    store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,'completed','s','r',?,?)").run(id,'claim_q','report_q',t);
+  });
+  try {
+    const route=createRequesterWorkRoute({credential:()=>{ throw new Error('no handle'); },savedOwnerCredential:()=>'owner-x',
+      call:async(raw,{token:t})=>{ const r=await bridge.call(raw,t); if(r.status>=400) throw Object.assign(new Error(r.body),{status:r.status}); return JSON.parse(r.body); }});
+    const res=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'dalan_work_recover',arguments:{request_id:id,consumer:'not a valid name'}}},{requesterWork:route});
+    assert.match(JSON.stringify(res),/consumer_invalid/,JSON.stringify(res));
+    assert.doesNotMatch(JSON.stringify(res),/"summary":"s"/);
+    assert.deepEqual(bridge.receipts(id),[]);
   } finally { await bridge.stop(); }
 });
 

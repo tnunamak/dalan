@@ -233,6 +233,16 @@ test('continuing work finds its handle through the database, and a row handle th
   assert.doesNotMatch(f.calls[0].prompt,/subagent_id/,'no handle anywhere: plain work');
 });
 
+test('a missing continuing-work table falls back to the row handle, or to no handle, and never throws',async()=>{
+  for(const [own,expectHandle] of [[SUBAGENT,true],[undefined,false],['not-a-handle',false]]) {
+    const effects=effectLedger(); effects.db.exec('DROP TABLE continuing_subagent_jobs');
+    const f=fixture({effects}); f.row.consumer='session:claude:woken-1';
+    if(own!==undefined) f.row.subagent_id=own;
+    assert.equal((await (await f.current()).send(f.item,{started})).state,'delivered');
+    assert.equal(f.calls[0].prompt.includes('subagent_id'),expectHandle,f.calls[0].prompt);
+  }
+});
+
 test('a wake acknowledged under the earlier prompt text reconciles as confirmed after the upgrade',async()=>{
   const {legacyPromptFor}=await import('../src/destinations/resume.mjs');
   const f=fixture(); f.row.consumer='session:claude:woken-1';
