@@ -15,10 +15,11 @@ import {Store, loadRedeliveryLimits} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {
   ROUTE_IDS, PACKET, SCENARIO_T_IDS, HOST_PARITY_ROWS, ROUTE_CAPABILITIES, REQUESTER_PAIRINGS, loadRouteRecords, capabilityProblems, qualificationDecision, stateProblems, routeClaimViolations, changelogSection,
-  adapterCases, loadAdapterRecord, parityRowProblems,
+  adapterCases, loadAdapterRecord, parityRowProblems, ROUTE_NAMES, UNRECORDED_SURFACES,
 } from '../qualification/route-records.mjs';
 import {ingest, pairings, wavePlan, mergeReceipts, liveReceipts, probesFor, runProbes} from './live-trial/route-wave.mjs';
 import {checkRelease} from './check-release-route-claims.mjs';
+import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
 
 const root = new URL('..', import.meta.url);
 const ajv = new Ajv({allErrors: true}); addFormats(ajv);
@@ -436,9 +437,21 @@ test('release notes cannot call a route supported or qualified without receipts'
     ['Claude Code support ships', 'claude-code-terminal'], ['Muse is now fully qualified', 'muse-hosted']])
     assert.deepEqual(say(text, none), [route], text);
   // Denials and other products pass.
-  for (const text of ['Claude Code is not supported yet.', 'Codex stays unqualified for this release.', 'Cursor is supported.',
-    'Cursor is supported; Muse is not.', 'No route is supported, including Muse.', 'Claude Desktop is supported.', 'Muse is unsupported.'])
+  for (const text of ['Claude Code is not supported yet.', 'Codex stays unqualified for this release.', 'Cursor is not supported.',
+    'Muse is not supported; Cursor is not either.', 'No route is supported, including Muse.', 'Claude Desktop stays unqualified.', 'Muse is unsupported.',
+    'Cursor pagination now returns 50 rows.'])
     assert.deepEqual(say(text, none), [], text);
+  // v3:284: a surface with no route record stays unqualified, so any present claim about it fails.
+  for (const [text, routes] of [
+    ['Cursor is supported.', ['unrecorded:cursor']], ['Claude Desktop is supported.', ['unrecorded:claude-desktop']],
+    ['Devin is now qualified.', ['unrecorded:devin']], ['The Muse gadget is supported.', ['muse-hosted', 'unrecorded:muse-gadget']],
+    ['Cursor is supported; Muse is not.', ['unrecorded:cursor']], ['We support Gemini CLI and VS Code Copilot.', ['unrecorded:gemini-cli', 'unrecorded:vscode-copilot']]])
+    assert.deepEqual(say(text, none), routes, text);
+  // Every client `dalan setup` knows is either a recorded route or an unrecorded surface the gate names.
+  for (const client of REQUESTER_CLIENTS) {
+    const recorded = Object.values(ROUTE_NAMES).some(p => p.test(client.name));
+    assert(recorded || UNRECORDED_SURFACES[client.id]?.test(client.name), `setup client ${client.id} is neither a route nor in UNRECORDED_SURFACES`);
+  }
   for (const [text, routes] of [
     ['No regressions, Muse is now supported.', ['muse-hosted']], ['Cursor is not supported, but Muse is supported.', ['muse-hosted']],
     ['Codex lanes are not only supported but qualified.', ['codex-lane']], ['Muse is supported if configured.', ['muse-hosted']],
