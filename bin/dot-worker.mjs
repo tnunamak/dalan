@@ -1335,7 +1335,10 @@ async function main() {
       if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
         readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
-        post:envelope=>request('/answer','POST',envelope,owner(),ANSWER_TIMEOUT_MS),
+        // v3 W2.3: the requester tool sets DALAN_ANSWERED_BY=model for its model caller; the bridge then needs opt-in, budget and exact authority.
+        post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'
+          ?{...envelope,answered_by:'model',authority:{request_id:id,question_id:questionId,epoch:listing.questions.find(q=>q.question_id===questionId).epoch,
+            answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
         readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }
     case 'tell': {

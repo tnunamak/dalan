@@ -764,5 +764,8 @@
   "node --test scripts/w2-start-read-test.mjs",
   "node --test scripts/w2-native-exclusive-test.mjs",
   "node scripts/inbox-window-test.mjs",
-  "node scripts/w2-owner-inbox-scope-test.mjs"
+  "node scripts/w2-owner-inbox-scope-test.mjs",
+  "node --test scripts/w2b-clarify-authority-test.mjs",
+  "node scripts/w2b-clarify-authority-e2e.mjs",
+  "node scripts/w2b-question-limit-e2e.mjs"
 ]

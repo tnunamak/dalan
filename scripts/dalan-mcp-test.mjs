@@ -864,6 +864,11 @@ try {
   assert.notEqual(questions.isError, true);
   assert.ok(textOf(questions).questions.some(q => q.question_id === questionId));
   // Exactly 4096 UTF-8 bytes is allowed. Preserve the exact text through the CLI journal.
+  // v3 W2.3: dalan_answer is a model's route; the owner's opt-in lets it answer this clarification.
+  const optIn = new DatabaseSync(path.join(home, '.local/share/dalan/bridge.db'));
+  optIn.exec('PRAGMA busy_timeout=10000');
+  optIn.prepare("INSERT INTO w2_clarify_optin(owner_ref,enabled,updated_ms) VALUES('owner',1,?)").run(Date.now());
+  optIn.close();
   const answerText = 'é'.repeat(2048);
   const answerArgs = { id: requestId, question_id: questionId, text: answerText };
   const answered = await call('dalan_answer', answerArgs);

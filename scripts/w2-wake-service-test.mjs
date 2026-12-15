@@ -10,8 +10,7 @@ import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
 import {migrateW2Installation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake} from '../src/w2-wake-service.mjs';
-import {certifyRoute} from '../src/w2-route-qualification.mjs';
+import {CLARIFY_ROUTE,MASTER_ROUTE,SERVING_RELEASE_ID,WAKE_ROUTE_RECORDS,createW2Wake,productionRouteFingerprint,servingReleaseIdOf} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -26,7 +25,9 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   // The Store's owner-use facts that the host receipt reads (src/owner-use.mjs priorUse): only the columns it reads.
   db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
-  const w={clock:{now:T0},fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
+  // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
+  const w={clock:{now:T0},decision:null,fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
   const store={db,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
@@ -41,40 +42,22 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     return runner.talk(command,args,...rest);
   };
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
-    observeRouteFingerprint:()=>w.fingerprint,
+    observeRouteFingerprint:()=>w.fingerprint,servingReleaseId:'fixture-release',
+    routeDecide:({serving_release_id,paired_route})=>w.decision&&serving_release_id==='fixture-release'&&paired_route==='chatgpt-dots'
+      ?{qualified:true,reasons:[],receipt_refs:w.decision}:{qualified:false,reasons:['fixture: no passing receipts'],receipt_refs:[]},
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
     inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
-  const qualify=()=>{
-    // These rows exist only in an isolated in-memory fixture. No real route is qualified by this test.
-    const {installation_id:installationId,incarnation}=db.prepare("SELECT * FROM w2_installations WHERE state='active'").get();
-    const installation={installationId,incarnation}, at=w.clock.now;
-    for(const [i,route] of [MASTER_ROUTE,CLARIFY_ROUTE].entries()) {
-      const id=`fixture-cert-${i}`;
-      store.inTransaction(()=>{
-        db.prepare("INSERT INTO w2_bindings VALUES (?, 'fixture-cert-owner', 'continue', ?, 1, 0, 1, ?, ?)")
-          .run(id,route,at,at);
-        db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
-          body_digest,root_ref,caller,installation_id,incarnation,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms)
-          VALUES (?, 'fixture-cert-owner', ?, 0, ?, 'continue', ?, 1, 'fixture-body', ?, 'native', ?, ?, 0, 'turn_started', ?, ?, ?, ?)`)
-          .run(id,id,id,id,id,installationId,incarnation,at,at+1,at,at);
-        db.prepare("INSERT INTO w2_host_receipts VALUES (?, ?, ?, ?, 'fixture-kid', 'turn_started', 'receipt', ?, 'fixture-signature', ?, ?)")
-          .run(id,id,installationId,incarnation,Buffer.from(JSON.stringify({route_fingerprint:w.fingerprint})).toString('base64url'),at,at);
-        assert.equal(certifyRoute(db,{route,installation,fingerprint:w.fingerprint,evidenceReceiptId:id,now:authorityNow(),timeSource:'settlement.clock'}).ok,true);
-        // Keep qualification rows, but do not pollute the older behavioral fixtures' effect/usage assertions.
-        db.prepare('DELETE FROM w2_host_receipts WHERE receipt_id=?').run(id);
-        db.prepare('DELETE FROM w2_effects WHERE effect_key=?').run(id);
-        db.prepare('DELETE FROM w2_bindings WHERE binding_id=?').run(id);
-      });
-    }
-  };
+  const refs=n=>[{receipt_id:`fixture-r${n}`,scenario:'submit',work_id:`req_fixture_${n}`,attempt_id:`run_fixture_${n}`,evidence_ref:`fixture-ref-${n}`}];
+  // These refs exist only in an isolated in-memory fixture. No real route is qualified by this test.
+  const qualify=(n=1)=>{ w.decision=refs(n); };
   const pair=wake.pair;
   wake.pair=async options=>{
     const result=await pair(options);
     if(result.ok&&primeQualification) qualify();
     return result;
   };
-  const finished=(requestId,eventId)=>db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
+  const finished=(requestId,eventId)=>{ db.prepare("INSERT OR IGNORE INTO assignments VALUES(?, 'dot')").run(requestId); return db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString()); };
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
   const claimFor=(requestId,eventId,prompt)=>ctx=>{
@@ -410,4 +393,56 @@ test('a missed fetch from a turn started before wake off then on records its rea
   assert.equal(store.inTransaction(()=>sweepResumeFetch(db,{now:w.clock.now})),1);
   assert.equal(db.prepare('SELECT reason FROM w2_effects WHERE request_id=?').get('req1').reason,'resume_no_fetch');
   assert.equal(wake.status().installation.qualified,true,'the owner switched wake on after that turn started');
+});
+
+test('W2b-48: a wake route is qualified per target worker, from the pinned route-record mapping', async t => {
+  assert.deepEqual(WAKE_ROUTE_RECORDS.dot,{route_id:'t3-child-worker-a',paired_route:'chatgpt-dots'});
+  assert.deepEqual(WAKE_ROUTE_RECORDS.muse,{route_id:'t3-child-worker-b',paired_route:'muse-hosted'});
+  assert.equal(WAKE_ROUTE_RECORDS.other,undefined);
+  const {wake,db,runner,deliver,qualify}=bridge(t,{},{primeQualification:false});
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  qualify();
+  assert.equal(wake.on().ok,true);
+  // The stub passes only the 'dot' pairing: a job for 'muse' or another worker never borrows it.
+  for(const [worker,detail] of [['muse','no_certificate'],['elsewhere','no_route_record']]) {
+    db.prepare("INSERT INTO assignments VALUES(?,?)").run(`req-${worker}`,worker);
+    const held=await deliver(`req-${worker}`,`n-${worker}`);
+    assert.equal(held.reason,'inbox_only:route_unqualified');
+    assert.equal(held.detail,detail);
+  }
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal((await deliver('req-hosted-a','n-hosted-a')).state,'delivered');
+  const status=wake.status();
+  assert.equal(status.qualification.master.ok,true);
+  assert.match(status.qualification.master.meaning,/no wake was observed/);
+});
+
+test('W2b-48: with the route-decision module absent a route reads unqualified, never qualified', async t => {
+  const {wake,deliver,runner,store}=bridge(t,{},{primeQualification:false,resume:{routeDecide:undefined}});
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const on=wake.on();
+  assert.equal(on.ok,false);
+  assert.equal(on.reason,'route_unqualified');
+  assert.equal(wake.status().qualification.master.decision.reasons[0],'route_decision_unavailable');
+  store.w2Effects.bind({owner:'owner',kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
+  assert.equal((await deliver('req-nomod','n-nomod')).reason,'inbox_only:route_unqualified');
+  assert.equal(runner.calls.ownerTurns,0);
+});
+
+test('W2b-48: the production fingerprint observer reads the serving release and the paired installation',()=>{
+  const version=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+  assert.equal(SERVING_RELEASE_ID,createHash('sha256').update(`dalan@${version}`).digest('hex'));
+  assert.match(SERVING_RELEASE_ID,/^[0-9a-f]{64}$/,'the route records\' serving_release_id form');
+  assert.equal(servingReleaseIdOf(null),'unknown');
+  const observe=productionRouteFingerprint(SERVING_RELEASE_ID);
+  const inst={installationId:'inst-1',incarnation:1,isolation:'isolated-account'};
+  const seen=observe(inst,'harness:claude');
+  assert.equal(seen.release,SERVING_RELEASE_ID);
+  assert.match(seen.protocol,/^w2-host-receipt-v\d+$/);
+  assert.match(seen.permission,/inst-1:1:active:isolated-account/);
+  assert.notEqual(observe({...inst,incarnation:2}).permission,seen.permission,'a re-pair is a permission change');
+  assert.notEqual(observe({...inst,isolation:'same-uid'}).permission,seen.permission);
+  assert.equal(observe(null).permission,'unknown','no paired installation fails closed');
 });

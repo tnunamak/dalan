@@ -105,7 +105,10 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
 /** The atomic host accept (v3:358). Checks, in this transaction: the installation's current credential and incarnation, that
  *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
  *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
- *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit. */
+ *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit.
+ *  Route qualification is not re-checked here: the claim transaction in createW2Wake (src/w2-wake-service.mjs) is where it is decided,
+ *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
+ *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
   currentStopGeneration,protectedWork=false,now}) {
   requireTransaction(db);
