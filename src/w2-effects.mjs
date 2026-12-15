@@ -163,7 +163,7 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
  *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
  *  quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
-  check(db,{binding,installationId=null,incarnation=null,credential=null,now}) {
+  check(db,{binding,installationId=null,incarnation=null,credential=null,now,needCredential=true}) {
     if(binding.kind==='attention') {
       const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
       return !policy.ok&&policy.reason==='inbox_only:quiet_hours'?{state:'held',reason:policy.reason}:null;
@@ -171,7 +171,7 @@ export const w2Gates=Object.freeze({
     const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
     if(!policy.ok) return {state:'held',reason:policy.reason};
     if(typeof installationId!=='string') return {state:'held',reason:'inbox_only:installation_missing'};
-    const installation=verifyInstallation(db,{installationId,incarnation,credential,now});
+    const installation=verifyInstallation(db,{installationId,incarnation,credential,now,needCredential});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
     if(installation.owner!==binding.owner_ref) return {state:'held',reason:'inbox_only:installation_owner_mismatch'};
     // Same-UID is visibly unqualified but still allowed to continue (v3:374 ruling); the continuation owner checks qualification at accept.
@@ -361,7 +361,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
    *  ledger refuses a fourth attempt, an attempt past the window, a route over its fair retry share, and a retry with no cap room or
    *  failing the reservation gates. Backoff (exponential, bounded) and the host's retry-after become next_attempt_ms; markSending
    *  enforces it. The permit time never moves. */
-  function retry(effectKey,{retryAfterMs=0,installationId,incarnation,credential=null}={}) {
+  function retry(effectKey,{retryAfterMs=0,installationId,incarnation,credential=null,needCredential=true}={}) {
     requireTransaction(db);
     if(!NAT(retryAfterMs)) throw new Error('w2_retry_invalid_input');
     const last=row(effectKey), now=clock();
@@ -375,7 +375,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates}) {
     if(last.action_kind==='continue'&&next>=last.expires_ms) return {ok:false,reason:'retry_window_expired'};
     const binding=db.prepare('SELECT * FROM w2_bindings WHERE binding_id=?').get(last.binding_id);
     if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
-    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now});
+    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now,needCredential});
     if(gated) return {ok:false,reason:gated.reason};
     const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now});
     if(capped) return {ok:false,reason:capped};
