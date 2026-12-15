@@ -2188,8 +2188,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     return {key:a.command_key,revision:a.expected_revision,operation,args,...(a.epoch===undefined?{}:{epoch:a.epoch})};
   };
   switch(name) {
-    case 'list_tools': return toolRegistry.listTools(worker);
+    case 'list_tools': store.markWorkerExposure(worker,'list_tools'); return toolRegistry.listTools(worker);
     case 'call_tool_read': case 'call_tool_write': {
+      // W1-20: the Store commits the disclosure mark before the tool is used (the live grant may expire or be revoked afterwards).
+      store.markWorkerExposure(worker,name);
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
       try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result; }
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }

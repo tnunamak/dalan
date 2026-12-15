@@ -31,8 +31,10 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   // epoch, so it counts for every epoch of its job.
   const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
     .all(claim.request_id, claim.claim_id, claim.epoch) : [];
+  // W1-22: the tools the epoch was exposed to are the live ones plus the ones the Store marked when it disclosed them (a grant
+  // revoked or expired since is still an authority the epoch used). A marked tool no longer registered has no kind and keeps the hold.
   const onlyHostCommands = claim => {
-    const tools = store.outsideEffectTools(claim);
+    const tools = [...new Set([...store.outsideEffectTools(claim), ...(store.exposureMark(claim)?.basis.tools ?? [])])];
     if (!tools.length) return false;
     return tools.every(name => JSON.parse(db.prepare('SELECT handler FROM registered_tools WHERE name=?').get(name)?.handler ?? '{}').kind === HOST_STOP_TOOL_KIND);
   };

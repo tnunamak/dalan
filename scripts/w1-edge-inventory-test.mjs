@@ -45,9 +45,11 @@ const TOOLS={
   list_pending:{kind:'readback'},
   get:{kind:'readback'},
   ack_message:{kind:'readback'},
-  list_tools:{kind:'worker_grant'},
-  call_tool_read:{kind:'worker_grant'},
-  call_tool_write:{kind:'worker_grant'},
+  // W1-20: these two edges disclose or use effect-capable authority with no claim write of their own, so the Store commits the
+  // effect-capable disclosure mark (Store.markWorkerExposure) before the reply or the dispatch.
+  list_tools:{kind:'claim_edge',entry:'store.markWorkerExposure('},
+  call_tool_read:{kind:'claim_edge',entry:'store.markWorkerExposure('},
+  call_tool_write:{kind:'claim_edge',entry:'store.markWorkerExposure('},
   notify_owner:{kind:'worker_grant'},
   t3_thread_list:{kind:'worker_grant'},
   t3_thread_read:{kind:'worker_grant'},
