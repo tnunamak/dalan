@@ -8,6 +8,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.
 
+- Restore's check of a stopped service's own folder no longer trusts leftover write-ahead files blindly: one that is orphaned, stale, or from a different store is refused, the check never writes into that folder, and a restore whose staged copy and live folder are the same folder is refused.
 - When a protocol worker's final report reaches the bridge after its job's deadline, the report and its change are kept as a sealed patch, but nothing is applied or checked. The result now says so: verification is `not_run` with the new reason `grant_ended_before_finish`, and `dalan get` explains it. The outcome stays `completed`.
 - Jobs from older Dalan callers keep being picked up in 0.9.81 and 0.9.82; from 0.9.83 an older caller is told to update and its queued jobs are not newly claimed.
 - The pre-upgrade copy is encrypted and authenticated with a key derived from `bridge.db.secrets/storage.key`; there is no plain copy. Without a usable key the upgrade stops before it changes anything with `owner_key_required`. Copies made by 0.9.78 or earlier stay plain.
