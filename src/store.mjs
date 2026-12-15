@@ -6991,10 +6991,14 @@ export class Store {
     const settled=[], fenced=[], held=[];
     for(const [status,rows,done] of [['queued',queued,settled],['claimed',claimed,fenced]]) for(const {request_id,worker:name} of rows) {
       try {
-        // A job that finished or was cancelled since the scan is not this sweep's to settle.
+        // A job that finished or was cancelled since the scan is not this sweep's to settle. A protocol job also records its
+        // cancelled event, as every other system cancel does, so a requester waiting on that job is told it ended.
         const moved=this.transaction(()=>{
           if(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(request_id)?.status!==status) return true;
-          this.cancelInTransaction(request_id,'worker_authority_revoked','system'); return false;
+          const reason='worker_authority_revoked';
+          this.cancelInTransaction(request_id,reason,'system');
+          if(this.isProtocolJob(request_id)) this.protocolEventInTransaction(request_id,'cancelled',{reason});
+          return false;
         });
         if(!moved) done.push(request_id);
       }

@@ -23,6 +23,7 @@ import { Bridge, repo } from './w6a-bridge-fixture.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { removeWorker, LEGACY_PROFILE } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
+import { defineProtocolRetentionInTransaction } from '../src/protocol-retention.mjs';
 
 const job = id => ({ schema_version: 1, request_id: id, brief: 'Pick a label.', inputs: [], expected_output: 'One label', execution_scope: 'read-only' });
 const submit = (bridge, id, worker) => {
@@ -207,4 +208,28 @@ test('a claimed job that cannot be fenced now is held and listed, the others set
   store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='n_uncertain'").run();
   const again = store.settleRevokedWorkerJobsReport({ worker: 'dot' });
   assert.deepEqual([again.fenced, again.held], [['job_uncertain'], []], 'the next sweep fences it once its delivery is reconciled');
+});
+
+test('a removed worker\'s queued and claimed protocol jobs each record a cancelled event, so a requester waiting on the job sees the end', t => {
+  const store = new Store(':memory:', { destinationProfile: () => LEGACY_PROFILE });
+  t.after(() => store.db.close());
+  for (const id of ['proto_queued', 'proto_claimed']) {
+    store.submit({ schema_version: 1, request_id: id, brief: 'Fixture work.', inputs: [], expected_output: 'One result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'fixture owner');
+    // Claimed first, then given the rows a protocol submission writes in its transaction (a protocol claim needs a keyed
+    // command, which this store-level fixture does not model).
+    if (id === 'proto_claimed') store.claim(id, 'native run', 'local-principal', 4);
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO protocol_jobs VALUES(?,?)').run(id, JSON.stringify({ destination: 'none', retain_until_ms: store.nowMs() + 86400000 }));
+      defineProtocolRetentionInTransaction(store, id);
+      store.protocolCommands().initialize(id, 1);
+      store.protocolEventInTransaction(id, 'submitted', {}, 0);
+    });
+  }
+  const report = store.settleRevokedWorkerJobsReport({ worker: 'dot' });
+  assert.deepEqual([report.settled, report.fenced, report.held], [['proto_queued'], ['proto_claimed'], []]);
+  for (const id of ['proto_queued', 'proto_claimed']) {
+    const events = store.db.prepare("SELECT event_type,details FROM protocol_events WHERE request_id=? AND event_type='cancelled'").all(id);
+    assert.equal(events.length, 1, `${id} has one cancelled event`);
+    assert.equal(JSON.parse(events[0].details).reason, 'worker_authority_revoked');
+  }
 });
