@@ -562,23 +562,27 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
   return {states,refill:{held}};
 }
 const inboxStreamPageCap=50;
+// `--installation ID` reads the stream as that paired installation; without it the bridge picks the one active installation.
+const inboxStreamRoute=path=>args.includes('--installation')?`${path}?installation=${encodeURIComponent(option('--installation'))}`:path;
 // Reads the owner inbox stream from its server-stored position without acknowledging it. A bridge that predates the
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
-  const out={pages:[],states:[],gaps:[],held:[]};
+  const out={pages:[],states:[],gaps:[],held:[],parked:[]};
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
-      const got=await request('/owner-inbox','GET',null,headers);
+      const got=await request(inboxStreamRoute('/owner-inbox'),'GET',null,headers);
       const page=got.page;
       // Held entries and standing parked entries come back on every page; they alone do not stop the walk.
       const seen=new Set(out.held.map(h=>h.request_id));
       if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
+        if(!out.parked.length) out.parked=page.parked_effects??[];
         out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
       out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
+      if(!out.parked.length) out.parked=page.parked_effects??[];
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }
@@ -586,12 +590,27 @@ async function readOwnerInboxStream() {
   return out;
 }
 async function acknowledgeOwnerInboxPage(page,headers) {
-  try { await request('/owner-inbox/ack','POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness}},headers); return true; }
+  try { await request(inboxStreamRoute('/owner-inbox/ack'),'POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness,installation:page.installation,scope_generation:page.scope_generation}},headers); return true; }
   catch { return false; }
 }
 async function acknowledgeOwnerInboxStream(stream) {
   if(!stream.pages.length) return;
   try { await acknowledgeOwnerInboxPage(stream.pages.at(-1),{'x-operator-key':operator()}); } catch {}
+}
+// The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
+// files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
+// has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
+async function readRecentWindow(cutoff) {
+  let got;
+  try { got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()}); }
+  catch { return null; }
+  if(!Array.isArray(got?.ids)) return null;
+  const receiptsFor=[];
+  for(const id of got.ids) {
+    let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
+    if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
+  }
+  return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true};
 }
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
@@ -600,7 +619,7 @@ async function inbox() {
     if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
-  const valued=['--producer','--since','--before','--consumer'];
+  const valued=['--producer','--since','--before','--consumer','--installation'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':flag==='--consumer'?'invalid --consumer':`${flag} requires a time`);
   }});
@@ -619,14 +638,18 @@ async function inbox() {
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
   if(!scopeAll&&!producer&&!(markRead&&ids.length)) throw new Error('inbox needs --producer ID (or CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID), or --all for every receipt on this host');
-  const legacy={on:false}, receiptsInScope=producerReceipts(producer,new Map());
+  const legacy={on:false};
+  // The start-of-session inbox: ask the bridge which requests changed inside the window, then read only those receipts.
+  // Its cost does not grow with the receipts on the host. A bridge without the route is walked receipt by receipt.
+  const recent=!markRead&&scopeAll&&cutoff!==null?await readRecentWindow(cutoff):null;
+  const receiptsInScope=recent?recent.receipts.filter(r=>r.local):producerReceipts(producer,new Map());
   if(markRead&&ids.length) {
     const byId=new Map(receiptsInScope.map(r=>[r.id,r])), missing=ids.filter(x=>!byId.has(x));
     if(missing.length) throw new Error(`no receipt on this host for ${missing.join(', ')}`);
     return markInboxRead(ids.map(x=>byId.get(x)));
   }
   if(!markRead) {
-    const owned=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+    const owned=new Map(nativeInboxReceipts(producer).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of receiptsInScope) owned.set(receipt.id,receipt);
     const read=await readInboxPages([...owned.values()],peekInboxPage);
     if(read.legacy) throw new Error('this bridge predates dalan inbox; update and restart it');
@@ -634,7 +657,7 @@ async function inbox() {
     if(read.partial_read) process.exitCode=1;
     // The bridge's own inbox stream answers "what have I not read" for the whole owner, so a lost receipt file loses
     // nothing. A producer-scoped view shows only part of the owner's stream and so neither reads nor acknowledges it.
-    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[]};
+    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[],parked:[]};
     const have=new Set(read.states.map(x=>x.request_id));
     const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
     const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
@@ -642,7 +665,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');
