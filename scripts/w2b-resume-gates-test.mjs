@@ -21,6 +21,7 @@ function fixture({masterEnabled=true,sessionMax=null,ready=()=>offeredAt,clock=(
   time.now=offeredAt;
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
+  db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)'); // the resume prompt reads it
   const effects=createW2Effects({db,clock,rootOf:id=>id,readyOf:ready,gates:{check:()=>null}});
   effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:masterEnabled,maxUnitCost:1});
   if(sessionMax!==null) effects.bind({owner:'owner',kind:'continue',route:`resume:fixture:session-100`,enabled:true,maxUnitCost:sessionMax});
