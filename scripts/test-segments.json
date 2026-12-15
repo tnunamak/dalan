@@ -747,6 +747,7 @@
   "node --test src/w1-seats.test.mjs",
   "node --test src/w1-tenants.test.mjs",
   "node --test src/w1-routes.test.mjs",
+  "node --test src/w1-discovery-bound.test.mjs",
   "node scripts/status-read-cache-test.mjs",
   "node scripts/status-query-plan-test.mjs",
   "timeout --kill-after=5s 180s node scripts/status-cost-test.mjs",

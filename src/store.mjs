@@ -47,7 +47,7 @@ import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {DALAN_VERSION} from './contract-versions.mjs';
-import {w1Live,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
+import {w1DiscoveryQualification,w1Live,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
@@ -5568,7 +5568,7 @@ export class Store {
       if(!domains.has(key)) {
         const [pool,profile]=JSON.parse(key);
         domains.set(key,{pool,profile,execution:null,pointer_index:0,next_class:W1_SERVICE_RING[0],grants:0,queued:0,head_service_sequence:null,
-          scan:null,discovery:{qualified:false,bound_source:W1_DISCOVERY_BOUND_SOURCE,reason:'no W4 admission bound is declared for this profile',window_m:this.w1DiscoveryLimits().m,min_slice_s:W1_DISCOVERY_MIN_SLICE_S}});
+          scan:null,discovery:null});
       }
       return domains.get(key);
     };
@@ -5583,6 +5583,11 @@ export class Store {
     }
     for(const row of this.db.prepare('SELECT * FROM w1_scan').all())
       add(row.domain).scan={state:'scan_in_progress',high_water:row.high_water,cursor:row.cursor,slices:row.slices,pass_started_at:row.pass_started_at};
+    // R2 (refined): N is the W4 settlement capacity; a profile that cannot read one is discovery_unqualified.
+    let capacity=null;
+    try { capacity=this.settlement.status().capacity; } catch { capacity=null; }
+    const {m}=this.w1DiscoveryLimits();
+    for(const entry of domains.values())entry.discovery=w1DiscoveryQualification({capacity,queued:entry.queued,m,s:W1_DISCOVERY_MIN_SLICE_S});
     return {ring:[...W1_SERVICE_RING],domains:[...domains.values()]};
   }
   // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.

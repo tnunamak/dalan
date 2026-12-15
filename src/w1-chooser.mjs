@@ -16,6 +16,24 @@ export const W1_SERVICE_RING = Object.freeze(['H', 'H', 'H', 'L']);
 // v3 W1.1: a qualified profile proves a finite bound N from W4 admission; none exists on this
 // bridge yet, so discovery is reported unqualified and no bounded scan claim is made.
 export const W1_DISCOVERY_BOUND_SOURCE = 'w4_admission_bound';
+// Audit ruling 12-15 R2, refined: the standing W4 admission cap is the settlement capacity; max_queued is per-submit only.
+// Every queued job holds one open settlement envelope, reserved in its submit transaction (Store.submitInTransaction ->
+// settlement.reserveInTransaction), and the next submit past the capacity is refused settlement_capacity_full. So the queued
+// positions of any domain never exceed that capacity: it is the finite bound N that v3 W1.1 asks a qualified profile to prove.
+// It is not a cap or a change on W4 admission, only read from it. A capacity cut below the open count never discards a job
+// (v3 W4.1), so N is the larger of the capacity and the positions the domain holds now: the bound never under-claims.
+// With no readable capacity the profile reports discovery_unqualified and makes no bounded claim.
+export const W1_DISCOVERY_N_SOURCE = 'w4_settlement_capacity';
+export function w1DiscoveryQualification({ capacity, queued = 0, m = W1_DISCOVERY_WINDOW_M, s = W1_DISCOVERY_MIN_SLICE_S } = {}) {
+  const base = { bound_source: W1_DISCOVERY_BOUND_SOURCE, window_m: m, min_slice_s: s };
+  if (!Number.isSafeInteger(capacity) || capacity < 1)
+    return { qualified: false, state: 'discovery_unqualified', ...base, reason: 'no W4 settlement capacity is readable for this profile, so no finite bound N is proved and no bounded claim is made' };
+  const n = Math.max(capacity, queued);
+  // v3 W1.1: each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a continuously eligible target just beyond the
+  // current H waits at most the rest of that pass and one complete successor.
+  const perPass = Math.ceil(n / m) * Math.ceil(m / s);
+  return { qualified: true, state: 'discovery_qualified', ...base, n, n_source: W1_DISCOVERY_N_SOURCE, capacity, max_slices_per_pass: perPass, max_slices_to_target: 2 * perPass };
+}
 // v3 W1.1 legacy sunset: rows queued before the chooser existed get sequences in their old order
 // and count like any other grant; there is no separate pointer or priority jump.
 export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
