@@ -588,6 +588,11 @@ test('status also counts unread results per named reader, most first, and the re
   assert.match(text, /^Unread results by reader: steward 3 \(oldest 1m\), owner-digest 2 \(oldest 2m\), 2 more readers 2$/m);
   assert.equal(unreadByReaderLine({ readers: [], other: { readers: 0, count: 0 } }), null);
   assert.doesNotMatch(formatStatusSummary({}, { home: '/h' }), /Unread results by reader/);
+  // A cached count says when it was taken, so a read made within the minute is not mistaken for a stale number.
+  const counted = formatStatusSummary({ unconsumed_by_reader: unreceiptedByReader(store.db, now, 2), unconsumed_results_computed_at: '2026-12-15T03:04:05.000Z',
+    use_states: { window_days: 30, finished: 1, stale: 0, unread: 1, fetched: 0, verified: 0, landed: 0, used: 0, used_revision_unknown: 0, computed_at: '2026-12-15T03:04:06.000Z' } }, { home: '/h' });
+  assert.match(counted, /^Unread results by reader: .*2 more readers 2 \(counted 03:04:05 UTC\)$/m);
+  assert.match(counted, /^Finished jobs, last 30 days \(1\): .* 0 used \(counted 03:04:06 UTC\)$/m);
   // /status takes both views from one scan; they match the separate calls.
   assert.deepEqual(store.unreadStatus(now), { unconsumed_results: store.unreceiptedResults(now), unconsumed_by_reader: all });
   assert.throws(() => unreceiptedByReader(store.db, now, -1), TypeError);
@@ -617,6 +622,9 @@ test('the bridge status carries the unread counts per reader', async () => {
     assert.equal(status.status, 200);
     assert.deepEqual(status.body.unconsumed_by_reader, { readers: [], other: { readers: 0, count: 0 } });
     assert.deepEqual(status.body.unconsumed_results, {});
+    // Served from the status cache, which says when it counted (the route uses statusUnreadStatus, not the exact read).
+    assert.ok(!Number.isNaN(Date.parse(status.body.unconsumed_results_computed_at)));
+    assert.ok(!Number.isNaN(Date.parse(status.body.use_states.computed_at)));
   } finally { await bridge.stop(); }
 });
 

@@ -128,6 +128,8 @@ try {
   assert.deepEqual(states(st),{stale:true,unread:true,fetched:false,verified:false,landed:false,used:false});
   assert.equal(s.get(st).use_states.stale.evidence.via,'sweep');
   for(const id of swept) assert.deepEqual({...states(id),stale:false},{...before[id],stale:false},'sweeping changed another state');
+  // status keeps its counts for a minute (status-read-cache-test); past that window it shows the sweep
+  now+=MIN;
   assert.equal(s.status().use_states.stale,swept.length);
   pass('a stale-swept job shows stale independently of the other states');
 
