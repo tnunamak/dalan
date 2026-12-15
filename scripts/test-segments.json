@@ -763,6 +763,7 @@
   "node --test scripts/w5-check-stop-visible-test.mjs",
   "node scripts/w5-check-stop-workspace-test.mjs",
   "node --test scripts/w5-owner-sensitive-reason-test.mjs",
+  "node scripts/w5-name-terms-tracked-test.mjs",
   "node --test scripts/w5-finish-unknown-epoch-test.mjs",
   "node --test src/w1-pull-order.test.mjs",
   "node --test scripts/status-attention-once-test.mjs",

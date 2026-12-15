@@ -177,7 +177,7 @@ try {
     assert.deepEqual((await scope('src/')).scope_paths, ['.']);
     assert.deepEqual((await prepareAssignment({ ...request, brief: '[dot-build]\nImplement the feature.' }, options, buildEnv)).scope_paths, ['.']);
     const withExcludedHints=await scope('.env fixtures/secret-store.txt src/');
-    assert.equal(withExcludedHints.brief.split('\n',1)[0],'[dot-build] src/');
+    assert.equal(withExcludedHints.brief.split('\n',1)[0],'[dot-build] fixtures/secret-store.txt src/','a name term never drops a hint; the hard-sensitive .env hint is dropped');
     assert.deepEqual(withExcludedHints.scope_paths,['.']);
     const wholeRepo = await scope('.');
     assert.deepEqual(wholeRepo.scope_paths, ['.']);
@@ -188,8 +188,8 @@ try {
     } });
     assert.deepEqual(checked.scope_paths, ['.']);
     assert.ok(checked.scope_excluded.some(file=>file.path==='.env'));
-    assert.ok(checked.scope_excluded.some(file=>file.path==='fixtures/secret-store.txt'));
-    pass('feature scopes admit six paths, directories and repository roots while excluding credential paths');
+    assert.ok(!checked.scope_excluded.some(file=>file.path==='fixtures/secret-store.txt'),'a tracked file is not withheld by a name term');
+    pass('feature scopes admit six paths, directories and repository roots while excluding hard-sensitive paths');
   }
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');

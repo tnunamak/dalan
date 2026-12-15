@@ -82,7 +82,7 @@ test('operator name terms can vary by repository without changing the default', 
   for (const key of ['acme/open', 'Acme/Open']) {
     settings({[key]: []});
     assert.equal(buildIneligible('acme/open', [hint], scopedEnv), null);
-    assert.match(buildIneligible('acme/other', [hint], scopedEnv), /matches a credential path term/);
+    assert.equal(buildIneligible('acme/other', [hint], scopedEnv), null, 'a name term never refuses a build; admission applies it to untracked paths only');
     const {assignment} = await prepareAssignmentWithContext({
       cwd: own.work, requestId: 'build_repo_terms_1',
       brief: `[dot-build] ${hint}\nRepository: github.com/acme/open\nReview the synthetic source module.`,
@@ -98,7 +98,7 @@ test('operator name terms can vary by repository without changing the default', 
     assert.match(buildIneligible('acme/open', [hint], scopedEnv), /repo exclusion config is malformed/);
   }
   fs.writeFileSync(file, JSON.stringify(config));
-  assert.match(buildIneligible('acme/open', [hint], scopedEnv), /matches a credential path term/);
+  assert.equal(buildIneligible('acme/open', [hint], scopedEnv), null);
 });
 
 test('a build from a clean pushed checkout works in that checkout', async () => {
