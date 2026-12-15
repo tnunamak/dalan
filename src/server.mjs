@@ -250,7 +250,7 @@ const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
-  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   readOwnerVerificationConfig:ownerChecks,upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home)},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),

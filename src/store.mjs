@@ -599,6 +599,8 @@ export class Store {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
+    // W1-08: the policy work admission check list and get use (server admitPolicyWorker); a takeover of a pull child needs it to read the queued orders it must wait behind.
+    this.policyAdmit=options.admitPolicyWorker??null;
     this.destinationProfile=options.destinationProfile??null;
     this.readOwnerVerificationConfig=options.readOwnerVerificationConfig??(()=>({}));
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
@@ -3016,6 +3018,8 @@ export class Store {
     if(previous?.state==='active'&&!this.leaseExpired(previous))protocolError('claim_busy');
     const value=this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,null,null,null,runCap);
     if(value?.destination_refusal)return value;
+    // W1-08 / W1-11: a discovery slice that did not finish is not a grant. Keep no receipt, so the same command key retries the pass.
+    if(value?.w1_scan_in_progress)return value;
     // Same acquisition with a fresh key cannot renew or invent a native claimed fact.
     const revision=previous?.claim_id===value.claim_id?this.protocolRevision(id):this.advanceProtocolRevisionInTransaction(id);
     if(previous?.claim_id!==value.claim_id)this.protocolEventInTransaction(id,'claimed',{claim_id:value.claim_id},value.epoch);
@@ -5392,7 +5396,7 @@ export class Store {
     // fresh grant. A held legacy claim keeps its rights: its takeover or rotation (route.requeuedId) is not a queued job.
     if(a.status==='queued'&&a.request_id!==route.requeuedId&&w1IsLegacyRow(a)&&w1LegacyAdmissionClosed(this.w1Release))throw legacyAdmissionClosedError(a.request_id);
     // W1 ruling (2b): a work order's child is chosen among the orders of its pull domain (w1PullGateInTransaction).
-    if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker);
+    if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker,route);
     if(a.status!=='queued'||!this.w1Chooses(a))return null;
     const domain=this.w1DomainOf(a);
     const {selectable,reservedId}=this.w1Selection(worker,route);
@@ -5432,21 +5436,28 @@ export class Store {
   w1PullDomain(worker,execution) { return w1Domain({target_worker:worker,execution,required_capabilities:null,work_order:true}).key; }
   // The admission check list and get use (the server's admitPolicyWorker), for the acquisition in progress.
   w1WithOrderAdmit(admit,run) { const before=this.w1OrderAdmit; this.w1OrderAdmit=admit; try { return run(); } finally { this.w1OrderAdmit=before; } }
-  w1PullGateInTransaction(a,worker) {
-    const execution=a.execution, key=this.w1PullDomain(worker,execution), admit=this.w1OrderAdmit??null;
+  w1PullGateInTransaction(a,worker,route={}) {
+    const execution=a.execution, key=this.w1PullDomain(worker,execution), takeover=route.requeuedId===a.request_id;
+    const admit=this.w1OrderAdmit??(takeover?this.policyAdmit:null);
     const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
     const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
+    // W1-08 (v3 W1.1 lines 191, 193; Muse f4d3f1e2 P3-3): a takeover or rotation of a child whose order was already acquired is a new
+    // authorized attempt. W1 v3-silent ruling: it is chosen in the pull domain its order was acquired through, as a new tail entrant
+    // (its row is requeued by w1RequeuedChoice, which gave it the tail sequence), so it never jumps an older queued order.
+    const self=takeover&&admit?{request_id:a.request_id,priority:a.priority,service_sequence:a.service_sequence,target_worker:worker,execution,required_capabilities:null,work_order:true}:null;
     // Outside an order acquisition (no admission check in hand), or for a child whose order was already acquired, the
     // order's own rules decide, as before.
-    const requested=admit&&one(a.request_id);
-    if(!requested||!selectable(requested))return null;
+    const requested=self??(admit&&one(a.request_id));
+    if(!requested||(!self&&!selectable(requested)))return null;
     const pointer=this.w1Pointer(key);
     const found=this.w1DiscoverInTransaction(key,pointer,{one,selectable,
       page:(after,high,limit)=>this.pullQueue.w1Orders(worker,execution,after,high,limit),
       highWater:()=>this.pullQueue.w1OrderHighWater(worker,execution)});
     if(found.w1_scan)return found;
-    const index=w1RingPick(pointer,cls=>!!found.best[cls]);
-    const head=index===null?null:found.best[W1_SERVICE_RING[index]];
+    // The takeover stands in its own class at its tail sequence: an older queued order of that class is served first.
+    const best=self?{...found.best,[w1ClassOf(self)]:found.best[w1ClassOf(self)]??self}:found.best;
+    const index=w1RingPick(pointer,cls=>!!best[cls]);
+    const head=index===null?null:best[W1_SERVICE_RING[index]];
     if(head?.request_id!==a.request_id)throw head?orderTurnError(a.request_id,head.request_id):allocationOrderError(a.request_id);
     return {domain:key,index,service_sequence:a.service_sequence};
   }
@@ -5925,7 +5936,12 @@ export class Store {
     return {claimId,at,epoch};
   }
   // The same subject continues under a fresh claim_id and the next epoch, so a lost process holding the old claim_id is fenced off.
-  resume(id,subject='local-principal',connectionId=null) { return this.destinationOutcome(this.transaction(() => {
+  resume(id,subject='local-principal',connectionId=null) {
+    const outcome=this.resumeOutcome(id,subject,connectionId);
+    if(outcome?.w1_scan_in_progress) throw scanInProgressError(id,outcome.w1_scan_in_progress);
+    return outcome;
+  }
+  resumeOutcome(id,subject,connectionId) { return this.destinationOutcome(this.transaction(() => {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error('assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
     const old=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
@@ -5942,8 +5958,13 @@ export class Store {
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
     if(destinationRefusal)return destinationRefusal;
     this.assertNoUncertainDelivery(id);
+    // W1-08 (v3 W1.1 line 193): after a lease expiry the old grant position is used up, so the new epoch is a new authorized attempt: a
+    // new tail sequence through the ordinary chooser, like the same case on the claim route. A live lease is held work, not a fresh grant.
+    const w1Resume=expiredWithoutProof?this.w1TakeoverGateInTransaction(a,old.worker,{}):null;
+    if(w1Resume?.w1_scan) return {w1_scan_in_progress:{request_id:id,...w1Resume.w1_scan}};
     if(expiredWithoutProof) this.recordFencedRecovery(old,this.expiryReason(old,!this.deadlineExpired(old)),`worker:${subject}`);
-    const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
+    const {claimId}=this.startNextEpoch(old,old.claimant,old.acquisition_id,this.claimLeaseMs(old),connectionId??old.connection_id,old.run_timeout_ms??null);
+    this.w1CommitInTransaction(w1Resume,id); // resume cannot ask for a lease or an acquisition, so the epoch keeps the ones the worker was granted (its exact retry of a lost reply still matches)
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch:old.epoch+1});
     if(this.isProtocolJob(id)) {
       this.advanceProtocolRevisionInTransaction(id);
