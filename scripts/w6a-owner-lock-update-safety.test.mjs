@@ -15,7 +15,7 @@ import { test } from 'node:test';
 import { Bridge, repo } from './w6a-bridge-fixture.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { until } from './w6a-until.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
 
 const scratch = () => fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-lock-update-'));
 const kill = async child => { if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await new Promise(resolve => child.once('exit', resolve)); } };
@@ -55,7 +55,7 @@ test('(2) an open requester session and a CLI call never keep a stopped service 
   let mcpOut = '';
   mcp.stdout.on('data', b => { mcpOut += b; });
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'w6a-fixture', version: '0' } } }) + '\n');
-  await until(() => /"id":1/.test(mcpOut), [[mcp.stdout, 'data']], 10000);
+  await until(() => /"id":1/.test(mcpOut), childOutput(mcp), { timeoutMs: 10000, label: 'the awaited output' }).catch(() => {});
   assert.match(mcpOut, /"id":1/, 'the requester session answered');
   assert.equal(bridge.cli(['status', '--json']).code, 0, 'a CLI call against the running service');
   await bridge.stop();
@@ -64,7 +64,7 @@ test('(2) an open requester session and a CLI call never keep a stopped service 
   next = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: bridge.env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   next.stdout.on('data', b => { out += b; }); next.stderr.on('data', b => { out += b; });
-  await until(() => /MCP listening on/.test(out) || next.exitCode !== null, [[next.stdout, 'data'], [next, 'exit']], 20000);
+  await until(() => /MCP listening on/.test(out) || next.exitCode !== null, childOutput(next), { timeoutMs: 20000, label: 'the awaited output' }).catch(() => {});
   assert.match(out, /MCP listening on/, `the next service must start: ${out}`);
   assert.doesNotMatch(out, /already owns this home/);
   assert.equal(bridge.cli(['status', '--json']).code, 0, 'the restarted service answers');

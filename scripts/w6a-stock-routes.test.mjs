@@ -20,7 +20,7 @@ import { REQUESTER_CLIENTS } from '../src/requester-client-profile.mjs';
 import { callerRoutes, callerRouteLines } from '../src/caller-route-status.mjs';
 import { createA2aRequester } from '../src/a2a-requester.mjs';
 import { formatStatusSummary } from '../src/status-summary.mjs';
-import { until } from './w6a-until.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
 
 const DIRECT_CLAIM = /\bW7\b|direct[\s_-]*intent|one[\s_-]*sentence|native[\s_-]*direct|direct[\s_-]*act|trusted[\s_-]*input[\s_-]*(is|are)[\s_-]*(proved|established)/i;
 const text = value => (typeof value === 'string' ? value : JSON.stringify(value));
@@ -32,7 +32,7 @@ async function stdioServer(home, args, clientInfo, capabilities = {}, extension 
   const replies = new Map(); let buffer = '';
   child.stdout.on('data', chunk => { buffer += chunk; for (let i; (i = buffer.indexOf('\n')) >= 0;) { const line = buffer.slice(0, i); buffer = buffer.slice(i + 1); if (line.trim()) { const m = JSON.parse(line); if (m.id !== undefined) replies.set(m.id, m); } } });
   const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-  const reply = async id => { await until(() => replies.has(id), [[child.stdout, 'data']], 5000); assert.ok(replies.has(id), `no reply to ${id}`); return replies.get(id).result; };
+  const reply = async id => { await until(() => replies.has(id), childOutput(child), { timeoutMs: 5000, label: 'the awaited output' }).catch(() => {}); assert.ok(replies.has(id), `no reply to ${id}`); return replies.get(id).result; };
   try {
     send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities, clientInfo, ...(extension ? { _meta: extension } : {}) } });
     const initialize = await reply(1);
@@ -49,7 +49,7 @@ async function modernTools(home, args, extensions) {
   try {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
       'io.modelcontextprotocol/clientCapabilities': { ...(extensions ? { extensions } : {}) } } } }) + '\n');
-    await until(() => buffer.includes('\n'), [[child.stdout, 'data']], 5000);
+    await until(() => buffer.includes('\n'), childOutput(child), { timeoutMs: 5000, label: 'the awaited output' }).catch(() => {});
     return JSON.parse(buffer.split('\n')[0]).result.tools.map(tool => tool.name);
   } finally { child.kill('SIGTERM'); }
 }

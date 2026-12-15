@@ -23,7 +23,7 @@ import { Bridge, repo } from './w6a-bridge-fixture.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { removeWorker, LEGACY_PROFILE } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
-import { until } from './w6a-until.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
 import { defineProtocolRetentionInTransaction } from '../src/protocol-retention.mjs';
 
 const job = id => ({ schema_version: 1, request_id: id, brief: 'Pick a label.', inputs: [], expected_output: 'One label', execution_scope: 'read-only' });
@@ -180,7 +180,7 @@ test('removed while the service was stopped: the next start fences the claimed j
   let ready = false;
   bridge.child.stdout.on('data', b => { if (/MCP listening on/.test(String(b))) ready = true; });
   bridge.child.stderr.on('data', b => { bridge.stderr += b; });
-  await until(() => ready || bridge.child.exitCode !== null, [[bridge.child.stdout, 'data'], [bridge.child, 'exit']], 20000);
+  await until(() => ready || bridge.child.exitCode !== null, childOutput(bridge.child), { timeoutMs: 20000, label: 'the awaited output' }).catch(() => {});
   assert.ok(ready, `bridge did not restart: ${bridge.stderr}`);
   assert.deepEqual(assignment(bridge, 'req_held'), { status: 'cancelled', cancelled_reason: 'worker_authority_revoked' });
   assert.deepEqual(assignment(bridge, 'req_queued'), { status: 'cancelled', cancelled_reason: 'worker_authority_revoked' });

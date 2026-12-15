@@ -19,13 +19,14 @@ import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import { Bridge, repo } from './w6a-bridge-fixture.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
-import { until } from './w6a-until.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
 
 const scratch = () => fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-owner-'));
 const digestOf = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const digests = dir => Object.fromEntries(fs.readdirSync(dir).sort().map(name => [name, path.join(dir, name)])
   .filter(([, file]) => fs.statSync(file).isFile() && !/-wal$|-shm$/.test(file)).map(([name, file]) => [name, digestOf(file)]));
-const exited = (child, ms) => until(() => child.exitCode !== null || child.signalCode !== null, [[child, 'exit']], ms).then(() => child.exitCode);
+// A timeout is not an error here: the caller's assertion on the exit code reports it, with the service's output.
+const exited = (child, ms) => until(() => child.exitCode !== null || child.signalCode !== null, childOutput(child), { timeoutMs: ms, label: 'the service to exit' }).catch(() => {}).then(() => child.exitCode);
 // A second server process with the same environment as a running bridge.
 async function startSecond(env) {
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -61,9 +62,9 @@ test('(1b) a second service on a home that has an owner is refused when the buil
   // keeps reachable has been collected, and its lock dropped, before the second service starts.
   const first = await startSecond({ ...env, NODE_OPTIONS: `${env.NODE_OPTIONS || ''} --expose-gc --import=data:text/javascript,globalThis.w6aGc=0;setInterval(()=>{globalThis.gc();if(++globalThis.w6aGc===10)process.stderr.write('w6a-ten-collections-done')},100).unref()`.trim() });
   t.after(async () => { await kill(first.child); fs.rmSync(home, { recursive: true, force: true }); });
-  await until(() => first.listening() || first.child.exitCode !== null, [[first.child.stdout, 'data'], [first.child, 'exit']], 30000);
+  await until(() => first.listening() || first.child.exitCode !== null, childOutput(first.child), { timeoutMs: 30000, label: 'the awaited output' }).catch(() => {});
   assert.ok(first.listening(), `the first service must start: ${first.text()}`);
-  await until(() => /w6a-ten-collections-done/.test(first.text()) || first.child.exitCode !== null, [[first.child.stderr, 'data'], [first.child, 'exit']], 20000);
+  await until(() => /w6a-ten-collections-done/.test(first.text()) || first.child.exitCode !== null, childOutput(first.child), { timeoutMs: 20000, label: 'the awaited output' }).catch(() => {});
   assert.match(first.text(), /w6a-ten-collections-done/, 'the first owner ran its garbage collections');
   const data = path.join(home, '.local/share/dot-bridge');
   const socket = adminSocketPath(data);
