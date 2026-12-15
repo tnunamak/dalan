@@ -50,17 +50,24 @@ function parseFields(text) {
 
 export function patchJoin(db, { requestIds, since, limit = DEFAULT_LIMIT } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new Error(`limit must be an integer from 1 to ${MAX_LIMIT}`);
-  const run = Object.fromEntries(Object.entries(QUERIES).map(([k, sql]) => [k, db.prepare(sql)]));
   let ids;
   if (requestIds !== undefined) {
     if (!Array.isArray(requestIds)) throw new Error('requestIds must be an array');
     ids = [...new Set(requestIds)].slice(0, limit);
   } else {
     if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) throw new Error('give requestIds or a since time (ISO 8601)');
-    ids = [...new Set(run.drive.all(since, limit).map(r => r.request_id))];
+    ids = [...new Set(prepared(db).drive.all(since, limit).map(r => r.request_id))];
   }
-  const jobs = ids.map(id => joinJob(run, id));
+  const jobs = joinJobs(db, ids);
   return { since: since ?? null, limit, jobs, summary: summarize(jobs) };
+}
+
+const prepared = db => Object.fromEntries(Object.entries(QUERIES).map(([k, sql]) => [k, db.prepare(sql)]));
+
+// The join for a list of request ids the caller already bounded.
+export function joinJobs(db, ids) {
+  const run = prepared(db);
+  return ids.map(id => joinJob(run, id));
 }
 
 function joinJob(run, id) {
@@ -121,7 +128,7 @@ const verifiedThenUsed = j => {
   return v?.state === 'present' && u?.state === 'present' && Date.parse(u.evidence.at) >= Date.parse(v.evidence.at);
 };
 
-function summarize(jobs) {
+export function summarize(jobs) {
   const first_missing = {};
   for (const j of jobs) if (j.first_missing) first_missing[j.first_missing] = (first_missing[j.first_missing] ?? 0) + 1;
   return {
