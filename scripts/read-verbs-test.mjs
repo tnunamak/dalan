@@ -50,7 +50,7 @@ try {
     // Tie creation times to exercise the ID tiebreaker.
     now = Date.parse(i < 2 ? '2026-11-01T00:00:00Z' : '2026-11-02T00:00:00Z');
     const id = `req_read_000${i}`;
-    const payload = { schema_version: 1, request_id: id, brief: `fixture ${i}`, inputs: [{github_repo:'example/repo'}], expected_output: 'report', execution_scope: 'read-only' };
+    const payload = { schema_version: 1, request_id: id, brief: `fixture ${i}`, inputs: [{github_repo:'example/repo', base_sha:'b'.repeat(40)}], expected_output: 'report', execution_scope: 'read-only' };
     store.submit(payload, { mode: 'none' }, null, i === 3 ? 'other-owner' : 'fixture-owner', false, null,
       'normal', { source: i === 3 ? 'agent' : 'drainer', task_kind: i === 3 ? 'custom-fixture' : 'review', objective_key: `fixture:${i}` }, payload, null, i === 3 ? 'muse' : 'dot');
   }

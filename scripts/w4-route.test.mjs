@@ -108,6 +108,7 @@ test('UntypedInputRefused: an input the bridge cannot carry is refused with its 
       ['not_list', 'notes', 'input_untyped', /send "inputs" as a list/],
       ['pin_branch', [{ github_repo: repo, base_sha: 'main' }], 'mutable_ref', /send the commit SHA: set base_sha to the full 40-character commit SHA that "main" names now/],
       ['pin_head_tag', [{ github_repo: repo, base_sha: sha, head_sha: 'v1.2' }], 'mutable_ref', /set head_sha/],
+      ['pin_no_commit', [{ github_repo: repo }], 'mutable_ref', /set base_sha to the full 40-character commit SHA\. dalan submit and the MCP offer tools pin the default branch/],
     ];
     for (const [id, inputs, reason, fix] of cases) {
       let error;

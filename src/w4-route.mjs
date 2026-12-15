@@ -12,7 +12,7 @@
 // head_sha, pr_number, input_patch). Selected text travels in the brief or a local context file, a prior result by
 // follows, and repository files and sealed artifacts in input_files (w4-inputs.mjs). A job with no inputs, where the
 // brief alone is the context, is admitted. Refusal: immutable_input_unsupported, reason input_untyped (an entry that
-// is not a repository pin) or mutable_ref (a pin whose commit is a branch, tag or short name).
+// is not a repository pin) or mutable_ref (a pin with no commit, or whose commit is a branch, tag or short name).
 
 import { hasSecretContent, redactOutput } from './redaction.mjs';
 
@@ -64,6 +64,10 @@ export function admitInputKinds(payload) {
       throw inputRefusal('input_untyped', `inputs[${i}]`, 'is not a typed input: it has no github_repo.',
         `send a repository as ${PIN_SHAPE}; put text in the brief, and bind files or artifacts in input_files; send "inputs": [] when the brief alone is the context.`);
     }
+    // A pin with no commit names whatever the default branch is when the worker reads it, so it is not immutable.
+    if (entry.base_sha === undefined) throw inputRefusal('mutable_ref', `inputs[${i}]`,
+      'has no base_sha, so it names whatever the default branch holds when the worker reads it.',
+      `send the commit SHA: set base_sha to the full 40-character commit SHA. dalan submit and the MCP offer tools pin the default branch's commit for you.`);
     for (const field of ['base_sha', 'head_sha']) {
       const value = entry[field];
       if (typeof value === 'string' && !COMMIT.test(value)) throw inputRefusal('mutable_ref', `inputs[${i}]`,
