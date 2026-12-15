@@ -3925,6 +3925,27 @@ export class Store {
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
+  // W1-42 (v3 W1.4 completeness claim): every claim row is in exactly one state. unmarked: no exposed_at (a row written before the
+  // mark existed; none may appear after it). actively_counted: a live lease. exposed_fenced: lapsed or held, not releasable, so it
+  // keeps its seat. safely_released: freed by a recorded basis (the fence, an observed stop, the owner's retirement).
+  // released_by_holder: the worker returned its own seat (worker-reported, never proof). unaccounted: none of these, which the
+  // claim says cannot occur. Read-only; it releases nothing.
+  chargeAccounting() {
+    const buckets={unmarked:[],actively_counted:[],exposed_fenced:[],safely_released:[],released_by_holder:[],unaccounted:[]};
+    const BASES=new Set(['epoch_fenced_no_outside_effect','stop_proved','owner_released']);
+    for(const c of this.db.prepare('SELECT * FROM claims').all()) {
+      const hold=this.db.prepare('SELECT resolution,resolved_at FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get(c.request_id,c.claim_id);
+      let bucket;
+      if(!c.exposed_at) bucket='unmarked';
+      else if(c.state==='active') bucket=!this.leaseExpired(c)?'actively_counted':this.expiredEpochReleasable(c)?'safely_released':'exposed_fenced';
+      else if(hold&&!hold.resolved_at) bucket='exposed_fenced';
+      else if(BASES.has(hold?.resolution)) bucket='safely_released';
+      else if(hold?.resolution==='worker_released'||hold?.resolution==='holder_returned'||(!hold&&c.abandon_reason==='worker_released')) bucket='released_by_holder';
+      else bucket='unaccounted';
+      buckets[bucket].push(`${c.request_id}@${c.epoch}`);
+    }
+    return buckets;
+  }
   fenceReleases(c) { return this.fenceRefusal(c)===null; }
   // v3 line 120 retirement of a held run: the W1 retirement policy (src/w1-retirement.mjs, v3 W1.2 explicit retirement).
   // Off by default per pool. hold: the open stop_unproved_holds row, or for an expired claim not yet swept, the claim row.
