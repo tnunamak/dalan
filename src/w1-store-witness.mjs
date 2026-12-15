@@ -33,7 +33,7 @@ export const W1_PROTECTED_WRITES=[
   {table:'w1_pools / w1_tenants / w1_pool_audit',guard:'pool_config',rules:'see src/w1-pool.mjs: witness, generation +1, append-only audit',writers:['setPoolCap','enrollTenant','recordDefaultPools (K/C_t, seat assignment, capability/profile enrollment)']},
   {table:'w1_exchanges',guard:'store_witness',rules:'witnessed; no delete; a disposed exchange is immutable',writers:['W1Exchanges.open / dispose (finish/settlement)']},
   {table:'w1_domain_pointer / w1_scan',guard:'store_witness',rules:'witnessed; the pointer generation never moves back; the pointer is not deleted',writers:['Store chooser: w1GateInTransaction (allocator pointer and scan)']},
-  {table:'w1_service_counter',guard:'not_guarded',rules:'assignment triggers advance it for every writer by design (an enqueue by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
+  {table:'w1_service_counter',guard:'not_guarded',rules:'assignment and work-order admission triggers advance it for every writer by design (an enqueue or an admitted pull order by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
 // Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,

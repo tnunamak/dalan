@@ -13,7 +13,7 @@ import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
-import {PullQueue,migratePullQueue,PULL_PAGE_PREFIX} from './pull-queue.mjs';
+import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
@@ -1721,6 +1721,7 @@ export class Store {
         PRIMARY KEY(request_id,epoch,sha256)
       ) WITHOUT ROWID;`);
       migrateW1Chooser(this.db);
+      migrateW1PullOrders(this.db);
       // Which spelling of the fix-loop source this database stores. Schemas created before the rename list the earlier
       // spelling in the CHECK constraint on assignments.source; newer schemas list only the neutral one.
       this.legacyFixNames=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments' AND instr(sql,?)>0").get(`'${legacyFixLoopName}'`);
@@ -5350,8 +5351,10 @@ export class Store {
     if(!this.db.isTransaction)protocolError('transaction_required');
     // Amendment 6 W1-19: after the contract-v1 submit cutover a queued legacy job gets no fresh grant.
     if(a.status==='queued'&&w1IsLegacyRow(a)&&w1LegacyAdmissionClosed(this.w1Release))throw legacyAdmissionClosedError(a.request_id);
+    // W1 ruling (2b): a work order's child is chosen among the orders of its pull domain (w1PullGateInTransaction).
+    if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker);
     if(a.status!=='queued'||!this.w1Chooses(a))return null;
-    const domain=w1Domain(a), {m,slices}=this.w1DiscoveryLimits();
+    const domain=w1Domain(a);
     const {selectable,reservedId}=this.w1Selection(worker,route);
     const inDomain=`status='queued' AND target_worker=? AND execution=? AND required_capabilities IS ?
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}`;
@@ -5361,7 +5364,6 @@ export class Store {
     if(!requested||!selectable(requested))return null;
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
-    const better=(cls,row,best)=>!best||w1ClassCompare(cls)(row,best)<0;
     const pointer=this.w1Pointer(domain.key);
     const reserved=reservedId===null?null:one.get(reservedId,...keys);
     if(reserved&&selectable(reserved)) {
@@ -5369,16 +5371,59 @@ export class Store {
       if(reserved.request_id!==a.request_id)throw allocationOrderError(a.request_id);
       return {domain:domain.key,index:w1RingPick(pointer,cls=>cls===w1ClassOf(reserved)),service_sequence:a.service_sequence};
     }
+    const found=this.w1DiscoverInTransaction(domain.key,pointer,{one:id=>one.get(id,...keys),page:(after,high,limit)=>page.all(...keys,after,high,limit),
+      highWater:()=>this.db.prepare(`SELECT max(service_sequence) n FROM assignments WHERE ${inDomain}`).get(...keys).n,selectable});
+    if(found.w1_scan)return found;
+    const {best}=found;
+    const index=w1RingPick(pointer,cls=>!!best[cls]);
+    const head=index===null?null:best[W1_SERVICE_RING[index]];
+    // The requested row is selectable and in the pass, so a head exists. It may still be newer than a
+    // persisted high-water: it queued beyond H and waits for the next pass.
+    if(head?.request_id!==a.request_id)throw allocationOrderError(a.request_id);
+    return {domain:domain.key,index,service_sequence:a.service_sequence};
+  }
+  // W1 ruling (2b), v3:191 ("scheduled/manual pull" uses the same chooser). A routed order is chosen in its worker's pull
+  // domain (worker, execution, work order): a split profile (v3:191 "if they differ, split profiles"), because an order's
+  // route and effect constraints differ from a single-target job (read-only, several allowed workers, deadline). The pool
+  // and K stay shared. Candidates are the orders still waiting for this worker with this execution; the child being
+  // acquired stands in its own order's place, at the sequence the order reserved at admission. One order offered to two
+  // workers sits in both workers' pull domains; the acquisition transaction grants it once.
+  w1PullDomain(worker,execution) { return w1Domain({target_worker:worker,execution,required_capabilities:null,work_order:true}).key; }
+  // The admission check list and get use (the server's admitPolicyWorker), for the acquisition in progress.
+  w1WithOrderAdmit(admit,run) { const before=this.w1OrderAdmit; this.w1OrderAdmit=admit; try { return run(); } finally { this.w1OrderAdmit=before; } }
+  w1PullGateInTransaction(a,worker) {
+    const execution=a.execution, key=this.w1PullDomain(worker,execution), admit=this.w1OrderAdmit??null;
+    const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
+    const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
+    // Outside an order acquisition (no admission check in hand), or for a child whose order was already acquired, the
+    // order's own rules decide, as before.
+    const requested=admit&&one(a.request_id);
+    if(!requested||!selectable(requested))return null;
+    const pointer=this.w1Pointer(key);
+    const found=this.w1DiscoverInTransaction(key,pointer,{one,selectable,
+      page:(after,high,limit)=>this.pullQueue.w1Orders(worker,execution,after,high,limit),
+      highWater:()=>this.pullQueue.w1OrderHighWater(worker,execution)});
+    if(found.w1_scan)return found;
+    const index=w1RingPick(pointer,cls=>!!found.best[cls]);
+    const head=index===null?null:found.best[W1_SERVICE_RING[index]];
+    if(head?.request_id!==a.request_id)throw head?orderTurnError(a.request_id,head.request_id):allocationOrderError(a.request_id);
+    return {domain:key,index,service_sequence:a.service_sequence};
+  }
+  // v3 W1.1 persisted discovery pass for one domain (high-water H, strict forward cursor, at most `slices` windows of m
+  // positions per call). Sources: one(id) rereads a candidate, page(after,high,m) reads the next window in service order,
+  // highWater() captures H. Returns {best:{H,L}} (each class's head, as far as the pass needs) or {w1_scan} to call again.
+  w1DiscoverInTransaction(key,pointer,{one,page,highWater,selectable}) {
     // Rows are read in service order, so the first selectable row of a class is that class's head.
     // Discovery stops once the class at the stored pointer has its head; only when that class has
     // none does the pass continue to its end to find the next class's head.
-    const first=W1_SERVICE_RING[pointer];
-    let scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(domain.key)??null, persisted=!!scan;
+    const first=W1_SERVICE_RING[pointer], {m,slices}=this.w1DiscoveryLimits();
+    const better=(cls,row,best)=>!best||w1ClassCompare(cls)(row,best)<0;
+    let scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(key)??null, persisted=!!scan;
     let best={H:null,L:null};
     if(scan) {
       // Revalidate what the earlier slices found; a candidate that left or became ineligible restarts the pass.
       for(const [cls,id] of [['H',scan.best_h],['L',scan.best_l]]) if(id!==null) {
-        const row=one.get(id,...keys);
+        const row=one(id);
         if(row&&selectable(row))best[cls]=row; else scan=null;
       }
       if(!scan)best={H:null,L:null};
@@ -5389,8 +5434,8 @@ export class Store {
         scan=null;
       }
       if(!scan) {
-        const high=this.db.prepare(`SELECT max(service_sequence) n FROM assignments WHERE ${inDomain}`).get(...keys).n;
-        scan={domain:domain.key,high_water:high??0,cursor:0,best_h:null,best_l:null,slices:0,pass_started_at:this.stamp()};
+        const high=highWater();
+        scan={domain:key,high_water:high??0,cursor:0,best_h:null,best_l:null,slices:0,pass_started_at:this.stamp()};
       }
       if(scan.cursor>=scan.high_water)break;
       if(slice>=slices) {
@@ -5400,7 +5445,7 @@ export class Store {
           .run(scan.domain,scan.high_water,scan.cursor,best.H?.request_id??null,best.L?.request_id??null,scan.slices,scan.pass_started_at);
         return {w1_scan:{high_water:scan.high_water,cursor:scan.cursor}};
       }
-      const rows=page.all(...keys,scan.cursor,scan.high_water,m);
+      const rows=page(scan.cursor,scan.high_water,m);
       let examined=rows.length<m?scan.high_water:rows.at(-1)?.service_sequence;
       for(const row of rows) {
         const cls=w1ClassOf(row);
@@ -5412,13 +5457,8 @@ export class Store {
       scan.cursor=examined;
       scan.slices++;
     }
-    if(persisted)this.db.prepare('DELETE FROM w1_scan WHERE domain=?').run(domain.key);
-    const index=w1RingPick(pointer,cls=>!!best[cls]);
-    const head=index===null?null:best[W1_SERVICE_RING[index]];
-    // The requested row is selectable and in the pass, so a head exists. It may still be newer than a
-    // persisted high-water: it queued beyond H and waits for the next pass.
-    if(head?.request_id!==a.request_id)throw allocationOrderError(a.request_id);
-    return {domain:domain.key,index,service_sequence:a.service_sequence};
+    if(persisted)this.db.prepare('DELETE FROM w1_scan WHERE domain=?').run(key);
+    return {best};
   }
   // v3 W1.1 (line 193): a takeover after a releasable expiry is a new authorized attempt. It "takes a new service sequence
   // and passes the ordinary chooser", so it never jumps older queued work of its domain. The gate runs on the job as if it

@@ -61,7 +61,9 @@ export function w1Domain(row) {
   const pool = row.target_worker ?? 'dot';
   const execution = row.execution ?? 'host';
   const capabilities = row.required_capabilities ?? null;
-  const profile = 'p_' + createHash('sha256').update(JSON.stringify([pool, execution, capabilities])).digest('hex').slice(0, 16);
+  // W1 ruling (2b): a routed work order's child has its own profile (the pull mark), so its domain is split from ordinary work.
+  const parts = row.work_order ? [pool, execution, capabilities, 'work_order'] : [pool, execution, capabilities];
+  const profile = 'p_' + createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16);
   return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities };
 }
 
