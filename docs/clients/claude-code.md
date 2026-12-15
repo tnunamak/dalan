@@ -29,9 +29,16 @@ Ask Claude in plain words, for example: "Use Dalan to have assistant review src/
 
 When the worker asks a question, Claude shows it to you and sends your answer with `dalan_answer`. It should not invent an answer.
 
-## Wake on result (optional, off by default, not available yet)
+## Wake on result (optional, off by default)
 
-Not enabled in this release: `dalan wake on` is refused with `auto_continuation_not_enabled` (v3 W2, Amendment 5). Until a release turns it on, every result waits in the inbox and no session is started.
+Off by default; each owner opts in. Set up once, then turn it on:
+
+```sh
+dalan wake policy --zone America/Chicago --quiet 22:00-07:00   # your IANA time zone; --quiet is optional
+dalan wake pair --isolation isolated-account                    # or same-uid
+```
+
+Then add `mcp__plugin_dalan_dalan__dalan_work_recover` to `permissions.allow` in `~/.claude/settings.json` (see below) and run `dalan wake on`. Until you run it, nothing wakes and every result waits in the inbox.
 
 
 If you close Claude Code before a job finishes, the result waits in your inbox. To have Dalan reopen that conversation once with the result instead, run:

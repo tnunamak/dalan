@@ -55,8 +55,27 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={}}={}) {
   return {db,wake,runner,w,deliver,transcript,store,dir,finished};
 }
 
-test('with the release switch off (the shipped default), wake on, live, deliver and the claim all refuse; nothing is bound or reserved', async t => {
-  const {wake,db,deliver,store}=bridge(t,{},{autoContinuationEnabled:null});
+test('with no switch argument (the shipped default), wake on works once policy and installation are in place', async t => {
+  const {wake}=bridge(t,{},{autoContinuationEnabled:null});
+  assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  assert.equal(wake.live().ok,true);
+});
+
+test('a fresh owner has wake off until wake on is called', async t => {
+  const {wake,db}=bridge(t,{},{autoContinuationEnabled:null});
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0,'no enabled binding');
+  assert.equal(wake.live().ok,false,'not live before wake on');
+  assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.live().ok,false,'policy and pairing alone do not turn wake on');
+  assert.equal(wake.on().ok,true);
+  assert.equal(wake.live().ok,true);
+});
+
+test('with the release switch passed off, wake on, live, deliver and the claim all refuse; nothing is bound or reserved', async t => {
+  const {wake,db,deliver,store}=bridge(t,{},{autoContinuationEnabled:false});
   // The switch is the first reason, before any missing policy or installation (Amendment 5 item 5 falsifier).
   assert.equal(wake.on().reason,'auto_continuation_not_enabled','no policy, no installation: still the switch first');
   assert.equal(wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
