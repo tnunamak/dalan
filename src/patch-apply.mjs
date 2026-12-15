@@ -965,7 +965,8 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
             const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
             const reason=!sameBase?'owner_base':narrowing?'owner_narrowed':null;
             if(reason) {
-              unresolved=earlier.find(op=>!op.terminal)?.generation??null;
+              // A conflict ends the lineage, and an unresolved indeterminate send may still land late: neither may be followed by a new link.
+              unresolved=earlier.find(op=>!op.terminal||op.terminal==='observed_conflict'||(op.terminal==='publication_indeterminate'&&!op.resolution))?.generation??null;
               link={from:first.op_id,reason,declared:declaredEffect,selected:selectedEffect};
               refFields=fieldsFor(Math.max(earlier.length+1,refFields[9]));
               named=encodePublicationRef(refFields);

@@ -635,6 +635,12 @@ test('W3-18 a retry of an uncertain linked run adopts its number, and a selectio
     assert.equal(narrow.refusal, 'earlier_publication_unresolved');
     assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
     assert.equal(s2.publication.forRequest('ledger_adopt_2').length, 1, 'no new intent was made');
+    // Past its bound, run 1 ends indeterminate: a send may still land late, so a later --base is still refused until the owner resolves it.
+    clock.t += 30 * 24 * 3600 * 1000; s2.sweepPublications();
+    assert.equal(s2.publication.show('ledger_adopt_2~1').terminal, 'publication_indeterminate');
+    const lateRefusal = await refused(g.publish(rowG, { ledger: ledgerOver(s2, { trace: g.trace }), prBase: 'release' }));
+    assert.equal(lateRefusal.refusal, 'earlier_publication_unresolved');
+    assert.equal(g.pushes(), before); assert.equal(g.creates(), 0);
     s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
