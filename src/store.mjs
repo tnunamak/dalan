@@ -6217,7 +6217,7 @@ export class Store {
     return this.w1QualifiedReservationWidth!==null?w1ReservationWidth(worker,this.w1QualifiedReservationWidth):routeWidth(this,worker).width;
   }
   routeWidths() { return routeWidthsView(this); }
-  setRouteWidth(worker,width,options) { return setRouteWidth(this,worker,width,options); }
+  setRouteWidth(worker,width,options) { return this.withPoolWitness(()=>setRouteWidth(this,worker,width,options)); }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
   assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live())return; assertPoolCapacity(this,id,worker,subject,capacity); }
