@@ -41,6 +41,6 @@ test('after the cutover a queued unnamed-legacy job is not queued-live, not list
   assert.deepEqual(listed(after), ['NAMED'], 'list_pending offers only what a claim can start');
   const status = after.status();
   assert.equal(status.dispatch.queued_live, 1, 'dispatch counts only claimable queued work');
-  assert.equal(status.by_worker.dot.queued_live, 1);
+  assert.equal(status.by_worker['dot'].queued_live, 1);
   assert.deepEqual(after.deadlineEligibleJobs('dot').map(row => row.request_id), ['NAMED'], 'no pickup deadline opens for a job no grant can follow');
 });
