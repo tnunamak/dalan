@@ -55,12 +55,23 @@ try {
     assert(!fs.existsSync(path.join(dir,fresh)),fresh);
   }
 
+  // A patch that creates a term-named file in one section and "edits" it in another is still a creation.
+  const twoSection='diff --git a/notes/token.txt b/notes/token.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/token.txt\n@@ -0,0 +1 @@\n+x\n'+
+    'diff --git a/notes/token.txt b/notes/token.txt\n--- a/notes/token.txt\n+++ b/notes/token.txt\n@@ -1 +1 @@\n-x\n+y\n';
+  assert.throws(()=>ws.apply(id,claim,'subject',twoSection),/outside scope_paths|rejected/,'create-then-edit');
+  assert(!fs.existsSync(path.join(dir,'notes/token.txt')),'create-then-edit made the file');
+  // Pathspec magic never makes a new path look tracked: ':/lib/keymap.js' is a new file in a directory named ':'.
+  const magic='diff --git a/:/lib/keymap.js b/:/lib/keymap.js\nnew file mode 100644\n--- /dev/null\n+++ b/:/lib/keymap.js\n@@ -0,0 +1 @@\n+x\n';
+  assert.throws(()=>ws.apply(id,claim,'subject',magic),/outside scope_paths|rejected|invalid|path/,'pathspec magic');
+  assert(!fs.existsSync(path.join(dir,':/lib/keymap.js')),'pathspec magic made the file');
+
   // The requester-side apply has no tree: a file the patch edits in place exists at base; a file it creates does not.
   const writable=writableScope(admitted);
   assert(writable('src/session-store.js',patchEditedFiles(edit)),'an in-place edit of a tracked term-named file is writable');
   assert(!writable('src/session-store.js'),'with no proof it exists at base, a term-named path stays withheld');
   const madeSession='diff --git a/notes/session-log.txt b/notes/session-log.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/session-log.txt\n@@ -0,0 +1 @@\n+x\n';
   assert(!writable('notes/session-log.txt',patchEditedFiles(madeSession)),'a new term-named file stays refused');
+  assert(!writable('notes/token.txt',patchEditedFiles(twoSection)),'create-then-edit is a creation, not an in-place edit');
 
   // An unreadable tree withholds a term-named file rather than exposing it.
   fs.renameSync(path.join(dir,'.git'),path.join(dir,'.git-away'));
