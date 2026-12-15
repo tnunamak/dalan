@@ -141,6 +141,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/destinations/resume.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
   "src/diagnostic.mjs": {
     "imports": [],
     "tokens": 0
