@@ -87,8 +87,10 @@ function readRecord(dir, name, key) {
 // checkpoint would leave the previous one looking newest. A separate signed record naming the latest generation and that checkpoint's
 // sha survives deleting one checkpoint file. Written after the checkpoint (atomically, by rename): a crash between the two writes leaves
 // the head naming the previous generation while a newer valid checkpoint exists, which latestWitness accepts (the checkpoint chains from
-// the head's), so a crash never locks the owner out. No head at all is a folder written before heads existed (0.9.83) and is accepted as
-// before; the next writeWitness adds one. Deleting the head itself is therefore only as strong as the legacy case, by design for upgrade.
+// the head's), so a crash never locks the owner out. No head at all is accepted only for a folder written before heads existed (0.9.83):
+// every checkpoint written since carries the signed flag `head_required: true`, so a head-less folder holding any such checkpoint is
+// refused (deleting the head and the newest checkpoint together cannot make an older one look latest), while a pure 0.9.83 folder
+// restores as before and gains a head, and the flag, on the next writeWitness.
 const HEAD = 'head.json';
 function readHead(dir, key) {
   let parsed;
@@ -125,8 +127,9 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     const head = readHead(dir, key), headGeneration = head && head !== 'invalid' && head.home_id === homeId ? head.witness_generation : 0;
     const lastGeneration = last?.record.witness_generation ?? 0;
     // Heal a head that lags the newest checkpoint (a crash between the two writes) before writing on, so two crashes in a row can never leave it two behind.
+    temps.push(path.join(dir, `${HEAD}.tmp-${process.pid}`)); // removed in the catch, also when the heal below fails after creating it
     if (last && headGeneration && headGeneration < lastGeneration) writeHead(dir, key, last.record, last.text);
-    const record = { v: 1, home_id: homeId, witness_generation: Math.max(lastGeneration, headGeneration) + 1, prev: last ? sha(last.text) : null, at: new Date().toISOString(), kind,
+    const record = { v: 1, head_required: true, home_id: homeId, witness_generation: Math.max(lastGeneration, headGeneration) + 1, prev: last ? sha(last.text) : null, at: new Date().toISOString(), kind,
       schema: state.schema, issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest, copy,
       ...(headGeneration > lastGeneration ? { lost_through: headGeneration } : {}) };
     const file = path.join(dir, nameOf(record.witness_generation)), temp = `${file}.tmp-${process.pid}`;
@@ -137,7 +140,6 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     fs.linkSync(temp, file);
     fs.unlinkSync(temp);
     const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-    temps.push(path.join(dir, `${HEAD}.tmp-${process.pid}`));
     writeHead(dir, key, record, fs.readFileSync(file, 'utf8'));
     for (const old of listNames(dir).slice(0, -KEEP)) fs.unlinkSync(path.join(dir, old));
     return record;
@@ -158,6 +160,15 @@ export function latestWitness(witnessRoot, homeId) {
   if (newest.record.home_id !== homeId) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} belongs to another home; it is not trusted. Nothing was changed. ${repairHint}`);
   const head = readHead(dir, key);
   if (head === 'invalid' || (head && head.home_id !== homeId)) throw unverifiedRestore('restore_witness_invalid', `the signed head record in ${dir} is damaged or not signed by the witness key; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
+  if (!head) {
+    // No head: only a pure 0.9.83 folder is accepted. Any present checkpoint that verifies and carries `head_required` proves a head
+    // existed, so its absence is a deletion, not an upgrade. A checkpoint that does not verify is damaged, not legacy.
+    for (const name of names) {
+      const present = readRecord(dir, name, key);
+      if (!present) throw unverifiedRestore('restore_witness_invalid', `a witness checkpoint in ${dir} is damaged or not signed by the witness key, and there is no signed head record; which checkpoint is latest cannot be shown. Nothing was changed. ${repairHint}`);
+      if (present.record.head_required) throw unverifiedRestore('restore_witness_invalid', `the signed head record is missing from ${dir}, though checkpoints written since the head was introduced exist there; which checkpoint is latest cannot be shown, so an older copy cannot be shown to be the latest state. Nothing was changed. ${repairHint}`);
+    }
+  }
   if (head && head.witness_generation > generation) throw unverifiedRestore('restore_witness_tail_missing', `the signed head in ${dir} names checkpoint generation ${head.witness_generation} as the latest, but the newest checkpoint present is generation ${generation}: the newest checkpoint has been removed or hidden, so an older copy cannot be shown to be the latest state. Nothing was changed. Open the copy read-only with \`dalan restore FILE --archive OUT\`, or take a fresh \`dalan backup\` while the database is healthy.`);
   if (head && head.witness_generation === generation && head.checkpoint_sha !== sha(newest.text)) throw unverifiedRestore('restore_witness_invalid', `the newest witness checkpoint in ${dir} is not the one the signed head names for generation ${head.witness_generation}; it is not trusted. Nothing was changed. ${repairHint}`);
   // A head BEHIND the newest checkpoint is accepted only for the one crash that explains it: the checkpoint was written and the head was not yet.

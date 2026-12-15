@@ -4,6 +4,8 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- Restore now also refuses when the file that says which backup record is newest has been deleted together with the newest record itself: records written since that file was introduced say so, and a folder holding any of them without the file is refused instead of letting an older backup look latest. Folders written by 0.9.83, before either existed, still restore as before, and a fresh `dalan backup` repairs a folder whose head file was deleted.
+
 - Restore now refuses an older copy when the newest backup record has been deleted or hidden from the witness folder: a signed head record names the latest checkpoint, and a missing tail is refused as `restore_witness_tail_missing` (archive-only) instead of letting the previous checkpoint look newest. Witness folders written by 0.9.83, which have no head record, still restore as before and gain one on the next backup.
 
 Going back to an earlier version is now guarded. The copy Dalan saves before an upgrade is encrypted to your own key, and a restore refuses any copy that is stale, unrecorded, from a different issuer, or older than work you have done since.

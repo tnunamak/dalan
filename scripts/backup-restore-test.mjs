@@ -8,6 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
@@ -456,7 +457,7 @@ test('an unfinished write beside a store (-journal) still stops a restore, and n
   fs.rmSync(copy, { force: true });
 });
 
-test('deleting or hiding the newest checkpoint refuses the older copy; a folder with no head still restores', () => {
+test('deleting or hiding the newest checkpoint refuses the older copy; deleting the head alone is refused too', () => {
   const { home, data, db } = makeHome();
   const witnessRoot = witnessDir(home);
   const backup = name => backupDatabase(db, { out: path.join(data, name), witnessRoot }).path;
@@ -482,10 +483,12 @@ test('deleting or hiding the newest checkpoint refuses the older copy; a folder 
   // A fresh backup while healthy repairs by re-chaining from the newest valid checkpoint, and the normal chain restores.
   restore(backup('tail-repaired.bak'));
   assert.deepEqual(jobIds(db), ['tail-1', 'tail-2']);
-  // 0.9.83-style folder: checkpoints but no head record at all still restores (upgrade case).
+  // Deleting the head alone no longer restores: these checkpoints were written since heads existed and say so (head_required).
+  // A pure 0.9.83 folder (no head, no such flag) still restores; that case is covered below.
   for (const name of fs.readdirSync(dir).filter(n => n.startsWith('head'))) fs.rmSync(path.join(dir, name));
-  restore(second);
-  assert.deepEqual(jobIds(db), ['tail-1', 'tail-2']);
+  const liveBefore = fs.readFileSync(db);
+  assert.throws(() => restore(second), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_invalid' && /head record is missing/.test(error.message) && /Nothing was changed/.test(error.message));
+  assert.ok(liveBefore.equals(fs.readFileSync(db)), 'nothing changed');
 });
 
 test('pruning at 201 checkpoints never leaves the head pointing at a pruned file', () => {
@@ -546,4 +549,80 @@ test('the signed head: an old head put back is refused, a one-generation crash g
   assert.throws(() => latestWitness(tailDir, 'home1'), reason('restore_witness_tail_missing'));
   assert.deepEqual(fs.readdirSync(tailDir).sort(), ['home1']);
   assert.equal(fs.readdirSync(path.join(tailDir, 'home1')).filter(n => n.includes('.tmp-')).length, 0, 'no temp files left behind');
+});
+
+test('a missing head is refused when any checkpoint requires it; a pure 0.9.83 folder still restores and a fresh backup repairs', () => {
+  const state = { schema: 1, high_water: { assignments: 0 }, history_digest: 'c'.repeat(64) };
+  const reason = code => error => error.code === 'restore_unverified' && error.reason === code && /Nothing was changed/.test(error.message);
+  const fresh = label => { const root = fs.mkdtempSync(path.join(scratch, label)); return { root, dir: path.join(root, 'home1'), write: () => writeWitness(root, 'home1', { kind: 'backup', state, issuer: null, copy: null }) }; };
+  // Rewrite every checkpoint as 0.9.83 wrote it: no head_required flag, re-signed with the folder key, chain re-linked.
+  const makeLegacy = dir => {
+    const key = fs.readFileSync(path.join(dir, 'witness.key'));
+    let prev = null;
+    for (const name of fs.readdirSync(dir).filter(n => /^checkpoint-\d{10}\.json$/.test(n)).sort()) {
+      const { mac, head_required, ...record } = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      record.prev = prev;
+      const text = JSON.stringify({ ...record, mac: createHmac('sha256', key).update(JSON.stringify(record)).digest('base64') });
+      fs.writeFileSync(path.join(dir, name), text, { mode: 0o600 });
+      prev = createHash('sha256').update(text).digest('hex');
+    }
+    fs.rmSync(path.join(dir, 'head.json'), { force: true });
+  };
+  // (a) Head and newest checkpoint both deleted: the older checkpoint must not look latest.
+  const a = fresh('witness-headreq-a-');
+  a.write(); a.write(); a.write();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(a.dir, 'checkpoint-0000000003.json'), 'utf8')).head_required, true, 'new checkpoints carry the signed flag');
+  fs.rmSync(path.join(a.dir, 'head.json'));
+  fs.rmSync(path.join(a.dir, 'checkpoint-0000000003.json'));
+  assert.throws(() => latestWitness(a.root, 'home1'), error => reason('restore_witness_invalid')(error) && /head record is missing/.test(error.message) && /dalan backup/.test(error.message));
+  // (c) A fresh backup on that folder repairs it: it writes a new checkpoint and head, and restore passes afterwards.
+  a.write();
+  assert.ok(fs.existsSync(path.join(a.dir, 'head.json')), 'the repair wrote a head again');
+  assert.equal(latestWitness(a.root, 'home1').witness_generation, 3);
+  // (b) A pure 0.9.83 folder (no head, no flag anywhere) still restores, and the next write adds flag and head.
+  const b = fresh('witness-headreq-b-');
+  b.write(); b.write();
+  makeLegacy(b.dir);
+  assert.equal(latestWitness(b.root, 'home1').witness_generation, 2, 'legacy folder accepted');
+  b.write();
+  assert.equal(latestWitness(b.root, 'home1').witness_generation, 3);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(b.dir, 'checkpoint-0000000003.json'), 'utf8')).head_required, true);
+  // (d) Mixed folder: old checkpoints without the flag, a newer one with it, head deleted: refused.
+  const d = fresh('witness-headreq-d-');
+  d.write(); d.write();
+  makeLegacy(d.dir);
+  d.write();
+  fs.rmSync(path.join(d.dir, 'head.json'));
+  assert.throws(() => latestWitness(d.root, 'home1'), reason('restore_witness_invalid'));
+  // A damaged checkpoint in a head-less folder counts as damaged, not legacy, even when it is not the newest.
+  const e = fresh('witness-headreq-e-');
+  e.write(); e.write(); e.write();
+  makeLegacy(e.dir);
+  const oldest = path.join(e.dir, 'checkpoint-0000000001.json');
+  fs.writeFileSync(oldest, fs.readFileSync(oldest, 'utf8').replace('cccc', 'dddd'), { mode: 0o600 });
+  assert.throws(() => latestWitness(e.root, 'home1'), reason('restore_witness_invalid'));
+});
+
+test('healing a lagging head before writing on: a crash on the second head write leaves the head one behind, never two', () => {
+  const root = fs.mkdtempSync(path.join(scratch, 'witness-heal-'));
+  const state = { schema: 1, high_water: { assignments: 0 }, history_digest: 'd'.repeat(64) };
+  const write = () => writeWitness(root, 'home1', { kind: 'backup', state, issuer: null, copy: null });
+  const headFile = path.join(root, 'home1/head.json');
+  write();
+  const headAt1 = fs.readFileSync(headFile, 'utf8');
+  write();
+  fs.writeFileSync(headFile, headAt1, { mode: 0o600 }); // crash 1: checkpoint 2 exists, head still names 1
+  // Fail only the SECOND head write of the next call (the one after the new checkpoint): the heal is the first.
+  const realWrite = fs.writeFileSync;
+  let headWrites = 0;
+  fs.writeFileSync = function (file, ...rest) {
+    if (String(file).includes('head.json.tmp-') && ++headWrites === 2) throw new Error('simulated crash writing the head');
+    return realWrite.call(this, file, ...rest);
+  };
+  try {
+    assert.throws(write, error => error.code === 'witness_unavailable');
+  } finally { fs.writeFileSync = realWrite; }
+  assert.equal(headWrites, 2, 'the heal wrote the head, then the post-checkpoint head write failed');
+  assert.equal(JSON.parse(fs.readFileSync(headFile, 'utf8')).witness_generation, 2, 'the heal left the head naming checkpoint 2');
+  assert.equal(latestWitness(root, 'home1').witness_generation, 3, 'one behind and chained: restore still passes');
 });
