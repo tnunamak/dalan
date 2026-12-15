@@ -22,6 +22,7 @@ export function buildDoctorLayers(facts) {
   else if (!running) home.push(finding('service_not_running', 'blocked', 'service_not_running', `start the service for this home (${cli} service status --home ${homeArg} shows how it was installed)`));
   else if (!snapshot) home.push(finding('snapshot_unavailable', 'unknown', snapshotReason,
     ['update_in_progress', 'sealing'].includes(snapshotReason) ? `wait for the update or restart to finish, then run ${cli} doctor again`
+      : snapshotReason === 'snapshot_timed_out' ? `the service is running but did not answer in time, so it is overloaded or stuck; an update does not fix this. Run ${cli} doctor again in a minute; if it still times out, check the service's CPU use and log (${cli} service status --home ${homeArg} shows how it runs)`
       : `restart the service on the current release so it serves the doctor snapshot: ${cli} service update --home ${homeArg}`));
   if (snapshot?.port_bound === false) home.push(finding('port_not_bound', 'blocked', 'public_port_not_bound', `restart the service and check that its port is free: ${cli} service status --home ${homeArg}`));
   if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present', `finish or roll back the interrupted update: ${cli} service update --home ${homeArg}`));

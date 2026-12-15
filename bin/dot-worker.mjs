@@ -254,6 +254,8 @@ function bridgeNotRunning(error) {
   }
   return Object.assign(error,details);
 }
+// Marks an admin request that got no answer in time; a symbol, so it never reaches printed error fields.
+const adminTimedOut=Symbol('adminTimedOut');
 function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false) {
   return new Promise((resolve, reject) => {
     const bytes = payload ? JSON.stringify(payload) : '';
@@ -291,7 +293,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
       });
     });
     if(timeoutMs>0) {
-      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT'}));
+      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT',[adminTimedOut]:true}));
       if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
       else req.setTimeout(timeoutMs,expire);
     }
@@ -1809,7 +1811,9 @@ async function main() {
         else snapshotReason='snapshot_stale_or_unsupported';
       } catch(error) {
         // Older or unavailable service: do not fall back to Store. A refusal inside an update or restart window is named as such.
+        // A running service that does not answer within the budget is busy or stuck, not an older release: it is named so.
         if(error?.http_status===503) snapshotReason=error.message==='service_updating'?'update_in_progress':'sealing';
+        else if(error?.[adminTimedOut]===true) snapshotReason='snapshot_timed_out';
       }
       // Owner-alert state is 'unknown' unless a valid snapshot reported it. Item bodies are never sent, so items is null, not [].
       const alert=snapshot?.owner_attention, alertReported=alert!==null&&typeof alert==='object';
