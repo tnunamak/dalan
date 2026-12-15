@@ -2,6 +2,10 @@
 // whole statement (optional: true marks a read that only some requests make, so its absence is not stale). They are known costs, not approvals: the live row count is in each reason so a reader can see what
 // the read costs today. A read that is fixed loses its entry here (a stale entry fails the test).
 export const KNOWN_READS = [
+  { table: 'job_deletions', cache: 'use_states', sql: "SELECT count(*) n FROM job_deletions WHERE deleted_at>=?",
+    reason: "deleted jobs since a cutoff (owner use counts, under the use_states status cache): one row per deleted job, no index on deleted_at yet; new 2026-12-15; a known cost kept visible here until it is bounded" },
+  { table: "publication_operations", cache: null, sql: "SELECT op_id FROM publication_operations WHERE terminal IS NULL AND ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR (stage='dispatch_uncertain' AND reconcile_deadline_ms<=?)) LIMIT 200",
+    reason: "timer read while idle: publication operations not yet terminal whose claim or reconcile deadline passed (LIMIT 200, but no index on terminal); new 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
   { table: 'pickup_digest_attempts', cache: null, sql: "SELECT DISTINCT stage FROM pickup_digest_attempts WHERE worker=?",
     reason: "stall-digest attempts of one worker (per-worker status pickup_digest readback): settled attempts are deleted after 7 days and a (worker, stage) group makes at most one attempt per 10 minutes plus page splits; new 2026-12-15, 0 rows live; a known cost kept visible here until it is bounded" },
   { table: 'pickup_notice_episodes', cache: null, sql: "SELECT DISTINCT e.stage FROM pickup_notice_episodes e JOIN pickup_deadlines p ON p.id=e.pickup_id WHERE e.audience='owner' AND e.family='pickup' AND e.closed_at IS NULL AND e.alerted_at IS NULL AND p.worker=?",
