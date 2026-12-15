@@ -562,23 +562,27 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
   return {states,refill:{held}};
 }
 const inboxStreamPageCap=50;
+// `--installation ID` reads the stream as that paired installation; without it the bridge picks the one active installation.
+const inboxStreamRoute=path=>args.includes('--installation')?`${path}?installation=${encodeURIComponent(option('--installation'))}`:path;
 // Reads the owner inbox stream from its server-stored position without acknowledging it. A bridge that predates the
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
-  const out={pages:[],states:[],gaps:[],held:[]};
+  const out={pages:[],states:[],gaps:[],held:[],parked:[]};
   try {
     const headers={'x-operator-key':operator()};
     for(let i=0;i<inboxStreamPageCap;i++) {
-      const got=await request('/owner-inbox','GET',null,headers);
+      const got=await request(inboxStreamRoute('/owner-inbox'),'GET',null,headers);
       const page=got.page;
       // Held entries and standing parked entries come back on every page; they alone do not stop the walk.
       const seen=new Set(out.held.map(h=>h.request_id));
       if(page.events.length||page.gaps?.some(g=>!g.standing)||!page.hasMore) {
         // Shown page: acknowledged only after the listing is built, so a crash before display loses nothing.
+        if(!out.parked.length) out.parked=page.parked_effects??[];
         out.pages.push(page); out.states.push(...got.states); out.gaps.push(...(page.gaps??[])); out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id))); out.more=page.hasMore;
         break;
       }
       out.held.push(...(page.held??[]).filter(h=>!seen.has(h.request_id)));
+      if(!out.parked.length) out.parked=page.parked_effects??[];
       // Rows the audience filter hides: advance the stored position over them, nobody has anything to read there.
       if(!await acknowledgeOwnerInboxPage(page,headers)) break;
     }
@@ -586,7 +590,7 @@ async function readOwnerInboxStream() {
   return out;
 }
 async function acknowledgeOwnerInboxPage(page,headers) {
-  try { await request('/owner-inbox/ack','POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness}},headers); return true; }
+  try { await request(inboxStreamRoute('/owner-inbox/ack'),'POST',{receipt:{position:page.position,through:page.through,limit:page.limit,witness:page.witness,installation:page.installation,scope_generation:page.scope_generation}},headers); return true; }
   catch { return false; }
 }
 async function acknowledgeOwnerInboxStream(stream) {
@@ -615,7 +619,7 @@ async function inbox() {
     if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
-  const valued=['--producer','--since','--before','--consumer'];
+  const valued=['--producer','--since','--before','--consumer','--installation'];
   refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':flag==='--consumer'?'invalid --consumer':`${flag} requires a time`);
   }});
@@ -653,7 +657,7 @@ async function inbox() {
     if(read.partial_read) process.exitCode=1;
     // The bridge's own inbox stream answers "what have I not read" for the whole owner, so a lost receipt file loses
     // nothing. A producer-scoped view shows only part of the owner's stream and so neither reads nor acknowledges it.
-    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[]};
+    const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[],parked:[]};
     const have=new Set(read.states.map(x=>x.request_id));
     const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
     const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
@@ -661,7 +665,7 @@ async function inbox() {
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.
     await acknowledgeOwnerInboxStream(stream);
-    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
+    return {...box,...(read.partial_read?{partial_read:read.partial_read}:{}),...(recent?.more?{inbox_recent_more:true}:{}),...(stream.gaps.length?{inbox_gaps:stream.gaps}:{}),...(stream.held.length?{inbox_held:stream.held}:{}),...(stream.parked.length?{inbox_parked_effects:stream.parked}:{}),...(stream.more?{inbox_more:true}:{}),...(stream.error?{inbox_stream_error:stream.error}:{})};
   }
   const read=await ownerStates(receiptsInScope,legacy);
   if(legacy.on) throw new Error('this bridge predates dalan inbox; update and restart it');

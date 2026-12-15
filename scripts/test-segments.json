@@ -760,5 +760,6 @@
   "node scripts/restore-check-live-config-test.mjs",
   "node scripts/batch-claim-question-test.mjs",
   "node scripts/w2-route-qualification-test.mjs",
-  "node scripts/inbox-window-test.mjs"
+  "node scripts/inbox-window-test.mjs",
+  "node scripts/w2-owner-inbox-scope-test.mjs"
 ]
