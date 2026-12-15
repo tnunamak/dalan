@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { buildInbox } from '../src/inbox.mjs';
+import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
 const h = await harness('job-delete');
@@ -69,6 +71,21 @@ try {
   assert.equal(row('SELECT count(*) n FROM late_evidence WHERE request_id=?', late.id).n, 0, 'no late evidence text remains');
   lateFinish('later summary text', 'later result text');
   assert.equal(row('SELECT count(*) n FROM late_evidence WHERE request_id=?', late.id).n, 0, 'a finish after the delete stores nothing');
+
+  // W2a-61 review 2: a deleted job is out of the owner's unread work, and the expiry sweep does not name its result.
+  const states = id => [{ request_id: id, status: 'finished', inbox: h.inspect(s => s.ownerInbox(id)) }];
+  assert.deepEqual(buildInbox(states(f.id), 'all').items, [], 'a deleted job is not an inbox item');
+  const kept = h.fixture(); await h.submit(kept);
+  const keptClaim = h.inspect(s => s.claim(kept.id, 'dot'));
+  h.inspect(s => s.finish(kept.id, keptClaim.claim_id, 'completed', 'kept summary', 'kept result'));
+  assert.equal(buildInbox(states(kept.id), 'all').items.length, 1, 'an undeleted finished job still lists');
+  const expiring = id => h.inspect(s => s.db.prepare("SELECT count(*) n FROM continuing_events WHERE request_id=? AND kind='result_expiring'").get(id).n);
+  const terminal = id => h.inspect(s => s.db.prepare('SELECT occurred_ms FROM w2_return_terminal WHERE request_id=?').get(id));
+  const sweepAt = id => { const t = terminal(id); return t.occurred_ms + 29.5 * 86400000; };
+  const sweepTime = Math.max(sweepAt(f.id), sweepAt(kept.id));
+  h.inspect(s => { s.db.exec('BEGIN IMMEDIATE'); journal.appendW2ExpiryNotices(s.db, sweepTime); s.db.exec('COMMIT'); });
+  assert.equal(expiring(f.id), 0, 'no expiry notice for a deleted result');
+  assert.equal(expiring(kept.id), 1, 'the sweep still warns for a kept result');
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');

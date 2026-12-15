@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {exactOwnerArtifact,normalizeW2Horizon,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
 import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
+import {migrateJobDeletion} from './job-delete.mjs';
 import {ORDINARY_RETENTION_DAYS} from './ordinary-retention.mjs';
 
 // v3 W2.1: every admitted job seals a return record. v1 offers exactly these two; receiver_actuated has no v1 record.
@@ -14,6 +15,7 @@ export const W2_DEFAULT_RETENTION_SECONDS=ORDINARY_RETENTION_DAYS*86400;
 export const W2_EXPIRY_NOTICE_LEAD_MS=Object.freeze({'7d':7*86400000,'24h':86400000});
 
 export function migrateW2ReturnJournal(db) {
+  migrateJobDeletion(db); // the expiry sweep skips deleted jobs
   db.exec(`
     CREATE TABLE IF NOT EXISTS w2_return_binding(
       request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -315,6 +317,7 @@ export function appendW2ExpiryNotices(db,nowMs,{limit=500}={}) {
   const rows=db.prepare(`SELECT t.request_id AS id,b.seconds,t.occurred_ms FROM w2_return_terminal t
     JOIN w2_return_binding b ON b.request_id=t.request_id JOIN assignments a ON a.request_id=t.request_id
     WHERE t.occurred_ms>? AND t.outcome<>'cancelled'
+      AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=t.request_id)
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=t.request_id AND c.consumer=a.consumer)
     ORDER BY t.occurred_ms LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,limit);
   const append=db.prepare(`INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason)
