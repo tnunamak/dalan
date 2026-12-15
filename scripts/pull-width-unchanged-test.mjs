@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // A-26 (v3 P2 "Explicit commitments"): pacing requires independent attributable samples and an improvement on the
 // preregistered workload. The shipped server therefore never changes a worker's pull width at runtime. This test pins
-// that behaviourally (capacity_feedback, retry-after and repeated outcomes leave the advice identical) and structurally
-// (no module reachable from the entry points imports createPullPacing).
+// that behaviourally (src/server.mjs currently ignores capacity_feedback, which is schema only, so this is a regression
+// guard; capacity_feedback, retry-after and repeated outcomes leave the advice identical) and structurally
+// (no non-test module under src/ or bin/ outside pull-pacing.mjs references createPullPacing).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,47 +16,27 @@ import { withConsumer } from './lib/test-consumer.mjs';
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const WIRED='runtime pacing adaptation is wired; v3 P2 requires a refusal path without independent attributable samples and a preregistered improvement (A-26)';
 
-// Structural half. Static imports are walked from both entry points. server.mjs legitimately imports the pure helpers
-// of pull-pacing.mjs (constants, ownerBoundPullWorker, describePullOffer), so the module itself may be reachable; the
-// stateful adapter createPullPacing, which learns width from samples, may not be imported by anything reachable.
-function staticImports(file) {
-  const source=fs.readFileSync(file,'utf8').replace(/\/\*[\s\S]*?\*\/|(^|[^:'"`])\/\/.*$/gm,'$1');
-  const found=[];
-  for(const m of source.matchAll(/\b(?:import|export)\s*(?:([\w$*{}\s,]+?)\s*from\s*)?['"]([^'"]+)['"]/g)) found.push({spec:m[2],clause:m[1]??''});
-  return found;
-}
-function reachable(entries) {
-  const seen=new Map(),stack=[...entries];
-  while(stack.length) {
-    const file=stack.pop();
-    if(seen.has(file)) continue;
-    const imports=staticImports(file);
-    seen.set(file,imports);
-    for(const {spec} of imports) if(spec.startsWith('.')) {
-      const target=path.resolve(path.dirname(file),spec);
-      if(fs.existsSync(target)&&fs.statSync(target).isFile()) stack.push(target);
-    }
+// Structural half. This is a tripwire, and the behavioural half below is the real guard: it catches wiring the scan
+// cannot see. The scan reads every non-test .mjs under src/ and bin/ (so static imports, literal dynamic import() calls,
+// re-exports and plain calls are all covered, whatever way the module is loaded) and fails if any file other than
+// src/pull-pacing.mjs mentions the stateful adapter createPullPacing, which learns width from samples.
+function sourceFiles(dir) {
+  const out=[];
+  for(const entry of fs.readdirSync(dir,{withFileTypes:true})) {
+    const file=path.join(dir,entry.name);
+    if(entry.isDirectory()) { if(!/^(tests?|__tests__|test-support)$/.test(entry.name)) out.push(...sourceFiles(file)); }
+    else if(entry.name.endsWith('.mjs')&&!entry.name.endsWith('.test.mjs')) out.push(file);
   }
-  return seen;
+  return out;
 }
-const flagged=clause=>/createPullPacing/.test(clause)||/^\*|^[\w$]+\s*(,|$)/.test(clause.trim());
-function pacingAdapterImporters(entries) {
-  const pacing=path.join(repo,'src/pull-pacing.mjs'),bad=[];
-  for(const [file,imports] of reachable(entries)) for(const {spec,clause} of imports) {
-    if(!spec.startsWith('.')||path.resolve(path.dirname(file),spec)!==pacing) continue;
-    // A namespace, default or re-export-all import can reach createPullPacing without naming it.
-    if(flagged(clause)||clause==='') bad.push(path.relative(repo,file));
-  }
-  return bad;
-}
+const pacingModule=path.join(repo,'src/pull-pacing.mjs');
+const pacingMentions=files=>files.filter(file=>file!==pacingModule&&/createPullPacing/.test(fs.readFileSync(file,'utf8'))).map(file=>path.relative(repo,file));
 {
-  const entries=['bin/dalan.mjs','src/server.mjs'].map(file=>path.join(repo,file));
-  const graph=reachable(entries);
-  assert.ok(graph.has(entries[0])&&graph.has(entries[1])&&graph.size>5,'import walk found the entry modules');
-  assert.deepEqual(pacingAdapterImporters(entries),[],WIRED);
-  // The walker must be able to see a violation: a named, namespace or default import of the adapter is flagged.
-  assert.ok(flagged('{ createPullPacing, maxBatchPull }')&&flagged('* as pacing')&&flagged('pacing')&&!flagged('{ describePullOffer, maxBatchPull, ownerBoundPullWorker }'));
-  console.log('PASS no module reachable from bin/dalan.mjs or src/server.mjs imports createPullPacing');
+  const files=[...sourceFiles(path.join(repo,'src')),...sourceFiles(path.join(repo,'bin'))];
+  for(const needed of ['bin/dalan.mjs','src/server.mjs','src/pull-pacing.mjs']) assert.ok(files.includes(path.join(repo,needed)),'scan covers '+needed);
+  assert.ok(/createPullPacing/.test(fs.readFileSync(pacingModule,'utf8')),'the scan can see the adapter name where it is defined');
+  assert.deepEqual(pacingMentions(files),[],WIRED);
+  console.log('PASS no non-test module under src/ or bin/ other than pull-pacing.mjs references createPullPacing');
 }
 
 // Behavioural half: a real server on an isolated temp bridge.
@@ -107,16 +88,27 @@ try {
   assert.deepEqual(baseline.declared.holds,{},'baseline carries no hold');
   console.log('baseline',JSON.stringify(baseline));
 
-  // Each cycle takes one job and returns it with the capacity signal, then adds one so ready work is unchanged.
+  // Each cycle takes one job and returns it with the capacity signal, then adds one so ready work is unchanged. A worker
+  // also sizes its pull from the claim and finish replies, so those are compared with a signal-free first cycle.
+  let n=0;
+  const cycle=async(capacity,retry_after_ms,tag)=>{
+    const claimReply=parse(await rpc('claim',{next:1,claimant:'fixture-width',acquisition_id:'width-cycle-'+tag}));
+    const grant=claimReply.claims[0];
+    assert.ok(grant,'cycle '+tag+' claimed a job');
+    const finishReply=parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'completed',result:'done',...(capacity?{capacity_feedback:capacity}:{}),...(retry_after_ms===undefined?{}:{retry_after_ms})}));
+    assert.equal((await submit('req_width_refill_'+tag)).status,200);
+    return {claim:advice(claimReply),finish:advice(finishReply)};
+  };
+  const replyBaseline=await cycle(undefined,undefined,'base');
+  console.log('reply baseline',JSON.stringify(replyBaseline));
   const signals=[['capacity_rate_limited',30000],['capacity_rate_limited',900000],['capacity_rate_limited',0],['capacity_rate_limited',60000],
     ['capacity_unavailable'],['capacity_rate_limited',120000],['capacity_unavailable'],['capacity_rate_limited',300000]];
-  let n=0;
   for(const [capacity_feedback,retry_after_ms] of signals) {
-    const grant=parse(await rpc('claim',{next:1,claimant:'fixture-width',acquisition_id:'width-cycle-'+n})).claims[0];
-    assert.ok(grant,'cycle '+n+' claimed a job');
-    parse(await rpc('finish',{request_id:grant.request_id,claim_id:grant.claim_id,outcome:'completed',result:'done',capacity_feedback,...(retry_after_ms===undefined?{}:{retry_after_ms})}));
-    assert.equal((await submit('req_width_refill_'+n)).status,200);
-    assert.deepEqual(await pulls(),baseline,`pull advice changed after ${capacity_feedback}${retry_after_ms===undefined?'':' retry_after_ms='+retry_after_ms} (cycle ${n}); ${WIRED}`);
+    const label=`${capacity_feedback}${retry_after_ms===undefined?'':' retry_after_ms='+retry_after_ms} (cycle ${n})`;
+    const replies=await cycle(capacity_feedback,retry_after_ms,String(n));
+    assert.deepEqual(replies.claim,replyBaseline.claim,`claim reply advice changed after ${label}; ${WIRED}`);
+    assert.deepEqual(replies.finish,replyBaseline.finish,`finish reply advice changed after ${label}; ${WIRED}`);
+    assert.deepEqual(await pulls(),baseline,`pull advice changed after ${label}; ${WIRED}`);
     n++;
   }
   // A rate-limit signal without a completed outcome is also inert.
@@ -127,5 +119,5 @@ try {
   console.log(`PASS ${n+1} capacity signals leave pull width, batch size and holds identical to the baseline`);
 } finally {
   if(!exited){try{process.kill(-server.pid,'SIGTERM');}catch{}await closed;}
-  fs.rmSync(home,{recursive:true,force:true});
+  if(process.env.KEEP_TEST_FIXTURES!=='1') fs.rmSync(home,{recursive:true,force:true});
 }
