@@ -40,7 +40,7 @@ Save this as `preview-tool.json`. Replace the path with a command that exists on
 Attach it when you submit:
 
 ```sh
-dalan submit --worker assistant --tool preview-tool.json --brief "Build a preview of branch feature/login with build_preview and report whether it succeeded, quoting the last 20 log lines."
+dalan submit --worker assistant --consumer owner-digest --tool preview-tool.json --brief "Build a preview of branch feature/login with build_preview and report whether it succeeded, quoting the last 20 log lines."
 ```
 
 Repeat `--tool` to attach more than one tool.
@@ -76,7 +76,7 @@ Save a tool once on the bridge computer, then any agent that can submit a job (C
 ```
 dalan tool save --file print_receipt.json   # same checks as --tool FILE; refused with the same message if invalid
 dalan tool saved                            # list names, classes and descriptions (add --json)
-dalan submit --worker my-worker --use-tool print_receipt --brief "..."   # repeat --use-tool for more
+dalan submit --worker my-worker --consumer owner-digest --use-tool print_receipt --brief "..."   # repeat --use-tool for more
 dalan tool unsave print_receipt             # delete it
 ```
 

@@ -81,7 +81,7 @@ NODE
 The distinction matters: **`execution_scope` is `read-only`; executor selection is separately `--execution none`**, not `execution_scope: "none"`. No repository input or repository grant is required. The owner submits to the existing selected profile with quiet delivery (the default):
 
 ```sh
-dalan submit --worker NAME --execution none --file first-job.json
+dalan submit --worker NAME --execution none --consumer owner-digest --file first-job.json
 dalan get REQUEST_ID --json
 ```
 
