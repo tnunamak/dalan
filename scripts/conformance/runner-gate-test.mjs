@@ -61,8 +61,19 @@ const mutations = {
   'wrong stop epoch': (_, s) => { s.actual.events[0].epoch += 1; },
   'wrong stop state': (_, s) => { s.actual.events[0].state = 'queued'; },
   'wrong expired state': (_, s) => { s.actual.events[1].state = 'running'; },
-  'swapped event order': (_, s) => { s.actual.events.reverse(); },
-  'error reply': (_, s) => { s.actual.reply.ok = false; },
+  // Records are compared whole. The first four are each caught by exactly one clause (named at the end of the line):
+  'stop event with an undefined-valued extra key': (_, s) => { s.actual.events[0].extra = undefined; }, // only the stop same()
+  'expiry with an undefined-valued extra key': (_, s) => { s.actual.events[1].extra = undefined; }, // only the expiry same()
+  'reply value with an undefined-valued extra key': (_, s) => { s.actual.reply.value.extra = undefined; }, // only the reply same()
+  // The reply.ok guard is the sole catcher only when the fixture reply is itself not ok; with the real fixtures
+  // (expected ok:true) any ok:false actual reply is also rejected by the whole-reply same(), so this case sets both.
+  'error reply that matches an error fixture': (_, s) => { s.expected.reply.ok = false; s.actual.reply.ok = false; }, // only the reply.ok guard
+  // The three type guards (want, stop, expired) are redundant: the stop is compared whole against type 'stop_observed' and the
+  // expiry whole against the fixture's type, so no input passes a type guard's failure through the same() clauses.
+  // The next two are therefore caught by the whole-record comparisons (and the type guards), not by a guard alone.
+  'swapped event order': (_, s) => { s.actual.events.reverse(); }, // type guards plus both same() clauses
+  'swapped event contents, types kept': (_, s) => { const [a, b] = s.actual.events; const { type: ta } = a; const { type: tb } = b; s.actual.events = [{ ...b, type: ta }, { ...a, type: tb }]; }, // both same() clauses (type guards pass)
+  'error reply': (_, s) => { s.actual.reply.ok = false; }, // reply.ok guard plus whole-reply same()
   'wrong stop seq': (_, s) => { s.actual.events[0].seq += 1; },
   'wrong stop revision': (_, s) => { s.actual.events[0].revision += 1; },
   'expiry seq jump of +2': (_, s) => { s.actual.events[1].seq += 1; },
