@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A mid-migration SQLite error must leave the historical schema and in-flight claim intact for a retry.
+// A mid-migration SQLite error must roll back every migration write and leave the in-flight claim intact for a retry. Tables the Store's own start-up setup adds (empty, IF NOT EXISTS) are not migration writes.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,7 @@ import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepubl
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'migration-atomicity-'));
 const snapshot = db => ({
   version: db.prepare('PRAGMA user_version').get().user_version,
-  // Store bootstraps this empty table before migrate(); the worker migration must roll back all other schema writes.
+  // The Store's start-up setup (CREATE ... IF NOT EXISTS) runs before and outside migrate(); the failed-migration check compares against that baseline, not against this file.
   schema: db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name<>'bridge_state' ORDER BY type,name").all().map(row => ({ ...row })),
   assignments: db.prepare('SELECT * FROM assignments ORDER BY request_id').all().map(row => ({ ...row })),
   claims: db.prepare('SELECT * FROM claims ORDER BY request_id').all().map(row => ({ ...row })),
@@ -62,7 +62,7 @@ async function midMigrationFailure(name, file, seed) {
     assert.equal(current.get(payload.request_id).claim.claim_id, claim.claim_id);
     assert.equal(current.get(payload.request_id).assignment.brief, payload.brief);
     assert.doesNotThrow(() => current.progress(payload.request_id, claim.claim_id, 'continued after retry', 'subject'));
-    console.log(`PASS mid-DDL failure: ${name}: the schema-34 database and claim survive; a retry reaches schema 76 and continues the claim`);
+    console.log(`PASS mid-DDL failure: ${name}: the schema-34 database and claim survive; a retry reaches the current schema and continues the claim`);
   } finally { db?.close(); current?.db.close(); }
 }
 try {
