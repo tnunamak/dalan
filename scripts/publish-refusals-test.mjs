@@ -197,6 +197,13 @@ try {
     fs.writeFileSync(attestation, kept, { mode: 0o600 });
     assert.ok(readPublisherCredential(grantFile)?.covers('Example-Owner/Example-Repo'), 'repository names compare case-insensitively');
     assert.match(publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1'), /publisher-gh folder beside materialize\.json/);
+    // TXT: only the --dir placeholder is replaced; the literal GH_CONFIG_DIR in the same hint stays intact.
+    {
+      const hint = publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1', '/home/me/my repo');
+      assert.match(hint, /GH_CONFIG_DIR=<that folder> gh auth login/); assert.doesNotMatch(hint, /GH_CONFIG_\/home/);
+      assert.match(hint, /dalan apply refuse_publisher_1 --dir \/home\/me\/my repo;/, 'the placeholder after --dir names the directory');
+      assert.match(publicationReasonHelp('publisher_credential_missing', 'x1x1x1x1'), /--dir DIR;/, 'the default keeps the placeholder');
+    }
     assert.match(publicationReasonHelp('publisher_credential_scope', 'refuse_publisher_5'), /adds the repository to the publisher token/);
   }
   // The same work with nothing wrong publishes: the refusals above are the cause, not the fixture. A shared login in the environment
