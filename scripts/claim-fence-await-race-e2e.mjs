@@ -162,7 +162,11 @@ const finishArgs=(id,claim,native)=>({request_id:id,claim_id:claim.claim_id,outc
 const changer=(f,a,change)=>()=>{if(change==='revoke')f.auth.revokeGrant(a.grantId,'fixture');else f.connect('held-b',true);};
 function assertRefused({reply,before,after},label) {
   assert.match(String(reply.error),/connection_not_live/,label+': '+JSON.stringify(reply));
-  assert.deepEqual(after,before,label+': the refused call changed state');
+  // The refusal records exactly one credential_revoked fact (834c64c7, v3 line 390: a separately observed fact); nothing else may change.
+  const revoked=after.tables.continuing_events.filter(e=>e.kind==='credential_revoked');
+  assert.equal(revoked.length,1,label+': one credential_revoked fact');
+  assert.equal(revoked[0].reason,'connection_not_live');
+  assert.deepEqual({...after,tables:{...after.tables,continuing_events:after.tables.continuing_events.filter(e=>e.kind!=='credential_revoked')}},before,label+': the refused call changed state');
 }
 
 for(const native of [false,true]) {
