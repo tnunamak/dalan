@@ -128,6 +128,14 @@ test('a session started with CLAUDE_CONFIG_DIR is resumed with it, and a stale c
   const {resumeRun}=await import('../src/wake-cli.mjs');
   assert.equal((await resumeRun(['claude',id,'eff_named','continue'],{dataDir,env:{...process.env,CLAUDE_CONFIG_DIR:''}})).state,'delivered');
   assert.equal(calls()[0].config_env,claudeConfig);
+  // The turn gets the session's HOME even when it named a config folder and the runner's HOME is the bridge home.
+  assert.equal(calls()[0].home,record.home);
+  // A record from before config_explicit existed keeps naming its folder; the next check-in from the session rewrites it.
+  const legacy={...record}; delete legacy.config_explicit; delete legacy.home;
+  fs.writeFileSync(path.join(dataDir,'wake','sessions',`${s.pid}.json`),JSON.stringify(legacy));
+  resetCalls();
+  assert.equal((await resumeRun(['claude',id,'eff_legacy','continue'],{dataDir,env:{HOME:home,PATH:process.env.PATH,FAKE_CLAUDE_LOG:callLog}})).state,'delivered');
+  assert.equal(calls()[0].config_env,claudeConfig);
   // HOME is not the bridge home here, so an inherited DALAN_CALLER_HOME is ignored.
   assert.equal(wake.callerHome({HOME:'/h/real',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/stale'}),'/h/real');
   assert.equal(wake.callerHome({HOME:'/h/bridge',DALAN_HOME:'/h/bridge',DALAN_CALLER_HOME:'/h/real'}),'/h/real');

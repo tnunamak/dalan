@@ -90,8 +90,9 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   // Start claude as the session was started. CLAUDE_CONFIG_DIR only if the session named one (a record from before the flag
   // did): an explicit value changes where Claude Code reads its login (on macOS a different Keychain entry). Otherwise the
   // session's own HOME, with CLAUDE_CONFIG_DIR removed.
+  // Either way the turn gets the session's own HOME, so its tools (git, gh, ssh) see the owner's files, not the bridge home.
   const named=explicit!==false&&configDir, {CLAUDE_CONFIG_DIR:_inherited,...base}=env;
-  const childEnv=named?{...base,CLAUDE_CONFIG_DIR:configDir}:{...base,...(home&&path.isAbsolute(home)?{HOME:home}:{})};
+  const childEnv={...base,...(home&&path.isAbsolute(home)?{HOME:home}:{}),...(named?{CLAUDE_CONFIG_DIR:configDir}:{})};
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null;
   const sawMarker=markerWatcher(file,from,marker);
