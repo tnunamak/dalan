@@ -78,7 +78,10 @@ const ownerAbandoned=hold=>typeof hold?.reason==='string'&&hold.reason.startsWit
 export function ownerAbandonRoute(store,hold) {
   const pool=poolOf(hold),policy=retirementPolicy(store,pool),review=openReviewFor(store,hold);
   const declare=hold.fence_refused==='worker_unmediated_effects_undeclared'?` If ${pool} cannot act outside Dalan, declaring unmediated_effects: false in its worker record lets the next lease sweep free it on the fence.`:'';
-  const proof=`Its lane stays held until the host proves the run stopped or the run releases the job itself; then the job is requeued.${declare}`;
+  // W1-46b: a native protocol run has no release tool and never a fence basis; only a stop observation (observe_stop) proves its stop.
+  const proof=store.isProtocolJob(hold.request_id)
+    ?'Its lane stays held until a stop observer enrolled for this run reports that it stopped (observe_stop); then the job is requeued. If no observer is enrolled for it, only retirement frees it.'
+    :`Its lane stays held until the host proves the run stopped or the run releases the job itself; then the job is requeued.${declare}`;
   if(!policy.enabled) return `${proof} Retiring a held run without proof is off for ${pool} (it is off by default), so abandoning it again is refused.`;
   if(!review) return `${proof} No retirement review could be opened for it (${pool} already has ${policy.max_pending} pending), so it cannot be retired now.`;
   const blocker=retirementBlocker(store,review,hold,policy,{ignoreCooling:true});

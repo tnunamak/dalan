@@ -4522,7 +4522,10 @@ export class Store {
     const abandoned=hold?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`);
     return hold&&abandoned?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'The owner abandoned this run and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). Its grant has ended and it cannot take the job back. The job and its lane stay held and are not offered to another run.',
-      remedy:'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
+      remedy:(this.isProtocolJob(claim.request_id)
+        ?'The job is requeued and its lane freed when a stop observer enrolled for this run reports that it stopped (observe_stop). '
+        :'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). ')+
+        'To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
     :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
       remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
@@ -6292,8 +6295,9 @@ export class Store {
     // (the fence, or recorded stop proof) the grant ends now and the lane is held exactly as at a lease expiry (above): the run's
     // calls are refused and cannot revive it, and only stop proof (the lease sweep then requeues the job) or the owner's explicit
     // retirement (v3 line 120: abandon again, or retire) frees the lane. With a basis, the basis is recorded below and the job requeues.
-    // A native protocol job keeps its own abandon (its fixed deadline gates the successor, v3:195); it is not covered here yet.
-    const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.isProtocolJob(id)&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
+    // W1-46b: a native protocol job is covered too. Its grant ends now (its fixed deadline no longer gates the successor; the hold does,
+    // until stop proof, the run's own release, or retirement), and its fence is never a release basis (fenceRefusal native_protocol_job).
+    const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
     if(ownerAbandon&&!this.expiredEpochReleasable(old)) {
       const why=`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`;
       this.endLeaseNowInTransaction(id,old.claim_id);
@@ -6338,7 +6342,8 @@ export class Store {
     this.lifecycle(id,'queued',actor,'requeued',null);
     if(this.isProtocolJob(id)) {
       this.advanceProtocolRevisionInTransaction(id);
-      this.protocolEventInTransaction(id,expired?'expired':'abandoned',{reason},old.epoch);
+      // W1-46b: an epoch the owner abandoned is reported as abandoned when it is finally requeued, not as expired.
+      this.protocolEventInTransaction(id,expired&&!ownerHeld?'expired':'abandoned',{reason},old.epoch);
     }
     if(openPark(this.db,id)?.state!=='parked') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
     this.updatePickupClock(old.worker);

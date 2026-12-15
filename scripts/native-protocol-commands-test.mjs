@@ -106,13 +106,24 @@ try{
  const successor=claim(p.request_id,'successor',6,'successor',100);
  assert.equal(successor.epoch,2);assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+220);
  assert.throws(()=>claim(p.request_id,'first',1),/stale_authority/);
- // Abandon cannot shorten fixed deadline; explicit resume still needs cessation/expiry.
- store.abandon(p.request_id);
+ // W1-46b (Amendment 1 item 3, Amendment 6): an owner abandon of a live native run is a stop request, never stop proof. Its grant
+ // ends now, and the job and its lane stay held, past the fixed deadline too, until the run's stop is proved, it releases, or the
+ // owner retires it. Nothing is requeued, so the protocol revision does not move until then.
+ const held=store.abandon(p.request_id);
+ assert.equal(held.lane,'held');assert.equal(held.status,'claimed');
+ assert.match(held.note,/observe_stop/);assert.doesNotMatch(held.note,/releases the job/,'a native run has no release tool');
+ assert.equal(store.protocolRevision(p.request_id),7);
+ assert.ok(store.leaseExpired(row(p.request_id)),'its grant has ended');
+ assert.throws(()=>claim(p.request_id,'too-early',7,'third'),/stop_unproved/);
+ now=base+220;
+ assert.throws(()=>claim(p.request_id,'still-held',7,'third'),/stop_unproved/,'the fixed deadline passing is no stop proof');
+ store.sweepStaleLeases();
+ assert.equal(store.get(p.request_id).status,'claimed');
+ store.transaction(()=>store.resolveStopUnprovedInTransaction(p.request_id,successor.claim_id,'stop_proved','observer:fixture'));
+ store.sweepStaleLeases();
  assert.equal(store.protocolRevision(p.request_id),8);
- assert.equal(store.protocolFacts(p.request_id).at(-1).type,'abandoned');
- assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+220);
- assert.throws(()=>claim(p.request_id,'too-early',8,'third'),/claim_busy/);
- now=base+220;const third=claim(p.request_id,'third',8,'third',100);
+ assert.equal(store.protocolFacts(p.request_id).at(-1).type,'abandoned','the owner abandoned it; it did not expire');
+ const third=claim(p.request_id,'third',8,'third',100);
  assert.equal(third.epoch,3);assert.equal(Date.parse(row(p.request_id).lease_deadline_at),base+320);
  // A held native job refuses resume too (stop_unproved); the old run releases, then the next epoch runs to the same fresh deadline.
  now=base+320;assert.throws(()=>store.resume(p.request_id,subject),/stop_unproved/);
