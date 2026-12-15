@@ -11,7 +11,11 @@ import { Store } from '../src/store.mjs';
 import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { W1_DEFAULT_POOL_CAP_K } from '../src/w1-pool.mjs';
-process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
+// The go-live switch is read at call time (w1Live). The proofs above assert W1 caps and order, so they run with it on; the block at the
+// end runs with it off, and the switch is put back as it was.
+const w1Before=process.env.DALAN_W1_LIVE;
+const setW1=on=>{ if(on) process.env.DALAN_W1_LIVE='1'; else delete process.env.DALAN_W1_LIVE; };
+setW1(true);
 
 const MIN=60000, LEASE=60*MIN, CAP=10;
 const root=join(homedir(),'.tmp'), dir=mkdtempSync(join(root,'dalan-w1-pool-'));
@@ -256,4 +260,17 @@ try {
     s.db.close();
   }
   pass('a migrated claim with no recorded worker counts against the pool its job targets');
-} finally { rmSync(dir,{recursive:true,force:true}); }
+
+  // W1 off: the pool cap K is not enforced, so claims keep today's worker limits (the gate is behind w1Live: assertPoolCapacity, poolRoom).
+  setW1(false);
+  {
+    const s=open('pool-off');
+    submit(s,'o1','o2');
+    s.setPoolCap('dot',1,pool(s).generation,'operator');
+    s.claim('o1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    s.claim('o2','dot-run-2','subject_b',CAP,null,'dot','run-2');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM claims WHERE state='active'").get().n,2,'a second claim is granted past K=1 while W1 is off');
+    s.db.close();
+  }
+  pass('with W1 off the pool cap does not refuse a claim');
+} finally { if(w1Before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=w1Before; rmSync(dir,{recursive:true,force:true}); }
