@@ -24,6 +24,8 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-settlement-drain.test.mjs`.
 
+**CI commands:** `node --test scripts/w4-r5-settlement-drain.test.mjs`.
+
 | Exact test | Deciding fixture facts |
 | --- | --- |
 | `PoisonDeadlineRowBlocksDrain` | Inject trusted-envelope/invalid-business and ordinary notice collision in the oldest row followed by more than B_i rows. Crash before/after savepoint and outer commit, lose reply, replay. Fault acknowledgement and one stable intent commit together, no ordinary effect survives; no released fence, no cross-tenant disclosure. A genuinely unreadable envelope or failed fault commit cannot be reported as proved. |
@@ -43,6 +45,8 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-clock-watchdog.test.mjs`.
 
+**CI commands:** `node --test scripts/w4-r5-clock-watchdog.test.mjs`.
+
 - `DrainLoopSilentDeath`: no loop, blocked transaction, lost independent watchdog or unverified cancellation, then oldest-first recovery. Verify typed refusal, original clock/fence, no claim of an alert or externally stopped effect without evidence.
 - `HeartbeatWithoutDrain`: commit heartbeat counters with an outstanding due row. Independently observed oldest-due age/no distinct removals must fail closed; a truly empty, scoped committed round is healthy.
 - `ClockCreepExpiresEarly`: successive small drift, equality, forward jump, rollback and ambiguous reboot. No early expiry, no acceptance after possible cutoff, no moving original bound. Simulated elapsed monitor cannot supply authority time.
@@ -56,6 +60,8 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-returning-poll.test.mjs`.
 
+**CI commands:** `node --test scripts/w4-r5-returning-poll.test.mjs`.
+
 - `RenewedBindingMissesBlockedRow`: same authorized continuity reaches last eligible row within the configured (unmeasured) test bound; changed class/audience, lost continuity, unsupported actor and stale grant do not reopen.
 - `ReturningPollPreservesOriginalDeadlineAndOrder`: late poll, exhausted scan budget, other entitled jobs and an already changed epoch; no extension, lost cursor, priority skipping, duplicate offer or seat allocation.
 - `ReturningPollDoesNotDiscloseBlockedMetadata`: foreign or unattributed shared requester never sees blocked IDs, tenant presence, underlying paths or typed other-tenant reasons; no effect or claim can follow a read.
@@ -68,6 +74,8 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-artifact-horizon.test.mjs`.
 
+**CI commands:** `node --test scripts/w4-inputs.test.mjs`, `node --test scripts/w4-source-anchors.test.mjs`. The named exact command is a proposed file that is not built; these shipped tests run this gate in CI.
+
 - `InputEvictedMidJob`: too-short retention, eviction before stage, live authority revoked before a modeled launch and during unresolved-effect fixture; no replay, substitution, publication or renewal, original duration and protection retained.
 - `InputGenerationAndConfinedMediaAreExact`: equal-byte new grant invalidates old binding. Check same basename, wrong media, invalid typed-entry descriptors, alias and unsupported execution profile are scoped refusals, not ambient reads. The regular fixture can be read only with exact matching digest/size and current entitlement.
 
@@ -79,9 +87,13 @@ Gates 1 and 2 run in production for the single tenant of v3 Amendment 2 (one own
 
 **Exact command:** `node --test scripts/w4-r5-restore-revision.test.mjs`.
 
+**CI commands:** `node --test scripts/w4-restore.test.mjs`. The named exact command is a proposed file that is not built; these shipped tests run this gate in CI.
+
 - `RestoreResurrectsSettledRow`: stale backup before normal/fault terminal decision and accepted outbox; exact protected history, refusal when absent, no old operation or fence replay, overdue originals drain before reopening.
 - `WitnessGapBeforeAcknowledgment`: crash after local Store commit but before durable external advance, then restore old snapshot with pending witness. No outward acceptance and no apparently clean rewind; exact reconciled commit can be acknowledged once only.
 - `OldWriterStillRunningCannotCommit`: old writer holds an old snapshot while the externally admitted incarnation advances; each attempted old write is denied by the external fence, not a local boolean.
 - `SuccessorRevisionCapacityRefusalUntyped`: full original partition refuses the new linked successor with its own typed reason and unchanged original receipt. Exact retry can reserve a new token only when current authority and spare capacity are proved. No partial admission, old grant reuse or budget implication.
+
+The `CI commands` lines are the gate list `scripts/w4-gates.test.mjs` checks against `scripts/test-segments.json`: every command must be in the manifest, and the gates must appear in this order.
 
 A build receipt must bind the actual SHA, independently verified test environment, exact test names, commands, expected-failure controls and requested verdict scope. A passing mock is not wall-clock service qualification, physical stop, usable result delivery, or production readiness. Do not advance those claims without the sibling evidence and explicitly scoped route qualification.
