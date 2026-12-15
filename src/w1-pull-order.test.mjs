@@ -158,7 +158,7 @@ test('two workers acquiring one order at the same moment: exactly one grant', as
   const losers = results.filter(r => r.error);
   assert.equal(winners.length, 1, JSON.stringify(results));
   assert.equal(losers.length, 1, JSON.stringify(results));
-  assert.match(losers[0].error, /already acquired|assignment not found|database is locked|busy/);
+  assert.match(losers[0].error, /already acquired|assignment not found|allocation_contended|database is locked|busy/);
   const workers = profile();
   const reopened = new Store(f.file, { workers, destinationProfile: () => workers, capacity: 10, now: () => start });
   try {

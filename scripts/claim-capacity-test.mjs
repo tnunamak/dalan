@@ -253,9 +253,9 @@ try {
         assert.deepEqual(current(),before,mode+' refusal must not mutate the old grant');
         assert.equal(s.liveWorkerClaims('dot'),1,mode+' refusal must leave the occupant holding the slot');
         s.finish('occupying_b',b.claim_id,'completed','done','done','subject_b');
-        if(mode==='regrant') {
-          // v3 W1.1 (lines 191, 193; audit ruling): the expired grant used up its queue position, so its rotation takes a
-          // new tail sequence and the older waiting job is served first.
+        {
+          // v3 W1.1 (lines 191, 193; audit ruling): the expired grant used up its queue position, so its rotation (the claim route) or
+          // its Store.resume (W1-08 gap C) takes a new tail sequence and the older waiting job is served first.
           assert.equal(JSON.parse((()=>{ try { reactivate(); } catch(error) { return error.message; } return '{}'; })()).error,'allocation_order');
           assert.deepEqual(current(),before,'a chooser refusal must not mutate the old grant');
           const c=grant(s,'waiting_c','subject_c','served-first');
@@ -266,7 +266,7 @@ try {
         if(mode==='regrant') assert.equal(renewed.resumed,true,'exercise rotateIdleClaim, not plain reclaim');
         assert.notEqual(renewed.claim_id,a.claim_id);
         assert.equal(s.liveWorkerClaims('dot'),1);
-        if(mode==='resume') assert.throws(()=>grant(s,'waiting_c','subject_c','when-a-occupies'),full);
+        if(mode==='resume') { submit(s,'waiting_d'); assert.throws(()=>grant(s,'waiting_d','subject_c','when-a-occupies'),full); }
         s.finish('expired_a',renewed.claim_id,'completed','done','done','subject_a');
         assert.equal(s.liveWorkerClaims('dot'),0);
         assert.equal(s.laneState('subject_c','dot',6,CAP).free_lanes,1,'finish frees exactly one lane');
