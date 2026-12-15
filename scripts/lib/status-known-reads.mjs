@@ -84,7 +84,7 @@ export const KNOWN_READS = [
     reason: "free-lane count on the claim path (Store.freeLanes, run directly by the test): scans unresolved stop-unproved holds; 84 rows live 2026-12-15; a known cost kept visible here until it is bounded" },
   { table: "policy_work_orders", cache: null, sql: "SELECT request_id FROM policy_work_orders WHERE state='queued' AND json_extract(routing,'$.deadline_at')<=? ORDER BY json_extract(routing,'$.deadline_at'),rowid LIMIT ?",
     reason: "timer read while idle: queued policy work orders with a deadline (pull-queue sweep, index policy_work_scan on state); 6 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
-  { table: "w1_debt_reviews", cache: null, sql: "SELECT * FROM w1_debt_reviews WHERE state='open' ORDER BY cutoff_at,review_id LIMIT ?",
+  { table: "w1_debt_reviews", cache: null, sql: "SELECT * FROM w1_debt_reviews WHERE state='open' ORDER BY cutoff_at,rowid LIMIT ?",
     reason: "timer read while idle: open W1 debt reviews (index w1_debt_reviews_one_open); 3 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
   { table: "stop_unproved_holds", cache: null, sql: "SELECT h.* FROM stop_unproved_holds h WHERE h.resolved_at IS NULL AND NOT EXISTS(SELECT 1 FROM w1_debt_reviews r WHERE r.request_id=h.request_id AND r.claim_id=h.claim_id AND r.held_at=h.held_at) ORDER BY h.held_at LIMIT ?",
     reason: "timer read while idle: open stop-unproved holds, read through the partial index stop_unproved_holds_open, which holds only unresolved rows (stop observer and W1 debt sweeps); 84 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
