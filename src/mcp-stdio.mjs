@@ -548,7 +548,8 @@ async function readCli(command, id, flags = []) {
   return value !== undefined ? { value } : cliError(run, command, id);
 }
 // A continuing offer names its consumer: the explicit choice, else the agent session this server runs in, else the subagent handle.
-const workConsumer = (args, handle) => args.consumer ?? consumerCandidates({ env: process.env })[0] ?? `subagent:${handle}`;
+// With no return route bound (return_to none) the subagent reads through dalan_work_recover, so it is the consumer.
+const workConsumer = (args, handle, delivery) => args.consumer ?? (delivery === 'none' ? undefined : consumerCandidates({ env: process.env })[0]) ?? `subagent:${handle}`;
 const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--peek'] : []);
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
@@ -993,7 +994,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           }
         }
         const delivery=returnRoute(rawArgs.return_to);
-        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
+        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,delivery),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
@@ -1103,7 +1104,7 @@ export async function localRequesterWork(name,args) {
 const tasks = createTaskRoute({
   // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
   // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
-  submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--native-tasks']), readJob, readQuestions,
+  submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--consumer-waits', '--native-tasks']), readJob, readQuestions,
   answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
 });
 
