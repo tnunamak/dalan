@@ -13,6 +13,7 @@ import { materialize, publicationReasonHelp, REFUSED_BEFORE_WRITE } from '../src
 import { headObservation, readJobVerification, readPublication, readPublishedHead, recordPublication, verificationLines } from '../src/forge-verification.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 const only = process.env.READBACK_ONLY ? new Set(process.env.READBACK_ONLY.split(',')) : null;
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-readback-')));
@@ -79,7 +80,7 @@ try {
   const reset = (target = { visibility: 'private' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ...extra }); };
+    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ledger: testLedger(), ...extra }); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);

@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
 const saved={...process.env};
 const work=path.join(root,'work'), bare=path.join(root,'remote.git');
@@ -65,7 +66,7 @@ try {
   const row={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
-    ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{cwd,getCurrent:async()=>r})
+    ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{ledger:testLedger(),cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
   setGrant();
   const published=await answer();
@@ -124,7 +125,7 @@ try {
   const badCheckout=await answer(row,root);
   assert.match(badCheckout,/Not published: could not verify publication/);
   assert.doesNotMatch(badCheckout,/verify checkout failed/);
-  const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{getCurrent:async()=>row});
+  const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),getCurrent:async()=>row});
   assert.match(noDirectory,/Not published: could not verify publication/);
   assert.doesNotMatch(noDirectory,/materialize requires a checkout directory/);
   // Ambiguous push remotes and stale publication authority must fail without losing evidence.
@@ -133,7 +134,7 @@ try {
   assert.match(ambiguous,/Not published: could not verify publication/);
   assert.doesNotMatch(ambiguous,/matching GitHub push URL/);
   git(work,'remote','remove','duplicate');
-  const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
+  const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
   assert.match(stale,/Publication unverified: sealed publication inputs changed/);
   assert.ok(stale.includes('Readback found the prepared commit: '+publishedBranch));
   assert.doesNotMatch(stale,/push only|dalan apply|Published head SHA/);

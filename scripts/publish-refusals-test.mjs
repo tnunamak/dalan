@@ -13,6 +13,7 @@ import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { publisherAttestationFile, publisherCredentialDir, publisherGitEnv, readPublisherCredential } from '../src/publisher-credential.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 // W3-09: the requester states the publication intent at admission, and the bridge freezes it with the owner check plan (v3:551).
 {
@@ -82,7 +83,7 @@ try {
     report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
-  const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ...extra });
+  const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra });
   const refusedShape = (value, refusal, label) => {
     assert.equal(value.outcome, REFUSED_BEFORE_WRITE, label + ': outcome'); assert.equal(value.refusal, refusal, label + ': cause');
     assert.equal(value.patch_available, true, label + ': the patch is kept');
@@ -137,8 +138,18 @@ try {
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   {
     const drafts = () => fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, before = drafts();
-    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true });
+    // W3-17: the owner's choice is allowed, but never silent: it is on the ledger record as consent and in the result.
+    const consentLedger = testLedger();
+    const branchOnly = await publish(makeRow('refuse_branchonly_1', regular, { publication: 'draft' }), regular, { branchOnly: true, routeQualified: () => true, ledger: consentLedger });
     assert.equal(branchOnly.published, true); assert.ok(!branchOnly.pr_url); assert.equal(drafts(), before, '--branch-only opens no draft');
+    assert.equal(branchOnly.owner_narrowing, 'owner chose branch-only; the requester asked for a draft', 'W3-17 the result shows the narrowing');
+    const consent = (await consentLedger.show(branchOnly.operation)).observations.filter(o => o.kind === 'owner_consent');
+    assert.equal(consent.length, 1, 'W3-17 the ledger holds the owner consent for this intent');
+    assert.deepEqual({ ...consent[0].data, note: undefined }, { consent: 'branch_only', declared: 'draft', published: 'branch', note: undefined });
+    // A branch-only request that the requester declared as branch has no narrowing, so no consent is invented.
+    const plainLedger = testLedger();
+    const plain = await publish(makeRow('refuse_branchonly_2', regular, { publication: 'branch' }), regular, { branchOnly: true, routeQualified: () => true, ledger: plainLedger });
+    assert.equal(plain.owner_narrowing, undefined); assert.equal((await plainLedger.show(plain.operation)).observations.filter(o => o.kind === 'owner_consent').length, 0);
   }
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   {

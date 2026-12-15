@@ -12,6 +12,7 @@ import { readPublication, verificationEvidence } from '../src/forge-verification
 import { validateStewardPolicy } from '../src/steward-policy.mjs';
 import { baseAdvanceOf } from '../src/steward-cli.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-moved-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -61,7 +62,7 @@ try {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, ...extra });
+  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, ledger: testLedger(), ...extra });
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const nothingPushed = async (promiseOrResult, label) => {
     const before = pushes(), made = drafts().length;

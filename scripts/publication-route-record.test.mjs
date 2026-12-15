@@ -10,6 +10,7 @@ import {createHash} from 'node:crypto';
 import {materialize} from '../src/patch-apply.mjs';
 import {publicationRouteDecision, publicationRouteQualified, stateProblems, PUBLICATION_ROUTE_FILE} from '../qualification/publication-routes.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publication-route-gate-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -62,7 +63,7 @@ const publish = (file, { publication = 'draft', ...extra } = {}) => {
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}};
-  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ...extra});
+  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ledger: testLedger(), ...extra});
 };
 
 test('a record with no receipts refuses publication with route_unqualified and makes no git push or gh call', async () => {

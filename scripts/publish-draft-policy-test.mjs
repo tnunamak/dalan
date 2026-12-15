@@ -12,6 +12,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { readPublication, verificationEvidence } from '../src/forge-verification.mjs';
 import { readMaterializeGrant, materializeDecision } from '../src/patch-apply.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-draft-')));
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -61,7 +62,7 @@ try {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, ...extra });
+  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, ledger: testLedger(), ...extra });
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const nothingPushed = async (promiseOrResult, label) => {
     const before = pushes(), made = drafts().length;
@@ -102,7 +103,8 @@ try {
   assert.equal(pushes(), writesBefore, 'no push'); assert.equal(drafts().length, 0, 'no draft');
   assert.equal(remoteBranches(), branchesBefore, 'no new branch');
   // ...unless the owner separately chose branch-only.
-  assert.equal((await publish(makeRow('draft_required_2'), { requireDraft: true, branchOnly: true })).pr_url, null);
+  const narrowed = await publish(makeRow('draft_required_2'), { requireDraft: true, branchOnly: true });
+  assert.equal(narrowed.pr_url, null); assert.match(narrowed.owner_narrowing ?? '', /owner chose branch-only; the requester asked for a draft/, 'W3-17 the narrowing is shown, not silent');
 
   // 5. Drafts need a qualified, fenced route (v3:447, v3:476 as amended: one owner service, one gh login). A route that is not
   //    qualified, or a gh with more than one github.com login, publishes the branch only with the reason named, and a request that

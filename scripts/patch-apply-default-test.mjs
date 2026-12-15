@@ -12,6 +12,7 @@ import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
 import { buildResultText } from '../src/acp-bridge.mjs';
 import { publisherRemote } from '../src/publisher-credential.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 // BEGIN isolated pre-open permission check
 {
@@ -177,7 +178,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
-    id: selected.request_id, got: selected, grantFile: 'fixture-only', dryRun, approve, standingOnly,
+    id: selected.request_id, got: selected, grantFile: 'fixture-only', dryRun, approve, standingOnly, ledger: testLedger(),
     download: () => { events.push('download'); return bytes; },
     recheck: () => {
       const current = structuredClone(selected);

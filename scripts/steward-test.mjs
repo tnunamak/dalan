@@ -15,6 +15,7 @@ import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-steward-test-'));
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -1583,7 +1584,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }

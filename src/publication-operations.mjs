@@ -195,10 +195,22 @@ export function createPublicationOperations({ db, clock, transaction }) {
       }
       if (rankOf(op) !== 3) return refuse(rankOf(op) > 3 ? 'draft_already_dispatched' : 'stage_order', { op: view(op) });
       if (now >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
-      db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=? WHERE op_id=?")
+      // Each new claim of the same intent raises the epoch; it never goes down and nothing resets it (v3 Amendment 8, W3-42/48).
+      db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=?,epoch=epoch+1 WHERE op_id=?")
         .run(op.stage, randomUUID(), now + PUBLICATION_CLAIM_MS, op.op_id);
       op = get(op.op_id);
       return { ok: true, claim: op.claim_id, epoch: op.epoch, op: view(op) };
+    }),
+
+    // The recheck made immediately before a send (v3 Amendment 8: epoch recheck is mandatory; takeover stays disabled). Granted only while
+    // this exact claim, at this exact epoch, is still the current one and the lease has not lapsed. Writes nothing but the lapse itself.
+    check: input => transaction(() => {
+      let op = get(input?.op_id);
+      if (!op) return refuse('no_operation');
+      op = sweep(op);
+      if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
+      if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
+      return { ok: true, epoch: op.epoch, op: view(op) };
     }),
 
     // The outcome of the one send under a claim. `sent` means the forge answered positively; `unknown` means no answer or a lost one.
@@ -249,12 +261,22 @@ export function createPublicationOperations({ db, clock, transaction }) {
           const promote = !op.terminal && (['reserved_draft', 'dispatched_draft'].includes(op.stage) || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
           if (promote) db.prepare("UPDATE publication_operations SET stage='observed_draft',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL,pr_url=? WHERE op_id=?").run(input.pr_url, op.op_id);
         }
+        // A pull request at this ref with another head or base contradicts the intent: the lineage ends and nothing is sent again (W3-43).
+        if (input.contradicts === true && !exact && !op.terminal && (attributable || op.claim_id)) {
+          setTerminal(op, 'observed_conflict', { stage: 'draft', expected: op.commit_oid, observed: { pr_url: text(input.pr_url, 400) || null, head: isOid(input.head) ? input.head : null, base: text(input.base, 200) || null } });
+        }
         return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
       }
       if (kind === 'provider_nonapplication') {
         // Affirmative provider evidence that a stage did not apply; absence of a record is never this.
         if (!['branch', 'draft'].includes(input.stage) || !text(input.evidence, 300)) return refuse('observation_invalid');
         const revision = appendObservation(op, 'provider_nonapplication', input.stage, { evidence: text(input.evidence, 300) });
+        return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
+      }
+      if (kind === 'owner_consent') {
+        // The owner's own choice to publish less than the requester declared (W3-17). Recorded against this intent; it changes no stage.
+        if (input.consent !== 'branch_only' || input.declared !== 'draft' || input.published !== 'branch') return refuse('observation_invalid');
+        const revision = appendObservation(op, 'owner_consent', null, { consent: 'branch_only', declared: 'draft', published: 'branch', note: text(input.note, 200) });
         return { ok: true, recorded: true, revision, op: view(get(op.op_id)) };
       }
       return refuse('observation_invalid');
