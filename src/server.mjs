@@ -799,6 +799,14 @@ function withoutOwnerEvidence(response) {
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!OWNER_EVIDENCE_FIELDS.includes(key)));
   return {...kept,...(response.report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
 }
+// What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
+// output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
+const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','artifacts','checks','pr_preflights'];
+function withheldFromOtherConnection(response,withheld) {
+  if(!withheld) return response;
+  const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
+  return {...kept,report:null,result_withheld:'This result was made under an earlier connection for this worker. A new pairing does not open it; the owner can read it with dalan get.'};
+}
 function publicWorkerGet(response) {
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
@@ -2305,9 +2313,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
       // A claim row stays 'active' after finish; the grant ends when the job leaves 'claimed' or the claim is no longer active.
       const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
+      // v3 W6.1: no role change opens a committed result. A built-in connection reads a report only if it made the claim; a later
+      // pairing of the same worker name does not. The key is the pairing's connection_id (from its grant), which a refreshed token
+      // and a new MCP session keep. A claim recorded before connections were (connection_id NULL) matches no connection, so it
+      // fails closed. The owner recovers the result through owner authority, not here.
+      const otherConnection=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
       const slot=store.workerSlotFacts(row,worker,subject);
-      return {...publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?

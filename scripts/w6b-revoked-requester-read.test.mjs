@@ -39,7 +39,7 @@ async function pairWithRefresh(bridge, worker) {
   return { vendor, access: tokens.body.access_token, refresh: tokens.body.refresh_token };
 }
 
-test('revoking an OAuth client connection stops every result read it had; the owner still reads the committed result', async t => {
+test('revoking an OAuth client connection stops every result read it had, re-pairing the worker does not reopen it, and the owner still reads the committed result', async t => {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6b-revoked-read-'));
   const bridge = new Bridge(root, { lark: {} });
   t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -81,9 +81,45 @@ test('revoking an OAuth client connection stops every result read it had; the ow
   const refreshed = await client.vendor.refresh(client.refresh);
   assert.ok(refreshed.status >= 400 && !refreshed.body.access_token, `refresh after revoke mints no token (status ${refreshed.status})`);
 
+  // (3b) a role change opens no read (v3 W6.1): the owner pairs the same worker name again. The new connection works, but the
+  // result committed under the revoked connection stays closed to it.
+  const again = await pairWithRefresh(bridge, 'lark');
+  const fresh = await call(bridge, again.access, 'get', reads.get);
+  assert.equal(fresh.status, 200, fresh.text);
+  assert.doesNotMatch(fresh.text, /committed result/, 'a new connection for the same worker reads the revoked connection\'s result');
+  assert.match(fresh.text, /result_withheld/, 'the new connection is told why the result is not shown');
+  const shown = JSON.parse(fresh.text);
+  assert.equal(shown.report, null);
+  for (const key of ['progress', 'late_evidence', 'worker_runs', 'artifacts', 'checks', 'pr_preflights']) assert.equal(shown[key], undefined, `${key} of the earlier connection's work is shown`);
+
   // (4) the owner path is unchanged.
   const owner = await admin(bridge, 'GET', `/get?id=${id}&peek=1`, undefined, cap);
   assert.equal(owner.status, 200, owner.text);
   assert.equal(owner.json.report.result, 'committed result');
   assert.equal(bridge.sql('SELECT result FROM reports WHERE request_id=?', id)[0].result, 'committed result');
+});
+
+test('the connection that made a result keeps reading it after a reconnect: a refreshed token and a new MCP session', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6b-own-read-'));
+  const bridge = new Bridge(root, { lark: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  const client = await pairWithRefresh(bridge, 'lark');
+  const id = 'req_w6b_38_own';
+  const submit = await admin(bridge, 'POST', '/submit', { consumer: 'owner-digest', worker: 'lark', delivery: 'none', owner_token: 'owner-token-w6b-38-own',
+    assignment: { schema_version: 1, request_id: id, brief: 'own read', inputs: [], expected_output: 'answer', execution_scope: 'read-only' } });
+  assert.equal(submit.status, 200, submit.text);
+  const claim = await bridge.tool(client.access, 'claim', { request_id: id, claimant: 'lark', acquisition_id: 'b38own', lease_ms: 60000 });
+  assert.equal(claim.error, false, claim.text);
+  const fin = await bridge.tool(client.access, 'finish', { request_id: id, claim_id: JSON.parse(claim.text).claim_id, outcome: 'completed', summary: 'done', result: 'own committed result' });
+  assert.equal(fin.error, false, fin.text);
+
+  // Reconnect: refresh for a new access token, then read on a fresh MCP session (no session id carried over).
+  const refreshed = await client.vendor.refresh(client.refresh);
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  assert.notEqual(refreshed.body.access_token, client.access, 'the refresh minted a new access token');
+  const own = await call(bridge, refreshed.body.access_token, 'get', { request_id: id });
+  assert.equal(own.status, 200, own.text); assert.equal(own.error, false, own.text);
+  assert.match(own.text, /own committed result/, 'the same connection reads its own result after a reconnect');
+  assert.doesNotMatch(own.text, /result_withheld/);
 });
