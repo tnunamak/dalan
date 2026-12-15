@@ -9,7 +9,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { W1_DISCOVERY_N_SOURCE, w1DiscoveryQualification } from './w1-chooser.mjs';
-process.env.DALAN_W1_LIVE = '1'; // asserts W1 reporting (the W1 go-live switch, src/w1-chooser.mjs w1Live)
+// The go-live switch is read at call time (w1Live), so each test sets it for itself and restores it after: never at load.
+function withW1(t, on) {
+  const before = process.env.DALAN_W1_LIVE;
+  if (on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+}
 
 const start = Date.parse('2026-12-15T00:00:00Z');
 function fixture(t, capacity = 3) {
@@ -29,6 +34,7 @@ const domain = store => store.w1AllocationStatus().domains.find(d => d.pool === 
 const code = fn => { try { fn(); return 'ok'; } catch (error) { return error.code ?? error.message; } };
 
 test('W1-12: the queued positions of a domain never exceed the settlement capacity, and discovery reports that bound as N', t => {
+  withW1(t, true);
   const f = fixture(t, 3);
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   assert.equal(code(() => f.submit(f.store, 'q4')), 'settlement_capacity_full', 'the next submit past N is refused');
@@ -42,7 +48,8 @@ test('W1-12: the queued positions of a domain never exceed the settlement capaci
   assert.equal(d.discovery.max_slices_to_target, 2 * d.discovery.max_slices_per_pass);
 });
 
-test('W1-12: a capacity cut below the queue never lowers N below the positions the domain holds', t => {
+test('W1-12: a capacity cut below the queue reports unqualified (queued_exceeds_capacity) and never inflates N', t => {
+  withW1(t, true);
   const f = fixture(t, 3);
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   f.store.db.close();
@@ -51,10 +58,19 @@ test('W1-12: a capacity cut below the queue never lowers N below the positions t
   const d = domain(cut);
   assert.equal(d.queued, 3);
   assert.equal(d.discovery.capacity, 2);
-  assert.equal(d.discovery.n, 3, 'N covers what is queued now');
+  assert.equal(d.discovery.qualified, false, 'N = capacity does not bound the 3 queued positions, so no bound is claimed');
+  assert.equal(d.discovery.state, 'discovery_unqualified');
+  assert.equal(d.discovery.reason_code, 'queued_exceeds_capacity');
+  assert.equal(d.discovery.n, undefined, 'N is not inflated to the queue');
+  // Once the queue is back within the capacity the same domain qualifies again, with N = the capacity exactly.
+  cut.cancel('q3');
+  assert.equal(domain(cut).queued, 2);
+  assert.equal(domain(cut).discovery.qualified, true);
+  assert.equal(domain(cut).discovery.n, 2);
 });
 
 test('W1-12: with no readable capacity the profile reports discovery_unqualified and makes no bounded claim', t => {
+  withW1(t, true);
   const f = fixture(t, 3);
   f.submit(f.store, 'q1');
   f.store.settlement = { status: () => ({}) };
@@ -65,4 +81,49 @@ test('W1-12: with no readable capacity the profile reports discovery_unqualified
   assert.equal(d.discovery.max_slices_per_pass, undefined);
   assert.deepEqual(w1DiscoveryQualification({ capacity: null }).state, 'discovery_unqualified');
   assert.deepEqual(w1DiscoveryQualification({ capacity: 0 }).qualified, false);
+});
+
+// Review 3 P2-1: with the go-live switch off no chooser runs and no bounded scan is enforced, so /status must not promise one.
+test('W1-12: with the go-live switch off the discovery report is unqualified (w1_not_live); with it on and a readable cap it qualifies', t => {
+  const f = fixture(t, 3);
+  f.submit(f.store, 'q1');
+  withW1(t, false);
+  const off = domain(f.store).discovery;
+  assert.deepEqual({ qualified: off.qualified, state: off.state, reason_code: off.reason_code, n: off.n }, { qualified: false, state: 'discovery_unqualified', reason_code: 'w1_not_live', n: undefined });
+  withW1(t, true);
+  const on = domain(f.store).discovery;
+  assert.deepEqual({ qualified: on.qualified, state: on.state, n: on.n }, { qualified: true, state: 'discovery_qualified', n: 3 });
+  assert.equal(w1DiscoveryQualification({ capacity: 3, live: false }).qualified, false);
+});
+
+// Review 3 P2-2: work-order admission (PullQueue.submit) reserves no settlement envelope and `queued` counts assignments only, so a
+// pull domain cannot prove N. It reports unqualified; no admission cap is added.
+test('W1-12: a pull (work-order) domain reports discovery_unqualified (pull_orders_unbounded) while an ordinary domain qualifies with N = capacity', t => {
+  withW1(t, true);
+  const f = fixture(t, 3);
+  f.submit(f.store, 'q1');
+  const pull = f.store.w1PullDomain('dot', 'worker');
+  f.store.db.prepare('INSERT INTO w1_domain_pointer(domain,next_index,generation) VALUES(?,0,1)').run(pull);
+  const domains = f.store.w1AllocationStatus().domains;
+  const pulled = domains.find(d => JSON.stringify([d.pool, d.profile]) === pull);
+  const ordinary = domains.find(d => JSON.stringify([d.pool, d.profile]) !== pull && d.pool === 'dot');
+  assert.ok(pulled && ordinary, 'both domains are reported');
+  assert.deepEqual({ q: pulled.discovery.qualified, state: pulled.discovery.state, reason_code: pulled.discovery.reason_code, n: pulled.discovery.n },
+    { q: false, state: 'discovery_unqualified', reason_code: 'pull_orders_unbounded', n: undefined });
+  assert.deepEqual({ q: ordinary.discovery.qualified, n: ordinary.discovery.n, capacity: ordinary.discovery.capacity }, { q: true, n: 3, capacity: 3 });
+});
+
+// P3-2: /status reads the settlement once; the report reuses the snapshot it is handed.
+test('W1-12: w1AllocationStatus reuses a settlement snapshot instead of reading the settlement again', t => {
+  withW1(t, true);
+  const f = fixture(t, 3);
+  f.submit(f.store, 'q1');
+  let reads = 0;
+  const real = f.store.settlement.status.bind(f.store.settlement);
+  f.store.settlement.status = () => { reads++; return real(); };
+  const d = f.store.w1AllocationStatus({ settlement: { capacity: 5 } }).domains.find(x => x.pool === 'dot');
+  assert.equal(reads, 0, 'the handed snapshot is used');
+  assert.equal(d.discovery.n, 5);
+  f.store.w1AllocationStatus();
+  assert.equal(reads, 1, 'without one it reads the settlement itself');
 });

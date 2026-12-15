@@ -25,7 +25,7 @@ import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, co
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
-import { TRUST } from './execution.mjs';
+import { TRUST, EXECUTIONS } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration } from './pre-migration-backup.mjs';
 import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
@@ -5809,7 +5809,7 @@ export class Store {
       .run(choice.domain,(choice.index+1)%W1_SERVICE_RING.length,id,choice.service_sequence??null,this.stamp());
   }
   // Read-only view for dalan status: per domain, the pointer, the discovery pass and the head.
-  w1AllocationStatus() {
+  w1AllocationStatus({settlement=null}={}) {
     const domains=new Map();
     const add=key=>{
       if(!domains.has(key)) {
@@ -5830,11 +5830,16 @@ export class Store {
     }
     for(const row of this.db.prepare('SELECT * FROM w1_scan').all())
       add(row.domain).scan={state:'scan_in_progress',high_water:row.high_water,cursor:row.cursor,slices:row.slices,pass_started_at:row.pass_started_at};
-    // R2 (refined): N is the W4 settlement capacity; a profile that cannot read one is discovery_unqualified.
+    // R2 (refined): N is the W4 settlement capacity; a profile that cannot read one is discovery_unqualified. `settlement` is the
+    // snapshot /status already read, so one status call serves both.
     let capacity=null;
-    try { capacity=this.settlement.status().capacity; } catch { capacity=null; }
+    try { capacity=(settlement??this.settlement.status()).capacity; } catch { capacity=null; }
     const {m}=this.w1DiscoveryLimits();
-    for(const entry of domains.values())entry.discovery=w1DiscoveryQualification({capacity,queued:entry.queued,m,s:W1_DISCOVERY_MIN_SLICE_S});
+    // A pull (work-order) domain is keyed (worker, execution, work_order); its key is a hash, so recognise it by recomputing each pool's pull keys.
+    const pullKeys=new Set();
+    for(const entry of domains.values())for(const execution of EXECUTIONS)pullKeys.add(this.w1PullDomain(entry.pool,execution));
+    const live=w1Live();
+    for(const [key,entry] of domains)entry.discovery=w1DiscoveryQualification({capacity,queued:entry.queued,pull:pullKeys.has(key),live,m,s:W1_DISCOVERY_MIN_SLICE_S});
     return {ring:[...W1_SERVICE_RING],domains:[...domains.values()]};
   }
   // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.
