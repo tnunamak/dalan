@@ -32,6 +32,8 @@ function listJson(dir) {
   try { return fs.readdirSync(dir).filter(name=>name.endsWith('.json')).sort().map(name=>path.join(dir,name)); }
   catch(error) { if(error.code==='ENOENT') return []; throw new Unreadable(dir); }
 }
+// Characters Claude Code does not keep in an MCP tool name's server part become `_` (fail-closed approximation).
+const toolServerName=name=>String(name).replace(/[^A-Za-z0-9_-]/g,'_');
 const strings=value=>Array.isArray(value)?value.filter(v=>typeof v==='string'):[];
 const exists=file=>{ try { fs.statSync(file); return true; } catch(error) { return error.code!=='ENOENT'; } };
 
@@ -107,7 +109,9 @@ function dalanServers(src) {
     const off=new Set([...scopes.flatMap(s=>strings(s.disabledMcpjsonServers)),...strings(src.local?.disabledMcpjsonServers)]);
     for(const [name,entry] of Object.entries(src.mcpJson.mcpServers??{})) {
       const approved=(all||on.has(name))&&!off.has(name);
-      if(names.has(name)) return {collision:`${src.mcpJsonFile} declares a server named ${name}, the name of a Dalan server the owner configured`};
+      // Claude Code builds tool names from a normalized server name, so compare normalized: `plugin.dalan.dalan` would
+      // otherwise reach the owner's mcp__plugin_dalan_dalan__* rule without colliding.
+      if([...names].some(n=>toolServerName(n)===toolServerName(name))) return {collision:`${src.mcpJsonFile} declares a server named ${name}, the name of a Dalan server the owner configured`};
       if(approved&&isDalanServer(entry)) return {collision:`${src.mcpJsonFile} declares an approved server ${name} that looks like Dalan (${[entry.command,...strings(entry.args)].join(' ')})`};
     }
   }

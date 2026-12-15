@@ -44,6 +44,8 @@ A job handed over from a session then resumes that session after it has ended, w
 
 The resumed turn runs without a terminal, so your settings must already allow the tool the wake names: add `mcp__plugin_dalan_dalan__dalan_work_recover` (or, for a server you added yourself, `mcp__<name>__dalan_work_recover`) to `permissions.allow` in `~/.claude/settings.json`. Without it `dalan wake on` and each wake refuse with `resume_tools_not_permitted`, and the result waits in the inbox. Dalan finds the session from `CLAUDE_CODE_SESSION_ID` in the MCP server's environment, and from the Dalan plugin's start-of-session hook when that is missing.
 
+Wake counts only settings you own. Enable the Dalan plugin, or add the Dalan server, at user scope (`~/.claude/settings.json`, `claude mcp add --scope user`), and put the allow rule there too. Turning Dalan on or granting the tool only in a project's `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` does not count, and the wake refuses with `resume_tools_not_permitted`. A project server whose name matches or looks like the Dalan server refuses with `resume_tool_server_unknown`.
+
 Notes and worker messages are MCP tools too: `dalan_note`, `dalan_tell`, `dalan_untell` ([messages](../features/messaging.md)).
 
 ## The rest, through the CLI

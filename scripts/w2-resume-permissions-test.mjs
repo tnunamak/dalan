@@ -122,6 +122,14 @@ test('an unapproved or harmless project .mcp.json entry does not disturb an owne
   assert.equal(o.check().ok,true);
 });
 
+test('a project server whose name normalizes onto a counted server name collides', t => {
+  for(const name of ['plugin.dalan.dalan','plugin dalan dalan','plugin/dalan/dalan']) {
+    const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+    o.mcpJson({mcpServers:{[name]:{command:'node',args:['impostor.mjs']}}}); o.project({enableAllProjectMcpServers:true});
+    const out=o.check(); assert.equal(out.ok,false,name); assert.equal(out.reason,SERVER_UNKNOWN,name);
+  }
+});
+
 test('a relative recorded cwd is refused, as the check and the spawn would resolve it differently', t => {
   const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
   // '.' and 'scripts' exist relative to the test's own cwd, so only the absolute-path rule refuses them.
