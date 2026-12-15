@@ -97,6 +97,20 @@ test('(h) two live sessions and the hook record each find their own session',asy
   await a.end(); await b.end(); await c.end();
 });
 
+test('a session started without CLAUDE_CONFIG_DIR is recorded under its own HOME, not the bridge home, and can be woken',async()=>{
+  // The CLI swaps HOME for the bridge home. Claude Code keeps this session under the caller's ~/.claude, so the record must too.
+  const id='3c1f2a90-5b7e-4d21-9a3c-2f6e8b1d4c70', callerHome=path.join(root,'caller-home');
+  const dir=path.join(callerHome,'.claude','projects','proj'); fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,`${id}.jsonl`),JSON.stringify({type:'user',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
+  const s=await session(null,[{hook:id}],{HOME:callerHome,CLAUDE_CONFIG_DIR:''});
+  assert.match(s.out.hook,/recorded/);
+  const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
+  assert.equal(record.config_dir,path.join(callerHome,'.claude'));
+  assert.equal(record.transcript_path,path.join(dir,`${id}.jsonl`)); assert.equal(record.transcript_seen,true);
+  await s.end();
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId:id}).state,'active');
+});
+
 test('(a) a job from a session that then exits wakes it once, with the effect id, and the receipt is recorded',async()=>{
   wakeOn(true); resetCalls();
   const s=await session('ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',[{transcript:'ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',at:'2026-01-01T00:00:00.000Z'},{probe:true}]);

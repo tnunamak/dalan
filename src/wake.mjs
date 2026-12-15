@@ -54,7 +54,9 @@ export function processAlive(pid,start) {
 }
 
 // --- session records -------------------------------------------------------------------------------------------------
-const claudeHome=env=>env.CLAUDE_CONFIG_DIR||path.join(env.HOME||os.homedir(),'.claude');
+// The config folder of the Claude Code process that called us. The CLI swaps HOME for the bridge home, so the caller's own HOME
+// comes from DALAN_CALLER_HOME, set by bin/dalan.mjs just before the swap.
+export const claudeHome=env=>env.CLAUDE_CONFIG_DIR||path.join(env.DALAN_CALLER_HOME||env.HOME||os.homedir(),'.claude');
 /** Find the transcript of a session under a Claude Code config folder. Returns {file,compressed} or null. */
 export function locateTranscript(configDir,sessionId) {
   try {
@@ -90,7 +92,7 @@ export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
 /** Called by the SessionStart hook (through `dalan wake record`): the session this Claude Code process now runs. */
 export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=null,configDir=null,env=process.env,now=Date.now()}) {
   if(!Number.isSafeInteger(pid)||!claudeSession(sessionId)) throw new Error('invalid session record');
-  const config=configDir||null;
+  const config=configDir||claudeHome(env);
   const absolute=value=>typeof value==='string'&&path.isAbsolute(value)&&value.length<4096?value:null;
   const found=config&&locateTranscript(config,sessionId);
   // A caller may only name a transcript that Claude Code itself would write: <config>/projects/**/<session>.jsonl. A cwd must exist.
