@@ -57,7 +57,7 @@ test('a grant revoked after a tool call still holds the lapsed epoch (fails with
   assert.equal(s.markWorkerExposure('dot', 'call_tool_write'), 1, 'the tool edge committed the mark before dispatch');
   const marked = row(s, 'revoked');
   assert.ok(marked.effect_exposed_at);
-  assert.deepEqual(JSON.parse(marked.effect_exposed_basis), { edge: 'call_tool_write', tools: ['fixture_publish'] });
+  assert.deepEqual(JSON.parse(marked.effect_exposed_basis), { edge: 'call_tool_write', tools: ['fixture_publish'], kinds: { fixture_publish: 'command' } });
   revoke(s, 'fixture_publish');
   assert.equal(s.outsideEffectTools(marked).length, 0, 'the live check no longer sees any tool');
   clock.now += HOUR + MIN;
