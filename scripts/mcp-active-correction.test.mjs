@@ -118,3 +118,19 @@ test('an action inside the assignment is refused before sending, with where it b
   }
   assert.deepEqual(sent.filter(p=>p==='/submit'),[]);
 });
+
+test('every consumer and action refusal from the bridge reaches the requester as typed advice',async t=>{
+  for(const code of ['action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed']) {
+    const route=createRequesterWorkRoute({credential:()=>owner,call:async(path)=>{
+      if(path==='/status') return {owner_features:{continuing_subagents:1,active_correction:1}};
+      if(path.startsWith('/subagent?'))return {subagent_id:handle,work:[],next:0};
+      throw {kind:'http',http_status:400,request_certainty:'declined',code,error:`${code}: fixture refusal`};
+    }});
+    const r=(await handleFrame({jsonrpc:'2.0',id:11,method:'tools/call',params:{name:'dalan_work_correct',
+      arguments:{subagent_id:handle,prior_request_id:old,assignment:{...assignment('fixture-typed-'+code.replaceAll('_','-'),'Choose Birch.'),schema_version:2},action:'Read the label.'}}},{requesterWork:route})).result;
+    assert.equal(r.isError,true,code);
+    assert.equal(r.structuredContent.cause_code,code,code);
+    assert.equal(r.structuredContent.request_certainty,'declined',code);
+    assert.equal(r.structuredContent.requester_advice[0].acceptable,'yes_after_fix',code);
+  }
+});
