@@ -71,10 +71,10 @@ export function parseWorkerPublished(result) {
     const value=match[2].trim();
     if(out.length>=8) throw refuse('worker_published_invalid','report at most 8 published items');
     if(match[1]==='PR') {
-      if(!PR_URL.test(value)) throw refuse('worker_published_invalid','a PR line must be a github.com pull request URL');
+      if(!PR_URL.test(value)) break; // not a report line: the report ends here
       out.push({kind:'pull_request',ref:null,url:value});
     } else {
-      if(value.length>300||/[\s\u0000-\u001f\u007f]/.test(value)) throw refuse('worker_published_invalid','a Branch line must be one branch name');
+      if(value.length>300||/[\s\u0000-\u001f\u007f]/.test(value)) break; // not one branch name: the report ends here
       const full=value.startsWith('refs/')?value:`refs/heads/${value}`;
       if(`${full}/`.startsWith(RESERVED_PUBLISHER_NAMESPACE)||full==='refs/heads/dalan/v1')
         throw refuse('worker_published_reserved_ref','a worker may not report a ref in the reserved publisher namespace (refs/heads/dalan/v1/); report the branch it actually used');

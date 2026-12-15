@@ -274,6 +274,20 @@ test('A12-2 every job that is not eligible is told to return the sealed patch an
   assert.equal(pushes(readonly),false);
 });
 
+test('A12-3 an ordinary result is never read as a push report: an unguided job is not refused or labelled, and a guided job\'s non-report line ends the report',t=>{
+  for(const [name,options] of Object.entries({'setting off':{setting:false},'job did not ask':{ask:null}})) {
+    const {store,id}=pushFixture(t,{...options,id:'a12_plain_'+name.replace(/\W/g,'_')});
+    const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-plain');
+    store.finish(id,claim.claim_id,'completed','Patch sealed.','Branch: fix login redirect\nBranch: dalan/v1/'+id+'\nPR: #123 fixes it\nPatch sealed.','local-principal',null,'helper');
+    assert.equal(store.get(id).status,'finished',name);
+    assert.deepEqual(store.get(id).worker_published,[],name+': nothing is recorded as pushed');
+  }
+  const {store,id}=pushFixture(t,{ask:'owner',grant:null,id:'a12_guided_loose_01'});
+  const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-loose');
+  store.finish(id,claim.claim_id,'completed','Patch sealed.','Branch: worker/helper/'+id+'\nBranch: foo (pushed)\nPR: not-a-url\nPatch sealed.','local-principal',null,'helper');
+  assert.deepEqual(store.get(id).worker_published.map(item=>item.ref),['worker/helper/'+id],'the report ends at the first line that is not one');
+});
+
 test('A12-3 what a worker reports it pushed is recorded as worker_published, never verified, never in the ledger, and a reserved ref is refused',t=>{
   const {store,id}=pushFixture(t,{ask:'owner',grant:null});
   const claim=store.claim(id,'helper','local-principal',2,null,'helper','acq-a12');
@@ -282,7 +296,6 @@ test('A12-3 what a worker reports it pushed is recorded as worker_published, nev
   for(const ref of ['dalan/v1/'+id,'refs/heads/dalan/v1/'+id,'dalan/v1/deep/er','refs/heads/dalan/v1']) {
     assert.throws(()=>finish(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
   }
-  assert.throws(()=>finish('PR: not-a-url\nx'),{code:'worker_published_invalid'});
   assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,0,'a refused finish stores no report');
   assert.equal(store.db.prepare('SELECT count(*) n FROM worker_published').get().n,0);
   const url='https://github.com/owner/example/pull/12',branch=`worker/helper/${id}`;

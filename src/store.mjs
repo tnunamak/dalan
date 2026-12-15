@@ -7046,9 +7046,10 @@ export class Store {
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
-    // v3 Amendment 12: a branch or pull request the worker reports. A ref in the reserved publisher namespace refuses the finish
-    // before anything is stored, so the worker reports again without it. Only an implementation job can report one.
-    const workerPublished=a.execution_scope==='implementation'?parseWorkerPublished(result):[];
+    // v3 Amendment 12: a branch or pull request the worker reports. Only a job whose guidance let the worker push is read for one;
+    // any other result is ordinary text, never refused or labelled. A ref in the reserved publisher namespace refuses the finish
+    // before anything is stored, so the worker reports again without it. A cancelled job's finish is late evidence and is kept as is.
+    const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)?parseWorkerPublished(result):[];
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
