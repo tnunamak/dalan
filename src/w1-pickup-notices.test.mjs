@@ -169,6 +169,26 @@ test('a re-queued job is a new pickup attempt with its own episodes',t=>{
   assert.equal(h.d.evidence.unsent().map(e=>e.pickup_id).join(),String(second.id),'the second attempt pages on its own; the first closed healthy');
 });
 
+// Review P2-2 (W1-38): the carry applies only to a job that was never granted in between. A job that stalled 190 s, dropped out of
+// eligibility, was granted directly by a poll (no wake row), lapsed and was queued again is a new attempt: it starts at zero.
+test('a job granted between its ineligible closure and its next wake does not inherit the old wait or the open notice',t=>{
+  const h=fixture(t);
+  h.wake();h.poll(2);h.advance(190*S);h.poll(2);h.scan();
+  assert.deepEqual(h.episodes().map(e=>e.stage),['180s'],'the 180 s notice is open and unsent');
+  h.d.closePickup('job1','not_eligible',h.at());
+  h.advance(10*S);
+  h.d.claim({requestId:'job1',claimId:'c1',worker:'dot',at:h.at(),bound:BOUND,observable:true}); // a direct grant: no wake, no pickup row
+  h.advance(3600*S);                                                                              // the lease lapses and the job is queued again
+  h.wake();
+  const row=h.row();
+  assert.equal(row.carried_wait_ms,0,'a granted job carries no earlier wait');
+  assert.equal(row.episode_no,1);
+  assert.equal(h.A(),0,'queued 0 s ago: no wait');
+  assert.equal(h.d.evidence.unsent().length,0,'the old 180 s notice is not moved onto the new attempt');
+  h.scan();
+  assert.equal(h.episodes().filter(e=>e.pickup_id===row.id).length,0,'and no episode is open for a job queued 0 s ago');
+});
+
 test('terminal settlement closes open episodes without a healthy mark',t=>{
   const h=fixture(t);
   h.wake();h.advance(PICKUP_NOTICE_THRESHOLDS_MS['180s']);h.scan();
