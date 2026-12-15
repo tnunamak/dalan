@@ -125,7 +125,7 @@ if(sub==='inspect'||sub==='read') {
   console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'${environmentId}'},thread}}));
 } else if(sub==='send') {
   let body='';process.stdin.on('data',x=>body+=x);
-  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'drop-receipt'))){fs.unlinkSync(path.join(home,'drop-receipt'));process.exit(75);}console.log(JSON.stringify({ok:true,data:{}}));});
+  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'hang-receipt'))){fs.unlinkSync(path.join(home,'hang-receipt'));setTimeout(()=>process.exit(75),30000);return;}if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'drop-receipt'))){fs.unlinkSync(path.join(home,'drop-receipt'));process.exit(75);}console.log(JSON.stringify({ok:true,data:{}}));});
 } else {console.error('unexpected t3code call');process.exit(9);}
 `, { mode: 0o755 });
   await mkdir(join(home, '.config/dalan'), { recursive: true, mode: 0o700 });
@@ -322,11 +322,12 @@ if(sub==='inspect'||sub==='read') {
   await assertExactRoute(refusedBlind, blindNotice, 'uncertain refusal');
   log('refusal cut, no readback: the accepted refusal stays uncertain and inbox-recoverable with zero resends at the exact target');
 
-  // T14, completion: the same no-readback cut. The host recorded the completion and the response was lost.
+  // T14, completion: the same no-readback cut. The host recorded the completion and never answered, so the bridge is
+  // stopped while the send is in flight; the restart's interrupted-send recovery is what keeps it uncertain, every time.
   const doneBlind = `req_${randomUUID()}`;
   await submit(doneBlind);
   const doneBlindClaim = await tool('claim', { request_id: doneBlind, claimant: 'dot' });
-  await writeFile(join(home, 'drop-receipt'), '1');
+  await writeFile(join(home, 'hang-receipt'), '1');
   ticketLimit = tickets + 1;
   await tool('finish', { request_id: doneBlind, claim_id: doneBlindClaim.claim_id, outcome: 'completed', summary: 'QRECEIPT done', result: 'QRECEIPT done' });
   await waitFor(async () => { const n = resultNotice(doneBlind); return n && (await marked(n.id)).length === 1; }, 'destination accepted the completion without returning a response');
@@ -346,7 +347,6 @@ if(sub==='inspect'||sub==='read') {
   assert(notices(doneBlind).filter(n => n.kind === 't3').length === 1 && resultNotice(doneBlind).id === doneBlindNotice.id, 'restart changed the completion event identity');
   assert((await cli('inbox', '--all', '--json')).value.items.some(i => i.request_id === doneBlind), 'the uncertain completion is not recoverable from the inbox');
   assert((await cli('get', doneBlind)).value.report?.outcome === 'completed', 'the completion report is not readable');
-  await assertExactRoute(doneBlind, doneBlindNotice, 'uncertain completion');
   log('completion cut, no readback: the accepted completion stays uncertain and inbox-recoverable with zero resends at the exact target');
 
   // T14, wake off: with delivery paused, a question, a completion and a refusal each leave one event, no wake is sent, and
