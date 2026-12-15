@@ -10,6 +10,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
+import { unreceiptedByReader, UNREAD_BY_READER_LIMIT } from '../src/consumption.mjs';
+import { formatStatusSummary, unreadByReaderLine } from '../src/status-summary.mjs';
 import { ACTION_MAX_CHARS, ACTION_REQUIRED, admissionConsumer, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { DALAN_VERSION } from '../src/contract-versions.mjs';
@@ -559,6 +561,63 @@ test('status counts finished results with no receipt, per consumer kind, with th
   const now = Date.parse('2026-12-14T00:00:00.000Z') + 120_000;
   const got = store.unreceiptedResults(now);
   assert.deepEqual(got, { session: { count: 2, oldest_age_seconds: 120 }, t3: { count: 1, oldest_age_seconds: 60 }, steward: { count: 1, oldest_age_seconds: 60 }, 'unnamed-legacy': { count: 1, oldest_age_seconds: 60 } });
+});
+
+test('status also counts unread results per named reader, most first, and the rest past the limit as one total', () => {
+  const { store, submit, finish, tick } = makeStore('status-by-reader');
+  finish(submit('req_br_0000000001', 'owner-digest'));
+  tick(60_000);
+  for (const id of ['req_br_0000000002', 'req_br_0000000003', 'req_br_0000000004']) finish(submit(id, 'steward'));
+  finish(submit('req_br_0000000005', 'owner-digest'));
+  finish(submit('req_br_0000000006', 't3:thread-1234567890'));
+  finish(submit('req_br_0000000007', 'session:claude:s1'));
+  const read = submit('req_br_0000000008', 'session:claude:s1'); finish(read);
+  store.receiveResult(read, ['session:claude:s1'], 'get');
+  submit('req_br_0000000009', 'owner-digest');   // queued, not finished: not counted
+  const now = Date.parse('2026-12-14T00:00:00.000Z') + 120_000;
+  assert.deepEqual(unreceiptedByReader(store.db, now, 2), {
+    readers: [{ consumer: 'steward', kind: 'steward', count: 3, oldest_age_seconds: 60 }, { consumer: 'owner-digest', kind: 'owner-digest', count: 2, oldest_age_seconds: 120 }],
+    other: { readers: 2, count: 2 } });
+  const all = store.unreceiptedByReader(now);
+  assert.equal(UNREAD_BY_READER_LIMIT, 10);
+  assert.deepEqual(all.readers.map(r => [r.consumer, r.count]), [['steward', 3], ['owner-digest', 2], ['session:claude:s1', 1], ['t3:thread-1234567890', 1]]);
+  assert.deepEqual(all.other, { readers: 0, count: 0 });
+  // The per-kind counts are unchanged by the per-reader view.
+  assert.deepEqual(store.unreceiptedResults(now), { 'owner-digest': { count: 2, oldest_age_seconds: 120 }, steward: { count: 3, oldest_age_seconds: 60 }, t3: { count: 1, oldest_age_seconds: 60 }, session: { count: 1, oldest_age_seconds: 60 } });
+  const text = formatStatusSummary({ unconsumed_by_reader: unreceiptedByReader(store.db, now, 2) }, { home: '/h' });
+  assert.match(text, /^Unread results by reader: steward 3 \(oldest 1m\), owner-digest 2 \(oldest 2m\), 2 more readers 2$/m);
+  assert.equal(unreadByReaderLine({ readers: [], other: { readers: 0, count: 0 } }), null);
+  assert.doesNotMatch(formatStatusSummary({}, { home: '/h' }), /Unread results by reader/);
+  // /status takes both views from one scan; they match the separate calls.
+  assert.deepEqual(store.unreadStatus(now), { unconsumed_results: store.unreceiptedResults(now), unconsumed_by_reader: all });
+  assert.throws(() => unreceiptedByReader(store.db, now, -1), TypeError);
+});
+
+test('readers with equal counts sort by the older result, then by name; past ten readers the rest are one total; none gives an empty view', () => {
+  const { store, submit, finish, tick } = makeStore('status-by-reader-order');
+  const now = Date.parse('2026-12-14T00:00:00.000Z') + 600_000;
+  assert.deepEqual(store.unreceiptedByReader(now), { readers: [], other: { readers: 0, count: 0 } });
+  finish(submit('req_bo_0000000001', 'steward'));               // oldest of the equal-count readers
+  tick(60_000);
+  finish(submit('req_bo_0000000002', 'owner-digest'));
+  finish(submit('req_bo_0000000003', 'session:claude:b'));
+  finish(submit('req_bo_0000000004', 'session:claude:a'));
+  for (let i = 0; i < 9; i++) finish(submit(`req_bo_00000001${i}`, `subagent:h${i}`));
+  const view = store.unreceiptedByReader(now);
+  assert.deepEqual(view.readers.slice(0, 4).map(r => r.consumer), ['steward', 'owner-digest', 'session:claude:a', 'session:claude:b']);
+  assert.equal(view.readers.length, UNREAD_BY_READER_LIMIT);
+  assert.deepEqual(view.other, { readers: 3, count: 3 });
+  assert.match(unreadByReaderLine(view), /, 3 more readers 3$/);
+});
+
+test('the bridge status carries the unread counts per reader', async () => {
+  const bridge = await bridgeUp('http-status-by-reader');
+  try {
+    const status = await bridge.call('/status');
+    assert.equal(status.status, 200);
+    assert.deepEqual(status.body.unconsumed_by_reader, { readers: [], other: { readers: 0, count: 0 } });
+    assert.deepEqual(status.body.unconsumed_results, {});
+  } finally { await bridge.stop(); }
 });
 
 test('the bridge refuses a version 2 job with no action, stores a given one, and keeps version 1 without one', async () => {

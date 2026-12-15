@@ -70,6 +70,15 @@ export function ownerUnseenLine(unseen,{cli='dalan'}={}) {
   const oldest=Number.isFinite(age)?` (oldest ${age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d'})`:'';
   return `Owner alerts not seen: ${parts.join(', ')}${oldest}${UNSEEN_WHY[unseen.reason]?` - ${UNSEEN_WHY[unseen.reason]}`:''}; run \`${cli} inbox\``;
 }
+const shortAge=age=>age<3600?Math.max(1,Math.round(age/60))+'m':age<172800?Math.round(age/3600)+'h':Math.round(age/86400)+'d';
+// One line naming whose finished results nobody has taken in yet, most first. Null when every result was taken in.
+export function unreadByReaderLine(byReader) {
+  const readers=byReader?.readers??[];
+  if(!readers.length) return null;
+  const parts=readers.map(r=>`${terminalSafeLine(r.consumer)} ${r.count} (oldest ${shortAge(r.oldest_age_seconds)})`);
+  if(byReader.other?.readers>0) parts.push(`${byReader.other.readers} more reader${byReader.other.readers===1?'':'s'} ${byReader.other.count}`);
+  return `Unread results by reader: ${parts.join(', ')}`;
+}
 // One plain line per delivery route: how far it is proven and what it can read back.
 export const routeLine=route=>`Route ${terminalSafeLine(route.name)}: ${route.qualification==='qualified'?'qualified route':'compatibility route'}, ${terminalSafeLine(route.summary)}`;
 
@@ -102,6 +111,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
   }
+  const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
+  if(unreadLine) lines.push(unreadLine);
   const use = status?.use_states;
   if (use?.finished > 0) lines.push(`Finished jobs, last ${use.window_days} days (${use.finished}): ${use.stale} stale, ${use.unread} unread, ${use.fetched} fetched, ${use.verified} verified, ${use.landed} landed, ${use.used} used${use.used_revision_unknown ? ` (${use.used_revision_unknown} without a revision)` : ''}`);
   // A wake held because its parent stopped is invisible in the queue counts: it left the send queue and waits for the parent.

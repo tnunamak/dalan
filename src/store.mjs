@@ -61,7 +61,7 @@ import {migrateW2Installation} from './w2-installation.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {assertSameConsumer,shownDecision} from './consumer.mjs';
 import {migrateW2HostReceipt} from './w2-host-receipt.mjs';
-import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults} from './consumption.mjs';
+import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
@@ -7115,6 +7115,8 @@ export class Store {
   // is accepted by rule (DD5) unless someone already decided it. A patch is never decided here: apply, merge and close decide it.
   receiveResult(id,readers,path) { return this.transaction(() => this.receiveInTransaction(id,readers,path)); }
   unreceiptedResults(now=Date.now()) { return unreceiptedResults(this.db,now); }
+  unreceiptedByReader(now=Date.now()) { return unreceiptedByReader(this.db,now); }
+  unreadStatus(now=Date.now()) { return unreadStatus(this.db,now); }
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length) return null;
