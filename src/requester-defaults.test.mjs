@@ -6,6 +6,7 @@ import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
 import { isCommitSha } from './assignment-input.mjs';
+import { validPrBase } from './publication-binding.mjs';
 
 const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
@@ -15,8 +16,10 @@ function fallbackFixture(gitRows, ghReply = null) {
   const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8');
   const importLine = "import { execFile } from 'node:child_process';";
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
+  const baseImport = "import { validPrBase } from './publication-binding.mjs';";
   assert.equal(source.split(importLine).length, 2);
   assert.equal(source.split(shaImport).length, 2);
+  assert.equal(source.split(baseImport).length, 2);
   const calls = [];
   const execFile = (file, args, _options, callback) => {
     calls.push([file, ...args]);
@@ -25,8 +28,8 @@ function fallbackFixture(gitRows, ghReply = null) {
     callback(reply === null ? new Error('fixture command unavailable') : null, reply);
   };
   const resolve = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
-    { execFile, isCommitSha, process: { env: {} } },
+    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
+    { execFile, isCommitSha, validPrBase, process: { env: {} } },
   );
   return { calls, resolve };
 }
@@ -231,10 +234,11 @@ test('a repository named by a branch is pinned to its commit before it is sent',
     { revision: 'abc' },
     { kind: 'repo', repo: 'o/r', ref: 'main', note: 'x' },
   ], { resolve: pin });
+  // A branch name is pinned to its commit and kept beside it as base_ref, the branch the work was made on (W3-09, W3-11).
   assert.deepEqual(inputs, [
-    { github_repo: 'o/r', base_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA, base_ref: 'main' },
     { github_repo: 'o/r', base_sha: 'c'.repeat(40) },
-    { github_repo: 'o/r', base_sha: SHA, head_sha: SHA },
+    { github_repo: 'o/r', base_sha: SHA, head_sha: SHA, base_ref: 'main' },
     { github_repo: 'o/r', base_sha: SHA },
     // Not a repository entry this tool can read: passed on for the bridge to refuse with its fix.
     { revision: 'abc' },
@@ -265,7 +269,7 @@ test('a full SHA in uppercase is lowercased; a pin that is not a string is left 
   assert.equal(filled.length, 0);
   // Mixed: one resolved, one already pinned; an unresolvable one fails the whole list, so nothing partial is sent.
   const mixed = await pinRepositoryInputs([{ github_repo: 'o/r', base_sha: 'main' }, { github_repo: 'o/r', base_sha: upper }], { resolve: async () => SHA });
-  assert.deepEqual(mixed.inputs, [{ github_repo: 'o/r', base_sha: SHA }, { github_repo: 'o/r', base_sha: SHA }]);
+  assert.deepEqual(mixed.inputs, [{ github_repo: 'o/r', base_sha: SHA, base_ref: 'main' }, { github_repo: 'o/r', base_sha: SHA }]);
   await assert.rejects(pinRepositoryInputs([{ github_repo: 'o/r', base_sha: upper }, { kind: 'repo', repo: 'o/r', ref: 'gone' }],
     { resolve: async () => { throw Object.assign(new Error('nope'), { code: 'base_unresolved' }); } }), { code: 'base_unresolved' });
   const top = await completeRequest({ repo: 'o/r', base: upper }, { resolve: pin });

@@ -181,9 +181,10 @@ test('admission freezes owner requirements, rejects unauthorized checks, and kee
       const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
       finish(store,id,claim);
     }
-    assert.equal(store.get('pre_plan').report.delegated_result.requirements,undefined);
+    // A job admitted with no check plan still has its publication policy frozen at admission (W3-11), and no plan.
+    assert.deepEqual(store.get('pre_plan').report.delegated_result.requirements,{base_advance:'allow_same_ref'});
     assert.deepEqual(store.get('frozen').report.delegated_result.requirements,{
-      plan:{id:'pinned',version:1,checks:['unit']},acceptance:['acceptance']
+      base_advance:'allow_same_ref',plan:{id:'pinned',version:1,checks:['unit']},acceptance:['acceptance']
     });
   } finally {store.db.close();}
 });

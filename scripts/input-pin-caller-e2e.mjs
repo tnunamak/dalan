@@ -74,7 +74,8 @@ try {
     const run = cliSubmit(id, job(id, inputs));
     assert.equal(run.status, 0, run.stdout + run.stderr);
     assert.match(run.stderr, new RegExp(`feature.*${featureSha}`), run.stderr);
-    assert.deepEqual(stored(id)?.inputs, [pinned], id);
+    // The branch the caller named is kept beside the pinned commit as base_ref (W3-09, W3-11).
+    assert.deepEqual(stored(id)?.inputs, [{ ...pinned, base_ref: 'feature' }], id);
   }
 
   // 2. A branch the caller cannot resolve fails locally with a clear message, and nothing is sent.
@@ -90,14 +91,14 @@ try {
   const offered = (await client.callTool({ name: 'dalan_work_offer', arguments: { worker: 'dot', execution: 'none',
     assignment: job('mcp_alias_branch', [{ kind: 'repo', repo: 'test/fixture', ref: 'feature' }]) } }, undefined, { timeout: 60000 })).structuredContent;
   assert.equal(offered.status, 'queued', JSON.stringify(offered));
-  assert.deepEqual(stored('mcp_alias_branch')?.inputs, [pinned]);
+  assert.deepEqual(stored('mcp_alias_branch')?.inputs, [{ ...pinned, base_ref: 'feature' }]);
   assert.ok(offered.filled_in?.some(line => line.includes(featureSha)), JSON.stringify(offered.filled_in));
   const offer = async (request_id, inputs, extra = {}) => (await client.callTool({ name: 'dalan_work_offer', arguments: { worker: 'dot', execution: 'none',
     assignment: { ...job(request_id, inputs), ...extra } } }, undefined, { timeout: 60000 })).structuredContent;
   // The older entry with scope_paths is a repository job too: it is pinned and sent, not refused as having no repository.
   const scoped = await offer('mcp_alias_scoped', [{ kind: 'repo', repo: 'test/fixture', ref: 'feature' }], { scope_paths: ['README.md'] });
   assert.equal(scoped.status, 'queued', JSON.stringify(scoped));
-  assert.deepEqual(stored('mcp_alias_scoped')?.inputs, [pinned]);
+  assert.deepEqual(stored('mcp_alias_scoped')?.inputs, [{ ...pinned, base_ref: 'feature' }]);
   // An older entry whose branch cannot be resolved sends nothing, scoped or not.
   for (const [id, extra] of [['mcp_alias_unknown', {}], ['mcp_alias_unknown_scoped', { scope_paths: ['README.md'] }]]) {
     const refused = await offer(id, [{ kind: 'repo', repo: 'test/fixture', ref: 'no-such-branch' }], extra);
