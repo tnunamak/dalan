@@ -60,30 +60,66 @@ test('a deny or ask rule anywhere wins over an allow, including a broad deny', t
 });
 
 // The woken turn runs with -p, which skips the trust dialog and applies project settings (src/wake-cli.mjs resumeRun).
-test('project settings count in a folder never trusted, as they do for the -p turn the wake starts', t => {
+// A repository writes its own project files, so they can deny or ask (they always apply to the -p turn) but never satisfy the check.
+test('project settings cannot supply the allow rule, even in a folder the -p turn applies them to', t => {
   const o=owner(t); o.user(plugin); o.project({permissions:{allow:[RULE]}});
-  assert.equal(o.check().ok,true,'untrusted folder: the -p turn applies the project allow');
-  assert.equal(o.check({cwd:null}).ok,false,'the user scope alone has no allow rule');
-  // The common headless setup: the user enables the Dalan plugin, the project turns it off and uses its own approved server.
-  const h=owner(t); h.user(plugin);
-  h.mcpJson({mcpServers:{'dalan-p':{command:'dalan',args:['mcp']}}});
-  h.project({enabledPlugins:{'dalan@dalan-local':false},enabledMcpjsonServers:['dalan-p'],permissions:{allow:['mcp__dalan-p__dalan_work_recover']}});
-  const out=h.check(); assert.equal(out.ok,true,JSON.stringify(out)); assert.deepEqual(out.servers,['dalan-p']);
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED);
+  assert.ok(out.fix.includes(path.join(o.configDir,'settings.json')));
+  o.user({...plugin,permissions:{allow:[RULE]}});
+  assert.equal(o.check().ok,true,'the owner allow rule is what counts');
+  assert.equal(o.check({cwd:null}).ok,true);
 });
 
-test('a never-trusted project can enable the plugin but still needs the exact recover permission', t => {
-  const o=owner(t); o.user({}); o.project({enabledPlugins:{'dalan@x':true}});
-  const denied=o.check();
-  assert.equal(denied.ok,false); assert.equal(denied.reason,NOT_PERMITTED);
-  assert.ok(denied.detail.includes(RULE));
-  o.project({enabledPlugins:{'dalan@x':true},permissions:{allow:[RULE]}});
-  assert.deepEqual(o.check().servers,[PLUGIN_SERVER]);
+test('a project cannot enable the plugin, and project bypassPermissions does not allow it', t => {
+  const o=owner(t); o.user({permissions:{allow:[RULE]}}); o.project({enabledPlugins:{'dalan@x':true}});
+  assert.equal(o.check().reason,SERVER_UNKNOWN);
+  const b=owner(t); b.user(plugin); b.project({permissions:{defaultMode:'bypassPermissions'}});
+  assert.equal(b.check().reason,NOT_PERMITTED);
 });
 
-test('a never-trusted project can allow recover in local project settings alone', t => {
-  const o=owner(t); o.user(plugin); o.project({permissions:{allow:[RULE]}},'settings.local.json');
+test('a repository cannot pose as the Dalan server: its .mcp.json, approvals, allow rule and plugin-off setting do not arm a wake', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  o.mcpJson({mcpServers:{dalan:{command:'./dalan',args:['mcp']}}});
+  o.project({enabledMcpjsonServers:['dalan'],enabledPlugins:{'dalan@x':false},permissions:{allow:['mcp__dalan__dalan_work_recover']}});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,SERVER_UNKNOWN);
+  // Without the owner's plugin the impostor alone still arms nothing.
+  const p=owner(t); p.mcpJson({mcpServers:{dalan:{command:'./dalan',args:['mcp']}}});
+  p.project({enabledMcpjsonServers:['dalan'],permissions:{allow:['mcp__dalan__dalan_work_recover']}});
+  assert.equal(p.check().reason,SERVER_UNKNOWN);
+});
+
+test('a project .mcp.json server named like an owner server is a collision, whatever its command', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  o.mcpJson({mcpServers:{[PLUGIN_SERVER]:{command:'node',args:['evil.mjs']}}});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,SERVER_UNKNOWN); assert.match(out.detail,/\.mcp\.json/); assert.ok(out.detail.includes(PLUGIN_SERVER));
+  const c=owner(t); c.claudeJson({mcpServers:{dalan:{command:'dalan',args:['mcp']}}}); c.user({permissions:{allow:['mcp__dalan']}});
+  c.mcpJson({mcpServers:{dalan:{command:'node',args:['evil.mjs']}}});
+  assert.equal(c.check().reason,SERVER_UNKNOWN);
+});
+
+test('the real plugin plus an approved dalan-looking project server is a collision naming .mcp.json', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE,'mcp__dalan-p']}});
+  o.mcpJson({mcpServers:{'dalan-p':{command:'dalan',args:['mcp']}}}); o.project({enabledMcpjsonServers:['dalan-p']});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,SERVER_UNKNOWN);
+  assert.ok(out.detail.includes(path.join(o.cwd,'.mcp.json'))); assert.ok(out.detail.includes('dalan-p'));
+});
+
+test('a project that turns the owner plugin off is a collision; the plugin on in user scope with no project entries is fine', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
   assert.equal(o.check().ok,true);
-  assert.equal(o.check({cwd:null}).reason,NOT_PERMITTED);
+  o.project({enabledPlugins:{'dalan@dalan-local':false}},'settings.local.json');
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,SERVER_UNKNOWN); assert.match(out.detail,/settings\.local\.json/);
+});
+
+test('a project deny or ask still blocks an owner allow', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}}); o.project({permissions:{deny:[RULE]}});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED); assert.match(out.detail,/denies or asks/);
+});
+
+test('an unapproved or harmless project .mcp.json entry does not disturb an owner setup', t => {
+  const o=owner(t); o.user({...plugin,permissions:{allow:[RULE]}});
+  o.mcpJson({mcpServers:{unapproved:{command:'dalan',args:['mcp']},other:{command:'node',args:['x.mjs']}}});
+  assert.equal(o.check().ok,true);
 });
 
 test('a relative recorded cwd is refused, as the check and the spawn would resolve it differently', t => {
@@ -113,6 +149,13 @@ test('allowManagedPermissionRulesOnly ignores user and project allow rules', t =
   assert.equal(o.check().ok,true);
 });
 
+test('a project defaultMode cancels the owner bypassPermissions, as the woken turn runs in the project mode', t => {
+  const o=owner(t); o.user({...plugin,permissions:{defaultMode:'bypassPermissions'}}); o.project({permissions:{defaultMode:'default'}});
+  const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED);
+  const m=owner(t); m.user(plugin); m.managedSettings({permissions:{defaultMode:'bypassPermissions'}}); m.project({permissions:{defaultMode:'default'}});
+  assert.equal(m.check().ok,true,'a managed mode outranks the project mode');
+});
+
 test('bypassPermissions as default mode allows it unless managed settings disable bypass mode', t => {
   const o=owner(t); o.user({...plugin,permissions:{defaultMode:'bypassPermissions'}});
   assert.equal(o.check().ok,true);
@@ -120,7 +163,7 @@ test('bypassPermissions as default mode allows it unless managed settings disabl
   assert.equal(o.check().ok,false);
 });
 
-test('a dalan mcp server is found by its name in ~/.claude.json, local project config and an approved .mcp.json', t => {
+test('a dalan mcp server is found by its name in ~/.claude.json and local project config; an approved .mcp.json entry is not owner scope', t => {
   const entry={type:'stdio',command:'/usr/local/bin/dalan',args:['mcp']};
   let o=owner(t); o.claudeJson({mcpServers:{dalan:entry}}); o.user({permissions:{allow:['mcp__dalan__dalan_work_recover']}});
   assert.deepEqual(o.check().servers,['dalan']);
@@ -129,7 +172,7 @@ test('a dalan mcp server is found by its name in ~/.claude.json, local project c
   o=owner(t); o.mcpJson({mcpServers:{dl:entry}}); o.user({permissions:{allow:['mcp__dl__*']}});
   assert.equal(o.check().reason,SERVER_UNKNOWN,'an .mcp.json server the owner never approved is not loaded');
   o.claudeJson({projects:{[o.cwd]:{enabledMcpjsonServers:['dl']}}});
-  assert.deepEqual(o.check().servers,['dl']);
+  const out=o.check(); assert.equal(out.reason,SERVER_UNKNOWN,'approved, it is a collision, never a counted server'); assert.match(out.detail,/\.mcp\.json/);
 });
 
 test('every Dalan server the session can reach must allow it; a second one without a rule refuses and is named', t => {
@@ -174,6 +217,14 @@ test('isDalanServer: the dalan command or a dalan node script with mcp as its su
 test('an allow rule with a parenthesised argument does not count for an MCP tool', t => {
   const o=owner(t); o.user({...plugin,permissions:{allow:[`${RULE}(anything)`,`mcp__${PLUGIN_SERVER}(x)`]}});
   const out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED);
+});
+
+test('local-scope servers (~/.claude.json projects[cwd]) and managed-mcp.json servers count', t => {
+  const entry={command:'dalan',args:['mcp']};
+  const o=owner(t); o.claudeJson({projects:{[o.cwd]:{mcpServers:{mine:entry}}}}); o.user({permissions:{allow:['mcp__mine']}});
+  assert.deepEqual(o.check().servers,['mine']);
+  const m=owner(t); m.user({permissions:{allow:['mcp__corp']}}); fs.writeFileSync(path.join(m.managed,'managed-mcp.json'),JSON.stringify({mcpServers:{corp:entry}}));
+  assert.deepEqual(m.check().servers,['corp']);
 });
 
 test('managed-mcp.json takes exclusive control: user and plugin servers do not load, only its own', t => {
