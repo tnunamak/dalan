@@ -194,6 +194,28 @@ for(const native of [false,true]) {
   });
 }
 
+// v3:195 and v3:412: a native implementation job past its fixed deadline, held by the server's own sweep, does not continue,
+// but its holder's terminal finish through the real MCP finish is still accepted at its epoch. The finish runs no check and
+// applies no uploaded patch: those would act under a grant that ended at the deadline.
+test('a held native implementation job past its deadline cannot continue but its MCP finish is accepted',{timeout:90000},async t=>{
+  const f=await fixture(t,{native:true}),id='req_native_late_finish',a=f.connect('held-a');await f.submit(id);
+  // A short fixed grant runs out on its own; the server's own sweep then holds it.
+  const claim=await f.rpc(a,'claim',{...f.claimArgs(id),lease_ms:3000});assert.ok(claim.claim_id,JSON.stringify(claim));
+  assert.equal((await f.rpc(a,'list_files',{request_id:id,claim_id:claim.claim_id})).error,undefined);
+  const held=()=>f.row('SELECT resolved_at,fence_refused FROM stop_unproved_holds WHERE request_id=? AND claim_id=?',id,claim.claim_id);
+  for(let i=0;i<600&&!held();i++)await delay(25);
+  assert.equal(held()?.fence_refused,'native_protocol_job','the server sweep held the expired native epoch');
+  const revision=()=>f.row('SELECT revision FROM claim_command_revisions WHERE job=?',id).revision;
+  const progress=await f.rpc(a,'progress',{request_id:id,claim_id:claim.claim_id,note:'still here',command_key:'late-progress',expected_revision:revision()});
+  assert.match(String(progress.error),/lease_expired/,JSON.stringify(progress));
+  const reply=await f.rpc(a,'finish',finishArgs(id,{...claim,revision:revision()},true));
+  assert.ok(reply.receipt_id,JSON.stringify(reply));
+  assert.equal(f.row('SELECT status FROM assignments WHERE request_id=?',id).status,'finished');
+  assert.equal(f.row('SELECT claim_id FROM reports WHERE request_id=?',id).claim_id,claim.claim_id);
+  assert.ok(held().resolved_at,'the finish ends the hold');
+  assert.equal(f.row('SELECT count(*) n FROM check_runs WHERE request_id=?',id).n,0,'no check runs for an ended grant');
+});
+
 // A workspace tool awaits makeRoom (here a held one stands in for a statfs under disk pressure) before its fence.
 for(const change of ['revoke','replace'])
 test('legacy list_files refuses '+change+' during a held makeRoom and creates no worktree',{timeout:90000},async t=>{

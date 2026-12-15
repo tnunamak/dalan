@@ -6428,6 +6428,12 @@ export class Store {
     return done;
   }
   // A committed report retry reads its receipt; the original grant still binds worker and subject, but needs no live lease.
+  // A native protocol epoch past its fixed deadline and held: its only remaining act is its terminal finish (or stop evidence).
+  heldNativeEpoch(id,claimId) {
+    if(!this.isProtocolJob(id)) return false;
+    const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    return !!c&&this.leaseExpired(c)&&!!this.stopUnprovedHold(id,claimId);
+  }
   // finishing: this call is the terminal finish (or its precheck). Only a finish may end a held native epoch.
   assertFinishClaim(id,claimId,subject='local-principal',worker='dot',{finishing=false}={}) {
     const report=this.db.prepare('SELECT claim_id,worker FROM reports WHERE request_id=?').get(id);
