@@ -175,6 +175,31 @@ for (const [name, live] of [
   });
 }
 
+// A long migration is not a failed start: the switch waits for the migration time the rehearsal measured.
+for (const [label, migrationMs, outcome] of [['covers the measured migration', 400, 'updated'], ['without a measured migration keeps the base window', undefined, 'rolled_back']]) {
+  test(`the post-switch health window ${label}`, async t => {
+    const f = fixture(t);
+    f.seams.healthTimeoutMs = 150;
+    f.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true, ...(migrationMs === undefined ? {} : { migration_ms: migrationMs }) });
+    let restarts = 0, switchedAt = 0;
+    f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) switchedAt = performance.now(); };
+    // The candidate migrates for 500 ms after the switch, then answers; the old release answers at once.
+    f.seams.probeService = async () => {
+      if (restarts !== 1) return { version: '1.0.0', catalogs: f.catalogs, schema_version: 82, enable_workspace: false };
+      if (performance.now() - switchedAt < 500) throw new Error('candidate still migrating');
+      return { version: '1.0.1', catalogs: f.catalogs, schema_version: 83, enable_workspace: false };
+    };
+    if (outcome === 'updated') assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+    else await assert.rejects(updateService({ home: f.home }, f.seams), /service health check timed out after 150ms/);
+    assert.equal(f.result().outcome, outcome);
+  });
+}
+test('switchHealthWindow adds the factor times a valid measured migration only', async () => {
+  const { switchHealthWindow, MIGRATION_HEALTH_FACTOR } = await import('../src/service-update.mjs');
+  assert.equal(switchHealthWindow(30_000, { migration_ms: 57_000 }), 30_000 + MIGRATION_HEALTH_FACTOR * 57_000);
+  for (const rehearsal of [undefined, null, {}, { migration_ms: -1 }, { migration_ms: 1.5 }, { migration_ms: '57000' }]) assert.equal(switchHealthWindow(30_000, rehearsal), 30_000, JSON.stringify(rehearsal));
+});
+
 // --- offline migration rehearsal ---
 import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
@@ -192,7 +217,9 @@ test('the candidate migrates a private copy; the copy is deleted and the live da
   seedDatabase(home);
   const before = fs.readFileSync(liveDb(home));
   const result = await rehearseMigration({ home, candidate: root });
-  assert.deepEqual(result, { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  const { migration_ms, ...shape } = result;
+  assert.deepEqual(shape, { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.ok(Number.isSafeInteger(migration_ms) && migration_ms >= 0, 'the rehearsal reports how long the migration took');
   assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
   assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database file is unchanged');
   assert.equal(await rehearseMigration({ home: mk(t), candidate: root }), null, 'no database, nothing to rehearse');
@@ -209,7 +236,9 @@ test('an older-schema database with its storage key present migrates on the copy
   assert.ok(fs.existsSync(`${liveDb(home)}.secrets/storage.key`), 'the storage key is present');
   const before = fs.readFileSync(liveDb(home));
   const result = await rehearseMigration({ home, candidate: root });
-  assert.deepEqual(result, { schema_from: OLD, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  const { migration_ms, ...shape } = result;
+  assert.deepEqual(shape, { schema_from: OLD, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assert.ok(Number.isSafeInteger(migration_ms) && migration_ms > 0, 'the rehearsal reports how long the migration took');
   assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is byte-identical');
   assert.deepEqual(leftovers(home), [], 'no rehearsal folder is left under update-backup/');
 });

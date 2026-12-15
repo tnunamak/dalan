@@ -35,7 +35,7 @@ function runChild(node, args, timeout, dir) {
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
 // has the candidate package migrate and check that copy, then deletes it. The live database and its folder are only read.
-// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true }, or throws.
+// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms }, or throws.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout = TIMEOUT_MS }) {
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
@@ -59,10 +59,13 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     }
     for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
     const schema_from = userVersion(copy);
+    // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
+    const started = performance.now();
     const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout, dir));
+    const migration_ms = Math.max(0, Math.round(performance.now() - started));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
-    return { schema_from, schema_to: out.schema_to, ok: true };
+    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 

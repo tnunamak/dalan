@@ -16,6 +16,14 @@ import { latestRelease as defaultLatest, installRelease as defaultInstall, probe
 // The package this install came from. A fork or renamed package updates itself from its own name.
 const PACKAGE = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
 const HEALTH_TIMEOUT_MS = 30_000;
+// The new release migrates the live database before it answers. The switch waits the base window plus this many times the
+// migration time the rehearsal measured on a copy: the live disk and a loaded host can be slower than the copy. v3 names no
+// figure; 2 is the smallest margin that covers a live start twice as slow as the rehearsal.
+export const MIGRATION_HEALTH_FACTOR = 2;
+export const switchHealthWindow = (baseMs, rehearsal) => {
+  const migrationMs = rehearsal?.migration_ms;
+  return baseMs + (Number.isSafeInteger(migrationMs) && migrationMs > 0 ? MIGRATION_HEALTH_FACTOR * migrationMs : 0);
+};
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 // A receipt names the home it was installed for; the same directory reached through a link is still that home.
@@ -616,7 +624,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
-      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthTimeoutMs);
+      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, switchHealthWindow(healthTimeoutMs, rehearsal));
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
       const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
