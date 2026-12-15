@@ -438,13 +438,13 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     const reason = named.refused === 'short_sha' ? 'The named revision is abbreviated' : 'The named repository is outside the configured allowlist';
     throw refuseNamed(named.refused, reason);
   }
-  if (named?.needs_head && (!build || textOnly)) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+  if (named?.needs_head && textOnly) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
   if (named?.inputs && textOnly) throw refuseNamed('unresolved_repo', 'This worker has no repository access');
   let context, selected = null;
-  if (named?.inputs && !build) {
+  if (explicitRead && named?.inputs && !build) {
     context = named;
-  } else if (build && !textOnly) {
-    ({ context, selected } = await buildRepository(cwd, request.brief, named, options, env, refuseNamed));
+  } else if (!textOnly) {
+    ({ context, selected } = await selectRepository(cwd, request.brief, named, options, env, refuseNamed, build));
   } else {
     context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
   }
@@ -493,13 +493,13 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${localChanges}` };
 }
 
-// The repository a build works in (v3, native-route build input). The brief names repositories with a full-SHA pin, a pull
-// request link or a whole-repository link.
-// 1. If it names the current checkout's repository, or names none, the build uses the current checkout, which must be
-//    clean with HEAD on origin (the caller refuses unpublished work). A pin of that repository must be that HEAD.
+// The repository a build or read works in (v3, native-route build input). The brief names repositories with a full-SHA
+// pin, a pull request link or a whole-repository link.
+// 1. If it names the current checkout's repository, or names none, it uses the current checkout; a build there must be
+//    clean with HEAD on origin (the caller refuses unpublished work) and a build pin of it must be that HEAD.
 // 2. Otherwise it must name exactly one repository: the pin, the pull request head or the default branch, resolved now.
 // Resolution reads only the public commit name; the bridge still checks the pin, scope and worker grant.
-async function buildRepository(cwd, brief, named, options, env, refuseNamed) {
+async function selectRepository(cwd, brief, named, options, env, refuseNamed, build) {
   const resolve = options?.resolveCommit ?? resolveGithubCommit;
   const pinned = async (repo, ref, label) => {
     let sha;
@@ -513,10 +513,13 @@ async function buildRepository(cwd, brief, named, options, env, refuseNamed) {
   const origin = cwd && fs.existsSync(cwd) ? await git(cwd, ['remote', 'get-url', 'origin']) : null;
   const own = origin?.ok ? (options?.repoOf ?? githubRepoOf)(origin.out)?.toLowerCase() : null;
   if (!repos.size || (own && repos.has(own))) {
-    if (named?.needs_head && named.repo.toLowerCase() === own) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+    if (named?.needs_head && named.repo.toLowerCase() === own) {
+      if (build) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+      return pinned(named.repo, `#${named.pr}`, `the head of pull request #${named.pr}`);
+    }
     if (named?.inputs && namedRepo.toLowerCase() === own) {
       const actual = local.inputs[0];
-      if (!actual || local.packBase || local.note || actual.head_sha !== named.inputs[0].head_sha)
+      if (build && (!actual || local.packBase || local.note || actual.head_sha !== named.inputs[0].head_sha))
         throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
       return { context: named, selected: 'pinned' };
     }

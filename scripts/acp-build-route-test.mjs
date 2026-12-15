@@ -100,6 +100,40 @@ test('a build that links another repository works on its default branch, whateve
   } finally { run(other.work, 'reset', '-q', '--hard', 'origin/main'); }
 });
 
+test('a read that links another repository is pinned to it, whatever the current checkout holds', async () => {
+  fs.writeFileSync(join(other.work, 'a.txt'), 'local only\n'); run(other.work, 'commit', '-qam', 'unpushed');
+  try {
+    for (const cwd of [other.work, undefined, join(root, 'missing-dir')]) {
+      const { calls, resolveCommit } = resolver();
+      const brief = 'Repository: github.com/acme/target, base current origin/main.\nReview and explain X.';
+      const { assignment, repositoryContext } = await prepare(cwd, brief, { resolveCommit });
+      assert.deepEqual(calls, [['acme/target', undefined]]);
+      assert.equal(assignment.execution_scope, 'read-only');
+      assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha }]);
+      assert.equal(assignment.brief, brief, 'no repository note or packed local diff');
+      assert.match(repositoryContext, /acme\/target at the default branch commit c{40}\./);
+      assert.match(repositoryContext, /Read-only: the worker answers in text/);
+    }
+  } finally { run(other.work, 'reset', '-q', '--hard', 'origin/main'); }
+});
+
+test('a read that links several other repositories, or one outside the allowlist, is refused', async () => {
+  const { resolveCommit } = resolver();
+  await assert.rejects(prepare(other.work, 'Review github.com/acme/one and github.com/acme/two.', { resolveCommit }), refused('ambiguous_repo'));
+  await assert.rejects(prepare(other.work, 'Review github.com/elsewhere/app.', { resolveCommit }), refused('repo_not_allowed'));
+  await assert.rejects(prepare(other.work, 'Review github.com/acme/excluded.', { resolveCommit }), refused('repo_not_allowed'));
+});
+
+test('a read with no link, or linking the checkout own repository, keeps using the checkout', async () => {
+  const { calls, resolveCommit } = resolver();
+  for (const brief of ['Review and explain X.', 'Review github.com/acme/waspflow and explain X.']) {
+    const { assignment } = await prepare(other.work, brief, { resolveCommit });
+    assert.equal(assignment.execution_scope, 'read-only');
+    assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/waspflow', base_sha: other.head(), head_sha: other.head() }]);
+  }
+  assert.deepEqual(calls, []);
+});
+
 test('an explicit pin or pull request link selects the build base', async () => {
   const { calls, resolveCommit } = resolver();
   const sha = 'd'.repeat(40);
@@ -108,9 +142,10 @@ test('an explicit pin or pull request link selects the build base', async () => 
   const pr = await prepare(other.work, '[dot-build]\nFix the review comments on https://github.com/acme/target/pull/42', { resolveCommit });
   assert.deepEqual(pr.assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha }]);
   assert.deepEqual(calls, [['acme/target', '#42']]);
-  // A read of a pull request link keeps its old refusal: only builds resolve heads.
-  await assert.rejects(prepare(other.work, 'Review https://github.com/acme/target/pull/42', { resolveCommit }), refused('unresolved_repo'));
-  assert.deepEqual(calls, [['acme/target', '#42']]);
+  // A read of a pull request link resolves its head the same way.
+  const readPr = await prepare(other.work, 'Review https://github.com/acme/target/pull/42', { resolveCommit });
+  assert.deepEqual(readPr.assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha }]);
+  assert.deepEqual(calls, [['acme/target', '#42'], ['acme/target', '#42']]);
 });
 
 test('a brief that names the current checkout builds there; a pin cited for reference does not move the build', async () => {
@@ -150,7 +185,7 @@ test('a build that cannot get a published repository is refused at submit with a
 
 test('a read keeps its previous repository rules and says it returns no patch', async () => {
   const { calls, resolveCommit } = resolver();
-  const read = await prepare(other.work, 'Review github.com/acme/target and explain X.', { resolveCommit });
+  const read = await prepare(other.work, 'Review and explain X.', { resolveCommit });
   assert.equal(read.assignment.execution_scope, 'read-only');
   assert.deepEqual(read.assignment.inputs, [{ github_repo: 'acme/waspflow', base_sha: other.head(), head_sha: other.head() }]);
   assert.match(read.repositoryContext, /Read-only: the worker answers in text and changes no files\. For a patch, delegate with role implementation/);
