@@ -994,6 +994,9 @@ async function main() {
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
         if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
+      // Guided order (v3 line 750): a home with no bridge and no worker hears the setup step before any requester refusal below.
+      // A responding bridge is authoritative even if the CLI has no local profile. A retry with a saved receipt skips this.
+      if(!dryRun&&!fs.existsSync(receiptPath(id))&&!workerSetup().configured&&!(await socketListening(socket)))await request('/status');
       // The bridge's own admission rule decides, so the two cannot disagree (v3 lines 59 and 62): before the W1 cutover release a
       // contract-version-1 job with no consumer is sent without one and admitted as unnamed-legacy; from it, it is refused here.
       if(!consumer&&!dryRun&&admissionConsumer(undefined,body.schema_version,!w1LegacyAdmissionClosed())===UNNAMED_LEGACY)
@@ -1019,10 +1022,8 @@ async function main() {
       // workers.json, so a stale CLI profile cannot authorize an assignment.
       let localWorkers=null;
       if(!dryRun&&!fs.existsSync(receiptPath(id))) {
+        // A disconnected unconfigured home was already diagnosed before the requester checks above.
         const {workersFile,configured}=workerSetup();
-        // A responding bridge is authoritative even if the CLI has no local profile.
-        // Before creating an owner receipt, diagnose a disconnected unconfigured home.
-        if(!configured&&!(await socketListening(socket)))await request('/status');
         if(configured||body.inputs.length||routing||revisesGiven||followsGiven||afterGiven)localWorkers=workersFile;
       }
       if(localWorkers) {
