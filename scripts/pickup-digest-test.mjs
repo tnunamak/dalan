@@ -294,15 +294,15 @@ test('more than 200 open pickup rows: the page says "at least"',async t=>{
 
 test('one group send throws: the other groups still page in that tick',async t=>{
   const h=fixture(t);
-  h.add(2,'dot');
+  h.add(2,'first');
   h.add(2,'other');
-  h.sender.mode=(_key,text)=>/worker dot /.test(text)?'throw':'ok';
+  h.sender.mode=(_key,text)=>/worker first /.test(text)?'throw':'ok';
   await h.tick(4);
   assert.equal(h.sender.pages(/worker other /).length,1);
-  assert.equal(h.sender.pages(/worker dot /).length,0);
+  assert.equal(h.sender.pages(/worker first /).length,0);
   h.sender.mode=()=>'ok';
   await h.tick(1);
-  assert.equal(h.sender.pages(/worker dot /).length,1,'the failed group retried the same attempt');
+  assert.equal(h.sender.pages(/worker first /).length,1,'the failed group retried the same attempt');
 });
 
 test('checkAlerts: a legacy boolean sender pages the digest once and sends no per-row page',async t=>{
