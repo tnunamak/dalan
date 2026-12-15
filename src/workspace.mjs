@@ -605,7 +605,10 @@ export function patchEditedFiles(patch) {
     const match=/^diff --git a\/(.+) b\/\1$/.exec(section.split('\n',1)[0]);
     const body=section.search(/^(?:@@ |GIT binary patch)/m);
     if(!match) continue;
-    (/^(?:new file mode|--- \/dev\/null)/m.test(body<0?section:section.slice(0,body))?created:edited).add(match[1]);
+    const head=body<0?section:section.slice(0,body),file=match[1];
+    // Edited in place only with both "--- a/P" and "+++ b/P" and no creation, copy or rename line; anything else is not proof P exists.
+    if(/^(?:new file mode|--- \/dev\/null|copy (?:from|to) |rename (?:from|to) )/m.test(head)) created.add(file);
+    else if(head.split('\n').includes(`--- a/${file}`)&&head.split('\n').includes(`+++ b/${file}`)) edited.add(file);
   }
   for(const file of created) edited.delete(file);
   return edited;

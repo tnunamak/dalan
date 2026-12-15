@@ -72,6 +72,10 @@ try {
   const madeSession='diff --git a/notes/session-log.txt b/notes/session-log.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/session-log.txt\n@@ -0,0 +1 @@\n+x\n';
   assert(!writable('notes/session-log.txt',patchEditedFiles(madeSession)),'a new term-named file stays refused');
   assert(!writable('notes/token.txt',patchEditedFiles(twoSection)),'create-then-edit is a creation, not an in-place edit');
+  const copied='diff --git a/notes/token.txt b/notes/token.txt\nsimilarity index 100%\ncopy from src/plain.js\ncopy to notes/token.txt\n';
+  assert(!writable('notes/token.txt',patchEditedFiles(copied)),'a copy section is a creation, not an in-place edit');
+  assert(!writable('notes/token.txt',patchEditedFiles(copied.replace(/copy/g,'rename'))),'a rename section is a creation, not an in-place edit');
+  assert.deepEqual([...patchEditedFiles(edit)],['src/session-store.js'],'a plain hunk edit still counts');
 
   // An unreadable tree withholds a term-named file rather than exposing it.
   fs.renameSync(path.join(dir,'.git'),path.join(dir,'.git-away'));
