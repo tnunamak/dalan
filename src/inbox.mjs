@@ -88,9 +88,11 @@ export const INBOX_READ_HARD_CAP_MS = 6000;
 // caller re-checks here after building its owned set: past the cap it prints the timeout notice even when
 // nothing is owned, instead of staying silent. A page error is the wall timer only when the cap is exhausted
 // or it carries the dalan.admin_timed_out mark; a bare ETIMEDOUT (a connect timeout) is an ordinary error.
-export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null}) {
+// The same check guards the legacy return and the catch-all, so a slow local walk that then throws, or a
+// legacy answer that lands past the cap, still prints the timeout notice instead of staying silent.
+export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null, legacy = false}) {
   if (nowMs >= capMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
-  if (error) return 'error';
+  if (legacy || error) return legacy ? 'legacy' : 'error';
   return ownedSize === 0 ? 'empty' : 'read';
 }
 export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3,hardCapMs=INBOX_READ_HARD_CAP_MS,originMs}={}) {

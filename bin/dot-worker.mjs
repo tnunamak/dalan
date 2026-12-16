@@ -697,11 +697,11 @@ async function inboxNotice() {
     if(beforeRead==='timeout') return timeoutNotice();
     if(beforeRead==='empty') return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
-    if(read.error&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error})==='timeout') return timeoutNotice();
+    if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
-  } catch(error) { return {notice:null,items:[],error:String(error?.message??error)}; }
+  } catch(error) { return inboxNoticeOutcome({nowMs:performance.now(),ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];

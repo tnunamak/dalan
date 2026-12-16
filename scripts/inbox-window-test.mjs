@@ -27,7 +27,7 @@ for(let i=0;i<OLD_RECEIPTS;i++) await receipt('req_old_resolved_'+i);
 for(const id of jobs.keys()) await receipt(id);
 const state=(id,at)=>({request_id:id,status:'finished',inbox:{target_worker:'dot',brief:'fixture '+id,finished_at:new Date(at).toISOString(),delivered_t3:false,consumed:false,decision:null}});
 
-let reads, recentCalls, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false;
+let reads, recentCalls, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false, legacyPages=false;
 const faux=http.createServer((req,res)=>{
   let data=''; req.on('data',c=>data+=c);
   req.on('end',()=>{
@@ -41,6 +41,7 @@ const faux=http.createServer((req,res)=>{
     if(url.pathname==='/owner-states') {
       reads++;
       if(hangPages) return;
+      if(legacyPages) return send(404,{error:'no such route'});
       const {items}=JSON.parse(data);
       if(failPagesWithout&&!items.some(i=>i.id===failPagesWithout)) return send(503,{error:'fixture page failed'});
       return send(200,{states:items.map(i=>jobs.has(i.id)?state(i.id,jobs.get(i.id)):{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
@@ -52,7 +53,7 @@ await new Promise((ok,bad)=>{faux.once('error',bad);faux.listen(join(dir,'admin.
 const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
 for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});const deadline=setTimeout(()=>c.kill(),10000);deadline.unref();let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>{clearTimeout(deadline);r({code,stdout,stderr,ms:performance.now()-t});});});
-const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;};
+const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;legacyPages=false;};
 // The notice deadline decisions, deterministically on an injected clock: a synchronous receipt walk that
 // crosses the cap with nothing owned still prints the timeout notice, and a bare ETIMEDOUT before the cap
 // (a connect timeout, not the wall timer) does not.
@@ -61,6 +62,11 @@ assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:0}),'e
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('connect timed out'),{code:'ETIMEDOUT'})}),'error');
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('wall timer'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late page error')}),'timeout');
+// A legacy bridge (no error object) or a thrown local-read error after the cap is a timeout too; within
+// budget the legacy outcome and the ordinary error are unchanged.
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,legacy:true}),'timeout');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:1,legacy:true}),'legacy');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late local read failed')}),'timeout');
 try {
   // 0. The session-start notice (`inbox --notice`) is bounded the same way and stays under the hook's 10 s kill.
   // It runs first: a listing by `inbox` marks a job announced, which the notice then skips.
@@ -106,5 +112,10 @@ try {
   const silent=JSON.parse(r.stdout);
   assert.match(silent.notice,/inbox could not be read in time.*dalan inbox/i); assert.ok(silent.error,'the silent bridge is named, not shown as an empty inbox');
   assert.ok(reads>=1);
+  // 6. A legacy bridge within budget keeps its exact notice output: no notice, the predates error.
+  reset(); legacyPages=true;
+  r=await cli('inbox','--notice','--json');
+  assert.equal(r.code,0,r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout),{notice:null,items:[],error:'bridge predates dalan inbox'});
   console.log('PASS inbox window: bounded reads, partial page failure, window honoured');
 } finally { faux.closeAllConnections?.(); await new Promise(r=>faux.close(r)); await rm(parent,{recursive:true,force:true}); }
