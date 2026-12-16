@@ -32,7 +32,7 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
     environment_id:null,target_worker:'fixture-worker',parent_generation:recordedParent,
     report:{outcome:'completed',summary:'Test result.'}};
   let reads=0;
-  const active=()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900});
+  const active=()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900,sessionClass:'terminal',nativeFollower:false});
   const store={
     get:()=>row,paused:()=>false,deliveryAttemptIsCurrent:(_id,id)=>id===started.attempt_id,
     holdDelivery:(id,reason)=>held.set(id,{...terminal,held_kind:terminal.kind,created_at:'1',reason}),

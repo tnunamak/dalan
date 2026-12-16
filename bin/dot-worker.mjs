@@ -1006,7 +1006,7 @@ async function main() {
       // No destination given: the result belongs to the calling session (the session its consumer names), recorded whether or not
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
       let bindingReason=null, keptReceipt=null, wakeIntent=null;
-      try { if(!dryRun) keptReceipt=receipt(id); } catch {}
+      try { keptReceipt=receipt(id); } catch {} // W2cont-R15: a dry-run retry previews the sealed disposition it would keep; reading writes nothing
       if(delivery===null) {
         const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});

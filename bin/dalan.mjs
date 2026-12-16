@@ -92,9 +92,12 @@ if (help) {
   await (await import('../src/try.mjs')).main();
 } else {
   const command = process.argv[2];
-  const trial = path.join(os.homedir(), '.local/share/dalan-trial');
+  // Only needed to point at the trial bridge when DALAN_HOME is unset; os.homedir() throws when
+  // HOME is unset and the uid has no passwd entry (the installation runner starts resume-run so).
+  let trial = null;
+  if (!process.env.DALAN_HOME) { try { trial = path.join(os.homedir(), '.local/share/dalan-trial'); } catch {} }
   // doctor is exempt: it diagnoses a missing bridge home and reports it as a finding.
-  if (!process.env.DALAN_HOME && command && !['help', '--help', '-h', 'paths', 'doctor'].includes(command) && fs.existsSync(path.join(trial, '.dalan-trial'))) {
+  if (trial && command && !['help', '--help', '-h', 'paths', 'doctor'].includes(command) && fs.existsSync(path.join(trial, '.dalan-trial'))) {
     const message = `DALAN_HOME is not set, so "dalan ${command}" does not know which bridge home to use. To use the trial bridge, run this, then run the command again:\n  export DALAN_HOME='${trial.replaceAll("'", "'\\''")}'`;
     const error = { error: message, kind: 'local' };
     const payload = READ_API_COMMANDS.includes(command) ? { schema_version: READ_API_SCHEMA_VERSION, ...error } : error;

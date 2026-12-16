@@ -32,7 +32,7 @@ function fixture({masterEnabled=true,sessionMax=null,ready=()=>offeredAt,clock=(
   const store={get:()=>row,paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,transaction,
     holdDelivery:(id,reason)=>held.set(id,reason),quietDelivery(){},heldDeliveries:()=>[],retireHeld(){},releaseHeld:()=>true};
   const ackLedger={key:(...a)=>JSON.stringify(a),has:k=>entries.has(k),record:k=>entries.add(k)};
-  const active={state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900};
+  const active={state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900,sessionClass:'terminal',nativeFollower:false};
   const deps={store,ackLedger,resumeBridgeHome,resumeCommands:{fixture:command},now:()=>offeredAt,
     inspectResumeSession:async()=>target?target(active):active,runResume:async args=>{calls.push(args);return {state:'delivered'};}};
   const dest=()=>createDestinations(deps).for(parseDelivery(route));

@@ -87,6 +87,9 @@ test('only the first transcript entrypoint can arm a Claude wake',()=>{
     ['0a88d798-dc7b-45dd-a5c3-430c59760012','sdk-cli','cli',true,'non-terminal'],
     // Changed expectation (P2-3): no entrypoint on the first conversation record is unknown, not native-followed.
     ['0a88d798-dc7b-45dd-a5c3-430c59760013',undefined,'cli',undefined,'unknown'],
+    // W2cont-R14: a present-but-null or non-string entrypoint is unknown, not non-terminal.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760014',null,'cli',undefined,'unknown'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760015',42,'cli',undefined,'unknown'],
   ];
   for(const [i,[sessionId,first,latest,nativeFollower,sessionClass]] of cases.entries()){
     const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
@@ -321,7 +324,7 @@ test('(d) a native follow takes no turn: the native route is marked none; if a n
 test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refusal is typed, replays count once, the window lets them go',async()=>{
   wakeOn(true);
   let now=Date.parse('2026-06-01T00:00:00Z'); const clock=()=>now;
-  const active=async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:1});
+  const active=async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:1,sessionClass:'terminal',nativeFollower:false});
   const b=bridge({now:clock,inspect:active,run:async()=>({state:'delivered'})});
   const go=async(id,session,follows)=>{
     const job=await b.submit(id,`resume:claude:${session}`,follows?{follows:{request_id:follows}}:{});

@@ -260,7 +260,7 @@ test('through the real resume destination the installation claims the start once
     ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
     wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
     resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
-    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000,sessionClass:'terminal',nativeFollower:false})});
   const route=`resume:claude:${SESSION}`;
   const job=async requestId=>{
     const d=await dest.for(parseDelivery(route));
@@ -346,7 +346,7 @@ test('after wake off then on, an older job of a session bound before off is not 
     ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
     wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
     resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
-    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000,sessionClass:'terminal',nativeFollower:false})});
   const route=`resume:claude:${SESSION}`;
   const job=async(requestId,createdAt=w.clock.now+1)=>{
     const d=await dest.for(parseDelivery(route));
@@ -454,7 +454,7 @@ async function resumeHarness(t,runnerOpts) {
     ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
     wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
     resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
-    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000,sessionClass:'terminal',nativeFollower:false})});
   const route=`resume:claude:${SESSION}`, d=await dest.for(parseDelivery(route));
   rows.set('req_r',{request_id:'req_r',status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(w.clock.now+1).toISOString(),
     environment_id:null,target_worker:'w',report:{outcome:'completed',summary:'done'},parent_generation:await d.capture(parseDelivery(route))});
@@ -541,7 +541,7 @@ test('a job submitted before the first wake on stays in the inbox; one submitted
     ackLedger:{key:(...p)=>JSON.stringify(p),has:k=>acks.has(k),record:k=>acks.add(k)},resumeBridgeHome:dir,now:()=>w.clock.now,
     wakeGate:{check:()=>({ok:true})},runResume:args=>wake.deliver(args),runnerClaims:true,
     resumeCommands:{claude:[process.execPath,'/opt/dalan/bin/dalan.mjs','resume-run','claude','{session_id}','{effect_id}','{prompt}']},
-    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000})});
+    inspectResumeSession:async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:T0-60_000,sessionClass:'terminal',nativeFollower:false})});
   const route=`resume:claude:${SESSION}`;
   const job=async(requestId,createdAt)=>{
     const d=await dest.for(parseDelivery(route));

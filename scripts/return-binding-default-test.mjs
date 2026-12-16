@@ -127,6 +127,20 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.equal((await sent(['--deliver', claudeRoute], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, claudeRoute, 'an explicit recorded terminal route is kept');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
+    // W2cont-R15: a dry-run retry previews the sealed disposition (native-followed none), not a fresh decision.
+    const keptFile = path.join(fresh('kept'), 'job.json');
+    fs.writeFileSync(keptFile, JSON.stringify(job('req_kept_dry_run_1')));
+    const keptArgs = ['submit', '--file', keptFile, '--worker', 'local', '--execution', 'none', '--deliver', claudeRoute];
+    let before = b.seen.length;
+    const first = await run([...keptArgs, '--native-tasks'], terminalHome('kept-real'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(b.seen[before].sent.delivery, 'none');
+    before = b.seen.length;
+    const preview = await run([...keptArgs, '--dry-run'], terminalHome('kept-preview'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(b.seen[before].url, '/submit-preview');
+    assert.equal(b.seen[before].sent.delivery, 'none', 'dry-run keeps the sealed none instead of previewing the terminal route');
+    assert.equal(b.seen[before].sent.return_mode, 'native_followed');
     // No session and no consumer: before the W1 legacy cutover a version 1 submit is still sent (ruling g, e192d19d), and its
     // return says why nothing is bound. From the cutover the CLI refuses it (consumer-named-test covers both sides).
     if (!w1LegacyAdmissionClosed()) assert.deepEqual(await sent([], {}), { delivery: 'none', consumer: undefined, reason: 'no_calling_session' });
@@ -184,7 +198,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
   const store = new Store(':memory:'); t.after(() => store.db.close());
   const bodies = [];
-  const work = createRequesterWorkRoute({ credential: () => owner, returnRoute: mcp.wakeRoute, remember: () => {},
+  const work = createRequesterWorkRoute({ credential: () => owner, returnRoute: returnTo => wake.callerWakeDecision({ returnTo, dataDir }), remember: () => {},
     call: async (route, o) => {
       if (route === '/status') return { owner_features: { continuing_subagents: 1, active_correction: 1 } };
       if (route.startsWith('/subagent?')) return store.subagentHistory(new URL('http://x' + route).searchParams.get('id'), o.token, 0);
@@ -210,6 +224,16 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   assert.equal(retry.isError, undefined, JSON.stringify(bodies[2]));
   assert.equal(bodies[2].delivery, claudeRoute, 'a retry is not decided again');
   assert.equal(bodies[2].return_mode, undefined);
+  // W2cont-R16b: a sealed inbox_only none retried with no return_to still says session_not_resumable.
+  const third = 'sg_' + 'd'.repeat(43);
+  const ghostOffer = (await offer('binding-offer-3', { return_to: 'resume:codex:thr-xyz-9' }, third)).result;
+  assert.equal(ghostOffer.isError, undefined, JSON.stringify(bodies[3]));
+  assert.equal(bodies[3].delivery, 'none');
+  assert.equal(bodies[3].return_binding_reason, 'session_not_resumable');
+  const ghostRetry = (await offer('binding-offer-3', {}, third)).result;
+  assert.equal(ghostRetry.isError, undefined, JSON.stringify(bodies[4]));
+  assert.equal(bodies[4].delivery, 'none', 'the sealed none stands');
+  assert.equal(bodies[4].return_binding_reason, 'session_not_resumable', 'derived from the sealed inbox_only mode, not an opt-out');
 });
 
 // ---- the bridge's receipt ----
@@ -310,7 +334,7 @@ function effectLedger(gates) {
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }
-async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: claudeRoute, thread_id: null } }) {
+async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: claudeRoute, thread_id: null }, inspector = null }) {
   const configDir = fresh(`gate-config-${Math.random()}`);
   wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
@@ -324,7 +348,7 @@ async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: 
   const dest = await createDestinations({ store, ackLedger: { key: (...p) => JSON.stringify(p), has: k => entries.has(k), record: k => entries.add(k) },
     resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ configDir }),
     resumeCommands: { claude: ['/fixture/never-start', '{session_id}', '{prompt}', '{effect_id}'] },
-    inspectResumeSession: async () => ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900 }),
+    inspectResumeSession: async () => inspector ?? ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900, sessionClass: 'terminal', nativeFollower: false }),
     runResume: async args => { calls.push(args); return { state: 'delivered' }; } }).for(parseDelivery(`resume:claude:${claudeId}`));
   const out = await dest.send({ id: 'n-bind', request_id: 'request-bind', kind }, { started: { attempt_id: 'a' } });
   const effectRows = effects.db.prepare('SELECT state,reason FROM w2_effects').all().map(r => ({ ...r }));
@@ -337,6 +361,15 @@ test('a result bound to a session with wake off starts no process, raises no err
   assert.equal(r.out.state, 'pending');
   assert.match(r.held.get('n-bind'), /wake on result is off/);
   assert.deepEqual(r.effectRows, [], 'wake off is refused before any effect is reserved');
+});
+
+test('an inspector result with no session class never dispatches (W2cont-R13)', async () => {
+  const home = '/fixture/bridge-home';
+  const noClass = { state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900 };
+  const r = await boundJob({ wakeOn: true, gates: { check: () => null }, inspector: noClass });
+  assert.equal(r.calls.length, 0, 'no class proof, no dispatch');
+  const ok = await boundJob({ wakeOn: true, gates: { check: () => null } });
+  assert.equal(ok.calls.length, 1, 'the terminal fixture does dispatch, so the harness can reach the runner');
 });
 
 test('a result bound to a session with wake on but no sealed owner policy ends as a typed inbox_only effect and starts no process', async () => {

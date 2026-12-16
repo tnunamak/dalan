@@ -1011,8 +1011,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const selectedReturn=sealed&&typeof sealed.delivery_mode==='string'&&
             (rawArgs.return_to===undefined||rawArgs.return_to===sealed.delivery_mode||sealed.delivery_mode==='none')
           ?{route:sealed.delivery_mode,mode:sealed.return_mode??null,
+            // W2cont-R16b: derive the reason from the sealed mode in every sealed-none case, even with no return_to,
+            // so an inbox_only seal never reads as an opt-out/no-session on the client receipt.
             ...(sealed.delivery_mode==='none'?{reason:sealed.return_mode==='native_followed'?'native_follower_exclusive':
-              typeof rawArgs.return_to==='string'&&rawArgs.return_to.startsWith('resume:')?'session_not_resumable':undefined}:{})}
+              sealed.return_mode==='inbox_only'?'session_not_resumable':noBindingReason(rawArgs.return_to)}:{})}
           :returnRoute(rawArgs.return_to);
         const binding=typeof selectedReturn==='string'?{route:selectedReturn}:selectedReturn;
         const delivery=binding.route;

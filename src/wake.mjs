@@ -214,7 +214,7 @@ function sessionClassOf(file,configDir,sessionId) {
     for(const line of lines) {
       let row; try { row=JSON.parse(line); } catch { continue; }
       if(!row||typeof row!=='object') continue;
-      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli'?'terminal':'non-terminal';
+      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli'?'terminal':typeof row.entrypoint==='string'?'non-terminal':'unknown'; // W2cont-R14: a null/non-string entrypoint proves nothing
       // A conversation record without an entrypoint has no launch declaration: cannot tell, fail closed as unknown.
       if(row.type==='user'||row.type==='assistant') return 'unknown';
     }

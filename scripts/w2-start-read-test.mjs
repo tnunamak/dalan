@@ -32,7 +32,7 @@ function fixture({afterReserve=()=>{},readWakeBytes,runnerClaims=false,runResume
     releaseHeld:()=>false,db,w2Effects,transaction};
   const ackLedger={key:(id,prompt,binding)=>JSON.stringify([id,prompt,binding]),has:key=>entries.has(key),record:key=>entries.add(key)};
   const dest=()=>createDestinations({store,ackLedger,resumeBridgeHome:home,resumeCommands:{fixture:command},now:()=>offeredAt,
-    inspectResumeSession:async()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900}),
+    inspectResumeSession:async()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900,sessionClass:'terminal',nativeFollower:false}),
     runnerClaims,runResume:runResume?args=>runResume(args,calls):async args=>{ calls.push(args); return {state:'delivered'}; },...(readWakeBytes?{readWakeBytes}:{})}).for(parseDelivery(route));
   const effect=()=>db.prepare('SELECT state,reason FROM w2_effects').get();
   return {row,calls,dest,effect};
