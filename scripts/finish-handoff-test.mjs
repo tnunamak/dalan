@@ -1088,6 +1088,83 @@ try {
     pass('claim hint + finish handoff: the handoff pick ignores the hint and reaches the fresh row behind a lapsed one');
   }
 
+  // R-33: list_pending can wait a bounded time for work, so a chat worker is not ended by the first empty listing.
+  // Only a worker that opts in with pending_wait waits, and only when it declares free slots and claims are accepted.
+  {
+    const b = await startBridge('pending-wait', { pending_wait: { max_wait_ms: 8000 } }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      const timed = async args => { const t0 = performance.now(); const reply = await b.ok('list_pending', args); return { reply, ms: performance.now() - t0 }; };
+      // (b) Nothing arrives: the wait runs to the cap and returns the ordinary reply plus waited_ms.
+      const plain = await b.ok('list_pending', { free_slots: 1 });
+      const empty = await timed({ free_slots: 1, wait_ms: 1500 });
+      assert.ok(empty.ms >= 1400, `empty wait returned after ${empty.ms} ms`);
+      assert.ok(empty.reply.waited_ms >= 1400 && empty.reply.waited_ms <= 3000, JSON.stringify(empty.reply.waited_ms));
+      assert.deepEqual(empty.reply.assignments, []);
+      assert.deepEqual(Object.keys(empty.reply).filter(key => key !== 'waited_ms').sort(), Object.keys(plain).sort());
+      pass('pending_wait: an empty wait returns at the cap with the ordinary reply and waited_ms');
+
+      // (a) Work queued 1 s into the wait ends it early, and the reply lists that job.
+      const early = timed({ free_slots: 1, wait_ms: 8000 });
+      await sleep(1000);
+      // (d) During the wait no claim, lane or slot is held for the waiter.
+      const during = await b.ok('list_pending', { free_slots: 1 });
+      assert.equal(during.free_lanes, plain.free_lanes, 'the wait holds no lane');
+      assert.equal(during.handoff_claims, undefined, 'the wait holds no claim');
+      await b.submit('req_pw_late');
+      const late = await early;
+      assert.ok(late.ms >= 900 && late.ms < 6000, `the wait returned after ${late.ms} ms`);
+      assert.deepEqual(late.reply.assignments.map(x => x.request_id), ['req_pw_late']);
+      assert.ok(late.reply.waited_ms >= 900 && late.reply.waited_ms < 6000, JSON.stringify(late.reply.waited_ms));
+      assert.equal((await b.ok('get', { request_id: 'req_pw_late' })).status, 'queued', 'the wait claimed nothing');
+      pass('pending_wait: work queued during the wait ends it early and is listed, with no claim or lane held');
+
+      // (e) A second waiter on the same connection answers at once instead of waiting a second time.
+      const claimed = await b.ok('claim', { request_id: 'req_pw_late', claimant: 'fixture-worker' });
+      const first = timed({ free_slots: 1, wait_ms: 3000 });
+      await sleep(300);
+      const second = await timed({ free_slots: 1, wait_ms: 3000 });
+      assert.ok(second.ms < 1000, `the second waiter took ${second.ms} ms`);
+      assert.equal(second.reply.waited_ms, 0);
+      const firstDone = await first;
+      assert.ok(firstDone.ms >= 2500, `the first waiter returned after ${firstDone.ms} ms`);
+      pass('pending_wait: one waiter per connection; a concurrent second waiter does not wait again');
+
+      // A worker that declares no free slot is answered at once.
+      const full = await timed({ free_slots: 0, wait_ms: 3000 });
+      assert.ok(full.ms < 1000, `free_slots 0 waited ${full.ms} ms`);
+      assert.equal(full.reply.waited_ms, 0);
+      await b.finish(claimed);
+    } finally { await b.stop(); }
+  }
+
+  // (c) A worker that has not opted in is answered at once, whatever wait_ms it sends.
+  {
+    const b = await startBridge('pending-wait-off', {}, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 3000 });
+      assert.ok(performance.now() - t0 < 1000, 'a worker without pending_wait does not wait');
+      assert.equal(reply.waited_ms, 0);
+      pass('pending_wait: a worker that has not opted in is answered at once');
+    } finally { await b.stop(); }
+  }
+
+  // Right after a finish that used finish_handoff the worker has already waited, so its next list_pending does not wait again.
+  {
+    const b = await startBridge('pending-wait-after-handoff', { finish_handoff: { wait_ms: 0 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      await b.finish(await b.claimNew('req_pw_handoff'));
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 3000 });
+      assert.ok(performance.now() - t0 < 1000, 'the list after a handoff finish does not wait');
+      assert.equal(reply.waited_ms, 0);
+      const t1 = performance.now();
+      await b.ok('list_pending', { free_slots: 1, wait_ms: 1000 });
+      assert.ok(performance.now() - t1 >= 900, 'the skip covers only the first list after the finish');
+      pass('pending_wait: the list right after a handoff finish does not wait a second time');
+    } finally { await b.stop(); }
+  }
+
 } finally {
   await bridge?.stop();
 }
