@@ -20,7 +20,7 @@ import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { readServiceReadiness } from '../src/service-readiness.mjs';
 import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
-import { currentSession, defaultReturnBinding, RETURN_BINDING_OPTED_OUT } from '../src/wake.mjs';
+import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
 import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
@@ -373,12 +373,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -990,17 +990,28 @@ async function main() {
       const consumer=consumerNames()[0]??null;
       // No destination given: the result belongs to the calling session (the session its consumer names), recorded whether or not
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
-      let bindingReason=null;
+      let bindingReason=null, keptReceipt=null, wakeIntent=null;
+      try { if(!dryRun) keptReceipt=receipt(id); } catch {}
       if(delivery===null) {
-        // A retry reads its saved receipt first: it keeps the recorded route and the waiting intent the first attempt sent,
-        // so a retry that omits --caller-waiting sends the same request.
-        let kept=null, keptWaiting=false; try { const saved=dryRun?null:receipt(id); kept=saved?.delivery??null; keptWaiting=saved?.caller_waiting===true; } catch {}
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptWaiting||args.includes('--wait'),
+        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
-        delivery=kept??bound.route??'none';
+        delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
-        if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
+      // Replays keep the original disposition. A fresh submit may arm only a terminal route known to its inspector.
+      const keptWake=keptReceipt?.wake_intent;
+      if(keptWake&&(delivery===keptWake.requested||delivery===keptReceipt.delivery)) {
+        wakeIntent=keptWake; delivery=keptReceipt.delivery; bindingReason=keptWake.reason;
+      } else if(!keptReceipt&&delivery.startsWith('resume:')) {
+        if(!dryRun&&delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
+        const decision=args.includes('--native-tasks')
+          ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
+          :wakeRouteDecision(delivery,{dataDir:root});
+        if(decision.route==='none') {
+          wakeIntent={requested:delivery,mode:decision.mode,reason:decision.reason};
+          delivery='none'; bindingReason=decision.reason;
+        }
+      }
       // Guided order (v3 line 750): a home with no bridge and no worker hears the setup step before any requester refusal below.
       // A responding bridge is authoritative even if the CLI has no local profile. A retry with a saved receipt skips this.
       if(!dryRun&&!fs.existsSync(receiptPath(id))&&!workerSetup().configured&&!(await socketListening(socket)))await request('/status');
@@ -1048,7 +1059,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2);
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent);
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1090,7 +1101,7 @@ async function main() {
       const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
       if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {

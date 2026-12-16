@@ -2523,14 +2523,15 @@ export class Store {
   }
   // v3 W2.1: the return record is sealed in the admission transaction. A request names a mode only to refuse a different one:
   // a script that names nothing gets the safe default (or, on a replay, the one already sealed). v1 has no receiver_actuated
-  // record, and native_followed is only the exclusive native compatibility of the MCP Tasks route.
+  // record, and native_followed is exclusive compatibility, never a second automatic wake.
   returnModeOf(request,w2Horizon=null) {
     const mode=request?.mode;
     if(mode===undefined||mode===null)return null;
     const refuse=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
     if(mode==='receiver_actuated')throw refuse('return_mode_unsupported','receiver_actuated has no v1 return record; this job returns to the inbox (inbox_only)');
     if(!W2_RETURN_MODES.includes(mode))throw refuse('return_mode_invalid',`return mode must be one of ${W2_RETURN_MODES.join(', ')}`);
-    if(mode==='native_followed'&&request.route!=='mcp-tasks')throw refuse('return_mode_requires_native_tasks','native_followed is only for a job admitted through the MCP Tasks route');
+    if(mode==='native_followed'&&!['mcp-tasks','claude-transcript'].includes(request.route))
+      throw refuse('return_mode_requires_native_tasks','native_followed requires a recognized exclusive native route');
     if(mode==='native_followed'&&w2Horizon)throw refuse('return_mode_conflict','the opt-in W2 return is inbox_only');
     return mode;
   }

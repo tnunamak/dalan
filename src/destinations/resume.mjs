@@ -64,7 +64,7 @@ export function promptFor(item,row,subagentId=row?.subagent_id,consumer=row?.con
   const args={request_id:item?.request_id,
     ...(typeof subagentId==='string'&&HANDLE.test(subagentId)?{subagent_id:subagentId}:{}),
     ...(consumer!==UNNAMED_LEGACY&&isConsumerName(consumer)?{consumer}:{})};
-  return promptWith(item,row,`Call dalan_work_recover with ${JSON.stringify(args)}.`,false);
+  return promptWith(item,row,`Only dalan_work_recover reads the result. Shell commands are not available in this turn.\nCall dalan_work_recover with ${JSON.stringify(args)}.`,false);
 }
 /** The exact text the release before dalan_work_recover took plain work produced. It exists only so a wake acknowledged under it
  *  still reconciles as the same acknowledgement after an upgrade. Never sent. */
@@ -214,10 +214,11 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   async function reconcile(item,row) {
     try {
       const latest=store.get(item.request_id), prompt=recoverPrompt(item,latest);
-      // A wake acknowledged under the earlier prompt text is the same acknowledgement.
+      // Match acknowledgements made before the no-shell instruction or the typed recover call.
+      const previous=prompt?.replace('Only dalan_work_recover reads the result. Shell commands are not available in this turn.\n','');
       const legacy=legacyPromptFor(item,latest);
       if(ledger&&prompt&&sameRow(row,latest)&&binding(latest).ok&&
-        [prompt,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
+        [prompt,previous,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
   }
