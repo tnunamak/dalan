@@ -169,6 +169,86 @@ test('the nearest host decides: a Codex-like process between the server and a Cl
   assert.deepEqual(wake.readRecords(under.data),[],'the parent Claude session gets no record from this job');
 });
 
+
+// R-16 review fixes: stale per-pid files must not class a reused pid as Claude, a runtime-wrapped harness entry still
+// counts as that harness, and the nearest Claude process's own hook record beats an inherited session id.
+async function nestedFix(name,mode,sessionId,extra={}) {
+  const hostScript=path.join(root,'nested-host-fix.mjs');
+  const body=[
+    "import fs from 'node:fs'; import path from 'node:path';",
+    "import {spawn,spawnSync} from 'node:child_process';",
+    "const mode=process.env.NESTED_MODE, middle=process.env.NESTED_IS_MIDDLE;",
+    "if(!middle){",
+    "  const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj'); fs.mkdirSync(dir,{recursive:true});",
+    "  for(const id of [process.env.CLAUDE_CODE_SESSION_ID,process.env.HOOK_SESSION_ID].filter(Boolean))",
+    "    fs.writeFileSync(path.join(dir,id+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\\n');",
+    "  if(mode==='hook'){ const {recordSession}=await import(process.env.WAKE_MODULE);",
+    "    recordSession(process.env.WAKE_DATA,{pid:process.pid,sessionId:process.env.HOOK_SESSION_ID}); }",
+    "}",
+    "if(middle&&mode==='stale'){",
+    "  const rec=path.join(process.env.WAKE_DATA,'wake','sessions'); fs.mkdirSync(rec,{recursive:true});",
+    "  fs.writeFileSync(path.join(rec,process.pid+'.json'),JSON.stringify({harness:'claude',session_id:process.env.CLAUDE_CODE_SESSION_ID,pid:process.pid,proc_start:'stale-start'}));",
+    "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
+    "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,session_id:process.env.CLAUDE_CODE_SESSION_ID,proc_start:'stale-start'}));",
+    "}",
+    "if(middle&&mode==='stale-unnamed'){",
+    "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
+    "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.CLAUDE_CODE_SESSION_ID,procStart:'1'}));",
+    "}",
+    "if(mode!=='hook'&&!middle){",
+    "  const wrapped=mode==='node-codex';",
+    "  const child=spawn(process.execPath,[wrapped?process.env.CODEX_ENTRY:process.argv[1]],",
+    "    {argv0:wrapped?'node':mode==='stale-unnamed'?'sh':'codex',stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
+    "  child.stdout.pipe(process.stdout); child.on('exit',code=>process.exit(code??1));",
+    "} else {",
+    "  const probe=spawnSync(process.execPath,['--input-type=module','-e',`import {callerWakeDecision,currentSession} from ${JSON.stringify(process.env.WAKE_MODULE)}; const dataDir=process.env.WAKE_DATA; const decision=callerWakeDecision({dataDir}); const session=currentSession({dataDir}); process.stdout.write(JSON.stringify({decision,session:session?.session_id??null}));`],{encoding:'utf8',env:process.env});",
+    "  process.stdout.write(probe.stdout||JSON.stringify({error:probe.stderr}));",
+    "}",
+  ].join('\n');
+  fs.writeFileSync(hostScript,body);
+  const codexEntry=path.join(root,'codex.js'); fs.writeFileSync(codexEntry,body);
+  return new Promise((resolve,reject)=>{
+    const data=path.join(root,name); fs.mkdirSync(data,{recursive:true});
+    const child=spawn(process.execPath,[hostScript],{argv0:'claude',stdio:['ignore','pipe','inherit'],
+      env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId,WAKE_DATA:data,WAKE_MODULE:path.join(repo,'src/wake.mjs'),
+        NESTED_MODE:mode,CODEX_ENTRY:codexEntry,...extra}});
+    sessions.push(child);
+    let text=''; child.stdout.on('data',b=>{text+=b;}); child.on('error',reject);
+    child.on('exit',()=>{ try { resolve({out:JSON.parse(text),data,pid:child.pid}); } catch { reject(new Error(text)); } });
+  });
+}
+const parentSessionId='7d0a4112-5c6e-4f70-8a82-3c4d5e6f7081';
+test('stale record and sessions files on a reused Codex pid give no claude route',async()=>{
+  const stale=await nestedFix('nearest-stale','stale',parentSessionId);
+  assert.equal(stale.out.decision.route,'none','stale files on a Codex pid give no claude route');
+  assert.equal(stale.out.decision.mode,'inbox_only');
+  assert.equal(stale.out.decision.reason,'session_not_resumable');
+  assert.equal(stale.out.session,null);
+  const staleRecords=wake.readRecords(stale.data);
+  assert.equal(staleRecords.length,1,'only the stale record remains; none was written for the parent');
+  assert.equal(staleRecords[0].proc_start,'stale-start','the stale record was not refreshed');
+});
+test("a stale Claude sessions file (procStart) on a reused pid of a plain process does not make it the Claude host",async()=>{
+  // Real Claude Code session files carry camelCase pid/procStart. The middle process (a shell) reused a pid whose file
+  // is left over from an exited Claude process: the walk must pass it and reach the real Claude ancestor above.
+  const r=await nestedFix('nearest-stale-unnamed','stale-unnamed',parentSessionId);
+  assert.equal(r.out.session,parentSessionId,'the real Claude ancestor is the session');
+  assert.deepEqual(wake.readRecords(r.data).map(x=>x.pid),[r.pid],'the record is written for the real Claude process, not the shell with the stale file');
+});
+test('a node-wrapped Codex entry between the caller and a Claude ancestor gets no session',async()=>{
+  const wrapped=await nestedFix('nearest-node-codex','node-codex',parentSessionId);
+  assert.equal(wrapped.out.decision.route,'none','node .../codex.js is the nearest host, so no claude route');
+  assert.equal(wrapped.out.decision.reason,'session_not_resumable');
+  assert.equal(wrapped.out.session,null);
+  assert.deepEqual(wake.readRecords(wrapped.data),[]);
+});
+test("the nearest Claude process's hook record beats an inherited session id",async()=>{
+  const innerId='8e1b5223-6d7f-4081-9b93-4d5e6f708192';
+  const hook=await nestedFix('nearest-hook-wins','hook',parentSessionId,{HOOK_SESSION_ID:innerId});
+  assert.equal(hook.out.session,innerId,"the nearest process's hook record beats the inherited session id");
+  assert.equal(hook.out.decision.route,`resume:claude:${innerId}`);
+});
+
 test('an automatic wake tells the caller what it can read and that shell commands are unavailable',async()=>{
   const {promptFor}=await import('../src/destinations/resume.mjs');
   const request_id='req_prompt_tools';
