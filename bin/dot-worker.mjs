@@ -1374,9 +1374,9 @@ async function main() {
     case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': {
-      if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json and --stdin as options');
-      const stdinCount=args.filter(a=>a==='--stdin').length;
-      const [id,questionId,...parts]=args.filter(a=>!['--json','--stdin'].includes(a));
+      if(args.some((a,i)=>a.startsWith('-')&&!['--json','--stdin','--human'].includes(a)&&!(i===0&&existingRequestId.test(a)))) throw new Error('answer accepts only --json, --stdin and --human as options');
+      const stdinCount=args.filter(a=>a==='--stdin').length, human=args.includes('--human');
+      const [id,questionId,...parts]=args.filter(a=>!['--json','--stdin','--human'].includes(a));
       if(!id||!questionId||stdinCount>1||(stdinCount&&parts.length)||(!stdinCount&&!parts.join(' ')))
         throw new Error('answer requires request id, question id and exactly one of text or --stdin');
       const text=stdinCount ? await readAnswerStdin(process.stdin) : parts.join(' ');
@@ -1388,12 +1388,12 @@ async function main() {
       try { listing=await request(questionPath,'GET',null,owner()); }
       catch(error) { if([401,403,404,410].includes(error.http_status)) throw unavailable(); throw error; }
       if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
+      // v3 W2.3 (W2b-72): an answer counts as a model's (opt-in, budget, exact authority) unless --human: the operator key and a person typing back its digest here. A protocol job (expected_revision set) keeps its unchanged envelope.
+      const asked=listing.questions.find(q=>q.question_id===questionId), {answerMarking}=await import('../src/answer-origin.mjs');
+      const marking=await answerMarking({human,id,questionId,epoch:asked.epoch,text,questionText:asked.text??'',operatorKey:operator});
       result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
         readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
-        // v3 W2.3: the requester tool sets DALAN_ANSWERED_BY=model for its model caller; the bridge then needs opt-in, budget and exact authority.
-        post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'
-          ?{...envelope,answered_by:'model',authority:{request_id:id,question_id:questionId,epoch:listing.questions.find(q=>q.question_id===questionId).epoch,
-            answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
+        post:envelope=>{const ordinary=!Number.isSafeInteger(envelope.expected_revision);return request('/answer','POST',{...envelope,...(ordinary?marking.body:{})},{...owner(),...(ordinary?marking.headers:{})},ANSWER_TIMEOUT_MS);},
         readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }
     case 'tell': {

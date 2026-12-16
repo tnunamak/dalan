@@ -1,14 +1,21 @@
 // v3 W2.3: "Ordinary model clarification only if opted in and budgeted with exact auto-effect authority."
 // A requester model that answers an ordinary clarification needs three things: the owner's opt-in (default off), a remaining budget
 // charged against the rooted chain's clarification cap, and exact authority (request, question, epoch and answer digest).
-// An owner or operator answer never passes through here.
+// W2b-72 (R-06c): an answer is a model's unless its author is proven to be a person. Only an answer marked human with operator
+// authority (`dalan answer --human`: the operator key and a person typing back the digest at a terminal) skips this gate; an
+// unmarked answer through the owner boundary, or one with the operator key alone, passes through here.
 import {W2_OWNER} from './w2-effects.mjs';
 
 /** The two clarifications a rooted chain may use (v3 SOUND P3-3/P3-4, v3 line 476). One value for the question cap and the model budget. */
 export const CLARIFICATION_LIMIT=2;
 export const MODEL_ANSWER_ORIGIN='model';
+export const HUMAN_ANSWER_ORIGIN='human';
 export const MODEL_NOT_OPTED_IN='model_answer_not_opted_in';
 export const MODEL_BUDGET_EXHAUSTED='model_answer_budget_exhausted';
+export const HUMAN_ANSWER_NEEDS_OPERATOR='human_answer_needs_operator';
+/** v3 is silent on protocol jobs here and the W2b-72 brief keeps them unchanged: an unmarked answer to a protocol job keeps the
+ *  prior owner rule (a marked model answer is gated there as before). */
+export const PROTOCOL_UNMARKED_ANSWER_UNCHANGED=true;
 
 const refusal=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
 

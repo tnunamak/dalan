@@ -33,6 +33,8 @@ const model=(store,id,qid,text,over={})=>({answered_by:'model',authority:{reques
 const modelAnswer=(store,id,qid,text,over)=>store.answerQuestion(id,qid,text,{key:undefined},null,'owner',model(store,id,qid,text,over));
 const rows=store=>store.db.prepare('SELECT * FROM w2_clarify_answers').all();
 const open=(store)=>store.setModelClarificationOptIn(true);
+// W2b-72: a person-proven answer, as the server passes `dalan answer --human` (the operator key and a terminal confirmation).
+const human=(store,id,qid,text)=>store.answerQuestion(id,qid,text,{key:undefined},null,'operator',{answered_by:'human'});
 
 test('W2b-19: a model answer without the owner opt-in is refused and writes nothing',t=>{
   const store=fresh(t);
@@ -40,8 +42,8 @@ test('W2b-19: a model answer without the owner opt-in is refused and writes noth
   assert.throws(()=>modelAnswer(store,'req_c_a','q1','Option A'),{code:'model_answer_not_opted_in'});
   assert.deepEqual(rows(store),[]);
   assert.equal(store.questions('req_c_a')[0].answered_at,null,'the question stays parked');
-  // the owner (human) still answers with the opt-in off
-  assert.equal(store.answerQuestion('req_c_a','q1','Option A',{key:undefined},null,'owner').answered,true);
+  // a person-proven answer (W2b-72: dalan answer --human) is still taken with the opt-in off
+  assert.equal(human(store,'req_c_a','q1','Option A').answered,true);
   assert.deepEqual(rows(store),[]);
 });
 
@@ -88,22 +90,22 @@ test('W2b-19: an exhausted model budget is refused and the owner can still answe
   assert.throws(()=>modelAnswer(store,'req_c_d3','q2','three'),{code:'model_answer_budget_exhausted'});
   assert.equal(rows(store).length,2);
   assert.equal(store.questions('req_c_d3')[0].answered_at,null,'still parked');
-  assert.equal(store.answerQuestion('req_c_d3','q2','Owner answer',{key:undefined},null,'owner').answered,true);
+  assert.equal(human(store,'req_c_d3','q2','Owner answer').answered,true);
 });
 
 test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal delivery is not gated',t=>{
   const store=fresh(t);
   const c1=asked(store,'req_c_e1','q1');
-  store.answerQuestion('req_c_e1','q1','a1',{key:undefined},null,'owner');
+  human(store,'req_c_e1','q1','a1');
   const c2=chainTo(store,'req_c_e2','req_c_e1',c1,'q1');
   // the same clarification asked again on the next job counts once
   assert.equal(store.askQuestion('req_c_e2',c2,'q1','Which fixture option?').duplicate??false,false);
   assert.equal(store.questionLimit('req_c_e2').used,1);
-  store.answerQuestion('req_c_e2','q1','a1',{key:undefined},null,'owner');
+  human(store,'req_c_e2','q1','a1');
   const c3=chainTo(store,'req_c_e3','req_c_e2',c2,'q1');
   assert.equal(store.askQuestion('req_c_e3',c3,'q2','Another?').recorded,true);
   assert.equal(store.questionLimit('req_c_e3').used,2);
-  store.answerQuestion('req_c_e3','q2','a2',{key:undefined},null,'owner');
+  human(store,'req_c_e3','q2','a2');
   const n3=resume(store,'req_c_e3',c3,'q2');
   store.finish('req_c_e3',n3,'completed','Done','Final result');
   submit(store,'req_c_e4',{follows:{prior_id:'req_c_e3',prior_token:owner}});
@@ -112,7 +114,7 @@ test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal 
   // a question already used in the chain is still allowed at the limit
   assert.equal(store.askQuestion('req_c_e4',c4,'q2','Another?').recorded,true);
   // the result still reaches the terminal path
-  store.answerQuestion('req_c_e4','q2','a2',{key:undefined},null,'owner');
+  human(store,'req_c_e4','q2','a2');
   const n4=resume(store,'req_c_e4',c4,'q2');
   store.finish('req_c_e4',n4,'completed','Done','Result 4');
   assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='req_c_e4'").get().status,'finished');
@@ -122,13 +124,89 @@ test('V2-85: the advertised limit is the refusal count, shared across a rooted c
   const store=fresh(t);
   const c1=asked(store,'req_c_f1','q1');
   assert.deepEqual(store.questionLimit('req_c_f1'),{limit:2,used:1,remaining:1});
-  store.answerQuestion('req_c_f1','q1','a',{key:undefined},null,'owner');
+  human(store,'req_c_f1','q1','a');
   const c2=chainTo(store,'req_c_f2','req_c_f1',c1,'q1');
   assert.deepEqual(store.questionLimit('req_c_f2'),{limit:2,used:1,remaining:1},'a follow-up shares the root count');
   store.askQuestion('req_c_f2',c2,'q2','Second?');
   assert.deepEqual(store.questionLimit('req_c_f1'),{limit:2,used:2,remaining:0});
-  store.answerQuestion('req_c_f2','q2','b',{key:undefined},null,'owner');
+  human(store,'req_c_f2','q2','b');
   const c3=chainTo(store,'req_c_f3','req_c_f2',c2,'q2');
   assert.throws(()=>store.askQuestion('req_c_f3',c3,'q3','Third?'),e=>e.code==='question_limit_reached'&&e.question_limit.remaining===0&&e.question_limit.limit===2&&e.question_limit.used===2);
   assert.equal(store.advertisedQuestionLimit('req_c_f3').remaining,0);
+});
+
+// W2b-72 (R-06c). v3 W2.3 (v3:476): an ordinary model clarification only if opted in and budgeted; P3-3 (v3:547): two
+// clarifications per rooted chain. An answer counts as a model's unless a person at a terminal proved it (`dalan answer --human`).
+const epochOf=(store,id,qid)=>store.db.prepare('SELECT epoch FROM job_questions WHERE request_id=? AND question_id=?').get(id,qid).epoch;
+// The person seam of src/human-confirmation.mjs, as scripts/human-approval-test.mjs replaces it.
+const seam=({tty,typed})=>({shown:[],prompts:[],interactive:()=>tty,show(text){this.shown.push(text);},
+  async typed(prompt,expected){this.prompts.push(prompt);return typed===undefined?expected:typed;}});
+// What `dalan answer` sends, built by the CLI's own helper; the server passes `body` to the Store as the answer's origin and
+// states operator authority only when the operator key header is present.
+async function cliAnswer(store,id,qid,text,{asHuman=false,person}={}){
+  const {answerMarking}=await import('../src/answer-origin.mjs');
+  const marking=await answerMarking({human:asHuman,id,questionId:qid,epoch:epochOf(store,id,qid),text,questionText:'Which fixture option?',
+    operatorKey:()=>'fixture-operator-key',seam:person});
+  return {marking,result:store.answerQuestion(id,qid,text,{key:undefined},null,marking.headers['x-operator-key']?'operator':'owner',marking.body)};
+}
+
+test('W2b-72: an unmarked answer through the owner boundary is a model answer: refused without the opt-in, and without exact authority',t=>{
+  const store=fresh(t);
+  asked(store,'req_c_g','q1');
+  // what `dalan answer` from a shell sent before W2b-72: no marker, the owner capability only
+  assert.throws(()=>store.answerQuestion('req_c_g','q1','Option G',{key:undefined},null,'owner'),{code:'model_answer_not_opted_in'});
+  // the operator key alone does not prove a person either
+  assert.throws(()=>store.answerQuestion('req_c_g','q1','Option G',{key:undefined},null,'operator'),{code:'model_answer_not_opted_in'});
+  open(store);
+  assert.throws(()=>store.answerQuestion('req_c_g','q1','Option G',{key:undefined},null,'owner'),{code:'model_answer_authority_mismatch'});
+  assert.deepEqual(rows(store),[]);
+  assert.equal(store.questions('req_c_g')[0].answered_at,null,'the question stays parked for the owner');
+});
+
+test('W2b-72: with the opt-in on, `dalan answer` is a model answer and a third clarification in one chain is refused model_answer_budget_exhausted',async t=>{
+  const store=fresh(t);
+  open(store);
+  const c1=asked(store,'req_c_h1','q1');
+  const first=await cliAnswer(store,'req_c_h1','q1','one');
+  assert.deepEqual(first.marking.body,{answered_by:'model',authority:{request_id:'req_c_h1',question_id:'q1',epoch:epochOf(store,'req_c_h1','q1'),answer_digest:sha('one')}});
+  assert.deepEqual(first.marking.headers,{},'no operator key is sent');
+  assert.equal(first.result.answered,true);
+  const c2=chainTo(store,'req_c_h2','req_c_h1',c1,'q1');
+  store.askQuestion('req_c_h2',c2,'q1','Which fixture option?');
+  assert.equal((await cliAnswer(store,'req_c_h2','q1','two')).result.answered,true);
+  assert.equal(rows(store).length,2,'two effects charged to one rooted chain');
+  const c3=chainTo(store,'req_c_h3','req_c_h2',c2,'q1');
+  store.askQuestion('req_c_h3',c3,'q2','A second clarification?');
+  await assert.rejects(()=>cliAnswer(store,'req_c_h3','q2','three'),{code:'model_answer_budget_exhausted'});
+  assert.equal(rows(store).length,2);
+  assert.equal(store.questions('req_c_h3')[0].answered_at,null,'still parked for the owner');
+});
+
+test('W2b-72: `dalan answer --human` with a terminal confirmation is accepted without the opt-in and is not charged',async t=>{
+  const store=fresh(t);
+  asked(store,'req_c_i','q1');
+  const person=seam({tty:true});
+  const {marking,result}=await cliAnswer(store,'req_c_i','q1','Option I',{asHuman:true,person});
+  assert.deepEqual(marking.body,{answered_by:'human'});
+  assert.deepEqual(marking.headers,{'x-operator-key':'fixture-operator-key'});
+  assert.equal(person.prompts.length,1);
+  assert.ok(person.prompts[0].includes(sha('Option I').slice(0,6)),'the person types back the answer digest');
+  assert.ok(person.shown.join('\n').includes('Option I'),'the answer is shown before the prompt');
+  assert.equal(result.answered,true);
+  assert.deepEqual(rows(store),[]);
+  // a human marker without the operator key is refused before anything is written
+  asked(store,'req_c_j','q1');
+  assert.throws(()=>store.answerQuestion('req_c_j','q1','Option J',{key:undefined},null,'owner',{answered_by:'human'}),{code:'human_answer_needs_operator'});
+  assert.equal(store.questions('req_c_j')[0].answered_at,null);
+});
+
+test('W2b-72: `dalan answer --human` from a pipe is refused and nothing is answered',async t=>{
+  const store=fresh(t);
+  asked(store,'req_c_k','q1');
+  const pipe=seam({tty:false});
+  await assert.rejects(()=>cliAnswer(store,'req_c_k','q1','Option K',{asHuman:true,person:pipe}),{code:'human_confirmation_required'});
+  assert.equal(pipe.prompts.length,0,'no prompt without a terminal');
+  await assert.rejects(()=>cliAnswer(store,'req_c_k','q1','Option K',{asHuman:true,person:seam({tty:true,typed:'zzzzzz'})}),{code:'human_confirmation_mismatch'});
+  assert.equal(store.questions('req_c_k')[0].answered_at,null);
+  assert.deepEqual(rows(store),[]);
 });

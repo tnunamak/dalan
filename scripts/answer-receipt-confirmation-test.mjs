@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {DotBridgeAdapter} from './conformance/adapter-dot-bridge.mjs';
@@ -26,7 +27,15 @@ const snapshot=id=>[
   ...['job_questions','reports','lifecycle_events','notifications','question_answer_wakes'].map(table=>
     a.q('SELECT * FROM '+table+' WHERE request_id=? ORDER BY rowid',id)),
 ];
-const reply=(id,cap=owner,body=text)=>a.admin('POST','/answer',{id,question_id:question,text:body},cap);
+// W2b-72: an unmarked owner answer now counts as a model's. This fixture tests answer receipts, not who answers, so it answers on the
+// person-proven path (answered_by human with the operator key); ownerOnly keeps the plain owner-capability answer for the refusal case.
+const post=(route,body,headers)=>new Promise((resolve,reject)=>{const t=JSON.stringify(body);
+  const req=http.request({socketPath:a.socket,method:'POST',path:route,headers:{'content-type':'application/json','content-length':Buffer.byteLength(t),...headers}},res=>{
+    let o='';res.setEncoding('utf8');res.on('data',c=>o+=c);res.on('end',()=>{let j;try{j=JSON.parse(o);}catch{j={raw:o};}resolve(res.statusCode>=400?{error:j.error??o,errorCode:j.code}:{value:j});});});
+  req.on('error',reject);req.end(t);});
+const operatorKey=()=>fs.readFileSync(path.join(a.home,'.config/dot-bridge/operator.key'),'utf8').trim();
+const reply=(id,cap=owner,body=text)=>post('/answer',{id,question_id:question,text:body,answered_by:'human'},{'x-owner-capability':cap,'x-operator-key':operatorKey()});
+const ownerOnly=(id,cap=owner,body=text)=>a.admin('POST','/answer',{id,question_id:question,text:body},cap);
 const expected=id=>({request_id:id,question_id:question,answered:true});
 
 try {
@@ -81,7 +90,7 @@ try {
   ok(await a.mcp('W1','ask_question',{request_id:humanId,claim_id:humanClaim.claim_id,question_id:question,
     purpose:'human_decision',text:'Inert human-purpose fixture'}),'human-purpose ask');
   ok(await a.mcp('W1','release',{request_id:humanId,claim_id:humanClaim.claim_id,epoch:humanClaim.epoch}),'human release');
-  assert.ok((await reply(humanId)).error,'owner capability alone is not human approval');
+  assert.ok((await ownerOnly(humanId)).error,'owner capability alone is not human approval');
   assert.equal(a.q1('SELECT answered_at FROM job_questions WHERE request_id=? AND question_id=?',humanId,question)?.answered_at,null);
   console.log('answer-receipt-confirmation-test: ok');
 } finally {

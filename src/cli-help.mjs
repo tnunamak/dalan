@@ -184,7 +184,9 @@ export const COMMANDS = [
   { name: 'reject', summary: 'same as: dalan decide REQUEST_ID not_useful', usage: 'dalan reject ID [--note TEXT]' },
   { name: 'note', summary: 'Add a note to a job', usage: 'dalan note ID TEXT [--json]' },
   { name: 'questions', summary: 'List a job\'s open worker questions', usage: 'dalan questions ID [--json]' },
-  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--json]' },
+  { name: 'answer', summary: 'Answer a worker question', usage: 'dalan answer ID QUESTION_ID TEXT [--stdin] [--human] [--json]',
+    detail: ['Without --human the answer counts as a model\'s: the bridge takes it only if you allowed model answers to clarifications, and at most two in one job chain. Otherwise the question stays parked for you.',
+      'With --human you answer as yourself. This needs the operator key and a terminal: you type the first six characters of the answer digest shown, and a pipe is refused. With --stdin the text is read from standard input.'] },
   { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
   { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
@@ -274,7 +276,7 @@ export function suggest(name) {
 
 const FREE_TEXT = new Map([
   ['note', {flags:['--json'], values:[]}],
-  ['answer', {flags:['--json','--stdin'], values:[]}],
+  ['answer', {flags:['--json','--stdin','--human'], values:[]}],
   ['tell', {flags:['--json'], values:['--worker','--work']}],
 ]);
 

@@ -43,7 +43,7 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
     ['submit','--help'],['submit','-h'],['submit','--json','--help'],['submit','--json','-h'],
     ['submit','--brief','fixture text','-h'],['apply','--release','-h'],
     ['note','--help'],['answer','--help'],['tell','--help'],
-    ['note','--json','-h'],['answer','--stdin','--json','-h'],['tell','--worker','fixture','-h'],
+    ['note','--json','-h'],['answer','--stdin','--json','-h'],['answer','--human','--json','-h'],['tell','--worker','fixture','-h'],
     ['tell','--work','-fixture-id','--help'],
   ]) {
     assert.equal(select(argv),null,`recognized command help works with a broken pointer: ${argv.join(' ')}`);

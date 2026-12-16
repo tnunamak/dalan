@@ -59,7 +59,7 @@ import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-questio
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
-import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
+import {CLARIFICATION_LIMIT,HUMAN_ANSWER_NEEDS_OPERATOR,HUMAN_ANSWER_ORIGIN,MODEL_ANSWER_ORIGIN,PROTOCOL_UNMARKED_ANSWER_UNCHANGED,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
@@ -4881,12 +4881,14 @@ export class Store {
   assertAnswerAuthority(id,questionId,authority) {
     if(authority!==undefined&&!ANSWER_AUTHORITIES.includes(authority)) throw new Error(`invalid answer authority: use ${ANSWER_AUTHORITIES.join(' or ')}`);
     const purpose=this.questionPurpose(id,questionId);
-    if(purpose==='clarification'&&authority!=='operator'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
+    // W2b-72: the operator key alone does not prove a person, so it does not lift the model gate on a clarification.
+    if(purpose==='clarification'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
     if(purpose===null||purpose==='clarification'||authority==='operator') return;
     throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`);
   }
-  // v3 W2.3: a model answer to an ordinary clarification needs the owner's opt-in, a budget and exact authority. The requester tool
-  // marks its answer `answered_by:'model'` with that authority; an owner or operator answer carries no marker. The gate runs in
+  // v3 W2.3: a model answer to an ordinary clarification needs the owner's opt-in, a budget and exact authority. W2b-72: an answer is
+  // a model's unless its author is proven to be a person. Only `answered_by:'human'` with operator authority (`dalan answer --human`)
+  // skips the gate; an unmarked answer through the owner boundary is a model's with no exact authority. The gate runs in
   // assertAnswerAuthority (first step of every answer path, before any receipt) and the effect row is written with the stored answer.
   modelAnswerOptIn() { return modelClarificationOptedIn(this.db); }
   setModelClarificationOptIn(enabled) { return setModelClarificationOptIn(this.db,enabled,{now:Date.now()}); }
@@ -4896,13 +4898,18 @@ export class Store {
     assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
   }
   recordModelAnswerEffect(id,question,authority) {
-    if(!this.modelAnswer||authority==='operator'||(question.purpose??'clarification')!=='clarification') return;
+    if(!this.modelAnswer||(question.purpose??'clarification')!=='clarification') return;
     recordModelAnswer(this.db,{requestId:id,questionId:question.question_id,rootId:this.clarificationChain(id).root,epoch:question.epoch,digest:this.modelAnswer.digest});
   }
-  answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined,model=undefined) {
-    if(model===undefined) return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
-    if(model?.answered_by!==MODEL_ANSWER_ORIGIN) throw new Error(`invalid answer origin: use ${MODEL_ANSWER_ORIGIN} or omit it`);
-    this.modelAnswer={authority:model.authority,digest:hash(text)};
+  answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined,origin=undefined) {
+    if(origin!==undefined&&![MODEL_ANSWER_ORIGIN,HUMAN_ANSWER_ORIGIN].includes(origin?.answered_by)) throw new Error(`invalid answer origin: use ${MODEL_ANSWER_ORIGIN} or ${HUMAN_ANSWER_ORIGIN}, or omit it`);
+    if(origin?.answered_by===HUMAN_ANSWER_ORIGIN) {
+      if(authority!=='operator') throw questionError(HUMAN_ANSWER_NEEDS_OPERATOR,`an answer marked human needs the operator key and a person at a terminal (dalan answer --human); question ${questionId} on ${id} stays parked`);
+      return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
+    }
+    // The in-process Store primitive (no command envelope; no surface reaches it) and, by the named default, protocol jobs keep the prior unmarked rule.
+    if(origin===undefined&&(ctx===null||(PROTOCOL_UNMARKED_ANSWER_UNCHANGED&&this.isProtocolJob(id)))) return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
+    this.modelAnswer={authority:origin?.authority,digest:hash(text)};
     try { return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority); } finally { this.modelAnswer=null; }
   }
   answerQuestionUnmarked(id,questionId,text,ctx=null,ownerToken=null,authority=undefined) {

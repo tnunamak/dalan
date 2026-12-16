@@ -3688,11 +3688,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/answer'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
       const questionId=str(body.question_id,'question_id',128);
-      // v3 W2.3: the requester tool marks a model's answer; an unmarked answer is the owner's own.
-      if(body.answered_by!==undefined&&body.answered_by!=='model'&&body.answered_by!=='owner') throw new Error('answered_by must be model or owner');
+      // v3 W2.3 (W2b-72): an answer is a model's unless marked human with the operator key (dalan answer --human); 'owner' is unmarked.
+      if(body.answered_by!==undefined&&!['model','human','owner'].includes(body.answered_by)) throw new Error('answered_by must be model, human or owner');
       const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
         {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req),
-        body.answered_by==='model'?{answered_by:'model',authority:body.authority}:undefined);
+        body.answered_by==='model'?{answered_by:'model',authority:body.authority}:body.answered_by==='human'?{answered_by:'human'}:undefined);
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
       return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),

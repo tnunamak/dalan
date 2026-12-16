@@ -284,6 +284,10 @@ try {
 
   // 8. A job with no protocol revisions: the key is journaled, no revision is sent, and a landed answer is confirmed by read-back.
   await adapter.reset(); // a fresh server: the earlier jobs hold every claim slot
+  // W2b-72: `dalan answer` on a job without protocol revisions is now a model answer (opt-in, budget, exact authority), so the owner
+  // opts in for this journal case; each job below takes one clarification, inside the budget.
+  await new Promise((resolve, reject) => { const t = JSON.stringify({ enabled: true }); const req = http.request({ socketPath: adapter.socket, method: 'POST', path: '/clarification-optin', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(t), 'x-operator-key': fs.readFileSync(path.join(adapter.home, '.config/dot-bridge/operator.key'), 'utf8').trim() } },
+    res => { res.resume(); res.on('end', () => res.statusCode < 400 ? resolve() : reject(new Error('clarification opt-in HTTP ' + res.statusCode))); }); req.on('error', reject); req.end(t); });
   {
     const job = await legacyJob('legacy');
     const run = await runCli([job.id, 'Q', 'legacy answer']);

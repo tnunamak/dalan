@@ -161,10 +161,11 @@ try {
   const plainNext=ok(await adapter.mcp('W1','claim',{request_id:plain.id,claimant:'W1',acquisition_id:'plain-next'}));
   assert.equal(plainNext.parked_answer.answer,'yes');
   assert.equal(ok(await adapter.mcp('W1','consume_answer',{request_id:plain.id,claim_id:plainNext.claim_id,question_id:'P1'})).answer,'yes');
-  // A clarification on a plain job parks too, and the owner capability alone answers it.
+  // A clarification on a plain job parks too. W2b-72: an owner answer with no person proof counts as a model's,
+  // so this person answers on the proven path (answered_by human with the operator key, as dalan answer --human sends).
   const plainClarify=await plainJob('plain-clarify');
   ok(await ask(plainClarify,'P2','Which name?'));
-  ok(await answer({id:plainClarify.id,question_id:'P2',text:'dalan'},{owner:plainClarify.token}));
+  ok(await answer({id:plainClarify.id,question_id:'P2',text:'dalan',answered_by:'human'},{owner:plainClarify.token,operator:operatorKey}));
   releaseRun(plainClarify.id,plainClarify.grant);
   const clarifyNext=ok(await adapter.mcp('W1','claim',{request_id:plainClarify.id,claimant:'W1',acquisition_id:'plain-clarify-next'}));
   assert.equal(ok(await adapter.mcp('W1','consume_answer',{request_id:plainClarify.id,claim_id:clarifyNext.claim_id,question_id:'P2'})).answer,'dalan');
