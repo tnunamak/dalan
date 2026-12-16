@@ -15,7 +15,7 @@ const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pull-queue-'));
 const profile=parseWorkers({workers:{alpha:{unmediated_effects:false,repos:['acme/repo']},beta:{unmediated_effects:false,repos:['acme/repo']},stranger:{unmediated_effects:false,repos:[]}},default_execution:'worker'},{builtin:true});
 const assignment=id=>({schema_version:1,request_id:id,brief:'Inspect the supplied text.',inputs:[],expected_output:'One report.',execution_scope:'read-only',valid_until:new Date(Date.now()+3600000).toISOString()});
 const policy={version:1,allowed_workers:['alpha','beta'],fan_out:1};
-const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null};
+const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null,consumer:'owner-digest'};
 const owner=randomUUID();
 let store;
 const put=(id,extra={},opts=options)=>{const payload={...assignment(id),...extra};return store.pullQueue.submit(payload,payload,opts,routingPolicy(policy,payload),{},owner);};
@@ -77,7 +77,7 @@ try {
     let now=Date.now();
     const store=new Store(path.join(root,'manual-'+failure+'.db'),{workers:profile,destinationProfile:()=>profile,connectionIsLive:id=>Object.values(live).flat().includes(id),now:()=>now});
     const admit=worker=>{if(!profile.workers.has(worker)||!live[worker]?.length)throw new Error('worker unavailable');};
-    const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null};
+    const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null,consumer:'owner-digest'};
     const create=(id,allowed)=>{
       const payload={schema_version:1,request_id:id,brief:'Read supplied text.',inputs:[],execution_scope:'read-only',expected_output:'One report.'};
       const routing=routingPolicy({version:1,allowed_workers:allowed,deadline_at:new Date(now+3600000).toISOString()},payload);

@@ -16,7 +16,7 @@ const store=new Store(path.join(dir,'store.db'),{workers:current,destinationProf
 const admit=(worker,payload,execution,revision)=>{const snap=store.destinationSnapshot(worker,execution,payload);if(snap.revision!==revision||!snap.policy.allowed||!connections[worker].length)throw new Error('destination changed');};
 const payload={schema_version:1,request_id:'req_policy_destination',brief:'Read supplied text.',inputs:[],execution_scope:'read-only',expected_output:'Report'};
 const routing=routingPolicy({version:1,allowed_workers:['alpha','beta'],deadline_at:new Date(now+3600000).toISOString()},payload);
-const opts={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null};
+const opts={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null,consumer:'owner-digest'};
 try {
   const approvals=Object.fromEntries(routing.allowed_workers.map(worker=>[worker,store.destinationSnapshot(worker,'worker',payload).revision]));
   store.pullQueue.submit(payload,payload,opts,routing,approvals,'owner');
