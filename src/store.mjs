@@ -395,6 +395,14 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_claim_silence_ms===null||typeof workerClaimSilenceMs!=='object'||Array.isArray(workerClaimSilenceMs)||
     Object.entries(workerClaimSilenceMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<300000||ms>604800000))
     throw new Error('invalid worker_claim_silence_ms');
+  // R-27 arming limit: a held claim of this worker whose granting run made no claim-bearing call for this long, its lease
+  // still live, may be continued by the same worker's next run (a different acquisition_id). No entry, or 0, means never:
+  // there is no default, so silence alone never takes a live claim from a worker the operator did not set (R-19). It is
+  // separate from worker_claim_silence_ms, which expires the claim through the lease path instead.
+  const workerResumeIdleMs=value.worker_resume_idle_ms??{};
+  if(value.worker_resume_idle_ms===null||typeof workerResumeIdleMs!=='object'||Array.isArray(workerResumeIdleMs)||
+    Object.entries(workerResumeIdleMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||(ms!==0&&(ms<60000||ms>604800000))))
+    throw new Error('invalid worker_resume_idle_ms');
   const workerRunCapMs=value.worker_run_cap_ms??{};
   if(value.worker_run_cap_ms===null||typeof workerRunCapMs!=='object'||Array.isArray(workerRunCapMs)||
     Object.entries(workerRunCapMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<60000||ms>604800000))
@@ -502,7 +510,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(settlementCapacity!==undefined&&(!Number.isSafeInteger(settlementCapacity)||settlementCapacity<1||settlementCapacity>100000)) throw new Error('invalid settlement_capacity');
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerResumeIdleMs).length?{workerResumeIdleMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -5213,7 +5221,8 @@ export class Store {
     }
     return this.getMessage(id);
   }); }
-  // Resume wake. DALAN_RESUME_IDLE_MS (default 120000; 0 disables everything below). A claim is idle when its holder made no
+  // Resume wake. DALAN_RESUME_IDLE_MS (default 120000; 0 disables everything below). The default arms only the post-expiry
+  // resume (isIdleClaim); pre-expiry takeover of a live held claim needs an explicit per-worker limit (heldResumeIdleMs). A claim is idle when its holder made no
   // claim-bearing call (progress, workspace tools, finish, a repeated claim) for that long. last_claim_activity_at is the clock, not
   // last_tool_at: a read-only get names no claim_id and must not end the idle state before the resuming run calls claim.
   resumeIdleMs() {
@@ -5235,27 +5244,44 @@ export class Store {
   // R-27: a held claim whose granting run stopped working, before lease expiry. Silence only ARMS the offer
   // (v3 Amendment 7: the executor session is observed, never inferred from timestamps); the same worker's next
   // run presenting a different acquisition_id is the observed act that fences the old epoch. The threshold is
-  // the operator-configured resume-idle limit (0 disables this too; no new silence default, R-19). Excluded:
-  // a running check, a call in flight, a parked or unconsumed question, a handoff awaiting start, a run-cap
-  // end, and a grant recorded without an acquisition_id (no observed run identity to distinguish a successor
-  // from the holder). Whether the fence can release it (fenceRefusal) decides continue vs stop-proof naming.
-  isWorkSilentHeld(c) { const limit=this.resumeIdleMs();
-    return limit>0&&c.state==='active'&&!!c.acquisition_id&&!this.leaseExpired(c)&&!this.workerRunCapEnded(c)&&!this.handoffAwaitingStart(c)&&
-      this.claimIdleMs(c)>=limit&&!(this.callsInFlight.get(c.claim_id)>0)&&
-      !this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id)&&
-      !this.db.prepare('SELECT 1 FROM question_parks WHERE claim_id=?').get(c.claim_id)&&
-      !this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(c.request_id,c.claim_id,c.epoch);
+  // the worker's explicit limits.json worker_resume_idle_ms entry (heldResumeIdleMs), never the 120 s default
+  // above: a worker without an entry, or with 0, keeps its live claim however long it is silent (R-19), and only
+  // the lease path governs it. Excluded (silentHeldExclusion): a running check, a call in flight, a parked or
+  // unconsumed question, a handoff awaiting start, a run-cap end; and a grant recorded without an acquisition_id
+  // (no observed run identity to distinguish a successor from the holder). Whether the fence can release it
+  // (fenceRefusal) decides continue vs stop-proof naming.
+  heldResumeIdleMs(worker) {
+    const limits=this.limits?.workerResumeIdleMs;
+    if(!worker||!limits||!Object.hasOwn(limits,worker)) return 0;
+    // DALAN_RESUME_IDLE_MS=0 (or a Store resumeIdleMs of 0) still turns every resume path off.
+    return this.resumeIdleMs()>0?limits[worker]:0;
+  }
+  // The reason, other than recency, that a held claim is not work-silent; null when there is none.
+  silentHeldExclusion(c) {
+    if(this.workerRunCapEnded(c)) return 'its run reached its run cap';
+    if(this.handoffAwaitingStart(c)) return 'it is a handoff still waiting for its start';
+    if(this.callsInFlight.get(c.claim_id)>0) return 'a call of the holding run is still in flight';
+    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id)) return 'a check it started is still running';
+    if(this.db.prepare('SELECT 1 FROM question_parks WHERE claim_id=?').get(c.claim_id)) return 'it is parked on a question waiting for the owner';
+    if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(c.request_id,c.claim_id,c.epoch))
+      return 'it has a question on this epoch that is not answered or not yet consumed';
+    return null;
+  }
+  isWorkSilentHeld(c) { const limit=this.heldResumeIdleMs(c.worker);
+    return limit>0&&c.state==='active'&&!!c.acquisition_id&&!this.leaseExpired(c)&&this.claimIdleMs(c)>=limit&&!this.silentHeldExclusion(c);
   }
   heldSilentClaims(worker) {
-    if(this.resumeIdleMs()<=0) return [];
+    if(this.heldResumeIdleMs(worker)<=0) return [];
     return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=?
       ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isWorkSilentHeld(c));
   }
   // Why a same-worker claim on a live held claim is busy, in words the evidence supports: never "is active"
-  // from lease liveness alone. Returns the claim_busy message.
+  // from lease liveness alone, and never "retry once silent" where silence cannot free it. Returns the claim_busy message.
   heldClaimBusyMessage(id,old,acquisitionId) {
-    const idleS=Math.max(0,Math.floor(this.claimIdleMs(old)/1000)), limitS=Math.ceil(this.resumeIdleMs()/1000);
+    const idleS=Math.max(0,Math.floor(this.claimIdleMs(old)/1000)), limit=this.heldResumeIdleMs(old.worker), limitS=Math.ceil(limit/1000);
     const tail=` This affects only ${id}.`;
+    if(acquisitionId&&old.acquisition_id&&acquisitionId===old.acquisition_id)
+      return `Request ${id}: a run of this worker holds it under the acquisition_id you sent (last claim activity ${idleS}s ago). A new run needs its own acquisition_id; send the same one only to retry that run's own claim with identical arguments. Or pick other work.${tail}`;
     if(this.isWorkSilentHeld(old)) {
       const refusal=this.fenceRefusal(old);
       if(refusal) return `Request ${id}: another run of this worker holds it and has been silent for ${idleS}s, but its grant has effects outside the claim fence (${refusal}), so it stays held until stop proof or retirement; a sibling run cannot continue it. Pick other work.${tail}`;
@@ -5263,6 +5289,9 @@ export class Store {
       return `Request ${id}: another run of this worker holds it and has been silent for ${idleS}s; it cannot be continued from this credential. Pick other work.${tail}`;
     }
     if(!old.acquisition_id) return `Request ${id}: another run of this worker holds it (last claim activity ${idleS}s ago) and its grant recorded no acquisition_id, so no sibling run can be told apart from the holder; pick other work or retry after its lease expires.${tail}`;
+    if(limit<=0) return `Request ${id}: another run of this worker holds it (last claim activity ${idleS}s ago) and its lease is live until ${this.leaseExpiresAt(old)}. This worker has no resume-idle limit (limits.json worker_resume_idle_ms), so silence never lets another run take a live claim; pick other work, or retry after its lease expires.${tail}`;
+    const exclusion=this.silentHeldExclusion(old);
+    if(exclusion) return `Request ${id}: another run of this worker holds it and ${exclusion} (last claim activity ${idleS}s ago), so another run cannot take it now; pick other work, or retry after that ends or its lease expires.${tail}`;
     return `Request ${id}: another run of this worker holds it with recent work (last claim activity ${idleS}s ago, resume-idle threshold ${limitS}s); pick other work, or retry once it has been silent for ${limitS}s or its lease expires.${tail}`;
   }
   workerClaimGapMs(worker) {
