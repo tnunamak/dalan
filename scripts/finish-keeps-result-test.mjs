@@ -123,6 +123,60 @@ async function main() {
   assert(!closedAfterRefusal.isError, `the same claim must still finish after the refusal: ${closedAfterRefusal.text}`);
   console.log('PASS explicit empty results require a nonblank, non-completed report');
 
+  // R-09 boundaries: only an exactly empty result on a blocked/failed finish with a real
+  // summary is accepted. Completed-empty, a missing result, and whitespace-only are refused.
+  const r09Refusals = [
+    ['completed empty result with summary', { outcome: 'completed', summary: 'all done', result: '' }],
+    ['blocked missing result', { outcome: 'blocked', summary: 'reason: other, missing result case' }],
+    ['blocked whitespace-only result with summary', { outcome: 'blocked', summary: 'reason: other, whitespace result case', result: '   ' }],
+  ];
+  for (const [label, args] of r09Refusals) {
+    job = await newClaim(`r09 ${label}`);
+    const refused = await call('finish', { request_id: job.requestId, claim_id: job.claimId, ...args });
+    assert.equal(refused.isError, false, label);
+    assert.equal(refused.data?.error_code, 'finish_result_required', label);
+    assert.equal(refused.data?.ok, false, label);
+    assert.equal(refused.data?.status, 'refused', label);
+    assert.equal(refused.data?.terminal, false, label);
+    assert.equal(refused.data?.retry_same_claim, true, label);
+    assert.equal(Object.hasOwn(refused.data, 'receipt_id'), false, label);
+    assert.deepEqual(refused.structured, refused.data, label);
+    const current = await stored(job.requestId);
+    assert.equal(current.report, null, label);
+    assert.equal(current.status, 'claimed', label);
+    assert.equal(current.claim?.claim_id, job.claimId, label);
+    const recovered = await call('finish', {
+      request_id: job.requestId, claim_id: job.claimId, outcome: args.outcome,
+      summary: args.summary, result: 'concrete result after the refusal',
+    });
+    assert(!recovered.isError, `${label}: same claim must still finish after refusal: ${recovered.text}`);
+  }
+  console.log('PASS R-09 refusals: completed-empty, blocked-missing, blocked-whitespace');
+
+  // R-09 exact replay: the same accepted blocked/empty finish sent twice on the same claim
+  // replays the first receipt and leaves the one stored report unchanged.
+  job = await newClaim('r09 blocked empty exact replay');
+  const replayArgs = {
+    request_id: job.requestId, claim_id: job.claimId, outcome: 'blocked',
+    summary: 'reason: other, exact replay of an empty result', result: '',
+  };
+  const first = await call('finish', replayArgs);
+  assert(!first.isError && first.data?.status !== 'refused', `blocked empty finish refused: ${first.text}`);
+  assert.equal(typeof first.data.receipt_id, 'string');
+  const firstReport = await reportOf(job.requestId);
+  assert.equal(firstReport.result, '');
+  assert.equal(firstReport.summary, replayArgs.summary);
+  assert.equal(firstReport.outcome, 'blocked');
+  const replay = await call('finish', replayArgs);
+  assert(!replay.isError, `exact replay refused: ${replay.text}`);
+  assert.equal(replay.data.duplicate, true);
+  assert.equal(replay.data.receipt_id, first.data.receipt_id);
+  const replayReport = await reportOf(job.requestId);
+  assert.equal(replayReport.created_at, firstReport.created_at, 'replay must keep the one stored report');
+  assert.deepEqual({ result: replayReport.result, summary: replayReport.summary, outcome: replayReport.outcome },
+    { result: '', summary: replayArgs.summary, outcome: 'blocked' });
+  console.log('PASS R-09 exact replay of blocked empty finish');
+
   // 3. A long derived summary is capped at the 4096-byte limit on a character boundary.
   job = await newClaim('long first line');
   const longLine = 'é'.repeat(3000);
