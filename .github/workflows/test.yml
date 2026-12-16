@@ -106,6 +106,7 @@ jobs:
       - name: Run tests
         env:
           DALAN_HOST_CHECKS: '0'
+          DALAN_W1_LIVE: '1'
           DALAN_CAPABILITY_FIXTURE_PROFILE: github-hosted
           DALAN_TEST_VERIFY_DEPENDENCIES: '1'
           DALAN_TEST_DEPENDENCY_PR_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
