@@ -148,7 +148,7 @@ export const RETURN_BINDING_NOT_RESUMABLE='session_not_resumable';
 export const RETURN_BINDING_WAITING='caller_is_waiting';
 export const RETURN_BINDING_W2='w2_inbox_return';
 export const RETURN_BINDING_REASONS=Object.freeze([RETURN_BINDING_NO_SESSION,RETURN_BINDING_OPTED_OUT,RETURN_BINDING_NOT_A_SESSION,
-  RETURN_BINDING_NOT_RESUMABLE,RETURN_BINDING_WAITING,RETURN_BINDING_W2]);
+  RETURN_BINDING_NOT_RESUMABLE,RETURN_BINDING_WAITING,RETURN_BINDING_W2,'native_follower_exclusive']);
 
 /** The default binding of a submit that names no destination: the session its consumer names (session:<harness>:<id> becomes
  *  resume:<harness>:<id>). Anything else has no binding and says why. A caller that reads the result in the same call is not
@@ -170,14 +170,54 @@ export const returnBindingReceipt=({delivery,consumer,reason})=>({
   result_waits:{inbox:true,consumer:consumer??null},
 });
 
-/** The route to put on a job: an explicit return_to, else the calling session, else none. Wake is not consulted here. */
-export function returnRoute({returnTo,dataDir,env=process.env,cwd,start}) {
-  if(returnTo!==undefined) { if(returnTo==='none'||(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7)))) return returnTo; throw new Error('invalid return_to'); }
-  const session=currentSession({dataDir,env,cwd,start});
-  return session?`resume:claude:${session.session_id}`:'none';
+/** Whether an exact result route can ever start an automatic turn; other routes keep the result in the inbox. */
+export function wakeRouteDecision(route,{dataDir}) {
+  if(typeof route!=='string'||!route.startsWith('resume:'))return {route,mode:null};
+  const target=parseResumeAddress(route.slice(7));
+  if(target?.harness!=='claude')return {route:'none',mode:'inbox_only',reason:'session_not_resumable'};
+  const inspected=inspectClaudeSession({dataDir,sessionId:target.sessionId});
+  if(inspected.nativeFollower===false)return {route,mode:null};
+  return inspected.nativeFollower===true
+    ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
+    :{route:'none',mode:'inbox_only',reason:'session_not_resumable'};
 }
 
+/** A recognized terminal session may be bound even with wake off; all other automatic return routes stay in the inbox. */
+export function callerWakeDecision({returnTo,dataDir,env=process.env,cwd,start}) {
+  if(returnTo!==undefined&&returnTo!=='none'&&!(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7))))throw new Error('invalid return_to');
+  // Refresh a record only using the actual calling session, never an explicit target supplied by the caller.
+  const session=returnTo==='none'?null:currentSession({dataDir,env,cwd,start});
+  const route=returnTo??(session?`resume:claude:${session.session_id}`:'none');
+  return wakeRouteDecision(route,{dataDir});
+}
+export function returnRoute(options) {return callerWakeDecision(options).route;}
+
 // --- the inspector the bridge hands to the resume destination --------------------------------------------------------------
+/** The first transcript record that names an entrypoint is the launch declaration, not later resumed turns or submit-time
+ *  environment. Claude Code writes metadata records first (custom-title, session-owner, queue-operation) that carry none;
+ *  a user or assistant record without one fails closed. */
+function terminalEntrypoint(file,configDir,sessionId) {
+  let fd;
+  try {
+    const projects=fs.realpathSync(path.join(configDir,'projects'));
+    const real=fs.realpathSync(file);
+    if(!real.startsWith(projects+path.sep)||path.basename(real)!==`${sessionId}.jsonl`)return false;
+    fd=fs.openSync(real,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    if(!fs.fstatSync(fd).isFile())return false;
+    const buffer=Buffer.alloc(1<<16),length=fs.readSync(fd,buffer,0,buffer.length,0);
+    const lines=buffer.toString('utf8',0,length).split('\n');
+    // A last line cut off by the 64 KiB window is not read.
+    if(length===buffer.length)lines.pop();
+    for(const line of lines) {
+      let row; try { row=JSON.parse(line); } catch { continue; }
+      if(!row||typeof row!=='object') continue;
+      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli';
+      // A conversation record without an entrypoint has no launch declaration: fail closed.
+      if(row.type==='user'||row.type==='assistant') return false;
+    }
+    return false;
+  } catch {return false;} finally {if(fd!==undefined)fs.closeSync(fd);}
+}
 function firstRecordTime(file) {
   let fd;
   try {
@@ -195,17 +235,18 @@ function firstRecordTime(file) {
 export function inspectClaudeSession({dataDir,sessionId}) {
   const records=readRecords(dataDir).filter(r=>r.session_id===sessionId), record=records.sort((a,b)=>b.written_at-a.written_at)[0];
   if(!record) return {state:'unknown'};
-  // One session can have a record per process: any live one means it is running, not only the newest.
-  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running'};
   const found=record.transcript_path&&fs.existsSync(record.transcript_path)?{file:record.transcript_path}:
     record.config_dir?locateTranscript(record.config_dir,sessionId):null;
+  const nativeFollower=!(found&&!found.compressed&&terminalEntrypoint(found.file,record.config_dir,sessionId));
+  // One session can have a record per process: any live one means it is running, not only the newest.
+  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running',nativeFollower};
   if(!found) {
     const readable=record.config_dir&&fs.existsSync(path.join(record.config_dir,'projects'));
-    return {state:record.transcript_seen&&readable?'deleted':'unknown'};
+    return {state:record.transcript_seen&&readable?'deleted':'unknown',nativeFollower};
   }
-  if(found.compressed) return {state:'unknown'};
+  if(found.compressed) return {state:'unknown',nativeFollower};
   const createdAt=firstRecordTime(found.file);
-  return createdAt===null?{state:'unknown'}:{state:'active',createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
+  return createdAt===null?{state:'unknown',nativeFollower}:{state:'active',nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
 }
 
 // The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the

@@ -2964,6 +2964,9 @@ const adminServer=http.createServer(async(req,res)=>{
         delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=RETURN_BINDING_NOT_RESUMABLE;
       }
       const destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
+      if((returnRequest?.route==='claude-transcript'&&delivery.mode!=='none')||
+         (returnRequest?.mode==='native_followed'&&delivery.mode==='resume'))
+        throw new Error('native-followed results cannot arm a receiver continuation');
       if(body.return_binding_reason!==undefined&&!RETURN_BINDING_REASONS.includes(body.return_binding_reason)) throw new Error('invalid return_binding_reason');
       // Profile mode: T3 delivery needs the t3 command on this host. Refuse before anything is stored, with the recovery in the message.
       if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available())) throw new Error('delivery t3:... needs T3 Code, but the t3 command was not found on PATH on the bridge host; submit without --deliver/--thread (quiet delivery) or install T3 Code');

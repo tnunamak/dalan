@@ -28,7 +28,7 @@ for(const step of steps) {
   if(step.transcript) {
     const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj');
     fs.mkdirSync(dir,{recursive:true});
-    fs.writeFileSync(path.join(dir,`${step.transcript}.jsonl`),JSON.stringify({type:'user',timestamp:step.at??'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
+    fs.writeFileSync(path.join(dir,`${step.transcript}.jsonl`),JSON.stringify({type:'user',entrypoint:step.entrypoint??'cli',timestamp:step.at??'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
   }
   if(step.hook) {
     const run=spawnSync(process.execPath,[path.join(repo,'bin/dalan.mjs'),'wake','record','--session',step.hook,'--cwd',process.cwd(),'--json'],{encoding:'utf8',env:process.env});
