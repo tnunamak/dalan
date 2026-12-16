@@ -27,7 +27,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -599,10 +599,17 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff) {
+async function readRecentWindow(cutoff, deadline = null) {
+  const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
+  if(timeLeft<=0) return {timed_out:true};
   let got;
-  try { got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()}); }
-  catch { return null; }
+  try {
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+  }
+  catch(error) {
+    if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
+    return null;
+  }
   if(!Array.isArray(got?.ids)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
@@ -674,15 +681,20 @@ async function inbox() {
 }
 // One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
+const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 async function inboxNotice() {
+  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
   try {
     // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
     // bridge without the route (null) is walked receipt by receipt.
-    const recent=await readRecentWindow(Date.now()-noticeWindowMs);
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs,INBOX_READ_HARD_CAP_MS);
+    if(recent?.timed_out||performance.now()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
     const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     if(!owned.size) return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
+    if(read.error&&(performance.now()>=INBOX_READ_HARD_CAP_MS||
+      read.error.code==='ETIMEDOUT'||read.error[Symbol.for('dalan.admin_timed_out')])) return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
