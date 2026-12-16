@@ -78,3 +78,22 @@ test('a normal file without duplicate keys is unchanged in behaviour', () => {
   const elsewhere = `{"theme":"dark","theme":"light","mcp":{"servers":{"dalan":${JSON.stringify(entry)}}}}`;
   assert.equal(mergeClientConfig(elsewhere, profile, entry, 'opencode.json').action, 'unchanged');
 });
+
+test('a 10,000-deep unrelated array is refused with the depth limit named, never a stack overflow', () => {
+  const deep = '['.repeat(10000) + ']'.repeat(10000);
+  const text = `{"unrelated":${deep},"mcp":{"servers":{"dalan":${JSON.stringify(entry)}}}}`;
+  assert.throws(
+    () => mergeClientConfig(text, profile, entry, 'opencode.json'),
+    error => !(error instanceof RangeError) && /512/.test(error.message) && /deep|depth|nested/i.test(error.message),
+    'too-deep config must get a clear refusal naming the limit, not crash',
+  );
+  // Also with --replace-existing: the rewrite itself must not overflow either.
+  assert.throws(() => mergeClientConfig(text, profile, entry, 'opencode.json', { replaceExisting: true }), /512/);
+});
+
+test('duplicate detection still works beside a deep unrelated subtree the scanner only skips', () => {
+  const deep = '['.repeat(200) + '"]}\\""' + ']'.repeat(200);
+  const handEdited = JSON.stringify({ type: 'local', command: ['hand-edited'] });
+  const text = `{"unrelated":${deep},"mcp":{"servers":{"dalan":${handEdited},"dalan":${JSON.stringify(entry)}}}}`;
+  assert.equal(mergeClientConfig(text, profile, entry, 'opencode.json').action, 'conflict');
+});
