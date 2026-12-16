@@ -34,6 +34,71 @@ export function parseClientSetupArgs(argv) {
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+
+// JSON.parse keeps only the last of duplicate keys, so a hand-edited first `dalan` entry would be
+// silently dropped by a rewrite that looks unchanged. Scan the raw text (already known to parse)
+// for a duplicate of any key setup edits: the next key along the holder/stale path, and `dalan`
+// in the holder or stale object itself. Duplicates elsewhere are not setup's to refuse.
+function hasDuplicateEditedKey(text, profile) {
+  const paths = [profile.config.key, profile.config.staleKey].filter(Boolean);
+  const relevantAt = path => {
+    const keys = new Set();
+    for (const edited of paths) {
+      if (edited.slice(0, path.length).join('\0') !== path.join('\0')) continue;
+      keys.add(edited.length === path.length ? 'dalan' : edited[path.length]);
+    }
+    return keys;
+  };
+  let i = 0;
+  const skipSpace = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
+  const readString = () => {
+    const start = i;
+    for (i++; i < text.length; i++) {
+      if (text[i] === '\\') i++;
+      else if (text[i] === '"') { i++; break; }
+    }
+    return JSON.parse(text.slice(start, i));
+  };
+  const scanValue = path => {
+    skipSpace();
+    if (text[i] === '{') {
+      i++;
+      const relevant = relevantAt(path);
+      const seen = new Set();
+      let duplicate = false;
+      skipSpace();
+      if (text[i] === '}') { i++; return false; }
+      for (;;) {
+        skipSpace();
+        const key = readString();
+        if (relevant.has(key)) {
+          if (seen.has(key)) duplicate = true;
+          seen.add(key);
+        }
+        skipSpace(); i++; // ':'
+        if (scanValue([...path, key])) duplicate = true;
+        skipSpace();
+        if (text[i++] === '}') return duplicate;
+      }
+    }
+    if (text[i] === '[') {
+      i++; skipSpace();
+      if (text[i] === ']') { i++; return false; }
+      let duplicate = false;
+      for (;;) {
+        // Array elements are never on the edited object path.
+        if (scanValue([...path, null])) duplicate = true;
+        skipSpace();
+        if (text[i++] === ']') return duplicate;
+      }
+    }
+    if (text[i] === '"') { readString(); return false; }
+    while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
+    return false;
+  };
+  return scanValue([]);
+}
+
 // Merge only the `dalan` key under the client's server key. A conflicting entry carries no file contents.
 export function mergeClientConfig(text, profile, entry, file = 'the settings file', { replaceExisting = false } = {}) {
   let document = {};
@@ -41,6 +106,7 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
     try { document = JSON.parse(text); }
     catch { throw new Error(`${file} is not plain JSON; add the entry by hand`); }
     if (!isRecord(document)) throw new Error(`${file} is not a JSON object; add the entry by hand`);
+    if (!replaceExisting && hasDuplicateEditedKey(text, profile)) return { action: 'conflict' };
   }
   let holder = document;
   const trail = [];

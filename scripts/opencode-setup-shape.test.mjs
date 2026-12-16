@@ -55,3 +55,26 @@ test('a legacy mcp.dalan equal to ours moves to mcp.servers without a conflict',
   assert.deepEqual(doc.mcp.servers.dalan, entry);
   assert.equal(Object.hasOwn(doc.mcp, 'dalan'), false);
 });
+
+test('duplicate dalan keys on the edited path are refused without --replace-existing', () => {
+  const entryJson = JSON.stringify(entry);
+  const handEdited = JSON.stringify({ type: 'local', command: ['hand-edited'] });
+  // JSON.parse keeps only the last duplicate, so each file below parses as if it already held exactly our entry;
+  // a rewrite would silently drop the hand-edited first entry.
+  const dupLegacy = `{"mcp":{"dalan":${handEdited},"dalan":${entryJson},"servers":{"dalan":${entryJson}}}}`;
+  const dupServers = `{"mcp":{"servers":{"dalan":${handEdited},"dalan":${entryJson}}}}`;
+  for (const text of [dupLegacy, dupServers]) {
+    assert.equal(mergeClientConfig(text, profile, entry, 'opencode.json').action, 'conflict',
+      'a duplicate dalan key must not be silently dropped');
+    assert.notEqual(mergeClientConfig(text, profile, entry, 'opencode.json', { replaceExisting: true }).action, 'conflict',
+      '--replace-existing is the explicit consent to drop the earlier entry');
+  }
+});
+
+test('a normal file without duplicate keys is unchanged in behaviour', () => {
+  const normal = JSON.stringify({ theme: 'dark', mcp: { servers: { dalan: entry, keep: { type: 'remote', url: 'https://e.example' } } } });
+  assert.equal(mergeClientConfig(normal, profile, entry, 'opencode.json').action, 'unchanged');
+  // A duplicate key away from the path setup edits is not setup's to refuse.
+  const elsewhere = `{"theme":"dark","theme":"light","mcp":{"servers":{"dalan":${JSON.stringify(entry)}}}}`;
+  assert.equal(mergeClientConfig(elsewhere, profile, entry, 'opencode.json').action, 'unchanged');
+});
