@@ -447,6 +447,27 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.deepEqual(withLink.scope_paths,['codex-rs']);
   assert.deepEqual(withLink.scope_excluded,[{path:'codex-rs/link',reason:'symlink (the workspace never follows symlinks)'}]);
   assert.throws(() => validateSubmission(task(['codex-rs/link'], { execution_scope: 'implementation' }), { scanInput: () => ({ files: ['codex-rs/a.js', 'codex-rs/link'], diffFiles: [], diff: '', symlinks: ['codex-rs/link'] }) }), /symlink in repository scope/); }
+// A stored brief read back and resubmitted or corrected is admitted again: admission strips its own appended
+// suffix (scope note, then allow-list, then output_paths) before scanning, then appends a fresh one. Both note
+// wordings and the ", and N more" form round-trip; requester prose naming a sensitive path still refuses.
+{ const storedImpl = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation' }), { scanInput: scan });
+  assert.match(storedImpl.brief, /Bridge scope note: 1 sensitive file\(s\) are withheld from the workspace; do not read them: codex-rs\/core\/\.env\./);
+  const { scope_excluded: _implExcluded, ...implResubmit } = storedImpl;
+  const implAgain = validateSubmission(implResubmit, { scanInput: scan });
+  assert.equal(implAgain.brief, storedImpl.brief, 'withheld-note brief resubmits unchanged');
+  assert.deepEqual(implAgain.scope_excluded, storedImpl.scope_excluded);
+  const { scope_excluded: _outExcluded, ...outResubmit } = out;
+  const outAgain = validateSubmission(outResubmit, { scanInput: scan, excludeSensitive: true });
+  assert.ok(!outAgain.brief.includes('Bridge scope note'), 'outside-scope_paths note does not refuse its own resubmit');
+  assert.equal(outAgain.brief.split('Read allow-list (scope_paths').length, 2, 'allow-list appended once on resubmit');
+  const manyFiles = [...Array.from({ length: 25 }, (_, i) => `big/d${i}/.env`), 'big/ok.js'];
+  const manyScan = () => ({ files: manyFiles, diffFiles: [], diff: '', symlinks: [] });
+  const storedMany = validateSubmission(task(['big'], { execution_scope: 'implementation', brief: 'Update big.' }), { scanInput: manyScan });
+  assert.match(storedMany.brief, /, and 5 more\./);
+  const { scope_excluded: _manyExcluded, ...manyResubmit } = storedMany;
+  assert.equal(validateSubmission(manyResubmit, { scanInput: manyScan }).brief, storedMany.brief, '", and N more" note resubmits unchanged');
+  assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read .env.example first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
+  assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: `Read codex-rs/core/.env first.${storedImpl.brief.slice(storedImpl.brief.indexOf('\n\nBridge scope note:'))}` }), { scanInput: scan }), /hard sensitive path exclusion/, 'requester prose before the bridge suffix still refuses'); }
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];
