@@ -322,3 +322,26 @@ test('the owner display shows host_accepted and turn_started only while host rec
   for(const stage of ['host_accepted','turn_started']) assert.equal(displayStage(stage,false),'sent_unconfirmed');
   assert.equal(displayStage('sending',false),'sending');
 });
+
+test('one clock rule: gates judge wall time, the ledger clock judges the effect, and a fence needs its ledger time named', t => {
+  // The host slept: wall time jumped far past the ledger clock. Policy and
+  // installation checks must see the wall time; the reservation window and
+  // caps must still be judged on the ledger clock, so this reserve succeeds
+  // inside its ledger window while the gate is handed the jumped wall time.
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2Effects(db);
+  const wall=T0+7*DAY_MS;
+  let seen=null;
+  const effects=createW2Effects({db,clock:()=>T0,wallClock:()=>wall,rootOf:id=>id,readyOf:()=>T0,
+    gates:{check:(db,args)=>{ seen=args; return null; }}});
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:10});
+  const r=tx(()=>effects.reserve({owner:'o',requestId:'job-slept',revision:0,eventId:'ev-slept',kind:'continue',
+    route:'resume:claude:s1',caller:'receiver',bodyDigest:digest('b'),cost:1}));
+  assert.equal(r.state,'reserved','the ledger window is still open after the wall-clock jump');
+  assert.equal(seen.wallNow,wall,'the gate is handed wall time, not the ledger clock');
+  assert.equal(seen.now,undefined,'the gate is not handed the ledger clock as its time');
+  // A fence stamps ledger time, so the caller must name it: no silent
+  // fall-back to the wall clock (Date.now) when it is omitted.
+  assert.throws(()=>tx(()=>w2EffectFence(db,{installationId:'inst-1',incarnation:1})),/w2_ledger_time_required/);
+});
