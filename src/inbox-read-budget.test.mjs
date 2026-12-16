@@ -1,6 +1,8 @@
 // W2b: a slow bridge must not hide a finished result. Delays are scaled down (budget 300 ms, hard cap 900 ms) from the real 3 s / 6 s.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import {DatabaseSync} from 'node:sqlite';
+import {ensureRecentOwnerInboxIndexes,recentOwnerRequestIds} from './w2-owner-inbox.mjs';
 import { readInboxPages, INBOX_READ_HARD_CAP_MS } from './inbox.mjs';
 
 const BUDGET = 300, CAP = 900, FIRST_LATE = 450; // 450 ms is past the 300 ms budget, like 4.5 s past 3 s
@@ -62,4 +64,57 @@ test('the cap can count from an origin already in the past', async () => {
   const { read } = reader([null]);
   const { ms } = await timed(() => readInboxPages(many(1), read, { budgetMs: BUDGET, hardCapMs: CAP, originMs: performance.now() - (CAP - 150) }));
   assert.ok(ms < 400, `ended after ${Math.round(ms)} ms`);
+});
+
+test('startup inbox uses indexed recent windows without changing the owner result', () => {
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT,target_worker TEXT);
+      CREATE TABLE reports(request_id TEXT PRIMARY KEY,created_at TEXT,result TEXT);
+      CREATE TABLE progress(id INTEGER PRIMARY KEY,request_id TEXT,note TEXT,created_at TEXT);
+      CREATE INDEX progress_request ON progress(request_id,id);
+      CREATE TABLE notifications(request_id TEXT,created_at TEXT,held_kind TEXT,state TEXT);
+      CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,created_at TEXT,cancelled_at TEXT);
+      CREATE TABLE lifecycle_events(request_id TEXT,at TEXT,reason TEXT);
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+        INSERT INTO assignments(request_id,status,created_at,cancelled_at,target_worker) SELECT 'job-'||i,'finished','2025-01-01T00:00:00.000Z',NULL,'dot' FROM n;
+      INSERT INTO reports(request_id,created_at,result) SELECT request_id,created_at,printf('%256s','fixture') FROM assignments;
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4)
+        INSERT INTO progress(request_id,note,created_at)
+        SELECT request_id,printf('%256s','historical progress'),created_at FROM assignments CROSS JOIN n;
+      INSERT INTO lifecycle_events(request_id,at,reason) SELECT request_id,created_at,note FROM progress;
+      INSERT INTO assignments(request_id,status,created_at,cancelled_at,target_worker) VALUES
+        ('old-open','queued','2025-01-02T00:00:00.000Z',NULL,'dot'),
+        ('now-cancelled','cancelled','2025-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z','dot');
+      INSERT INTO progress(request_id,note,created_at) VALUES
+        ('old-open','question: owner action','2025-01-02T00:00:00.000Z'),
+        ('now-progress','recent progress','2026-01-04T00:00:00.000Z');
+      INSERT INTO reports(request_id,created_at,result) VALUES('now-report','2026-01-05T00:00:00.000Z','fixture result');
+      INSERT INTO notifications(request_id,created_at,held_kind,state) VALUES('old-held','2025-01-03T00:00:00.000Z','wake','quiet');
+      INSERT INTO policy_work_orders(request_id,created_at,cancelled_at) VALUES('now-order-cancel','2025-01-04T00:00:00.000Z','2026-01-05T00:00:00.000Z');
+    `);
+    const sinceMs=Date.parse('2026-01-02T00:00:00.000Z');
+    let plan;
+    const observed={prepare(sql){
+      const q=db.prepare(sql);
+      if(!sql.startsWith('SELECT request_id,max(at)'))return q;
+      return {all(...args){plan=db.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row=>row.detail);return q.all(...args);}};
+    }};
+    const before=recentOwnerRequestIds(observed,{sinceMs});
+    const measure=()=>{const t0=performance.now();for(let i=0;i<7;i++)recentOwnerRequestIds(db,{sinceMs});return performance.now()-t0;};
+    const baselineMs=measure();
+    assert(plan.some(line=>line==='SCAN reports'),'fixture must start with a report scan');
+    ensureRecentOwnerInboxIndexes(db);
+    const after=recentOwnerRequestIds(observed,{sinceMs});
+    const indexedMs=measure();
+    console.log('owner inbox 7 reads ms: baseline '+baselineMs.toFixed(1)+', indexed '+indexedMs.toFixed(1));
+    assert.deepEqual(after,before);
+    assert.deepEqual(new Set(after.ids),new Set(['now-report','now-progress','now-cancelled','now-order-cancel','old-open','old-held']));
+    assert.equal(recentOwnerRequestIds(db,{sinceMs,limit:2}).more,true);
+    for(const index of ['recent_owner_reports','recent_owner_progress','recent_owner_cancellations','recent_owner_open','recent_owner_policy_created','recent_owner_policy_cancelled']) {
+      assert(plan.some(line=>line.includes(index)),`missing ${index} in bounded inbox plan: ${plan.join('; ')}`);
+    }
+    assert(!plan.some(line=>line.includes('lifecycle_events')));
+  } finally {db.close();}
 });
