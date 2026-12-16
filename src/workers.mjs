@@ -95,7 +95,10 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish','unmediated_effects']);
+    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish','unmediated_effects','worker_push']);
+    // worker_push (v3 Amendment 12): the owner lets Dalan's job guidance tell this worker it may push a branch under its own
+    // access. Off unless exactly true; `publish` above no longer grants any guidance and is kept only so old files still load.
+    if(config.worker_push!==undefined&&typeof config.worker_push!=='boolean') fail(`${name}.worker_push must be boolean`);
     if(config.publish!==undefined&&!['patch','draft_pr'].includes(config.publish)) fail(`${name}.publish must be "patch" or "draft_pr"`);
     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
     if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
@@ -123,7 +126,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
+    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');
@@ -630,6 +633,33 @@ export function setWorkspaceAllowed(file) {
     return {workers:changed};
   });
 }
+// v3 Amendment 12: the owner turns worker push on or off for one worker, next to its repository allowlist in the same file.
+// Owner-only like allow and deny: it edits the owner's 0600 file and nothing a requester or worker can reach. The audit log
+// records repository grants only, so this writes no audit event.
+export function setWorkerSelfPush(file,name,value) {
+  if(!validWorkerName(name)) fail('invalid worker name');
+  if(typeof value!=='boolean') fail('worker push must be on or off');
+  return withAuditLock(file,()=>{
+    const stat=fs.lstatSync(file);
+    if(!stat.isFile()||stat.isSymbolicLink()) fail('workers file must be a regular file');
+    if((stat.mode&0o777)!==0o600) fail('file must be mode 0600');
+    const raw=JSON.parse(fs.readFileSync(file,'utf8'));
+    const profile=parseOwnerWorkers(raw);
+    if(!profile.workers.has(name)) fail(`unknown worker "${name}"; configured workers: ${[...profile.workers.keys()].join(', ')}`);
+    const before=raw.workers[name].worker_push===true;
+    if(before!==value) {
+      raw.workers[name].worker_push=value;
+      parseOwnerWorkers(raw);
+      const temp=`${file}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temp,`${JSON.stringify(raw,null,2)}\n`,{mode:0o600,flag:'wx'});
+        fs.chmodSync(temp,0o600);
+        syncAndRenameWorkerPolicy(temp,file);
+      } finally { fs.rmSync(temp,{force:true}); }
+    }
+    return {worker:name,worker_push:value,changed:before!==value};
+  });
+}
 export function updateWorkerRepoPolicy(file,name,action,repo) {
   // Validate before taking the lock, then hold it across the read, the audit append and the config write.
   if(!validWorkerName(name)) fail('invalid worker name');
@@ -796,9 +826,18 @@ export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllow
     if(availabilityHint)detail.push(availabilityHint);
     fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);
   }
+  // R-15 (silence is not capacity): while any candidate has evidence it is listening, an unpinned offer never selects a worker
+  // with none. Candidates carry evidenced_mode from worker_modes
+  // (push = verified subscription, poll = repeated pulls); manual/unknown are not
+  // evidence. A candidate with no evidenced_mode field is a caller that already
+  // checked eligibility itself. Pinned and bound targets above are unchanged.
+  // Audit ruling 12-15: when no candidate has that evidence (a fresh install whose worker has not pulled yet), the offer is still
+  // admitted to the best-ranked candidate, and the submit reply carries a pickup_warning (server /submit) instead of a refusal.
+  const listening=candidates.filter(c=>c.evidenced_mode===undefined||c.evidenced_mode==='push'||c.evidenced_mode==='poll');
+  const evidenced=listening.length?listening:candidates;
   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
-  return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
+  return [...evidenced].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
     score(a.admission_ms)-score(b.admission_ms)||score(a.ahead)-score(b.ahead)||
     (a.worker<b.worker?-1:a.worker>b.worker?1:0))[0].worker;
 }

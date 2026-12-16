@@ -691,14 +691,15 @@ export function ownerVerificationMaskReason(mask) {
   // A source exemption names a tracked sensitive path too; verification has no masks to apply it with.
   return mask.paths.length||mask.sourceExemptions.length?OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT:null;
 }
-// Tracked (and untracked, not ignored) sensitive files in the checkout. The check sandbox lays an empty read-only file over each one,
+// Tracked (and untracked, not ignored) sensitive files in the checkout, including files under a directory named like a key
+// (withheldRepoPath, the rule admission withholds by). The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
 const MASK_LIMIT=1000;
 export function sensitiveMasks(dir,repo,copyDir) {
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable: restore a valid mode-0600 submission policy');
   const listed=git(['-C',dir,'ls-files','-z','--cached','--others','--exclude-standard'],{maxBuffer:64*1024*1024}).split('\0').filter(Boolean);
-  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&isSensitiveRepoPath(file,policy.paths)).filter(file=>{try{const st=fs.lstatSync(path.join(dir,file));return st.isFile()||st.isSymbolicLink();}catch{return false;}}).sort();
+  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&withheldRepoPath(file,policy.paths)).filter(file=>{try{const st=fs.lstatSync(path.join(dir,file));return st.isFile()||st.isSymbolicLink();}catch{return false;}}).sort();
   const sourceExemptions=[];
   for(const approval of policy.sourceExemptions||[]) {
     if(approval.github_repo!==repo||!isSourceExemptionPath(approval.path)||!paths.includes(approval.path)) continue;

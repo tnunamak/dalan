@@ -3,9 +3,9 @@
 // preregistered workload. The shipped server therefore never changes a worker's pull width at runtime. This test pins
 // that behaviourally (src/server.mjs currently ignores capacity_feedback, which is schema only, so this is a regression
 // guard; capacity_feedback, retry-after and repeated outcomes leave the advice identical) and structurally
-// Not covered: claim-silence expiry (limits.json worker_claim_silence_ms, minimum 300000 ms) and idle-worker silence have no
-// test clock or short-window hook (CONFORMANCE_CLOCK_FILE only swaps the clock source), so they are not exercised here.
 // (no non-test module under src/ or bin/ outside pull-pacing.mjs references createPullPacing).
+// Silence (claim-silence expiry and worker silence) needs the test clock preload, so it is covered in
+// scripts/silence-not-capacity-test.mjs (A-18b).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

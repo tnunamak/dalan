@@ -1,7 +1,7 @@
 import { secretContentRule } from './redaction.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
-export const HOST_CHECK_SCOPE_FIX = 'For a tested change, with owner approval, set scope_paths to ["."] and name the allowed edits in the brief. To keep the narrow scope, use --execution worker or --execution none; neither runs checks on the bridge host.';
+export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, ask the owner to set check_read_scope "repository" for this repository in checks.json; its checks then read the whole repository. Or set scope_paths to ["."] and name the allowed edits in the brief. Do not switch to --execution worker or none to get past this: neither runs the owner\'s checks.';
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({

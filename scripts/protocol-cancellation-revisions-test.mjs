@@ -30,10 +30,20 @@ function frameOf(text) {
   return data ? JSON.parse(data) : null;
 }
 
+// The answer a call asserts on, or a clear failure if the connection dropped before it arrived. A close after the
+// full frame arrived is fine: the chunks already hold the answer, so only a missing/unparseable frame fails here.
+function answerOf(r, label) {
+  let frame = null;
+  try { frame = frameOf(r.text()); } catch { frame = null; }
+  if (!frame) assert.fail(`connection dropped before the answer: ${label} (HTTP ${r.status}, ${r.text().length} bytes received)`);
+  return frame;
+}
+
 async function main() {
   process.env.DALAN_TRIAL_SSE = '1'; // lets a client ask for the per-request response stream; plain JSON stays the default reply
   const h = await harness('protocol-cancel');
   const ran = new Set();
+  let passed = false;
   let nextId = 1000;
   const requestLog = (kind = 'mcp_outcome') => {
     try {
@@ -66,8 +76,9 @@ async function main() {
   const call = async (revision, message, opts) => { const r = open(revision, message, opts); await r.done; return r; };
   const tool = async (revision, name, args, opts) => {
     const r = await call(revision, messageFor(revision, ++nextId, 'tools/call', {name, arguments: args}), opts);
+    if (r.status === null) assert.fail(`connection dropped before the answer: ${revision} ${name}`);
     assert.equal(r.status, 200, `${revision} ${name}: HTTP ${r.status}`);
-    const result = frameOf(r.text()).result;
+    const result = answerOf(r, `${revision} ${name}`).result;
     return result.isError ? {error: result.content[0].text} : JSON.parse(result.content[0].text);
   };
   const claimRows = id => h.inspect(s => s.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').all(id).map(r => r.claim_id));
@@ -108,18 +119,25 @@ async function main() {
     // The brief's likeliest wrong assumption: settle it here rather than assume it.
     for (const revision of INITIALIZE_REVISIONS) {
       const r = await call(revision, messageFor(revision, ++nextId, 'initialize', {protocolVersion: revision, capabilities: {}, clientInfo: {name: 'cancel-fixture', version: '1'}}));
-      assert.equal(frameOf(r.text()).result.protocolVersion, revision, `initialize must negotiate ${revision}`);
+      assert.equal(answerOf(r, `initialize ${revision}`).result.protocolVersion, revision, `initialize must negotiate ${revision}`);
     }
     const unadvertised = await call('2025-11-25', messageFor('2025-11-25', ++nextId, 'initialize', {protocolVersion: '2024-06-01', capabilities: {}, clientInfo: {name: 'cancel-fixture', version: '1'}}));
-    assert.equal(frameOf(unadvertised.text()).result.protocolVersion, '2025-11-25', 'a revision the endpoint does not list is not echoed back');
+    assert.equal(answerOf(unadvertised, 'initialize unlisted').result.protocolVersion, '2025-11-25', 'a revision the endpoint does not list is not echoed back');
     const discover = await call(MODERN, messageFor(MODERN, ++nextId, 'server/discover'));
-    assert.deepEqual(frameOf(discover.text()).result.supportedVersions, DISCOVER_REVISIONS);
+    assert.deepEqual(answerOf(discover, 'server/discover').result.supportedVersions, DISCOVER_REVISIONS);
     assert.deepEqual([...INITIALIZE_REVISIONS, ...DISCOVER_REVISIONS], ADVERTISED_REVISIONS);
     // No server-held stream on any revision: nothing to lose and nothing to resume (so those combinations stay unqualified).
     for (const revision of ADVERTISED_REVISIONS) {
-      const get = await fetch(`http://127.0.0.1:${h.port}/${h.secret}/mcp`, {headers: {accept: 'text/event-stream', 'mcp-protocol-version': revision, 'last-event-id': '1'}, signal: AbortSignal.timeout(5000)});
+      let get;
+      try {
+        get = await fetch(`http://127.0.0.1:${h.port}/${h.secret}/mcp`, {headers: {accept: 'text/event-stream', 'mcp-protocol-version': revision, 'last-event-id': '1'}, signal: AbortSignal.timeout(5000)});
+      } catch (e) {
+        assert.fail(`connection dropped before the answer: ${revision} GET (${e.cause?.code ?? e.message})`);
+      }
       assert.equal(get.status, 405, `${revision}: GET must not open a stream`);
-      await get.arrayBuffer();
+      // The 405 status is the answer asserted; the body is not. A reset while draining it, after the answer
+      // arrived, must not fail the test: it is a close after the answer, not a dropped answer.
+      try { await get.arrayBuffer(); } catch { /* answer already received and asserted above */ }
     }
     console.log('PASS advertised revisions: ' + ADVERTISED_REVISIONS.join(', ') + '; an unlisted revision is not echoed; GET answers 405 so no shared stream exists');
 
@@ -165,7 +183,7 @@ async function main() {
         assert.equal(early.status, 202);assert.equal(early.text(), '');
         const claim = await call(revision, messageFor(revision, id, 'tools/call', {name: 'claim', arguments: {request_id: f.id, claimant: WORKER}}));
         assert.equal(claim.status, 200);
-        const claimed = JSON.parse(frameOf(claim.text()).result.content[0].text);
+        const claimed = JSON.parse(answerOf(claim, `${revision} claim`).result.content[0].text);
         assert.equal(claimed.claim_id, claimRows(f.id)[0]);
         const late = await call(revision, messageFor(revision, null, 'notifications/cancelled', {requestId: id, reason: 'client cancelled'}));
         assert.equal(late.status, 202);assert.equal(late.text(), '');
@@ -182,7 +200,8 @@ async function main() {
         const f = await fresh();
         const logged = requestLog().length;
         const stream = open(revision, messageFor(revision, ++nextId, 'tools/call', {name: 'claim', arguments: {request_id: f.id, claimant: WORKER}}), {accept: 'sse'});
-        await stream.firstByte;
+        const gotFirstByte = await Promise.race([stream.firstByte.then(() => true), stream.done.then(() => false)]);
+        if (!gotFirstByte) assert.fail(`connection dropped before the answer: ${revision} per-request stream (HTTP ${stream.status})`);
         assert.match(stream.contentType ?? '', /text\/event-stream/, 'the per-request response is a stream');
         stream.req.destroy();
         await stream.done;
@@ -202,8 +221,15 @@ async function main() {
       assert.deepEqual(cancellationProblems(route), [], route.route.route_id);
       assert.deepEqual(route.cancellation, expectedCancellation(), `${route.route.route_id}: cancellation map differs from what this run observed`);
     }
+    passed = true;
     console.log(`PASS protocol cancellation: ${ran.size} cases over ${ADVERTISED_REVISIONS.length} advertised revisions; shared-stream loss and resumption stay unqualified`);
-  } finally { await h.close(); }
+  } finally {
+    // Only after every assertion passed: stopping the service resets its fixture socket, and that
+    // close-after-the-answer reset is teardown noise, not a dropped answer. Before this point a
+    // reset still throws, so a real drop during the cases cannot hide behind teardown.
+    if (passed) h.beginPassedTeardown();
+    await h.close();
+  }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch(e => { console.error(e); process.exitCode = 1; });

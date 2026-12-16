@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { join } from 'node:path';
 import { checkAlerts } from './alerts.mjs';
 import { Store } from './store.mjs';
-import { LEGACY_PROFILE } from './workers.mjs';
+import { LEGACY_PROFILE, parseWorkers } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
 const home = scratchDir('dalan-held-notice-');
@@ -137,4 +137,98 @@ test("an expiry hold's page keeps the bridge's own evidence (tool calls, last to
   await checkAlerts(s, () => {}, publisher(sent));
   assert.equal(sent.length, 1);
   assert.ok(sent[0].message.includes('lease_expired: 3 calls, last fixture_tool'), sent[0].message);
+});
+
+// v3 Amendment 12 items 3 and 3a with Amendment 6: outside effects, the held lane, and the owner alert.
+// The worker declares no unmediated effects, so the fence alone WOULD free its lane; only the push mark can hold it.
+function pushFixture({push=true,repos=['owner/example']}={}) {
+  const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
+  const workers = parseWorkers({ workers: { 'dot': { repos, worker_push: push, unmediated_effects: false } } }, { builtin: true });
+  const s = new Store(join(home, `p${n++}.db`), { now: () => clock.now, capacity: 4, limits, workers });
+  s.startedMs = clock.now - HOUR;
+  return { s, clock };
+}
+const implementation = (s, id, { ask = null, repo = 'owner/example' } = {}) => {
+  s.submit({ schema_version: 1, request_id: id, brief: `change ${id}`, inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40) }], expected_output: 'patch', execution_scope: 'implementation' },
+    { mode: 'none' }, null, 'owner', false, undefined, 'normal', {}, undefined, null, 'dot');
+  if (ask) s.recordWorkerPushAsk(id, ask);
+};
+const claimFor = (s, id) => s.claim(id, 'dot', 'local-principal', 4, null, 'dot', `acq-${id}`);
+const fenceBasis = (s, id) => s.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=? ORDER BY epoch DESC LIMIT 1').get(id)?.resolution ?? null;
+const pushPublisher = sent => ({ alert: (title, message, key) => { if (message.startsWith('worker_push_held_lane:')) sent.push({ title, message, key }); return true; } });
+
+test('A12-4 only a job that asked AND was given push guidance has outside effects; the fence never frees its lane', () => {
+  const { s, clock } = pushFixture();
+  implementation(s, 'a12_pushed_job', { ask: 'owner' });           // asked, allowed, guidance given
+  implementation(s, 'a12_no_ask_job');                              // setting on, did not ask
+  implementation(s, 'a12_denied_job', { ask: 'owner', repo: 'owner/other' }); // asked, but the repository is off the allowlist
+  const noAskClaim = claimFor(s, 'a12_no_ask_job');
+  const deniedClaim = claimFor(s, 'a12_denied_job');
+  const pushedClaim = claimFor(s, 'a12_pushed_job');
+  assert.ok(noAskClaim.claim_id && deniedClaim.claim_id && pushedClaim.claim_id);
+  assert.equal(s.workerPushGuided('a12_pushed_job'), true);
+  assert.equal(s.workerPushGuided('a12_no_ask_job'), false, 'a worker with the setting on that was not asked has no mark');
+  assert.equal(s.workerPushGuided('a12_denied_job'), false, 'a job that asked but was denied the guidance has no mark');
+  clock.now += HOUR + MIN;
+  const swept = s.sweepStaleLeases();
+  assert.deepEqual(swept.held, ['a12_pushed_job'], 'only the job whose guidance let the worker push is held');
+  assert.deepEqual([...swept].sort(), ['a12_denied_job', 'a12_no_ask_job']);
+  assert.equal(fenceBasis(s, 'a12_no_ask_job'), 'epoch_fenced_no_outside_effect');
+  assert.equal(fenceBasis(s, 'a12_denied_job'), 'epoch_fenced_no_outside_effect');
+  const hold = s.stopUnprovedHold('a12_pushed_job', pushedClaim.claim_id);
+  assert.equal(hold.fence_refused, 'worker_push_outside_effect');
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='a12_pushed_job'").get().status, 'claimed', 'no other run gets the job');
+  assert.equal(s.freeLanes('local-principal', 'dot', 4, 4), 3, 'its lane stays charged; the two released lanes are free');
+});
+
+test('A12-4 a held push lane raises one owner alert only once it is held past the cooling floor, and status shows it', async () => {
+  const { s, clock } = pushFixture();
+  implementation(s, 'a12_alert_job', { ask: 'owner' });
+  claimFor(s, 'a12_alert_job');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['a12_alert_job']);
+  const sent = [];
+  await checkAlerts(s, () => {}, pushPublisher(sent));
+  assert.equal(sent.length, 0, 'no held-lane alert before the cooling floor');
+  assert.equal(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes[0].alert, null);
+  clock.now += 29 * MIN;
+  await checkAlerts(s, () => {}, pushPublisher(sent));
+  assert.equal(sent.length, 0, 'still inside the 30-minute floor');
+  clock.now += 2 * MIN;
+  await checkAlerts(s, () => {}, pushPublisher(sent));
+  assert.equal(sent.length, 1, 'one alert once held past the cooling floor');
+  for (const part of ['a12_alert_job', 'dot', '30-minute cooling floor', 'off by default', 'decision cutoff', 'risk allowance'])
+    assert.ok(sent[0].message.includes(part), part);
+  assert.ok(!sent[0].message.includes('change a12_alert_job'), 'no job content');
+  assert.equal(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes[0].alert, 'worker_push_held_lane_past_cooling');
+  await checkAlerts(s, () => {}, pushPublisher(sent));
+  assert.equal(sent.length, 1, 'once per hold episode');
+  // A declined alert is retried on the next pass.
+  const next = pushFixture();
+  implementation(next.s, 'a12_retry_job', { ask: 'owner' });
+  claimFor(next.s, 'a12_retry_job');
+  next.clock.now += HOUR + MIN;
+  next.s.sweepStaleLeases();
+  next.clock.now += 31 * MIN;
+  const declined = [];
+  await checkAlerts(next.s, () => {}, { alert: (_t, message) => { if (message.startsWith('worker_push_held_lane:')) declined.push(1); return false; } });
+  await checkAlerts(next.s, () => {}, { alert: (_t, message) => { if (message.startsWith('worker_push_held_lane:')) declined.push(1); return false; } });
+  assert.equal(declined.length, 2, 'an undelivered alert is not marked');
+  assert.equal(next.s.db.prepare('SELECT alerted_at FROM worker_push_jobs WHERE request_id=?').get('a12_retry_job').alerted_at, null);
+});
+
+test('A12-4 a held push lane cancelled while held stays listed in status while its hold is open', () => {
+  const { s, clock } = pushFixture();
+  implementation(s, 'a12_cancel_held_job', { ask: 'owner' });
+  const claim = claimFor(s, 'a12_cancel_held_job');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['a12_cancel_held_job']);
+  s.cancel('a12_cancel_held_job', 'owner cancel');
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='a12_cancel_held_job'").get().status, 'cancelled');
+  assert.ok(s.stopUnprovedHold('a12_cancel_held_job', claim.claim_id), 'the hold is still open, so the lane stays charged');
+  const lanes = s.leaseRecoveryStatus().by_worker['dot'];
+  assert.equal(lanes.held_stop_unproved, 1);
+  assert.deepEqual(lanes.held_worker_push_lanes.map(l => l.request_id), ['a12_cancel_held_job'], 'status lists every open held push lane, cancelled or not');
+  clock.now += 31 * MIN;
+  assert.equal(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes[0].alert, 'worker_push_held_lane_past_cooling');
 });

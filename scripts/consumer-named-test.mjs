@@ -184,7 +184,11 @@ function makeStore(name) {
   const file = path.join(fresh(name), 'bridge.db'); let clock = Date.parse('2026-12-14T00:00:00.000Z');
   const store = new Store(file, { now: () => clock });
   const submit = (id, consumer, extra = {}) => {
-    store.submit({ ...job(id), ...extra }, 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, consumer);
+    // A row with no consumer was admitted before the 0.9.84 cutover: create it under that earlier release, not with a consumer.
+    const admitting = consumer === UNNAMED_LEGACY ? new Store(file, { now: () => clock, release: '0.9.83' }) : store;
+    try {
+      admitting.submit({ ...job(id), ...extra }, 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, consumer);
+    } finally { if (admitting !== store) admitting.db.close(); }
     return id;
   };
   const finish = (id, { patch = false, outcome = 'completed' } = {}) => {

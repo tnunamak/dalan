@@ -381,6 +381,15 @@ const allowListBlock=(list,more=0)=>{
   if(more) lines.push(`...and ${more} more paths in scope_paths, all readable`);
   return lines.join('\n');
 };
+// What admission may append to a stored brief, in order: the sensitive-file scope note, then the scope_paths
+// allow-list, then the output_paths list. The note builder and the strip pattern share these constants so the
+// appended text and what a read-back strips cannot drift apart.
+const scopeNoteWithheld='withheld from the workspace', scopeNoteOutside='outside scope_paths';
+export const bridgeScopeNote=(dropped,withheld)=>`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withheld?scopeNoteWithheld:scopeNoteOutside}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
+const escapeRegExp=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+const bridgeSuffix=new RegExp(`(?:\\n\\nBridge scope note: \\d+ sensitive file\\(s\\) are (?:${escapeRegExp(scopeNoteWithheld)}|${escapeRegExp(scopeNoteOutside)}); do not read them: [^\\n]+\\.)?(?:\\n\\n${escapeRegExp(allowListHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?(?:\\n\\n${escapeRegExp(outputPathsHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?$`);
+// The requester's brief without the exact suffix the bridge appends at its end; prose before it is untouched.
+export const withoutBridgeSuffix=brief=>typeof brief==='string'?brief.replace(bridgeSuffix,''):brief;
 const vagueExclusion=/\[excluded (?:file|path)\]|\b(?:omitted|excluded) by policy\b/i;
 function withAllowList(result,warn) {
   if(vagueExclusion.test(result.brief)) warn('the brief mentions an excluded file without naming it; the worker\'s reviewer then refuses in-scope reads that look like it. Name the path, or drop the sentence: the bridge scope note names dropped sensitive files');
@@ -506,6 +515,11 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
   let rendered=renderAssignment(assignment);
+  // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) passes through admission
+  // here, so strip the bridge's own appended suffix before scanning; admission re-appends a fresh suffix below
+  // when files are still dropped. Requester prose before that exact suffix is scanned exactly as before.
+  const strippedBrief=withoutBridgeSuffix(rendered.brief);
+  if(strippedBrief!==rendered.brief) rendered={...rendered,brief:strippedBrief};
   const denyTerms=rendered.deny_path_terms===undefined?[]:rendered.deny_path_terms;
   if(Object.hasOwn(rendered,'deny_path_terms')&&(rendered.execution_scope!=='implementation'||
     !Array.isArray(denyTerms)||denyTerms.length>128||denyTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))) {
@@ -916,8 +930,9 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   const normalized=defaultsToRepository?{...rendered,scope_paths:[...scope],read_paths:[...scope]}:
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
-  const final=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
-  const note=`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withholdImplementation?'withheld from the workspace':'outside scope_paths'}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
+  const rebuilt=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
+  const final={...rebuilt,brief:withoutBridgeSuffix(rebuilt.brief)};
+  const note=bridgeScopeNote(dropped,withholdImplementation);
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);

@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { routingPolicy } from './pull-queue.mjs';
+import { withConsumer } from './test-support/fixture-consumer.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 
@@ -37,8 +38,8 @@ function ordinary(t, more = {}, jobs = 3) {
   const store = open();
   const stores = [store];
   t.after(() => { for (const s of stores) if (s.db.isOpen) s.db.close(); rmSync(root, { recursive: true, force: true }); });
-  const submit = (id, extra = {}) => store.submit({ schema_version: 1, request_id: id, brief: `route ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only', ...extra },
-    { mode: 'none' }, null, 'owner');
+  const submit = (id, extra = {}) => store.submit(...withConsumer(Store, [{ schema_version: 1, request_id: id, brief: `route ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only', ...extra },
+    { mode: 'none' }, null, 'owner'], 'owner-digest'));
   for (let i = 1; i <= jobs; i++) { submit(`job-${i}`); now += 1000; }
   return { store, submit, tick: ms => { now += ms; }, second: () => { const s = open(); stores.push(s); return s; } };
 }
@@ -71,7 +72,7 @@ function pulls(t) {
   const order = id => {
     const payload = { schema_version: 1, request_id: id, brief: `Pull order ${id}`, inputs: [], expected_output: 'One report.', execution_scope: 'read-only' };
     const routing = routingPolicy({ version: 1, allowed_workers: ['alpha', 'beta'], deadline_at: new Date(now + 6 * 3600000).toISOString() }, payload);
-    return store.pullQueue.submit(payload, payload, { delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority: 'normal', meta: null }, routing, {}, 'owner-capability-w1-routes');
+    return store.pullQueue.submit(payload, payload, { delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority: 'normal', meta: null, consumer: 'owner-digest' }, routing, {}, 'owner-capability-w1-routes');
   };
   const acquire = (s, id, w = 'alpha', acquisitionId = `acq-${id}-${w}`) =>
     s.pullQueue.acquire(id, { worker: w, subject: w, connectionId: null, claimant: w, acquisitionId, capacity: 10, preflight: null, admit: () => {} });

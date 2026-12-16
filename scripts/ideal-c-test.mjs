@@ -73,9 +73,9 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
   const operator=readFileSync(path.join(config,'operator.key'),'utf8').trim();
   const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(readFileSync(path.join(config,'env'),'utf8'))[1];
   const owner='fixture-owner';
-  const admin=(route,body)=>new Promise((resolve,reject)=>{
+  const admin=(route,body,{asOwner=true,ownerToken=owner}={})=>new Promise((resolve,reject)=>{
     const req=request({socketPath:socket,path:route,method:body?'POST':'GET',headers:{
-      'content-type':'application/json','x-owner-capability':owner,'x-operator-key':operator,
+      'content-type':'application/json','x-owner-capability':ownerToken,...(asOwner?{'x-operator-key':operator}:{}),
     }},res=>{
       let data='';
       res.setEncoding('utf8');
@@ -308,6 +308,38 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
       assert.equal((await tool('finish',{request_id:'ideal_c_bad_session',claim_id:bad.claim_id,outcome:'completed',result:'x',session})).isError,true,JSON.stringify(session));
     }
     assert.equal((await admin('/get?id=ideal_c_bad_session&peek=1')).value.report,null);
+  });
+
+  await t.test('A12-1: the ask for worker push is refused at submit unless the job\'s own asker names it, and nothing is stored',async()=>{
+    const job=(request_id,extra={},assignment={})=>({owner_token:owner,delivery:'none',...extra,assignment:{
+      schema_version:1,request_id,brief:'Inspect the fixture.',inputs:[],expected_output:'Findings',execution_scope:'read-only',...assignment}});
+    const code=reply=>reply.value.reasons?.map(r=>r.code)??[reply.value.code];
+    const stored=async id=>(await admin(`/get?id=${id}&peek=1`)).status===200;
+    // Not a boolean, or inside the assignment text: refused with a coded reason, before anything is stored.
+    const bad=await admin('/submit',job('a12_push_bad_value',{worker_push:'yes'}));
+    assert.equal(bad.status,400,JSON.stringify(bad.value));assert.deepEqual(code(bad),['worker_push_invalid']);
+    assert.equal(await stored('a12_push_bad_value'),false);
+    const misplaced=await admin('/submit',job('a12_push_misplaced',{},{worker_push:true}));
+    assert.equal(misplaced.status,400,JSON.stringify(misplaced.value));assert.deepEqual(code(misplaced),['worker_push_misplaced']);
+    assert.equal(await stored('a12_push_misplaced'),false);
+    const held=await admin('/submit',job('a12_push_after',{worker_push:true,after:'a12_push_owner_job'}));
+    assert.equal(held.status,400,JSON.stringify(held.value));assert.equal(code(held)[0],'worker_push_route_unsupported');
+    // The owner asks on an owner job; a requester without the operator key cannot touch that ask.
+    assert.equal((await admin('/submit',job('a12_push_owner_job',{worker_push:true}))).status,200);
+    const byRequester=await admin('/submit',job('a12_push_owner_job',{worker_push:true}),{asOwner:false});
+    assert.equal(byRequester.status,400,JSON.stringify(byRequester.value));assert.deepEqual(code(byRequester),['worker_push_not_owner']);
+    // The requester asks on its own job; the owner cannot set it there, and no retry can change it.
+    assert.equal((await admin('/submit',job('a12_push_req_job',{worker_push:true}),{asOwner:false})).status,200);
+    const byOwner=await admin('/submit',job('a12_push_req_job',{worker_push:true}));
+    assert.equal(byOwner.status,400,JSON.stringify(byOwner.value));assert.deepEqual(code(byOwner),['worker_push_not_requester']);
+    const dropped=await admin('/submit',job('a12_push_req_job',{worker_push:false}),{asOwner:false});
+    assert.equal(dropped.status,400,JSON.stringify(dropped.value));assert.deepEqual(code(dropped),['worker_push_changed']);
+    const exact=await admin('/submit',job('a12_push_req_job',{worker_push:true}),{asOwner:false});
+    assert.equal(exact.status,200,JSON.stringify(exact.value));assert.equal(exact.value.duplicate,true);
+    // A job that never asked cannot gain the ask on a retry.
+    assert.equal((await admin('/submit',job('a12_push_plain'))).status,200);
+    const added=await admin('/submit',job('a12_push_plain',{worker_push:true}));
+    assert.equal(added.status,400,JSON.stringify(added.value));assert.deepEqual(code(added),['worker_push_changed']);
   });
 
   await t.test('D10: the owner side reads the work\'s current publish grant; grants are validated, revocable and hidden from workers',async()=>{

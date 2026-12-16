@@ -15,7 +15,7 @@ import { continuingPage } from '../src/continuing-events.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 
 // consumer, action, requester route: the admission arguments between the W2 horizon and the return request.
-const RETURN_TAIL = [null, null, null];
+const RETURN_TAIL = ['owner-digest', 'Read the fixture result.', null];
 
 const DAY = 86_400_000;
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'w2-inbox-default-'));
@@ -52,7 +52,7 @@ try {
   {
     const policyStore = new Store(path.join(dir, 'policy.db'), { now: () => now, workers: profile, capacity: 50, destinationProfile: () => profile });
     try {
-      const options = { delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority: 'normal', meta: null };
+      const options = { delivery: { mode: 'none' }, environmentId: '', execution: 'worker', review: false, priority: 'normal', meta: null, consumer: 'owner-digest' };
       const policyJob = { ...assignment('req_policy_default'), valid_until: new Date(now + 3_600_000).toISOString() };
       policyStore.pullQueue.submit(policyJob, policyJob, options, routingPolicy({ version: 1, allowed_workers: ['alpha'], fan_out: 1 }, policyJob), {}, owner);
       policyStore.pullQueue.acquire('req_policy_default', { worker: 'alpha', subject: 'alpha', connectionId: null, claimant: 'alpha', acquisitionId: 'acq_policy', capacity: 50, preflight: null, admit: () => {} });

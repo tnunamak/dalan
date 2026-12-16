@@ -9,6 +9,7 @@ import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
+import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
 import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
@@ -1628,6 +1629,15 @@ export class Store {
       // alert_retry_after: a notice the owner channel did not take is retried after this time, so undeliverable rows never
       // hold the per-pass limit against later holds.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('stop_unproved_holds') WHERE name='alert_retry_after'").get()) this.db.exec('ALTER TABLE stop_unproved_holds ADD COLUMN alert_retry_after TEXT');
+      // v3 Amendment 12: the job's ask for worker push (who set it) and the mark written when push guidance was actually given
+      // to a worker. The mark is the job's outside-effects record (Amendment 6): it is set only for a job that asked AND whose
+      // guidance let the worker push. alerted_at: when the owner was told its lane stayed held past the cooling floor.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_push_jobs(request_id TEXT PRIMARY KEY, asked_by TEXT NOT NULL CHECK(asked_by IN ('owner','requester')),
+        asked_at TEXT NOT NULL, guided_at TEXT, guided_worker TEXT, guided_branch TEXT, alerted_at TEXT);`);
+      // v3 Amendment 12 item 2: what a worker says it published (a branch or a pull request) under its own access. Its own table:
+      // nothing here is read by the publication ledger, route qualification or any W3 row, and Dalan never merges these.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_published(request_id TEXT NOT NULL, claim_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('branch','pull_request')), ref TEXT, url TEXT, reported_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,seq));`);
       // W1-20 (v3 W1.2): the disclosure mark, written in the claim transaction before any reply carries the grant.
       // exposed_at: every grant is exposed_unproven from its grant transaction (Amendment 1 item 3). effect_exposed_at/basis: the
       // refinement that holds a lapsed epoch: effect-capable authority (a write or command tool) was disclosed at that edge.
@@ -2513,14 +2523,15 @@ export class Store {
   }
   // v3 W2.1: the return record is sealed in the admission transaction. A request names a mode only to refuse a different one:
   // a script that names nothing gets the safe default (or, on a replay, the one already sealed). v1 has no receiver_actuated
-  // record, and native_followed is only the exclusive native compatibility of the MCP Tasks route.
+  // record, and native_followed is exclusive compatibility, never a second automatic wake.
   returnModeOf(request,w2Horizon=null) {
     const mode=request?.mode;
     if(mode===undefined||mode===null)return null;
     const refuse=(code,message)=>Object.assign(new Error(`${code}: ${message}`),{code});
     if(mode==='receiver_actuated')throw refuse('return_mode_unsupported','receiver_actuated has no v1 return record; this job returns to the inbox (inbox_only)');
     if(!W2_RETURN_MODES.includes(mode))throw refuse('return_mode_invalid',`return mode must be one of ${W2_RETURN_MODES.join(', ')}`);
-    if(mode==='native_followed'&&request.route!=='mcp-tasks')throw refuse('return_mode_requires_native_tasks','native_followed is only for a job admitted through the MCP Tasks route');
+    if(mode==='native_followed'&&!['mcp-tasks','claude-transcript'].includes(request.route))
+      throw refuse('return_mode_requires_native_tasks','native_followed requires a recognized exclusive native route');
     if(mode==='native_followed'&&w2Horizon)throw refuse('return_mode_conflict','the opt-in W2 return is inbox_only');
     return mode;
   }
@@ -2675,7 +2686,7 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
-      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,follows:item.follows??null,
+      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at}:null};
     });
@@ -2721,11 +2732,11 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
-    // W1-19 (Amendment 5, v3 lines 35 and 178): from the legacy cutover a new job must name its consumer. The server already
-    // refuses one with none (admissionConsumer); a direct Store caller is refused the same way instead of storing the job as
-    // unnamed-legacy, which no claim would ever grant. A pull child carries its order's consumer; an order admitted before the
-    // contract has none and keeps legacy_admission_closed at claim, so policy work (inheritedOwnerHash) is not refused here.
-    if(consumer==null&&!inheritedOwnerHash&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
+    // W1-19 (Amendment 5, v3 lines 35 and 178) + R-13 backstop: from the legacy cutover a new job must name its consumer.
+    // Any NEW row whose final consumer would be null or unnamed-legacy is refused here, whoever the caller is: a pull child
+    // (inheritedOwnerHash) must carry its order's consumer, with no exemption, so no path creates a row no claim can grant.
+    // A retry under an existing request_id returned above and keeps its admitted consumer.
+    if((consumer==null||consumer===UNNAMED_LEGACY)&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
     admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
@@ -2783,7 +2794,7 @@ export class Store {
       ? this.verificationRequirements(payload,execution??defaultExecution) : acceptedFrozenRequirements;
     admitWholeRoute(payload,{execution:execution??defaultExecution,requirements}); // W4: one whole-route predicate (w4-route.mjs)
     // The target is a column, not payload: an omitted worker means 'dot'.
-    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
+    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold,consumer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0,consumer??UNNAMED_LEGACY);
     consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
     // What publication needs from this job is frozen here whether or not it has an owner plan: the requester's declared intent,
@@ -2791,7 +2802,7 @@ export class Store {
     recordFrozenPublication(this.db,id,freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload)}));
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
     recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
-    if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
+    // consumer is written in the INSERT above (explicit legacy stamp pre-cutover), so the column default never applies.
     // Every admitted job gets a return record in this same transaction: inbox_only unless the MCP Tasks route marked it native.
     // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.
     if(w2Horizon)bindW2Return(this.db,id,w2Horizon);
@@ -3947,6 +3958,9 @@ export class Store {
       return 'legacy_held_claim';
     const tools=this.outsideEffectTools(c);
     if(tools.length) return `outside_effect_tools: ${tools.join(',')}`;
+    // v3 Amendment 12 item 3: a job that asked for worker push AND was given push guidance has outside effects. The mark is written
+    // only when the guidance went out (publicationGuidanceOptions), so a job that did not ask, or was denied the guidance, is not here.
+    if(this.workerPushGuided(c.request_id)) return 'worker_push_outside_effect';
     // W1-20 (v3 W1.2, agreed with the lease owner 12-15): a THIRD reason, added to the two above and never in place of them.
     // Effect-capable authority was disclosed to this epoch, and a grant that has since expired or been revoked does not take that
     // disclosure back. Read from the Store's own mark, never from the live grants.
@@ -4020,9 +4034,18 @@ export class Store {
     const counts=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
       WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
+    const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
+      // Claimed held lanes, plus jobs cancelled while held: chargesWithoutStopProof names those (an open hold on a cancelled job
+      // keeps its lane charged), and each is then read by its request id.
+      const listed=new Set(allPushLanes.filter(lane=>lane.worker===worker).map(lane=>lane.request_id));
+      const cancelledHeld=[...new Set(this.chargesWithoutStopProof(worker).map(row=>row.request_id))].filter(id=>!listed.has(id));
+      const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
+        .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
       return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
+        held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
+          note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
     }))};
   }
@@ -4522,7 +4545,10 @@ export class Store {
     const abandoned=hold?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`);
     return hold&&abandoned?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'The owner abandoned this run and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). Its grant has ended and it cannot take the job back. The job and its lane stay held and are not offered to another run.',
-      remedy:'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
+      remedy:(this.isProtocolJob(claim.request_id)
+        ?'The job is requeued and its lane freed when a stop observer enrolled for this run reports that it stopped (observe_stop). '
+        :'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). ')+
+        'To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
     :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
       remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
@@ -4589,7 +4615,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -4602,6 +4628,22 @@ export class Store {
       runs.forEach((run,seq)=>this.db.prepare('INSERT INTO worker_runs(request_id,claim_id,seq,command,exit_code,output_tail,created_at,kind) VALUES(?,?,?,?,?,?,?,?)').run(id,claimId,seq,run.command,run.exit_code,run.output_tail,at,run.kind??null));
       if(run_limit!==null) this.db.prepare('INSERT INTO worker_run_limits(request_id,claim_id,limit_text,created_at) VALUES(?,?,?,?)').run(id,claimId,run_limit,at);
     });
+  }
+  // v3 Amendment 12: store what the worker reported it published, in the same transaction as its report.
+  insertWorkerPublished(id,claimId,entries) {
+    const at=this.stamp();
+    entries.forEach((entry,seq)=>this.db.prepare('INSERT INTO worker_published(request_id,claim_id,seq,kind,ref,url,reported_at) VALUES(?,?,?,?,?,?,?)').run(id,claimId,seq,entry.kind,entry.ref,entry.url,at));
+  }
+  // Always the worker's statement: never W3-verified, never counted, never merged.
+  workerPublishedFor(id) {
+    const claim=this.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(id)?.claim_id;
+    const rows=claim?this.db.prepare('SELECT kind,ref,url,reported_at FROM worker_published WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim):[];
+    return {worker_published:rows.map(row=>({...row,source:'worker_reported',label:WORKER_PUBLISHED_LABEL,w3_verified:false,counts_toward_w3:false}))};
+  }
+  // The ask and whether the guidance let the worker push; the owner's view only.
+  workerPushView(id) {
+    const row=this.workerPushAsk(id);
+    return row?{worker_push:{asked_by:row.asked_by,guidance_let_worker_push:row.guided_at!==null,...(row.guided_branch?{branch:row.guided_branch}:{})}}:{};
   }
   // Every row is the worker's statement. The final report's claim picks which run receipts count.
   workerRunsFor(id) {
@@ -5216,12 +5258,60 @@ export class Store {
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
       {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment)});
   }
+  // v3 Amendment 12 item 3a: push guidance only when the worker's setting is on, this job asked, its repository is on that
+  // worker's allowlist and (for a requester who is not the owner) the owner's relationship grant covers it. Every other job,
+  // including a job to a worker whose setting is on that did not ask, is told to return the sealed patch. A job that is given
+  // the guidance is marked here, before the text leaves, so the mark and the instruction cannot disagree.
+  workerPushAsk(id) {
+    return this.db.prepare('SELECT * FROM worker_push_jobs WHERE request_id=?').get(id)??null;
+  }
+  workerPushGuided(id) {
+    return this.db.prepare('SELECT 1 FROM worker_push_jobs WHERE request_id=? AND guided_at IS NOT NULL').get(id)!==undefined;
+  }
+  // Held lanes of jobs whose guidance let the worker push (open holds only), each with whether the lane has been held past the
+  // W1 cooling floor of its pool. Ids and times only.
+  // claimedOnly (the /status read): start from claimed jobs, so the read walks open jobs, not the hold history; a held job stays
+  // claimed (no other run gets it). requestId: the open held push lanes of one job (status reads a job cancelled while held this
+  // way, from the lane charges). The alert timer reads every open hold.
+  heldWorkerPushLanes({claimedOnly=false,requestId=null}={}) {
+    const now=this.nowMs();
+    const rows=requestId!==null
+      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
+        WHERE h.request_id=? AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at`).all(requestId,PARK_HOLD_REASON)
+      :claimedOnly
+      ?this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM assignments a CROSS JOIN stop_unproved_holds h ON h.request_id=a.request_id CROSS JOIN worker_push_jobs p ON p.request_id=a.request_id
+        WHERE a.status='claimed' AND h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON)
+      :this.db.prepare(`SELECT h.request_id,h.claim_id,h.epoch,h.worker,h.held_at,p.guided_branch branch,p.alerted_at
+        FROM stop_unproved_holds h JOIN worker_push_jobs p ON p.request_id=h.request_id
+        WHERE h.resolved_at IS NULL AND p.guided_at IS NOT NULL AND h.reason<>? ORDER BY h.held_at,h.request_id`).all(PARK_HOLD_REASON);
+    return rows.map(row=>{
+      const coolingMs=retirementPolicy(this,row.worker).cooling_ms;
+      const until=Date.parse(row.held_at)+coolingMs;
+      return {...row,cooling_ms:coolingMs,cooling_until:new Date(until).toISOString(),past_cooling:now>=until,
+        alerted:row.alerted_at!==null&&row.alerted_at>=row.held_at};
+    });
+  }
+  pendingWorkerPushHeldAlerts() { return this.heldWorkerPushLanes().filter(lane=>lane.past_cooling&&!lane.alerted); }
+  markWorkerPushHeldAlerted(lane) {
+    this.db.prepare('UPDATE worker_push_jobs SET alerted_at=? WHERE request_id=?').run(this.stamp(),lane.request_id);
+  }
+  recordWorkerPushAsk(id,askedBy) {
+    this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());
+  }
   publicationGuidanceOptions(worker,assignment) {
-    const publish=this.workers.workers.get(worker)?.publish;
-    if(publish!=='draft_pr'||assignment?.execution_scope!=='implementation'||!assignment.request_id)return {};
-    // Preference alone cannot grant a publication effect. An unreadable grant means patch only.
-    try { return {publish,publicationAuthority:this.publicationAuthority(assignment.request_id)}; }
-    catch { return {}; }
+    const id=assignment?.request_id;
+    if(assignment?.execution_scope!=='implementation'||!id) return {};
+    try {
+      const ask=this.workerPushAsk(id);
+      const repo=assignment.inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo;
+      const decision=workerPushDecision({worker,assignment,setting:this.workers.workers.get(worker)?.workerSelfPush,ask,
+        allowed:typeof repo==='string'&&this.workers.allowsRepo?.(worker,repo)===true,authority:this.publicationAuthority(id)});
+      if(!decision) return {};
+      this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
+      return {workerPush:{branch:decision.branch}};
+    } catch { return {}; } // An unreadable fact means patch only.
   }
   // Set by the server, which alone knows whether workspace tools are enabled for a worker. Without it, no guidance
   // or finish check points a worker at tools it may not have.
@@ -6292,8 +6382,9 @@ export class Store {
     // (the fence, or recorded stop proof) the grant ends now and the lane is held exactly as at a lease expiry (above): the run's
     // calls are refused and cannot revive it, and only stop proof (the lease sweep then requeues the job) or the owner's explicit
     // retirement (v3 line 120: abandon again, or retire) frees the lane. With a basis, the basis is recorded below and the job requeues.
-    // A native protocol job keeps its own abandon (its fixed deadline gates the successor, v3:195); it is not covered here yet.
-    const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.isProtocolJob(id)&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
+    // W1-46b: a native protocol job is covered too. Its grant ends now (its fixed deadline no longer gates the successor; the hold does,
+    // until stop proof, the run's own release, or retirement), and its fence is never a release basis (fenceRefusal native_protocol_job).
+    const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
     if(ownerAbandon&&!this.expiredEpochReleasable(old)) {
       const why=`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`;
       this.endLeaseNowInTransaction(id,old.claim_id);
@@ -6338,7 +6429,8 @@ export class Store {
     this.lifecycle(id,'queued',actor,'requeued',null);
     if(this.isProtocolJob(id)) {
       this.advanceProtocolRevisionInTransaction(id);
-      this.protocolEventInTransaction(id,expired?'expired':'abandoned',{reason},old.epoch);
+      // W1-46b: an epoch the owner abandoned is reported as abandoned when it is finally requeued, not as expired.
+      this.protocolEventInTransaction(id,expired&&!ownerHeld?'expired':'abandoned',{reason},old.epoch);
     }
     if(openPark(this.db,id)?.state!=='parked') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
     this.updatePickupClock(old.worker);
@@ -6973,6 +7065,10 @@ export class Store {
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
+    // v3 Amendment 12: a branch or pull request the worker reports. Only a job whose guidance let the worker push is read for one;
+    // any other result is ordinary text, never refused or labelled. A ref in the reserved publisher namespace refuses the finish
+    // before anything is stored, so the worker reports again without it. A cancelled job's finish is late evidence and is kept as is.
+    const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)?parseWorkerPublished(result):[];
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
@@ -7039,6 +7135,7 @@ export class Store {
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
+    this.insertWorkerPublished(id,claimId,workerPublished);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
     if(outcome==='blocked') this.lifecycle(id,'blocked',`worker:${subject}`,null,claim);

@@ -63,8 +63,9 @@ try {
   assert.equal(refused.code,400,JSON.stringify(refused));
   assert.match(refused.body.error,/capability_not_available: host_execution.*(?:resource_limits_unavailable|no host executor on darwin)/);
   assert.equal(rows(host.request_id),0);
-  // A host build whose scope hides part of the repository could run no check, so it is refused before any repository work,
-  // with the two ways forward named. A directory narrows it the same way as a file list.
+  // A host build whose scope hides part of the repository runs no check unless the owner lets the repository's checks read
+  // past a build's scope, so it is refused before any repository work, with the ways forward named. A directory narrows it
+  // the same way as a file list. The advice never sends the requester to an execution mode that runs no check (ACC-06d).
   for(const scope_paths of [['src/a.js'],['src'],['src/a.js','tests']]) {
     let thrown=null;
     try { admitImplementation(task(good,{scope_paths}),{worker:'dot'}); } catch(error) { thrown=error; }
@@ -72,7 +73,8 @@ try {
     const [reason]=reasonsFromError(thrown);
     assert.equal(reason.code,'host_checks_unrunnable');assert.equal(reason.verdict,'clarify');assert.equal(reason.field,'scope_paths');
     assert.match(reason.message,new RegExp(scope_paths.join(', ').replace('.','\\.')));
-    assert.match(reason.fix,/scope_paths to \["\."\]/);assert.match(reason.fix,/--execution worker/);
+    assert.match(reason.fix,/check_read_scope "repository"/);assert.match(reason.fix,/scope_paths to \["\."\]/);
+    assert.match(reason.fix,/Do not switch to --execution worker or none/);
   }
   // The running fixture has no host executor and the HTTP case above must stay refused.
   // Isolate the next gate by passing a validated synthetic order through the same compiler used by submit.
@@ -89,8 +91,8 @@ try {
   assert.equal(reason.code,'host_checks_unrunnable');
   assert.match(reason.message,/scope_paths \(src\/a\.js, src\/b\.js, src\/c\.js; 4 more\)/);
   assert.doesNotMatch(reason.message,/src\/[d-g]\.js/);
-  assert.match(reason.fix,/--execution worker/);
-  assert.match(reason.fix,/--execution none/);
+  assert.match(reason.fix,/ask the owner to set check_read_scope "repository"/);
+  assert.doesNotMatch(reason.fix,/use --execution/);
   const requester=requesterErrorFields({kind:'http',http_status:400,request_certainty:'declined',
     verdict:decision.verdict,reasons:decision.reasons},{mutationSent:true});
   assert.equal(requester.request_certainty,'declined');
@@ -98,6 +100,16 @@ try {
   assert.equal(requester.requester_advice[0].fix,reason.fix);
   assert.equal(rows(narrow.request_id),0);
   assert.deepEqual(admitImplementation(task(good),{worker:'dot',execution:'worker'}).probed,[],'a worker-run build with a narrow scope is unaffected');
+  // With the owner's opt-in, the same narrowed host build is admitted and its checks are observed on the whole checkout (ACC-06c).
+  {
+    const config=path.join(home,'.config/dot-bridge');fs.mkdirSync(config,{recursive:true});
+    fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'test/fixture':{check_read_scope:'repository',checks:{}}}),{mode:0o600});
+    try {
+      const admitted=admitImplementation(task(good,{scope_paths:['src/a.js']}),{worker:'dot'});
+      assert.equal(admitted.host_check_observation.scope,'repository_wide');
+      assert.deepEqual(admitted.probed,['default']);
+    } finally { fs.unlinkSync(path.join(config,'checks.json')); }
+  }
   const passing=task(good);
   const admitted=await submit(passing);assert.equal(admitted.code,200,JSON.stringify(admitted));
   assert.equal(rows(passing.request_id),1);

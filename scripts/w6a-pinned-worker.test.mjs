@@ -8,11 +8,13 @@
 // the time and has free lanes; the pinned worker is silent. The job must stay with the pinned worker until it ends.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { ClockedBridge } from './w6a-clocked-bridge.mjs';
 import { resolveContinuingWorker } from '../src/workers.mjs';
+import { adminSocketPath } from '../src/admin-socket.mjs';
 
 const MIN = 60000;
 const job = (id, validUntil) => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Name one colour.', inputs: [], expected_output: 'One word',
@@ -27,6 +29,56 @@ async function setup(t) {
   await bridge.start();
   return { bridge, alpha: await bridge.pair('alpha'), beta: await bridge.pair('beta') };
 }
+
+test('R-15: a fresh one-worker install admits its first unnamed job and the reply warns that the worker has not picked up yet', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-one-'));
+  const bridge = new ClockedBridge(root, { alpha: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  await bridge.pair('alpha');
+  const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_r15_first'));
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.deepEqual(rows(bridge).map(x => [x.target_worker, x.status]), [['alpha', 'queued']], 'admitted and queued, not refused');
+  const reply = JSON.parse(r.stdout);
+  assert.equal(reply.pickup_warning?.code, 'worker_not_listening', r.stdout);
+  assert.equal(reply.pickup_warning.worker, 'alpha');
+  assert.match(reply.pickup_warning.message, /no pickup evidence yet/);
+  // Named explicitly, the same worker is queued with no warning: a pinned offer is unchanged.
+  const pinned = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_r15_pinned'));
+  assert.equal(pinned.code, 0, pinned.stderr + pinned.stdout);
+  assert.equal(JSON.parse(pinned.stdout).pickup_warning, undefined);
+});
+
+
+// A continuing successor bound to its worker is not an unpinned choice: even when that worker has no pickup
+// evidence and the submit names no worker, the reply must not warn (the remedy it offered cannot be taken).
+test('R-15: a bound continuing successor to an unevidenced worker gets no pickup_warning', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-bound-'));
+  const bridge = new ClockedBridge(root, { alpha: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  await bridge.pair('alpha');
+  const owner = 'owner-r15-bound';
+  const submit = body => new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = http.request({ socketPath: adminSocketPath(bridge.data), path: '/submit', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), 'x-owner-capability': owner, 'x-operator-key': fs.readFileSync(path.join(bridge.config, 'operator.key'), 'utf8').trim() } },
+    res => { let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text || '{}') })); });
+    req.on('error', reject); req.end(data);
+  });
+  const continuing = id => ({ assignment: JSON.parse(job(id)), owner_token: owner, delivery: 'none', consumer: 'owner-digest',
+    continuing_worker_selection: true, subagent_id: 'sg_' + 'a'.repeat(32) });
+  // The first offer is unbound and names no worker, so the unevidenced worker still earns the warning.
+  const first = await submit(continuing('req_r15_bound_first'));
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(first.body));
+  // The successor is bound to alpha by that offer; a fresh id with no worker field is admitted to alpha silently.
+  const successor = await submit({ ...continuing('req_r15_bound_next'), overlap: true });
+  assert.equal(successor.status, 200, JSON.stringify(successor.body));
+  assert.equal(successor.body.pickup_warning, undefined, JSON.stringify(successor.body));
+  assert.deepEqual(rows(bridge).map(x => [x.request_id, x.target_worker, x.status]),
+    [['req_r15_bound_first', 'alpha', 'queued'], ['req_r15_bound_next', 'alpha', 'queued']]);
+});
 
 test('with two workers a job with no named worker is refused, and nothing is queued', async t => {
   const { bridge } = await setup(t);

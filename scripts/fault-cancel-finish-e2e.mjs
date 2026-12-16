@@ -111,7 +111,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     await stop();await t3Fixture.close();for(const server of sockets){server.closeAllConnections();await new Promise(r=>server.close(r));}
     await rm(home,{recursive:true,force:true});
   }
-  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets};
+  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets,beginPassedTeardown:()=>t3Fixture.beginPassedTeardown()};
 }
 
 async function main() {
@@ -122,6 +122,7 @@ async function main() {
   assert.equal(listeningPort('diagnostic MCP listening on 0.0.0.0:1\n'),null);
   for(const port of [0,65536])assert.throws(()=>listeningPort(`MCP listening on 0.0.0.0:${port}\n`));
   const h=await harness('cancel-finish');
+  let passed=false;
   try {
     await h.start();
     const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set(),finishedFixtures=new Map();
@@ -192,7 +193,8 @@ async function main() {
     for(const id of cancelledIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,0,'late evidence woke owner');
     for(const id of finishedIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,1,'finish wake count');
     console.log('PASS both serialized controls, late evidence, terminal authority, duplicate receipts and actual owner-send counts');
-  } finally {await h.close();}
+    passed=true;
+  } finally {if(passed)h.beginPassedTeardown();await h.close();}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
   main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -85,10 +85,12 @@ test('what a bridge owner and a requester agent read never claims a direct act, 
   for (const [where, value] of Object.entries(surfaces)) assertNoClaim(where, value);
 
   // Every stock harness route in the owner's status is unqualified: nothing is offered as a native direct route in v1.
-  const routes = callerRoutes();
+  // The owner's only worker is `lark`, so the routes that exist only for the two hosted workers are not listed.
+  const routes = callerRoutes(undefined, { workers: ['lark'] });
   assert.notEqual(routes, 'unavailable');
   assert.deepEqual(status.caller_routes.map(r => [r.route_id, r.qualified]), routes.map(r => [r.route_id, r.qualified]), 'status shows the shipped route records');
-  const STOCK = ['claude-code-terminal', 'codex-lane', 'mcp-stdio', 'cli', 't3-child-worker-a', 't3-child-worker-b'];
+  for (const id of ['chatgpt-dots', 'muse-hosted', 't3-child-worker-a', 't3-child-worker-b']) assert.ok(!status.caller_routes.some(r => r.route_id === id), `${id} is not listed for an owner without that worker`);
+  const STOCK = ['claude-code-terminal', 'codex-lane', 'mcp-stdio', 'cli'];
   for (const id of STOCK) {
     const route = status.caller_routes.find(r => r.route_id === id);
     assert.ok(route, `${id} is listed`);

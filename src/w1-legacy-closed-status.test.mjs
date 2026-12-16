@@ -60,3 +60,25 @@ test('after the cutover only unnamed-legacy work queued: no wake, no admission s
   assert.equal(after.unclaimedAfterReannounce(limits, 'dot').count, 0, 'refused work is not reported as unclaimed');
   assert.ok(!after.liveness(limits, undefined, 'dot').items.some(i => i.request_id.startsWith('LEG')), 'refused work is not classified as waiting on the worker');
 });
+
+// R-13 backstop: after the cutover no new row may be created whose final consumer is unnamed-legacy,
+// whether the caller passes it explicitly or passes none; the refusal writes no row.
+test('after the cutover a new job with no consumer (or unnamed-legacy) is refused consumer_required, no row', t => {
+  const { open } = fixture(t);
+  const after = open(CUTOVER);
+  assert.throws(() => after.submit(...withConsumer(Store, [body('LEGNEW'), { mode: 'none' }, null, 'owner'], UNNAMED_LEGACY)), /consumer_required/);
+  assert.equal(after.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='LEGNEW'").get().n, 0);
+  const raw = Store.prototype.submitInTransaction.unwrapped ?? Store.prototype.submitInTransaction;
+  assert.throws(() => after.transaction(() => raw.call(after, body('NONEW'), { mode: 'none' }, null, 'owner')), /consumer_required/);
+  assert.equal(after.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='NONEW'").get().n, 0);
+});
+
+test('before the cutover the legacy stamp still works for a new job with no consumer', t => {
+  const { open } = fixture(t);
+  const before = open(BEFORE);
+  before.submit(...withConsumer(Store, [body('LEGBEFORE'), { mode: 'none' }, null, 'owner'], UNNAMED_LEGACY));
+  assert.equal(before.db.prepare("SELECT consumer FROM assignments WHERE request_id='LEGBEFORE'").get().consumer, UNNAMED_LEGACY);
+  const raw = Store.prototype.submitInTransaction.unwrapped ?? Store.prototype.submitInTransaction;
+  before.transaction(() => raw.call(before, body('NONEBEFORE'), { mode: 'none' }, null, 'owner'));
+  assert.equal(before.db.prepare("SELECT consumer FROM assignments WHERE request_id='NONEBEFORE'").get().consumer, UNNAMED_LEGACY);
+});

@@ -12,7 +12,8 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
   const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
   const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
     supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
-  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, cancels=0, calls=[];
+  let now=Date.now(), allowed=true, changed=false, state='TASK_STATE_SUBMITTED', sends=0, lost=false, lostAccepted=false, cancels=0, calls=[];
+  const accepted=new Map();
   const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:changed?'https://different.invalid/a2a':url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
   const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection&&allowed});
   const job=(id,lease=60000)=>{
@@ -28,9 +29,20 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     const remote={id:'remote-task',contextId:'remote-context',status:{state}};
     if(body.method==='SendMessage'){
       sends++;
+      if(lostAccepted){
+        const message=body.params.message;
+        accepted.set(message.messageId,{id:'remote-task-3',contextId:'remote-context-3',status:{state},history:[message]});
+        throw Error('synthetic lost reply after peer acceptance');
+      }
       if(lost)throw Error('synthetic lost reply');
       return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{task:remote}}),{headers:{'content-type':'application/json'}});
     }
+    if(body.method==='ListTasks'){
+      const tasks=[...accepted.values()].map(t=>({...t,status:{state}}));
+      return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{tasks,nextPageToken:'',pageSize:tasks.length,totalSize:tasks.length}}),{headers:{'content-type':'application/json'}});
+    }
+    const recorded=[...accepted.values()].find(t=>t.id===body.params?.id);
+    if(recorded){remote.id=recorded.id;remote.contextId=recorded.contextId;}
     if(body.method==='CancelTask'){cancels++;remote.status.state='TASK_STATE_CANCELED';}
     if(state==='TASK_STATE_INPUT_REQUIRED')remote.status.message={messageId:'remote-question',role:'ROLE_AGENT',parts:[{text:'Inert clarification'}]};
     if(state==='TASK_STATE_COMPLETED')remote.artifacts=[{artifactId:'inert',parts:[{text:'Exact returned text\r\n'}]}];
@@ -70,6 +82,23 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     now+=100000;
     await assert.rejects(next(make(),'offer'),/destination/);
     assert.equal(sends,3);
+
+    // Peer accepted the task but the reply was lost: a fresh seam (as after a
+    // restart) recovers the original remote task without a second SendMessage,
+    // and its final result lands on the original job with a report receipt.
+    const third='fixture_worker_003';job(third);lost=false;lostAccepted=true;state='TASK_STATE_SUBMITTED';
+    const step3=(run,action,extra={})=>run({requestId:third,ownerCapability:'fixture-owner-token',action,...extra});
+    const uncertain3=await step3(run,'offer');
+    assert.equal(uncertain3.state,'acceptance_unresolved');assert.equal(sends,4);assert.equal(accepted.size,1);
+    lostAccepted=false;
+    const recovered=await step3(make(),'recover',{operationId:uncertain3.operation_id});
+    assert.deepEqual([recovered.state,recovered.task_id,recovered.context_id],['accepted','remote-task-3','remote-context-3']);
+    assert.equal(sends,4);
+    state='TASK_STATE_COMPLETED';
+    const done3=await step3(make(),'inspect');
+    assert.equal(done3.receipt_id,store.get(third).report.receipt_id);
+    assert.equal(store.get(third).report.result,'Exact returned text\r\n');
+    assert.equal(sends,4);
   }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
 });
 

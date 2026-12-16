@@ -31,7 +31,7 @@ import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { serviceHomeFor } from './default-home.mjs';
-import { returnRoute as sessionReturnRoute, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
+import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_NO_SESSION } from './wake.mjs';
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
@@ -488,10 +488,11 @@ async function noWorkerWarning(value, worker) {
 // Where a finished result belongs: an explicit return_to, else this session, whether or not wake on result is on. Whether a turn
 // starts there is decided later by the wake gates; a refused wake leaves the result in the inbox. A malformed return_to is refused.
 // Any failure to find a session leaves no binding (the CLI then names why); a job is never held back for it.
-export function wakeRoute(returnTo) {
-  try { return sessionReturnRoute({ returnTo, dataDir: defaultPath(serviceHomeFor(), '.local/share/dot-bridge') }); }
-  catch (error) { if (returnTo !== undefined) throw error; return 'none'; }
+function requesterWakeDecision(returnTo) {
+  try { return callerWakeDecision({ returnTo, dataDir: defaultPath(serviceHomeFor(), '.local/share/dot-bridge') }); }
+  catch (error) { if (returnTo !== undefined) throw error; return {route:'none',mode:null}; }
 }
+export function wakeRoute(returnTo) {return requesterWakeDecision(returnTo).route;}
 // An explicit consumer is the caller's claim, not proof: a placeholder or another session's name is replaced by the detected session or refused.
 function withResolvedConsumer(args, options) {
   if (!args || typeof args !== 'object' || args.consumer === undefined) return args;
@@ -511,8 +512,9 @@ async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
   const assignment = normalizedAssignment(args);
   const flags = [...extraFlags, ...(forecast ? ['--dry-run'] : [])];
   const route = forecast || args.dry_run ? 'none' : wakeRoute(rawArgs.return_to);
-  // An explicit none is the caller's opt-out. With no route the CLI binds the calling session itself.
-  if (route !== 'none' || (rawArgs.return_to === 'none' && !forecast && !args.dry_run)) flags.push('--deliver', route);
+  // Pass an explicit resume request through so the CLI can seal the same inbox disposition on retries.
+  if (!forecast && !args.dry_run && rawArgs.return_to !== undefined) flags.push('--deliver', rawArgs.return_to);
+  else if (route !== 'none') flags.push('--deliver', route);
   if (args.worker) flags.push('--worker', args.worker);
   for (const name of args.tools ?? []) flags.push('--use-tool', name);
   if (args.execution) flags.push('--execution', args.execution);
@@ -737,7 +739,7 @@ function localWorkLink() {
     credential:handle=>ownerToken(readOrCreateSecret(secretFile),'ordinary-stdio-work:'+handle),
     homeCredential:requestId=>ownerToken(readOrCreateSecret(secretFile),requestId),
     remember:(id,token,delivery)=>rememberContinuingReceipt(path.join(dataDir,'receipts'),id,token,delivery),
-    returnRoute:wakeRoute,
+    returnRoute:requesterWakeDecision,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
     capture:(selection,maxBytes)=>{
@@ -974,7 +976,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact','consumption']),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact','consumption']),
           ...(readable.length?{requester_advice:readable}:{}),...(notice?{session_notice:notice}:{})}});
       }
       const root=a?.request_id;
@@ -991,7 +993,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         }
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
-        await history(handle,token,0,prior===undefined);
+        const priorHistory=await history(handle,token,0,prior===undefined);
         // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
         // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
         if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
@@ -1003,8 +1005,19 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
             if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
           }
         }
-        const delivery=returnRoute(rawArgs.return_to);
-        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,delivery),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
+        // A retry keeps the disposition sealed at admission instead of deciding again: the session's class (or its
+        // record) may have changed since, and the same request must not flip between inbox, native-followed and wake.
+        const sealed=priorHistory?.work?.find(w=>w.request_id===a.request_id);
+        const selectedReturn=sealed&&typeof sealed.delivery_mode==='string'&&
+            (rawArgs.return_to===undefined||rawArgs.return_to===sealed.delivery_mode||sealed.delivery_mode==='none')
+          ?{route:sealed.delivery_mode,mode:sealed.return_mode??null,
+            ...(sealed.delivery_mode==='none'?{reason:sealed.return_mode==='native_followed'?'native_follower_exclusive':
+              typeof rawArgs.return_to==='string'&&rawArgs.return_to.startsWith('resume:')?'session_not_resumable':undefined}:{})}
+          :returnRoute(rawArgs.return_to);
+        const binding=typeof selectedReturn==='string'?{route:selectedReturn}:selectedReturn;
+        const delivery=binding.route;
+        const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:binding.reason??noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,delivery),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,
+          ...(binding.mode==='native_followed'?{return_mode:'native_followed',return_route:'claude-transcript'}:{}),
           ...(args.worker?{worker:args.worker}:{}),...(args.execution?{execution:args.execution}:{}),
           ...(args.priority_class==='background'?{background:true}:{}),
           ...(args.requirements?{required_capabilities:args.requirements}:{}),
@@ -1057,7 +1070,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
-        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
+        return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
           subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }

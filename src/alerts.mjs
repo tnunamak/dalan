@@ -256,6 +256,12 @@ async function checkAlertsNow(store,log,ownerAttention) {
     if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
     else store.deferStopUnprovedHoldAlert(h);
   }
+  // v3 Amendment 12 item 3a: a job whose guidance let the worker push keeps its lane held (the fence is never proof of no outside effect).
+  // Once that lane has been held past the cooling floor, tell the owner once per hold episode. Ids, times and the retire route only.
+  for(const lane of store.pendingWorkerPushHeldAlerts()) {
+    const message=`worker_push_held_lane: job ${lane.request_id} (worker ${lane.worker}, epoch ${lane.epoch}) asked for worker push and was told the worker may push, so Dalan cannot know the worker is done: its lane has been held since ${lane.held_at}, past the ${Math.round(lane.cooling_ms/60000)}-minute cooling floor. It is freed when the host shows the run stopped. You may retire the charge only if retirement is on for ${lane.worker} (it is off by default), before its decision cutoff, within its risk allowance (dalan retire list).`;
+    if(await send('Dalan attention',message,`alert:worker_push_held_lane:${lane.request_id}:${lane.claim_id}:${lane.epoch}:${lane.held_at}`)) store.markWorkerPushHeldAlerted(lane);
+  }
   // W4: each open settlement incident's notice, acknowledgement reminder (5 min) and backup escalation (15 min) (src/w4-clock.mjs).
   for(const n of store.settlement.pendingIncidentNotices())
     if(await send(n.title,n.message,n.key)) store.settlement.markIncidentNotice(n.incident_id,n.stage,n.monitor);

@@ -10,7 +10,9 @@ signatures, enable a worker, or establish that an arbitrary export is true.
 Record one scoped offer and corresponding accepted remote task, an identified
 owner question, a sealed report and recovery of that original receipt/digest.
 In a separate job, record both the stop request and an independently observed
-physical stop. A remote cancellation acknowledgement is not physical stop.
+physical stop. The stop case must differ from the work case in request,
+remote task, remote context and lease alike; reusing any one of them makes
+the binding non-independent and the record unqualified. A remote cancellation acknowledgement is not physical stop.
 Missing, duplicate or cross-bound evidence remains unqualified. These are
 offline worker-adapter facts, not a new wire protocol, host capability record
 or admission override.

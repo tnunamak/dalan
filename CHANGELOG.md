@@ -2,6 +2,20 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.87
+
+Workers can push their own branches when the owner allows it, work goes only to workers that are listening, and a woken session is one the bridge can actually reach. Jobs that can never start are refused when you send them, and the computer that runs checks clears out old dependency copies on its own.
+
+- **Worker push.** The owner can let a worker push its own branch with `dalan worker push NAME on|off`, and a requester can ask for it per job. Only a job allowed to push is told it may, and it keeps its lane until the owner decides what to do with the result. A branch or pull request the worker pushed is shown as the worker's own, and `dalan status` lists a held push lane even after its job is cancelled. Until push is on, a worker is told to return a patch only.
+- **Sending work.** Work sent without naming a worker goes to a worker that is listening, and the refusal says so when none is. Work that continues on its own worker no longer says that worker is not listening. A job no configured worker can ever start is refused when you send it. A job sent again from its stored text is no longer refused because of the bridge's own note in it.
+- **Waking a session.** Wake still starts only after `dalan wake on`. It now resumes only a session the bridge can inspect and that no host is following: a session a host such as T3 follows keeps its result in the inbox. The wake prompt names `dalan_work_recover`, the tool that fetches the result. On a host where most sessions are host-driven, wake reaches few of them, so read `dalan wake status` before you turn it on.
+- **Finishing and stopping.** A worker can finish a blocked or failed job with only a summary. An owner abandon of a native protocol job keeps the job's lane until the run is shown to have stopped. A2A work needs its own stop evidence, and accepted A2A work is recovered after a lost reply.
+- **Inbox and results.** A recovered result is recorded for the session that asked for it. The session-start inbox read says when it timed out, even when the slow part was reading local files.
+- **Fair offers.** A worker that goes quiet is no longer offered less work because of it. In `dalan status`, a hosted worker is named only if the owner configured it.
+- **Checks.** The owner can let a narrow build's tests read the whole repository. A narrow build's tests cannot read files kept in a key-named folder. The computer that runs checks now clears an old prepared dependency copy once a newer working copy for the same repository is proven in the same store and the old one is more than a day old, even with no owner pins. Copies whose repository is unknown, pinned copies and copies in use stay.
+- **Listed here for the first time** (these already shipped in earlier releases): a job whose inputs the bridge cannot carry, or whose `execution_scope` is not `read-only` or `implementation`, is refused when you send it (`immutable_input_unsupported`, `route_unsupported: scope_unsupported`, `route_unsupported: checks_need_host`); a protocol worker's report that arrives after its deadline is kept as a sealed patch with verification `not_run` and reason `grant_ended_before_finish`; a witness folder with no head record is accepted only when every checkpoint predates 0.9.84 (`head_required`).
+- The database stays at schema 88. 0.9.87 adds two tables for worker push, which 0.9.86 ignores, so going back to 0.9.86 needs no restore.
+
 ## 0.9.86
 
 Finished work now finds its way back to the session that asked for it. Workers that need a decision ask the owner. Publishing to a repository is recorded and rechecked before every write. The owner can see and fix held jobs, and an idle bridge uses far less CPU.
@@ -98,6 +112,15 @@ Agents that hand work to Dalan through its MCP tools get a fair-use allowance, r
 - `dalan connect start` now opens at most one window at a time: it refuses with `pairing_window_open` while one is open (run `dalan connect stop` first). A window lasts at most 10 minutes (`pairing_window_too_long`) and cannot be extended. Pairing codes are now 26 characters long.
 - Scripts that re-pair workers through a pipe can still run `connect stop` and `connect start` and print the code; a person then runs `dalan connect approve` in a terminal and types the digest characters. Pass `--plan-digest` with the digest the person checked so the approval is refused if the plan changed in between.
 - The W1 fair claim order and the per-worker pool cap ship switched off in this release; claims keep the previous order and the existing worker limits apply.
+
+## 0.9.80
+
+Agents that hand work to Dalan through its MCP tools get a fair-use allowance, results show what kind of evidence their checks produced, and finished results are kept for at least 30 days.
+
+- Requester allowance: an agent requester that submits through the MCP tools without the owner key may have 1 live text job and start 3 per 10 minutes. Past that, it gets a typed refusal that says when to retry. Owners set `requester_allowance` in limits.json to `{"max_live": N, "max_per_window": N, "window_minutes": N}`, or to `"off"` (#984).
+- `dalan get` shows the evidence class for each check: `attested_exit` (the check's exit code), `observed_cases` (test cases seen), or `none` (#984).
+- A finished result records a 30-day retention floor, and `dalan get` shows the date it is kept until (#984).
+- The bridge database stays at schema 83.
 
 ## 0.9.79
 

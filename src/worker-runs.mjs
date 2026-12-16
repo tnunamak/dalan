@@ -65,5 +65,8 @@ export function workerRunEvidenceLines(row) {
   for(const pin of pins.slice(0,WORKER_RUNS_MAX))
     lines.push(`  worker run ${pin.run_index+1} source (worker_reported): ${pin.repository}@${pin.commit}, tree ${pin.tree}`);
   if (row.worker_run_limit) lines.push(`worker run limit (worker_reported): ${oneLine(row.worker_run_limit)}`);
+  // v3 Amendment 12: what the worker says it pushed. Its own statement; never a W3-verified publication.
+  for (const item of (row.worker_published ?? []).slice(0, WORKER_RUNS_MAX))
+    lines.push(`worker_published (worker_reported, not a W3-verified publication, never merged by Dalan): ${item.kind === 'pull_request' ? 'PR ' + oneLine(item.url) : 'branch ' + oneLine(item.ref)}`);
   return lines;
 }

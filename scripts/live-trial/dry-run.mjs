@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   CALLBACK,
   Vendor,
@@ -43,6 +44,74 @@ function runScript(name, args, input = '') {
   });
 }
 
+// Closed set of dry-run failure categories. A category is derived only from a
+// spawnSync result's error code, signal, or exit status -- never from the
+// child's stdout/stderr or from a free-form error message, either of which
+// could carry a secret onto the FAIL line. Non-child failures are
+// 'assertion' (a pass()/assert check) or 'internal' (anything else).
+const CATEGORY_PATTERN = /^(?:timeout|output-too-large|spawn-error|spawn-E[A-Z]+|signal-SIG[A-Z]+|exit-[1-9]\d*|assertion|internal)$/;
+let currentPhase = 'setup';
+
+export function childFailureCategory(result) {
+  const code = result?.error?.code;
+  if (code === 'ETIMEDOUT') return 'timeout';
+  if (code === 'ENOBUFS') return 'output-too-large';
+  if (result?.error) return typeof code === 'string' && /^E[A-Z]+$/.test(code) ? `spawn-${code}` : 'spawn-error';
+  if (result?.signal === 'SIGTERM') return 'timeout';
+  if (typeof result?.signal === 'string' && /^SIG[A-Z]+$/.test(result.signal)) return `signal-${result.signal}`;
+  if (Number.isInteger(result?.status) && result.status > 0) return `exit-${result.status}`;
+  return 'internal';
+}
+
+export function childFailure(result, label) {
+  const error = new Error(`${label} failed`);
+  error.dryRunCategory = childFailureCategory(result);
+  if (/^[a-z][a-z-]*$/.test(label)) error.dryRunChild = label;
+  return error;
+}
+
+function failureCategory(error) {
+  if (error && CATEGORY_PATTERN.test(error.dryRunCategory ?? '')) return error.dryRunCategory;
+  if (error?.name === 'AssertionError' || error?.code === 'ERR_ASSERTION') return 'assertion';
+  return 'internal';
+}
+
+export function formatDryRunFailure(phase, error) {
+  const slug = String(phase ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'setup';
+  const child = /^[a-z][a-z-]*$/.test(error?.dryRunChild ?? '') ? ` child=${error.dryRunChild}` : '';
+  return `FAIL dry-run phase=${slug} category=${failureCategory(error)}${child}`;
+}
+
+// Every failure path ends in one FAIL line naming the phase and category. A
+// cleanup throw after a body failure is reported separately and never masks
+// the original phase/category; a cleanup-only failure reports phase=cleanup.
+export async function executeDryRun({
+  body,
+  cleanup,
+  getPhase = () => 'setup',
+  logError = line => console.error(line),
+  setExitCode = code => { process.exitCode = code; },
+}) {
+  let failure = null;
+  try {
+    await body();
+  } catch (error) {
+    failure = error;
+    logError(formatDryRunFailure(getPhase(), error));
+    setExitCode(1);
+  }
+  try {
+    if (cleanup) await cleanup();
+  } catch (error) {
+    if (failure) {
+      logError(`cleanup_after_failure: category=${failureCategory(error)}`);
+    } else {
+      logError(formatDryRunFailure('cleanup', error));
+      setExitCode(1);
+    }
+  }
+}
+
 function pass(condition, label) {
   assert.ok(condition, label);
   console.log(`PASS ${label}`);
@@ -65,7 +134,7 @@ function ownerClient(manifest) {
       timeout: 15_000,
       maxBuffer: 128 * 1024,
     });
-    return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', json() { return JSON.parse(this.stdout); } };
+    return { code: result.status, signal: result.signal ?? null, errorCode: result.error?.code ?? null, stdout: result.stdout ?? '', stderr: result.stderr ?? '', json() { return JSON.parse(this.stdout); } };
   };
   return {
     pub: manifest.public_url,
@@ -79,9 +148,7 @@ function ownerClient(manifest) {
 }
 
 function expectOk(result, label) {
-  if (result.error || result.status !== 0) {
-    throw new Error(`${label} failed (${result.error?.code ?? `exit ${result.status}`})`);
-  }
+  if (result.error || result.status !== 0) throw childFailure(result, label);
 }
 
 function assertProcessInspectionFailsClosed() {
@@ -124,7 +191,16 @@ function createFakeOperatorHome(manifest, home) {
   fs.writeFileSync(path.join(home, '.live-trial-test-crontab'), `* * * * * /bin/true ${manifest.run_id}\n`, { mode: 0o600 });
 }
 
-async function main() {
+export async function main({ runScript: runChild = runScript, cleanup: cleanupOverride, logError, setExitCode } = {}) {
+  let phase = 'setup';
+  currentPhase = phase;
+  let home = '';
+  let fakeOperatorHome = '';
+  let manifest = null;
+  let accessToken = '';
+  let pathSecret = '';
+  let teardownDone = false;
+  const body = async () => {
   assertProcessInspectionFailsClosed();
   const readme = fs.readFileSync(path.join(REPO, 'scripts/live-trial/README.md'), 'utf8');
   const ownerDocCommands = readme.split('\n').map(line => line.trim()).filter(line =>
@@ -143,22 +219,16 @@ async function main() {
 
   const worker = 'fixture-a';
   const port = await freeLoopbackPort();
-  const home = path.join(os.tmpdir(), `dry-${randomUUID().slice(0, 8)}`);
-  const fakeOperatorHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pbfixture-a-fake-operator-home-'));
-  let manifest = null;
-  let accessToken = '';
-  let pathSecret = '';
-  let teardownDone = false;
-  let phase = 'setup';
-
-  try {
+  home = path.join(os.tmpdir(), `dry-${randomUUID().slice(0, 8)}`);
+  fakeOperatorHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pbfixture-a-fake-operator-home-'));
+  {
     const setupArgs = [
       '--worker', worker,
       '--public-url', `http://127.0.0.1:${port}`,
       '--port', String(port),
       '--home', home,
     ];
-    const legacy = runScript('setup', [...setupArgs, '--reveal-resource-url']);
+    const legacy = runChild('setup', [...setupArgs, '--reveal-resource-url']);
     // Preserve cleanup if a regression unexpectedly allowed setup to run.
     if (fs.existsSync(path.join(home, 'live-trial.json'))) {
       manifest = readManifest(home);
@@ -169,9 +239,9 @@ async function main() {
     'legacy reveal flag fails with the ordinary unknown-option error');
     pass(!fs.existsSync(home),
       'legacy reveal flag creates no trial HOME, unit or exposure artifacts');
-    const setup = runScript('setup', setupArgs);
+    const setup = runChild('setup', setupArgs);
     if (setup.error || setup.status !== 0) {
-      throw new Error('loopback setup failed');
+      throw childFailure(setup, 'setup');
     }
     manifest = readManifest(home);
     pathSecret = bridgeSecret(home);
@@ -234,7 +304,7 @@ async function main() {
     phase = 'callback visibility';
     const bridge = ownerClient(manifest);
     const window = bridge.start_window(worker);
-    if (window.code !== 0) throw new Error('fake pairing window failed');
+    if (window.code !== 0) throw childFailure({ status: window.code, signal: window.signal, error: window.errorCode ? { code: window.errorCode } : null }, 'connect');
     pass(true, 'pairing window opens before vendor registration');
 
     const refusedVendor = new Vendor(bridge, 'http://fixture-a.example/oauth/callback');
@@ -271,7 +341,7 @@ async function main() {
     pass(initialized.status === 200 && initialized.body?.result?.protocolVersion === '2025-11-25', 'MCP initialize succeeds');
 
     phase = 'jobs';
-    const submitted = runScript('job', ['--home', home, '--submit-only']);
+    const submitted = runChild('job', ['--home', home, '--submit-only']);
     assertSecretAbsent(submitted, 'job submit', pathSecret);
     expectOk(submitted, 'text-only job submit');
     manifest = readManifest(home);
@@ -302,13 +372,13 @@ async function main() {
     pass(!finish.isError, 'fixture-a finishes its job with the nonce');
 
     phase = 'wait';
-    const waited = runScript('job', ['--home', home, '--wait-only', '--timeout', '20']);
+    const waited = runChild('job', ['--home', home, '--wait-only', '--timeout', '20']);
     assertSecretAbsent(waited, 'job wait', pathSecret);
     expectOk(waited, 'wait for the finished job');
     pass(waited.stdout.includes('nonce_echoed=yes') && waited.stdout.includes('target=worker status=queued'), 'job verdict confirms nonce echo and untouched worker control');
 
     phase = 'verify';
-    const verified = runScript('verify', ['--home', home, '--token-stdin'], accessToken);
+    const verified = runChild('verify', ['--home', home, '--token-stdin'], accessToken);
     assertSecretAbsent(verified, 'verify', pathSecret);
     expectOk(verified, 'owner-side verification');
     console.log(verified.stdout.trim());
@@ -316,7 +386,7 @@ async function main() {
     phase = 'teardown';
     const bridgeLog = fs.readFileSync(manifest.log_file, 'utf8');
     pass(!bridgeLog.includes(pathSecret), 'bridge log omits the bridge path secret');
-    const tornDown = runScript('teardown', [
+    const tornDown = runChild('teardown', [
       '--home', home,
       '--test-operator-home', fakeOperatorHome,
       '--token-stdin',
@@ -327,30 +397,43 @@ async function main() {
     console.log(tornDown.stdout.trim());
     pass(!fs.existsSync(home), 'throwaway home is gone');
     console.log('dry-run: all checks passed');
-  } catch (error) {
-    const safeMessage = String(error.message ?? error)
-      .replaceAll(pathSecret, pathSecret ? '[redacted]' : '')
-      .replaceAll(accessToken, accessToken ? '[redacted]' : '');
-    console.error(`FAIL dry-run phase=${phase}: ${safeMessage}`);
-    process.exitCode = 1;
-  } finally {
+  }
+  };
+  const cleanup = cleanupOverride ?? (() => {
     if (!teardownDone && manifest) {
       fs.rmSync(fakeOperatorHome, { recursive: true, force: true });
       fs.mkdirSync(fakeOperatorHome, { mode: 0o700 });
-      const cleanup = runScript('teardown', [
+      const result = runChild('teardown', [
         '--home', home,
         '--test-operator-home', fakeOperatorHome,
         ...(accessToken ? ['--token-stdin'] : []),
       ], accessToken);
-      if (pathSecret) assertSecretAbsent(cleanup, 'cleanup teardown', pathSecret);
-      if (cleanup.status === 0) console.log('cleanup_after_failure: trial home removed');
-      else console.error('cleanup_after_failure: teardown did not complete');
+      if (pathSecret) assertSecretAbsent(result, 'cleanup teardown', pathSecret);
+      if (!result.error && result.status === 0) console.log('cleanup_after_failure: trial home removed');
+      else console.error(`cleanup_after_failure: teardown did not complete category=${childFailureCategory(result)}`);
     }
-    fs.rmSync(fakeOperatorHome, { recursive: true, force: true });
-  }
+    if (fakeOperatorHome) fs.rmSync(fakeOperatorHome, { recursive: true, force: true });
+  });
+  await executeDryRun({
+    body,
+    cleanup,
+    getPhase: () => { currentPhase = phase; return phase; },
+    ...(logError ? { logError } : {}),
+    ...(setExitCode ? { setExitCode } : {}),
+  });
 }
 
-main().catch(() => {
-  console.error('FAIL dry-run phase=orchestration');
-  process.exitCode = 1;
-});
+// Node loads the entry module by its real path, so compare real paths: a run
+// through a symlinked path must still run the dry run, not exit 0 silently.
+function invokedAsScript() {
+  if (!process.argv[1]) return false;
+  try { return fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); }
+  catch { return false; }
+}
+
+if (invokedAsScript()) {
+  main().catch(error => {
+    console.error(formatDryRunFailure(currentPhase, error));
+    process.exitCode = 1;
+  });
+}

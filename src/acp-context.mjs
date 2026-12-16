@@ -1,7 +1,7 @@
 // Local context is evidence for a pinned checkout, never a second repository revision or a change to request identity.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { validateSubmission, submissionLimits, allowListHeading, outputPathsHeading } from './submission-policy.mjs';
+import { validateSubmission, submissionLimits, withoutBridgeSuffix } from './submission-policy.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 const endContext = '\n<!-- dot-context end -->\n\n';
@@ -9,11 +9,8 @@ function withContext(brief, context) {
   return `<!-- dot-context v1 ${hash(brief)} ${brief.length} -->\n${context}${endContext}${brief}`;
 }
 
-// What the bridge may append to a brief at admission: the sensitive-file scope note, then the scope_paths allow-list, then the output_paths list.
-const escape=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-const bridgeSuffix=new RegExp(`(?:\\n\\nBridge scope note: \\d+ sensitive file\\(s\\) are outside scope_paths; do not read them: [^\\n]+\\.)?(?:\\n\\n${escape(allowListHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?(?:\\n\\n${escape(outputPathsHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?$`);
-// The requester's brief without the bridge-added suffixes.
-export const withoutBridgeSuffix=brief=>brief.replace(bridgeSuffix,'');
+// The bridge-appended brief suffix and its strip pattern live in submission-policy.mjs, beside the note builder.
+export { withoutBridgeSuffix };
 export function stripPacked(brief) {
   const header = /^<!-- dot-context v1 ([a-f0-9]{64}) (\d+) -->\n/.exec(brief);
   if (!header) return withoutBridgeSuffix(brief);

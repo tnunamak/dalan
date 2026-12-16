@@ -48,7 +48,11 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
   // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).
-  const onAt=now(); effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
+  effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
+  // R-23: bind() takes its own clock() for the master binding's updated_ms; stamp submits strictly after the stored
+  // value, not after a clock read taken before bind, or a millisecond tick makes created_at equal updated_ms and the
+  // strict submitted > updated_ms reserve check suppresses the wake.
+  const onAt=db.prepare("SELECT updated_ms FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route='harness:claude'").get(W2_OWNER).updated_ms;
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,
     transaction:fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(error) { db.exec('ROLLBACK'); throw error; } },
     holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'t3',held_kind:'t3',created_at:'1',reason}),
@@ -73,10 +77,69 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
 }
 const dispositions=b=>b.db.prepare('SELECT request_id,state,reason FROM w2_effects ORDER BY rowid').all().map(r=>({...r}));
 
+test('only the first transcript entrypoint can arm a Claude wake',()=>{
+  const dir=path.join(root,'entrypoint-cases','projects','proj');
+  fs.mkdirSync(dir,{recursive:true});
+  const timestamp='2026-01-01T00:00:00.000Z';
+  const cases=[
+    ['0a88d798-dc7b-45dd-a5c3-430c59760011','cli','sdk-cli',false,'terminal'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760012','sdk-cli','cli',true,'non-terminal'],
+    // Changed expectation (P2-3): no entrypoint on the first conversation record is unknown, not native-followed.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760013',undefined,'cli',undefined,'unknown'],
+  ];
+  for(const [i,[sessionId,first,latest,nativeFollower,sessionClass]] of cases.entries()){
+    const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
+    fs.writeFileSync(transcriptPath,[{type:'user',timestamp,entrypoint:first},{type:'user',timestamp,entrypoint:latest}]
+      .map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
+    wake.recordSession(dataDir,{pid:2_000_000_000+i,sessionId,transcriptPath,configDir:path.dirname(path.dirname(dir))});
+    const historic=wake.inspectClaudeSession({dataDir,sessionId});
+    assert.equal(historic.nativeFollower,nativeFollower);
+    assert.equal(historic.sessionClass,sessionClass);
+    const route=`resume:claude:${sessionId}`;
+    // Only a terminal session keeps its route; non-terminal and unknown are both inbox-only (P2-3).
+    assert.equal(wake.returnRoute({dataDir,returnTo:route}),sessionClass==='terminal'?route:'none');
+  }
+});
+
+test('metadata records before the first entrypoint do not decide the class',()=>{
+  // Real Claude Code transcripts open with records that carry no entrypoint (custom-title, session-owner, queue-operation).
+  const dir=path.join(root,'entrypoint-meta','projects','proj');
+  fs.mkdirSync(dir,{recursive:true});
+  const timestamp='2026-01-01T00:00:00.000Z';
+  const cases=[
+    ['0a88d798-dc7b-45dd-a5c3-430c59760021',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp,entrypoint:'cli'},{type:'user',timestamp,entrypoint:'sdk-cli'}],false,'terminal'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760022',[{type:'session-owner'},{type:'queue-operation',timestamp},{type:'user',timestamp,entrypoint:'t3-code'},{type:'user',timestamp,entrypoint:'cli'}],true,'non-terminal'],
+    // Changed expectation (P2-3): a conversation record with no entrypoint is unknown, not native-followed.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760023',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp},{type:'user',timestamp,entrypoint:'cli'}],undefined,'unknown'],
+  ];
+  for(const [i,[sessionId,rows,nativeFollower,sessionClass]] of cases.entries()){
+    const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
+    fs.writeFileSync(transcriptPath,rows.map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
+    wake.recordSession(dataDir,{pid:2_000_000_100+i,sessionId,transcriptPath,configDir:path.dirname(path.dirname(dir))});
+    const inspected=wake.inspectClaudeSession({dataDir,sessionId});
+    assert.equal(inspected.nativeFollower,nativeFollower,sessionId);
+    assert.equal(inspected.sessionClass,sessionClass,sessionId);
+  }
+});
+
+test('no inspector means an inbox-only return even for an explicit route',()=>{
+  assert.equal(wake.returnRoute({dataDir,returnTo:'resume:codex:unknown-session'}),'none');
+});
+
+test('an automatic wake tells the caller what it can read and that shell commands are unavailable',async()=>{
+  const {promptFor}=await import('../src/destinations/resume.mjs');
+  const request_id='req_prompt_tools';
+  const prompt=promptFor({id:'notice_prompt_tools',request_id,kind:'t3'},
+    {request_id,status:'finished',report:{outcome:'completed',summary:'not copied'}});
+  assert.match(prompt,/Only dalan_work_recover reads the result/u);
+  assert.match(prompt,/Shell commands are not available in this turn/u);
+  assert.match(prompt,/Call dalan_work_recover with/u);
+});
+
 test('(f) the session is the route whether wake is off or on, an explicit none wins, no session means none',async()=>{
   wakeOn(false);
   const s=await session('cde64b12-4828-4ac5-8b25-3464a8f9ae50',[{transcript:'cde64b12-4828-4ac5-8b25-3464a8f9ae50'},{probe:true},{probe:true,returnTo:'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'}]);
-  assert.equal(s.out.route,'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4','an explicit return_to is honored with wake off'); await s.end();
+  assert.equal(s.out.route,'none','an explicit route without transcript proof remains inbox-only'); await s.end();
   const off=await session('0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77',[{transcript:'0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77'},{probe:true}]);
   assert.equal(off.out.route,'resume:claude:0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77','wake off still records where the result belongs'); await off.end();
   wakeOn(true);
@@ -95,7 +158,7 @@ test('(h) two live sessions and the hook record each find their own session',asy
   const records=wake.readRecords(dataDir).filter(r=>[a.pid,b.pid].includes(r.pid));
   assert.deepEqual(records.map(r=>[r.pid,r.session_id]).sort(),[[a.pid,'87f01996-7daa-496d-81d4-ae79dadd82f5'],[b.pid,'fd6e6cc2-8291-41b5-8e95-3782508a411c']].sort());
   // No environment variable: the hook's record names the session, and it is rewritten when the session changes.
-  const c=await session(null,[{hook:'1a9ff00c-2da5-4873-8e04-11f6b12bd574'},{probe:true}]);
+  const c=await session(null,[{transcript:'1a9ff00c-2da5-4873-8e04-11f6b12bd574'},{hook:'1a9ff00c-2da5-4873-8e04-11f6b12bd574'},{probe:true}]);
   assert.match(c.out.hook,/recorded/); assert.equal(c.out.route,'resume:claude:1a9ff00c-2da5-4873-8e04-11f6b12bd574');
   await a.end(); await b.end(); await c.end();
 });
@@ -104,7 +167,7 @@ test('a session started without CLAUDE_CONFIG_DIR is recorded under its own HOME
   // The CLI swaps HOME for the bridge home. Claude Code keeps this session under the caller's ~/.claude, so the record must too.
   const id='3c1f2a90-5b7e-4d21-9a3c-2f6e8b1d4c70', callerHome=path.join(root,'caller-home');
   const dir=path.join(callerHome,'.claude','projects','proj'); fs.mkdirSync(dir,{recursive:true});
-  fs.writeFileSync(path.join(dir,`${id}.jsonl`),JSON.stringify({type:'user',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
+  fs.writeFileSync(path.join(dir,`${id}.jsonl`),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\n');
   const s=await session(null,[{hook:id}],{HOME:callerHome,CLAUDE_CONFIG_DIR:''});
   assert.match(s.out.hook,/recorded/);
   const record=wake.readRecords(dataDir).find(r=>r.pid===s.pid);
@@ -386,7 +449,7 @@ test('(P1-3) a session id that starts with a dash is refused everywhere, and a C
   assert.equal(parseResumeAddress('fixture:-leading-dash'),null);
   assert.ok(parseResumeAddress(`claude:${uid(4)}`)&&parseResumeAddress('fixture:session-100'));
   assert.throws(()=>wake.returnRoute({returnTo:`resume:claude:${bad}`,configDir,dataDir,qualified:()=>true}),/invalid return_to/);
-  assert.equal(wake.returnRoute({returnTo:`resume:claude:${uid(4)}`,configDir,dataDir,qualified:()=>true}),`resume:claude:${uid(4)}`);
+  assert.equal(wake.returnRoute({returnTo:`resume:claude:${uid(4)}`,configDir,dataDir,qualified:()=>true}),'none','valid syntax alone is not permission to wake');
 });
 
 test('(P1-3) the runner passes the id as --resume=<id>, never a bare argument',async()=>{

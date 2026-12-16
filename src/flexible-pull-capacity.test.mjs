@@ -8,7 +8,7 @@ test('an explicitly authorized flexible unstarted offer can use the idle peer wi
   const workers=parseWorkers({workers:{alpha:{},beta:{},gamma:{}},default_execution:'worker'},{builtin:true});
   const store=new Store(':memory:',{workers,capacity:1,destinationProfile:()=>workers});
   const owner='fixture-owner';
-  const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null};
+  const options={delivery:{mode:'none'},environmentId:'',execution:'worker',review:false,priority:'normal',meta:null,consumer:'owner-digest'};
   const assignment=request_id=>({schema_version:1,request_id,brief:'Inspect fixture.',inputs:[],execution_scope:'read-only',
     expected_output:'One result.',valid_until:new Date(Date.now()+3600000).toISOString()});
   const put=(id,workers)=>{const a=assignment(id);return store.pullQueue.submit(a,a,options,

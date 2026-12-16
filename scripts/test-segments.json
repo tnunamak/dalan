@@ -106,6 +106,7 @@
   "node --test scripts/check-skip-reporting-test.mjs",
   "node --test scripts/w5-budget-stop-typed-test.mjs",
   "node --test scripts/w5-no-tests-selected-test.mjs",
+  "node --test scripts/w5-check-read-scope-test.mjs",
   "node --test scripts/w5-inputs-withheld-test.mjs",
   "node --test scripts/armor-boundaries-test.mjs",
   "node scripts/check-skip-e2e.mjs",
@@ -831,5 +832,8 @@
   "node --test scripts/w3-publication-binding-test.mjs",
   "node --test src/decision-question-turn-back.test.mjs",
   "node --test src/w1-held-notice.test.mjs",
-  "node --test src/inbox-read-budget.test.mjs"
+  "node --test src/inbox-read-budget.test.mjs",
+  "node scripts/silence-not-capacity-test.mjs",
+  "node --test scripts/dry-run-failure-test.mjs",
+  "node --test src/a2a-owner-reconcile.test.mjs"
 ]

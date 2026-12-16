@@ -23,12 +23,25 @@ function fixture(t,returnRoute) {
       const scope={id:p.subagent_id};
       const grant=store.checkSubagentSubmission(p.assignment.request_id,p.owner_token,scope,[p.follows?.prior_id,p.revises?.prior_id]);
       const r=store.submit(p.assignment,parseDelivery(p.delivery),null,p.owner_token,false,null,'normal',null,p.assignment,null,
-        grant?.binding?.target_worker??worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,p.follows,undefined,scope);
+        grant?.binding?.target_worker??worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,p.follows,undefined,scope,
+        false,undefined,null,p.consumer??null,p.action??null,null,
+        p.return_mode===undefined?null:{mode:p.return_mode,route:p.return_route});
       return {...r,...store.continuingAttribution(p.assignment.request_id)};
     }});
   const call=(name,args)=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{requesterWork:work});
   return {store,saved,seen,call};
 }
+test('a host-followed Claude offer seals native exclusive mode and never gives the Store a receiver route',async t=>{
+  const f=fixture(t,()=>({route:'none',mode:'native_followed',reason:'native_follower_exclusive'}));
+  const id='wake-native-followed-offer';
+  const reply=(await f.call('dalan_work_offer',{subagent_id:handle,worker,assignment:assignment(id,'Choose Cedar.')})).result;
+  assert.equal(reply.isError,undefined,JSON.stringify(reply));
+  assert.deepEqual(f.seen,['none']);
+  assert.deepEqual(f.saved,[[id,'none']]);
+  assert.equal(f.store.get(id).delivery_mode,'none');
+  assert.equal(f.store.db.prepare('SELECT mode FROM w2_return_binding WHERE request_id=?').get(id)?.mode,'native_followed');
+});
+
 test('an offer carries the session route into the store and the owner receipt',async t=>{
   const f=fixture(t,()=>route);
   const r=(await f.call('dalan_work_offer',{subagent_id:handle,worker,assignment:assignment('wake-route-offer','Choose Cedar.')})).result;

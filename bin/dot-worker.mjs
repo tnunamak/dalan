@@ -20,14 +20,14 @@ import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { readServiceReadiness } from '../src/service-readiness.mjs';
 import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
-import { currentSession, defaultReturnBinding, RETURN_BINDING_OPTED_OUT } from '../src/wake.mjs';
+import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
 import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -61,7 +61,7 @@ import { publicationLedgerOver } from '../src/publication-operations-client.mjs'
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
 import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
-import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
+import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
@@ -373,12 +373,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -599,10 +599,17 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff) {
+async function readRecentWindow(cutoff, deadline = null) {
+  const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
+  if(timeLeft<=0) return {timed_out:true};
   let got;
-  try { got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()}); }
-  catch { return null; }
+  try {
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+  }
+  catch(error) {
+    if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
+    return null;
+  }
   if(!Array.isArray(got?.ids)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
@@ -674,15 +681,23 @@ async function inbox() {
 }
 // One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
+const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 async function inboxNotice() {
+  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
   try {
     // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
     // bridge without the route (null) is walked receipt by receipt.
-    const recent=await readRecentWindow(Date.now()-noticeWindowMs);
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs,INBOX_READ_HARD_CAP_MS);
+    if(recent?.timed_out||performance.now()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
     const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
-    if(!owned.size) return {notice:null,items:[]};
+    // The walks above are synchronous and can cross the cap after the check before them; re-check before an
+    // empty owned set can return silently past the budget.
+    const beforeRead=inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size});
+    if(beforeRead==='timeout') return timeoutNotice();
+    if(beforeRead==='empty') return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
+    if(read.error&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
@@ -825,7 +840,7 @@ async function main() {
     }
     case 'worker': {
       const [action,name,repo,...extra]=args.filter(a=>a!=='--json');
-      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
+      if(args.filter(a=>a==='--json').length>1) throw new Error('usage: dalan worker add|remove NAME [--json] | worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json] | worker list [NAME] [--json] | worker prompt NAME [--json]');
       const file=readEnv('DALAN_WORKERS_FILE')||defaultPath(home,'.config/dot-bridge/workers.json');
       if(action==='prompt') {
         if(!name||repo!==undefined||extra.length) throw new Error('usage: dalan worker prompt NAME [--json]');
@@ -857,7 +872,7 @@ async function main() {
           const policy=profile.repoPolicy(worker);
           const changes=history.events.filter(event=>event.worker===worker),changeCount=history.complete?changes.length:null;
           const unaudited=unauditedGrants.find(item=>item.worker===worker)?.repos;
-          return {worker,...policy,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
+          return {worker,...policy,worker_push:profile.workers.get(worker).workerSelfPush===true,wake_mode:modeOf(worker),...(unaudited?{unaudited_grants:unaudited}:{}),...(integrityNote?{audit_integrity_error:integrityNote}:{}),changes:changes.slice(-20),change_count:changeCount,changes_truncated:!history.complete||changes.length>20,
             ...(history.error?{changes_error:history.error}:{}),...(!fs.existsSync(file)?{warning:missingProfileWarning(worker,policy)}:{})};
         });
         if(!json) { result=policies.map(policy=>`${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}; wake ${policy.wake_mode.evidenced_mode}${policy.wake_mode.declared_mode?` (declared ${policy.wake_mode.declared_mode})`:''}${policy.wake_mode.unattended?'':', not unattended'}${policy.warning?` WARNING: ${policy.warning}`:''}${policy.changes.map(event=>`\n  ${event.at} uid=${event.actor.host_uid}${event.source?.startsWith('worker-')?` ${event.source}`:''}: ${event.before.repos?.join(', ')||'(none)'} -> ${event.after.repos?.join(', ')||'(none)'}`).join('')}${policy.changes_truncated?`\n  showing ${policy.changes.length} retained changes; ${policy.change_count===null?'older history count unknown':`${policy.change_count} recorded changes in total`}`:''}${policy.changes_error?`\n  WARNING: ${policy.changes_error}`:''}${policy.audit_integrity_error?`\n  WARNING: ${policy.audit_integrity_error}`:''}`).join('\n')||'No workers configured.'; plainOutput=true; }
@@ -870,7 +885,14 @@ async function main() {
         if(json) result=summary; else { result=text; plainOutput=true; }
         break;
       }
-      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json]');
+      if(action==='push') {
+        // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
+        if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
+        const set=setWorkerSelfPush(file,name,repo==='on');
+        result=json?set:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; restart the service for it to apply':' (already so)'}`;
+        break;
+      }
+      if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
       if(action==='allow'&&fs.existsSync(path.join(root,'bridge.db'))) {
         const db=new DatabaseSync(path.join(root,'bridge.db'));
@@ -983,17 +1005,37 @@ async function main() {
       const consumer=consumerNames()[0]??null;
       // No destination given: the result belongs to the calling session (the session its consumer names), recorded whether or not
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
-      let bindingReason=null;
+      let bindingReason=null, keptReceipt=null, wakeIntent=null;
+      try { if(!dryRun) keptReceipt=receipt(id); } catch {}
       if(delivery===null) {
-        // A retry reads its saved receipt first: it keeps the recorded route and the waiting intent the first attempt sent,
-        // so a retry that omits --caller-waiting sends the same request.
-        let kept=null, keptWaiting=false; try { const saved=dryRun?null:receipt(id); kept=saved?.delivery??null; keptWaiting=saved?.caller_waiting===true; } catch {}
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptWaiting||args.includes('--wait'),
+        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
-        delivery=kept??bound.route??'none';
+        delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
-        if(delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
+      // Replays keep the original disposition. A fresh submit may arm only a terminal route known to its inspector.
+      const keptWake=keptReceipt?.wake_intent;
+      // A saved receipt alone does not prove admission (it is written before the send): a job the bridge does not know
+      // is decided again, as is a requested route that differs from the sealed one. An admitted job, or one whose
+      // admission cannot be checked, keeps its sealed disposition exactly.
+      let knownAdmitted=null;
+      if(keptReceipt&&!dryRun&&(keptWake||delivery.startsWith('resume:')||keptReceipt.delivery?.startsWith('resume:'))) {
+        const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
+        knownAdmitted=admission?.exists===true?true:admission?.exists===false?false:null;
+      }
+      if(knownAdmitted===false&&keptWake&&delivery===keptReceipt.delivery) delivery=keptWake.requested;
+      if(keptReceipt&&knownAdmitted!==false&&(delivery===keptWake?.requested||delivery===keptReceipt.delivery)) {
+        wakeIntent=keptWake??null; delivery=keptReceipt.delivery; bindingReason=keptWake?.reason??(delivery==='none'?bindingReason:null);
+      } else if((!keptReceipt||knownAdmitted===false||delivery!==keptReceipt.delivery)&&delivery.startsWith('resume:')) {
+        if(!dryRun&&delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
+        const decision=args.includes('--native-tasks')
+          ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
+          :wakeRouteDecision(delivery,{dataDir:root});
+        if(decision.route==='none') {
+          wakeIntent={requested:delivery,mode:decision.mode,reason:decision.reason};
+          delivery='none'; bindingReason=decision.reason;
+        }
+      }
       // Guided order (v3 line 750): a home with no bridge and no worker hears the setup step before any requester refusal below.
       // A responding bridge is authoritative even if the CLI has no local profile. A retry with a saved receipt skips this.
       if(!dryRun&&!fs.existsSync(receiptPath(id))&&!workerSetup().configured&&!(await socketListening(socket)))await request('/status');
@@ -1041,7 +1083,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2);
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent);
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1083,7 +1125,7 @@ async function main() {
       const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
       if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1240,11 +1282,11 @@ async function main() {
         if(!positionalRequestId(id)||args.filter(arg=>arg!=='--json').length!==2)
           throw new Error('usage: dalan status --request ID [--json]');
         const row=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,getReadHeaders(id));
-        result={request_id:row.request_id,status:row.status,timing:row.timing??null};
+        result={request_id:row.request_id,status:row.status,timing:row.timing??null,...(row.worker_published?.length?{worker_published:row.worker_published}:{})};
         break;
       }
       result = await request('/status');
-      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(),wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
+      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {

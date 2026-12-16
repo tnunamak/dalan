@@ -35,7 +35,7 @@ import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
@@ -84,6 +84,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+import { parseWorkerPushAsk, checkWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
@@ -801,7 +802,7 @@ function withoutOwnerEvidence(response) {
 }
 // What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
 // output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
-const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','artifacts','checks','pr_preflights'];
+const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
 function withheldFromOtherConnection(response,withheld) {
   if(!withheld) return response;
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
@@ -816,7 +817,7 @@ function publicWorkerGet(response) {
   if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
-  const {assignment,publication_authority,...rest}=response;
+  const {assignment,publication_authority,worker_push,...rest}=response;
   const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
   const redacted=omitWorkerCapabilityKeys(projected);
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;
@@ -1139,6 +1140,7 @@ function repairArguments(name,args) {
   marks.summary_derived=true;
   return {args:{...args,summary:Store.clipBytes(first,SUMMARY_MAX)},marks};
 }
+const finishAllowsEmpty=outcome=>outcome==='blocked'||outcome==='failed';
 function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!definition) throw new Error('unknown tool');
   const refuse=(kind,field)=>{
     const fix=argumentFixes[name]?.[field];
@@ -1148,7 +1150,8 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   };
   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
   const s=definition.inputSchema;
-  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true});
+  const finishMayBeEmpty=name==='finish'&&finishAllowsEmpty(args.outcome);
+  if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true,allowExplicitEmpty:finishMayBeEmpty});
   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) {
     if(name==='finish') throw finishUnknownFieldError(field);
     // This error text passes the server's error redaction (scripts/redaction-matrix-test.mjs, http sink). The field ends the
@@ -1168,7 +1171,8 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   if(name==='finish'&&(args.summary===undefined||typeof args.summary==='string'&&!args.summary.trim())) throw refuse('missing','summary');
   for(const [field,value] of Object.entries(args)) {
     const rule=s.properties[field];
-    if(rule.type==='string'&&value===''&&argumentFixes[name]?.[field]) throw refuse('invalid',field);
+    // The finish helper already checked the summary and explicit-empty rule above.
+    if(rule.type==='string'&&value===''&&argumentFixes[name]?.[field]&&!(finishMayBeEmpty&&field==='result')) throw refuse('invalid',field);
     if(rule.type==='string'&&(typeof value!=='string'||Buffer.byteLength(value)> (rule.maxLength||256*1024))) throw refuse('invalid',field);
     if(rule.type==='integer'&&(!Number.isInteger(value)||(rule.minimum!==undefined&&value<rule.minimum)||(rule.maximum!==undefined&&value>rule.maximum))) throw refuse('invalid',field);
     if(rule.type==='boolean'&&typeof value!=='boolean') throw refuse('invalid',field);
@@ -2381,7 +2385,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const existing=findExisting();
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
         // Historical exact repeats still take the stored-result comparator in Store.finish.
-        if(!existing) checkFinishResult(a.result,a.summary);
+        if(!existing) checkFinishResult(a.result,a.summary,{allowExplicitEmpty:finishAllowsEmpty(a.outcome)});
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
         let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null;
@@ -2463,7 +2467,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
-        const storeFinish=()=>store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),str(a.result,'result',256*1024),subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+        const storeFinish=()=>{
+          const result=a.result===''&&finishAllowsEmpty(a.outcome)?'':str(a.result,'result',256*1024);
+          return store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),result,subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+        };
         let receipt;
         try { receipt=storeFinish(); }
         catch(error) {
@@ -2901,6 +2908,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    // v3 Amendment 12: a routed policy job and a held --after job have no requester of their own at this step; the field is refused, never dropped.
+    if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.worker_push!==undefined&&(body.routing!==undefined||body.after!==undefined)) {
+      parseWorkerPushAsk(body.worker_push);
+      checkWorkerPushAsk({wanted:body.worker_push,asker:'requester',stored:null,assignment:null,routed:true});
+    }
     if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
     if(url.pathname==='/submit'&&body.after!==undefined) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
@@ -2935,7 +2947,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const commandKey=body.command_key===undefined?null:body.command_key;
       const w2Horizon=normalizeW2Horizon(body.w2_return);
       // A named return mode can only be refused or confirmed here: the Store seals inbox_only for every job it admits.
-      const returnRequest=body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route};
+      let returnRequest=body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route};
       const supersedes=body.supersedes===undefined?null:body.supersedes;
       // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
@@ -2944,7 +2956,36 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.destination_revision!==undefined&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
       const retry=typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id);
-      const delivery=parseDelivery(body.delivery===undefined?'none':body.delivery), destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
+      let delivery=parseDelivery(body.delivery===undefined?'none':body.delivery);
+      // W2cont-R8/P2-1/P2-4: a resume route stands only for a terminal session the bridge can inspect, for every harness.
+      // Admission applies the same wakeRouteDecision the clients do and seals the same disposition and reason: a positively
+      // non-terminal (host-followed) session is native_followed, anything unverifiable (unrecorded, no transcript proof, or
+      // a harness with no inspector) is inbox_only/session_not_resumable. A retry of an admitted job is never decided
+      // again: it keeps the sealed delivery and return mode, so the same request cannot flip disposition between attempts.
+      // Only a retry naming a different resume route than the sealed one is left alone, for the retry conflict to refuse.
+      if(retry) {
+        const sealed=store.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(body.assignment.request_id)?.delivery??'none';
+        const requested=body.delivery===undefined?'none':body.delivery;
+        if(requested==='none'||sealed==='none'||requested===sealed) {
+          if(sealed==='none'&&typeof requested==='string'&&requested.startsWith('resume:')&&body.return_binding_reason===undefined)
+            body.return_binding_reason=wakeRouteDecision(requested,{dataDir}).reason??RETURN_BINDING_NOT_RESUMABLE;
+          if(sealed!=='none') delete body.return_binding_reason;
+          delivery=parseDelivery(sealed); body.delivery=sealed;
+          const sealedMode=store.returnRecordFields(body.assignment.request_id).return_record?.mode;
+          if(sealedMode) returnRequest={mode:sealedMode,...(sealedMode==='native_followed'?{route:'claude-transcript'}:{})};
+        }
+      } else if(delivery.mode==='resume') {
+        const decision=wakeRouteDecision(body.delivery,{dataDir});
+        if(decision.route==='none') {
+          delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=decision.reason;
+          if(returnRequest?.mode!=='native_followed'||decision.mode!=='native_followed')
+            returnRequest={mode:decision.mode,...(decision.mode==='native_followed'?{route:'claude-transcript'}:{})};
+        }
+      }
+      const destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
+      if((returnRequest?.route==='claude-transcript'&&delivery.mode!=='none')||
+         (returnRequest?.mode==='native_followed'&&delivery.mode==='resume'))
+        throw new Error('native-followed results cannot arm a receiver continuation');
       if(body.return_binding_reason!==undefined&&!RETURN_BINDING_REASONS.includes(body.return_binding_reason)) throw new Error('invalid return_binding_reason');
       // Profile mode: T3 delivery needs the t3 command on this host. Refuse before anything is stored, with the recovery in the message.
       if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available())) throw new Error('delivery t3:... needs T3 Code, but the t3 command was not found on PATH on the bridge host; submit without --deliver/--thread (quiet delivery) or install T3 Code');
@@ -3024,9 +3065,10 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate=true;
             return null;
           }
-          if(!rank)return {worker:name};
+          const evidenced_mode=refreshWorkerMode(store.db,name,store.nowMs()).evidenced_mode;
+          if(!rank)return {worker:name,evidenced_mode};
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
-          return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
+          return {worker:name,evidenced_mode,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
             admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
         }catch(error){
           // Keep the first check that refused each worker, so the requester can correct that field.
@@ -3041,6 +3083,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // confirmation of this exact preview, never admitted silently and never left without a way forward. A home with no
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
+      // v3 Amendment 12 item 3a: the ask for worker push is checked here, before any guidance exists and before anything is stored.
+      const workerPushWanted=parseWorkerPushAsk(body.worker_push);
+      const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented),
+        stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       if(requesterScope) {
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
@@ -3072,6 +3118,15 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
+      // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
+      // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
+      let pickupWarning=null;
+      if(!retry&&body.worker===undefined&&target!==undefined&&!routingBinding){
+        const mode=refreshWorkerMode(store.db,target,store.nowMs());
+        if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
+          pickupWarning={code:'worker_not_listening',worker:target,evidenced_mode:mode.evidenced_mode,
+            message:`Queued for ${target}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
+      }
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
@@ -3254,6 +3309,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
         if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(targetId)); }
       }
+      if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
       log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:order?.bytes??null});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
@@ -3262,7 +3318,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       const stamped=store.db.prepare('SELECT delivery,consumer FROM assignments WHERE request_id=?').get(payload.request_id);
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {
@@ -3511,7 +3567,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),routes:routeQualifications({workers:[...workers.workers.keys()]}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()]}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -3954,6 +4010,8 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
+    if(!rejected&&typeof e.code==='string'&&e.code.startsWith('worker_push_'))return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
+
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.
     const pinRefusal=e.pinnedSourceUnavailable===true&&rejected;
     if(pinRefusal) { e.reasons=[{code:'pinned_source_unavailable',field:'inputs',message:'the exact pinned revision is not available to this worker',fix:'pin a base_sha that exists in the repository and is available to the approved worker'}]; e.verdict='clarify'; }

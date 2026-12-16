@@ -11,9 +11,9 @@ export const FIXTURE_ACTION = 'Read the fixture result.';
 export function consumerArgs(Store) {
   const source = (Store.prototype.submitInTransaction.unwrapped ?? Store.prototype.submitInTransaction).toString();
   const params = source.slice(source.indexOf('(') + 1, source.indexOf(') {')).split(',').map(p => p.split('=')[0].trim());
-  const consumerAt = params.indexOf('consumer'), actionAt = params.indexOf('action');
+  const consumerAt = params.indexOf('consumer'), actionAt = params.indexOf('action'), inheritedAt = params.indexOf('inheritedOwnerHash');
   if (consumerAt < 0 || actionAt < 0) throw new Error('fixture consumer: Store.submitInTransaction no longer takes consumer and action');
-  return { consumerAt, actionAt };
+  return { consumerAt, actionAt, inheritedAt };
 }
 
 // Store.submit arguments that name this consumer explicitly, for a test that means the legacy path (UNNAMED_LEGACY).
@@ -32,8 +32,11 @@ export function nameFixtureConsumer(Store) {
   if (typeof original !== 'function' || original.unwrapped) return;
   const head = original.toString().split(') {')[0];
   if (!/\bconsumer\b/.test(head) || !/\baction\b/.test(head)) return;
-  const { consumerAt, actionAt } = consumerArgs(Store);
+  const { consumerAt, actionAt, inheritedAt } = consumerArgs(Store);
   const named = function submitInTransaction(...args) {
+    // Policy work (a pull child, inheritedOwnerHash set) carries its order's consumer; naming it here would hide an order
+    // admitted with none, which the product must refuse (R-13).
+    if (inheritedAt >= 0 && args[inheritedAt]) return original.apply(this, args);
     // A retry of an admitted request keeps what it was admitted with (consumer_changed otherwise).
     if (args[consumerAt] == null && !this.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(args[0]?.request_id)) {
       args[consumerAt] = FIXTURE_CONSUMER;

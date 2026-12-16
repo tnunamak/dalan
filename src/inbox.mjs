@@ -83,6 +83,16 @@ export function buildInbox(states,scope,{cutoff=null}={}) {
 // (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). The notice path therefore passes
 // originMs 0, so the cap counts from process start and the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
 export const INBOX_READ_HARD_CAP_MS = 6000;
+// What the session-start notice does at a decision point, on the performance.now() clock (origin: process start).
+// The receipt walks before the page read are synchronous and can cross the cap after an earlier check, so the
+// caller re-checks here after building its owned set: past the cap it prints the timeout notice even when
+// nothing is owned, instead of staying silent. A page error is the wall timer only when the cap is exhausted
+// or it carries the dalan.admin_timed_out mark; a bare ETIMEDOUT (a connect timeout) is an ordinary error.
+export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null}) {
+  if (nowMs >= capMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
+  if (error) return 'error';
+  return ownedSize === 0 ? 'empty' : 'read';
+}
 export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3,hardCapMs=INBOX_READ_HARD_CAP_MS,originMs}={}) {
   const pages=[];
   for(let i=0;i===0||i<receipts.length;i+=500) pages.push(receipts.slice(i,i+500));

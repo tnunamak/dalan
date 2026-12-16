@@ -5,6 +5,7 @@
 // Budget note: src/tool-registry.mjs counts 21 t3 tokens and is byte-identical to the version the stale baseline (4)
 // was taken from; the baseline simply predates it. It is a budget exception, not a T3-free file. The import and
 // no-T3-execution controls and the per-file ceiling still apply to it, so any new reference fails the gate.
+// qualification/caller-route.mjs budget (2): the recorded entry-route name t3_child that the bridge stamps at admission, and its table row.
 // Requester advice recognizes the legacy delivery label within owner receipts. Its allowance covers that label and its fixtures, with no connector import.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,7 +40,9 @@ function staticImports(source) {
   return [...new Set(imports)].sort();
 }
 const current = {};
-for (const file of coreFiles()) {
+// qualification/ ships beside src/ and src/server.mjs imports it, so it is core code too: its T3 references are budgeted the same way.
+const qualificationFiles = fs.readdirSync(new URL('../qualification/', import.meta.url)).filter(f => f.endsWith('.mjs')).map(f => `qualification/${f}`).sort();
+for (const file of [...coreFiles(), ...qualificationFiles]) {
   const source = fs.readFileSync(path.join(root, file), 'utf8');
   const imports = staticImports(source), tokens = [...source.matchAll(tokenPattern)].length;
   current[file] = {imports, tokens};

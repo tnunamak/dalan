@@ -455,6 +455,14 @@ export function ownerChecks() {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+// The owner's read scope for one repository's checks (v3 W5.1: the owner's plan authorizes a check's read scope). "repository"
+// lets a build whose scope_paths name only part of the repository run checks that read the whole pinned checkout, minus the
+// sensitive files the bridge withholds. Missing, unreadable or invalid authority is null, so that build's checks stay refused.
+export function ownerCheckReadScope(repo) {
+  if (typeof repo !== 'string') return null;
+  try { return ownerChecks()?.[repo]?.check_read_scope === 'repository' ? 'repository' : null; } catch { return null; }
+}
+
 // Return only a fresh owner-configured definition. Repository metadata can
 // describe checks, but it cannot supply this authority or an owner budget.
 export function ownerCheck(repo, checkId) {

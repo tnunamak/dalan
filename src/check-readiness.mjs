@@ -2,7 +2,7 @@ import { gitEnv } from './git-env.mjs';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { assignmentInput, mirrorPath, checkSpecsAt, prepareGithubRepo } from './projects.mjs';
-import { hostCheckAuthorization, hostCheckRefusal, narrowScope } from './host-execution-policy.mjs';
+import { hostCheckAuthorization, hostCheckRefusal, narrowScope, ownerWidensBuildReads } from './host-execution-policy.mjs';
 
 // The check sandbox ro-binds the host /usr and puts /usr/bin on PATH, so presence in /usr/bin on the host is the honest signal.
 const sandboxBinDirs = ['/usr/bin'];
@@ -118,7 +118,8 @@ export function observeHostChecks(assignment, {
   const requested = (Array.isArray(assignment.checks) ? assignment.checks.slice(0, 8) : []).map((_, i) => `named/${i + 1}`);
   const ids = [...new Set([...requested, 'default', ...Object.keys(specs)])];
   const repo = input?.github_repo ?? null, sha = input?.base_sha ?? null;
-  const wide = Array.isArray(assignment.scope_paths) && assignment.scope_paths.length > 0 && !narrowScope(assignment) &&
+  const wide = Array.isArray(assignment.scope_paths) && assignment.scope_paths.length > 0 &&
+    (!narrowScope(assignment) || ownerWidensBuildReads(assignment)) &&
     !assignment.paged_read_scope && !assignment.filtered_host_read && !assignment.scope_excluded?.length;
   const pinned = new Map();
   const fileKind = file => {
@@ -181,12 +182,13 @@ function withBlockedObservation(message, assignment, options) {
 export function admitImplementation(assignment, options = {}) {
   if (assignment.execution_scope !== 'implementation') return null;
   const { execution = 'host', worker, ...probeOptions } = options;
-  // A tested build needs the whole repository: refuse it at submit instead of running it with every check turned off.
-  if (execution === 'host' && narrowScope(assignment)) {
+  // A tested build needs the whole repository: refuse it at submit instead of running it with every check turned off,
+  // unless the owner lets this repository's checks read past a build's scope.
+  if (execution === 'host' && narrowScope(assignment) && !ownerWidensBuildReads(assignment)) {
     const paths = assignment.scope_paths.slice(0, 3);
     const omitted = assignment.scope_paths.length - paths.length;
     const scope = paths.join(', ') + (omitted > 0 ? `; ${omitted} more` : '');
-    throw withBlockedObservation(`BLOCKED: no check can run: scope_paths (${scope}) hides the rest of the repository, and a check on the owner's host needs all of it`, assignment, { execution });
+    throw withBlockedObservation(`BLOCKED: no check can run: scope_paths (${scope}) hides the rest of the repository, and the owner has not let this repository's checks read past a build's scope (check_read_scope "repository")`, assignment, { execution });
   }
   const input = assignmentInput(assignment);
   const cachedMirror = mirrorPath(input.github_repo,{worker});

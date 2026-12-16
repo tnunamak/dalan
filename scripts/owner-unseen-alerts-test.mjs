@@ -12,7 +12,7 @@ import {formatStatusSummary,ownerUnseenLine} from '../src/status-summary.mjs';
 
 const dir=mkdtempSync(join(tmpdir(),'owner-unseen-'));
 process.on('exit',()=>rmSync(dir,{recursive:true,force:true}));
-let now=Date.UTC(2026,11,14,12);
+let now=Date.now(); // attentionStatus reads the real clock, so the store clock must match it or ages grow past the asserted units
 const store=new Store(join(dir,'store.sqlite'),{now:()=>now});
 const owner='fixture-owner',subject='fixture-subject';
 const payload=id=>({schema_version:1,request_id:id,brief:'unseen fixture',inputs:[],execution_scope:'read-only',expected_output:'fixture'});

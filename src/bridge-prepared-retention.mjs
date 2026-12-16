@@ -97,10 +97,10 @@ function treeBytes(root) {
  * on a later pass. The caller calls this only while no other host check
  * may be using the store; it does not hold a check lock during pruning.
  * defaults maps each repo to owner-confirmed lock/key entries it depends on.
- * No guess is made for historical entries or missing defaults. If protection
- * prevents reaching cap, surface over_cap rather than renaming them.
+ * Without owner defaults require a newer kept environment in the same store for every attributed repository.
+ * An unattributed entry or an unproved replacement stays on disk, even under pressure.
  */
-export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},capBytes,keep=3,now=Date.now(),mayEvict=()=>false}={}) {
+export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},defaultsReadable=true,capBytes,keep=3,now=Date.now(),mayEvict=()=>false}={}) {
   if(!bases.length||!Number.isSafeInteger(capBytes)||capBytes<1||!Number.isSafeInteger(keep)||keep<1||keep>32) return none();
   const result=none();
   const entries=[], doomed=[];
@@ -138,30 +138,47 @@ export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},
     return Array.isArray(pins)&&pins.every(value=>typeof value==='string'&&ENTRY.test(value)) ? pins : [];
   };
   const newest=[...entries].sort((a,b)=>b.meta.mtimeMs-a.meta.mtimeMs||a.key.localeCompare(b.key));
-  const kept=new Map();
+  const kept=new Map(),lockOf=row=>row.key.split('/')[0];
   for(const row of newest) for(const repo of row.repos) {
-    const keys=kept.get(repo)??new Set();
-    const lock=row.key.split('/')[0];
-    // Keep the newest full environment for each of the recent distinct locks.
-    if(keys.size<keep) {keys.add(lock);kept.set(repo,keys);}
+    const scope=identity(row.root,repo),locks=kept.get(scope)??new Map();
+    const lock=lockOf(row);
+    if(locks.size<keep&&!locks.has(lock)) {locks.set(lock,row);kept.set(scope,locks);}
   }
+  const hasNewerKept=(row,repo)=>{
+    for(const candidate of kept.get(identity(row.root,repo))?.values()??[]) {
+      if(candidate.meta.mtimeMs<=row.meta.mtimeMs||!byKey.has(candidate.identity)) continue;
+      try {
+        checkDirectory(candidate.entry,true);
+        const meta=fs.lstatSync(path.join(candidate.entry,'metadata.json'));
+        if(!meta.isFile()||meta.uid!==process.getuid()||(meta.mode&0o222)!==0||
+          meta.dev!==candidate.meta.dev||meta.ino!==candidate.meta.ino||meta.mtimeMs!==candidate.meta.mtimeMs) continue;
+        if(!attribution(candidate.entry)?.repos.includes(repo)) continue;
+        if(['node_modules','modcache'].some(name=>{
+          try {checkDirectory(path.join(candidate.entry,name),true);return true;} catch {return false;}
+        })) return true;
+      } catch { /* An unproved replacement cannot justify eviction. */ }
+    }
+    return false;
+  };
   for(const row of [...newest].reverse()) {
-    if(!row.repos.length || now-row.meta.mtimeMs<HOUR) continue;
+    if(!defaultsReadable || !row.repos.length) continue;
     // A default pin protects its slot even if attribution to that repo has
     // not yet been observed (lock-identical environments may be shared).
     if(Object.keys(defaults).some(repo=>ownerSlotsFor(repo).includes(row.key))) continue;
-    if(row.repos.some(repo=>{
-      const pins=ownerSlotsFor(repo);
-      return !pins.length || !pins.some(key=>byKey.has(identity(row.root,key)));
-    })) continue;
-    const recent=row.repos.some(repo=>kept.get(repo)?.has(row.key.split('/')[0]));
-    if(recent&&result.live_bytes<=capBytes) continue;
+    const fallback=row.repos.some(repo=>!Object.hasOwn(defaults,repo));
+    const minAge=fallback?24*HOUR:HOUR;
+    const recent=row.repos.some(repo=>kept.get(identity(row.root,repo))?.has(lockOf(row)));
+    if(now-row.meta.mtimeMs<minAge||(recent&&(fallback||result.live_bytes<=capBytes))) continue;
     if(!mayEvict()) break;
     try {
       const ownerView=attribution(row.entry);
       if(!ownerView||ownerView.repos.join('\n')!==row.repos.join('\n')) continue;
       const before=fs.lstatSync(path.join(row.entry,'metadata.json'));
-      if(before.ino!==row.meta.ino||before.dev!==row.meta.dev||now-before.mtimeMs<HOUR) continue;
+      if(!before.isFile()||before.uid!==process.getuid()||(before.mode&0o222)!==0||
+        before.ino!==row.meta.ino||before.dev!==row.meta.dev||before.mtimeMs!==row.meta.mtimeMs) continue;
+      if(row.repos.some(repo=>Object.hasOwn(defaults,repo)
+        ?!ownerSlotsFor(repo).some(key=>byKey.has(identity(row.root,key)))
+        :!hasNewerKept(row,repo))) continue;
       fs.renameSync(row.entry,path.join(row.root,'.bridge-pruned-'+randomUUID()));
       byKey.delete(row.identity);
       result.live_bytes-=row.size;
@@ -179,15 +196,18 @@ export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},
 /** Private owner config at the bridge's launch boundary; never inferred from a brief. */
 export function bridgePreparedRetentionOptions(env=process.env) {
   const capBytes=env.DALAN_PREPARED_BYTE_CAP===undefined ? 20*2**30 : Number(env.DALAN_PREPARED_BYTE_CAP);
-  let defaults={};
+  let defaults={}, defaultsReadable=true;
   try {
     const raw=env.DALAN_PREPARED_DEFAULTS_JSON;
-    if(typeof raw==='string'&&raw.length<=65536) {
-      const parsed=JSON.parse(raw);
-      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)) defaults=parsed;
+    if(raw!==undefined) {
+      const parsed=typeof raw==='string'&&raw.length<=65536?JSON.parse(raw):null;
+      defaultsReadable=!!parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&
+        Object.entries(parsed).every(([repo,pins])=>REPO.test(repo)&&Array.isArray(pins)&&
+          pins.every(value=>typeof value==='string'&&ENTRY.test(value)));
+      if(defaultsReadable) defaults=parsed;
     }
-  } catch { /* unproven default entries are never evicted */ }
-  return {capBytes,defaults};
+  } catch {defaultsReadable=false;}
+  return {capBytes,defaults,...(defaultsReadable?{}:{defaultsReadable:false})};
 }
 
 /** Preparation itself and the automatic post-publication pass share this chain. */

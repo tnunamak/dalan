@@ -92,6 +92,7 @@ export const userRecordWith=(file,from,marker)=>markerWatcher(file,from,marker)(
 export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env=process.env,timeoutMs=Math.min(Number(env.DALAN_RESUME_RUN_TIMEOUT_MS)||22000,25000),pollMs=100}) {
   if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
   const target=inspectClaudeSession({dataDir,sessionId});
+  if(target.nativeFollower!==false) throw new Error('only sessions started at a Claude terminal can be woken; the result stays in the inbox');
   if(target.state!=='active') throw new Error(`session is ${target.state}`);
   const {cwd,config_dir:configDir,config_explicit:explicit,home,transcript_path:file}=target.record;
   // Start claude as the session was started. CLAUDE_CONFIG_DIR only if the session named one (a record from before the flag

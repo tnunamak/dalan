@@ -52,7 +52,7 @@ function resolve(root, cache, file, from, to) {
   if (to > lines.length) return {problem: `${file} has ${lines.length} lines, so this is past the end of the file`};
   const cited = lines.slice(from - 1, to);
   if (!cited.some(line => line.trim())) return {problem: 'it points at a blank line'};
-  return {hash: citationHash(cited), text: shorten(cited.map(line => line.trim()).join(' | '))};
+  return {hash: citationHash(cited), text: shorten(cited.map(line => line.trim()).join(' | ')), lines, from, to};
 }
 
 function recordFiles(dir) {
@@ -89,21 +89,61 @@ export function checkCitations({root = REPO_ROOT} = {}) {
   return problems;
 }
 
+// How far from its old place a moved citation is looked for.
+export const RELOCATE_WINDOW = 60;
+
+// Where the text the stored hash was taken from now sits. Every same-sized span in the file whose hash is the stored one is a
+// candidate. {found} when exactly one candidate exists and it is within RELOCATE_WINDOW lines of the old place; {ambiguous: [..]}
+// when several do (a repeated line such as "}" cannot say which one the record meant); null when none does or the one that
+// does is farther away. The hash cannot tell the original text from a copy of it, so a person still reads every move.
+export function relocate({lines, from, to, stored}) {
+  if (!stored) return null;
+  const size = to - from + 1, candidates = [];
+  for (let start = 1; start + size - 1 <= lines.length; start++)
+    if (citationHash(lines.slice(start - 1, start - 1 + size)) === stored) candidates.push(start);
+  if (candidates.length > 1) return {ambiguous: candidates.map(start => ({from: start, to: start + size - 1}))};
+  if (candidates.length === 1 && Math.abs(candidates[0] - from) <= RELOCATE_WINDOW) return {found: {from: candidates[0], to: candidates[0] + size - 1}};
+  return null;
+}
+
+const spanText = (lines, {from, to}) => shorten(lines.slice(from - 1, to).map(line => line.trim()).join(' | '));
+const spanName = ({from, to}) => to === from ? `${from}` : `${from}-${to}`;
+
+// Refreshes hashes. A citation whose stored hash no longer matches first looks for its text: when the same text is found once,
+// nearby, the citation moves there and keeps its hash (the code moved, the claim did not), and the move is reported with the
+// text. When the text appears in several places the citation is left as it is and reported, because the command cannot tell
+// which one the record meant. Otherwise it is hashed where it stands, which is only right when the line still is the one the
+// record means, and each such citation is reported.
 export function rewriteCitations({root = REPO_ROOT} = {}) {
-  const problems = [];
+  const problems = [], moved = [], rehashed = [];
   const changed = scan(root, (record, c) => {
     if (c.problem) { problems.push(`${record}: ${c.cite} cannot be hashed: ${c.problem}`); return c.whole; }
+    if (c.stored && c.stored !== c.hash) {
+      const file = c.cite.slice(0, c.cite.lastIndexOf(':'));
+      const result = relocate({lines: c.lines, from: c.from, to: c.to, stored: c.stored});
+      if (result?.ambiguous) {
+        problems.push(`${record}: ${c.cite} no longer matches its hash and the same text is at ${result.ambiguous.map(spanName).join(', ')} in ${file}; point the citation at the one the record means, then run ${FIX}`);
+        return c.whole;
+      }
+      if (result?.found) {
+        const cite = `${file}:${spanName(result.found)}`;
+        moved.push(`${record}: ${c.cite} moved to ${cite} ("${spanText(c.lines, result.found)}"); check it is still the line the record means`);
+        return `${cite}#${c.stored}`;
+      }
+      rehashed.push(`${record}: ${c.cite} was hashed where it stands: its old text was not found within ${RELOCATE_WINDOW} lines, so it now reads "${c.text}"; check it is the line the record means`);
+    }
     return `${c.cite}#${c.hash}`;
   });
   for (const {abs, after} of changed) fs.writeFileSync(abs, after);
-  return {files: changed.map(f => f.record), problems};
+  return {files: changed.map(f => f.record), problems, moved, rehashed};
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const flags = process.argv.slice(2);
   if (flags.some(f => f !== '--rewrite')) { console.error('usage: node qualification/citations.mjs [--rewrite]'); process.exit(2); }
   if (flags.length) {
-    const {files, problems} = rewriteCitations();
+    const {files, problems, moved, rehashed} = rewriteCitations();
+    for (const m of [...moved, ...rehashed]) console.log(m);
     console.log(files.length ? `rewrote hashes in ${files.join(', ')}` : 'every citation hash is already current');
     for (const p of problems) console.error(p);
     process.exit(problems.length ? 1 : 0);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {Role} from '@a2a-js/sdk';
 import {bindStoreA2aWorker,createApprovedA2aClient} from './a2a-worker-adapter.mjs';
 
 const fail=code=>{throw Object.assign(Error(code),{code});};
@@ -58,7 +59,31 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
       subject:config.subject,worker:config.worker,connection_id:config.connection_id};
     if(!authorizeDestination(ctx))fail('a2a_claim_or_destination_unavailable');
     clientPromise??=createApprovedA2aClient({...config.card,supportedInterfaces:supported},{endpoint:endpoint.href,authenticatedFetch});
-    binding??=bindStoreA2aWorker({store,client:await clientPromise,route,authorizeDestination,now});
+    const client=await clientPromise;
+    // Recovery after a lost reply: ask the same approved endpoint to list its
+    // tasks and adopt only the single task whose recorded history carries this
+    // exact operation id (as message id or operation tag). No match, several
+    // matches, or a peer that cannot list tasks leaves acceptance unresolved;
+    // recovery never sends another SendMessage, so it cannot duplicate work.
+    const reconcileOperation=async({operation_id,signal})=>{
+      const matches=new Map();let pageToken='';
+      for(let page=0;page<10;page++){
+        let listed;
+        try{listed=await client.listTasks({tenant:'',pageSize:100,pageToken,historyLength:100,includeArtifacts:false},{signal});}
+        catch{return null;}
+        for(const task of listed?.tasks??[]){
+          const history=task?.history??[];
+          const hit=history.some(m=>m?.role===Role.ROLE_USER&&(m?.messageId===operation_id||m?.metadata?.['dev.dalan/operation']===operation_id));
+          if(hit){if(!matches.has(task.id))matches.set(task.id,task);}
+          else if(history.length>=100)return null;
+        }
+        pageToken=listed?.nextPageToken??'';
+        if(!pageToken)break;
+        if(page===9)return null;
+      }
+      return matches.size===1?{operation_id,task:[...matches.values()][0]}:null;
+    };
+    binding??=bindStoreA2aWorker({store,client,route:{...route,reconcileQualified:true},authorizeDestination,reconcileOperation,now});
     switch(action){
       case 'offer':{
         const raw=store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(requestId);
