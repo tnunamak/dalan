@@ -125,5 +125,11 @@ test('A2A qualification requires every exact lifecycle receipt including indepen
     .problems.includes('stop_observed_receipt_binding_mismatch'));
   assert(evaluateA2aAdapterEvidence({...whole,receipts:receipts.map(r=>r.stage==='recover'?{...r,original_receipt_id:'substitute'}:r)},pin)
     .problems.includes('recovery_did_not_return_original_result'));
+  for(const key of ['remote_task_id','remote_context_id','lease_id']){
+    const reused={...stop,[key]:work[key]};
+    const rebound=receipts.map(r=>r.stage.startsWith('stop_')?{...r,...reused}:r);
+    assert(evaluateA2aAdapterEvidence({...whole,stop_case:reused,receipts:rebound},pin)
+      .problems.includes('invalid_or_nonindependent_case_binding'),key);
+  }
   assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
 });

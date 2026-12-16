@@ -22,7 +22,8 @@ export function evaluateA2aAdapterEvidence(record,expected){
   const work=record?.work,stop=record?.stop_case;
   const validCase=c=>word(c?.request_id)&&word(c?.remote_task_id)&&word(c?.remote_context_id)&&
     seq(c?.epoch)&&c.epoch>=1&&word(c?.lease_id);
-  if(!validCase(work)||!validCase(stop)||work.request_id===stop.request_id)problems.push('invalid_or_nonindependent_case_binding');
+  if(!validCase(work)||!validCase(stop)||['request_id','remote_task_id','remote_context_id','lease_id'].some(k=>work[k]===stop[k]))
+    problems.push('invalid_or_nonindependent_case_binding');
   const rows=Array.isArray(record?.receipts)?record.receipts:[];
   if(rows.some(row=>!row||!requirements.includes(row.stage)))problems.push('unexpected_receipt_stage');
   const byStage={};

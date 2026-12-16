@@ -19,8 +19,11 @@ The private admin socket supports `POST /a2a-worker/step` with
 this does not start a new poller or dispatch any work on configuration alone.
 Actions: `offer`, `inspect`, `recover` (original `operation_id`),
 `answer` (the existing owner-answered `question_id`), and `cancel` while the
-original lease is live. After a lost reply, recover the same operation; without
-a provider-specific qualified proof it may remain unresolved. A new claim
+original lease is live. After a lost reply, recover the same operation:
+recovery lists tasks on the same approved endpoint and adopts only the single
+task whose history carries the exact operation id, never sending a second
+offer. If no such task (or more than one) is found, or the peer cannot list
+tasks, acceptance may remain unresolved. A new claim
 must not resend the offer. Remote cancel acknowledgment is not physical stop
 or automatic local cancellation. Existing built-in worker lanes are unchanged.
 
