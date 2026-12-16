@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { FIXTURE_CONSUMER, withConsumer } from '../src/test-support/fixture-consumer.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { ownerAttention } from '../src/owner-attention.mjs';
 import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
@@ -49,7 +50,7 @@ function fixture(t,{file}={}) {
     for(let i=0;i<count;i++) {
       const id=`${prefix}-${worker}-${++h.n}`;
       const job={schema_version:1,request_id:id,brief:'fixture waiting job',inputs:[],expected_output:'fixture',execution_scope:'read-only'};
-      h.store.submit(job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker);
+      h.store.submit(...withConsumer(Store,[job,{mode:'none'},null,'owner',false,null,'normal',null,job,null,worker],FIXTURE_CONSUMER));
       h.store.db.prepare('INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,?,?,?,?,?)')
         .run(id,worker,'wake-'+id,'known',h.at(),BOUND);
       ids.push(id);
@@ -334,12 +335,28 @@ test('migration from a schema without the digest tables, with existing unsent ro
 test('disposition map: every value owner attention can return settles by one principle',()=>{
   const sent=['host_accepted','turn_started','used'].map(disposition=>({ok:true,disposition}));
   for(const r of sent) assert.equal(classifyDisposition(r),'sent');
-  for(const d of ['uncertain','uncertain:x','sending','sending:x','reserved','reserved:x','not_sending'])
+  for(const d of ['uncertain','uncertain:x','sending','sending:x','not_sending'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'uncertain',d);
-  for(const d of ['no_channel','rejected_before_accept','suppressed','suppressed:attention_cap_owner','suppressed:attention_cap_binding','suppressed:attention_cap_chain','suppressed:suppressed:attention_cap_owner','inbox_only:no_binding','refused:retry_backoff','unconfirmed'])
+  for(const d of ['reserved','reserved:x','no_channel','rejected_before_accept','suppressed','suppressed:attention_cap_owner','suppressed:attention_cap_binding','suppressed:attention_cap_chain','suppressed:suppressed:attention_cap_owner','inbox_only:no_binding','refused:retry_backoff','unconfirmed'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'retry',d);
   for(const d of ['suppressed:other','suppressed:suppressed:other','held','held:inbox_only:quiet_hours','expired','retired','refused:occurrence_conflict','refused:retry_attempts_exhausted','refused:retry_window_expired'])
     assert.equal(classifyDisposition({ok:false,disposition:d}),'abandon',d);
+});
+
+test('a replayed reservation stays unmarked on its original key until settlement is confirmed',async t=>{
+  const h=fixture(t);
+  h.add(1);
+  h.sender.mode=()=>'reserved';
+  await h.tick(4);
+  const [attempt]=h.attempts().filter(a=>a.stage==='180s');
+  assert.equal(attempt.state,'pending');
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,0);
+  await h.tick(1);
+  assert.deepEqual(h.attempts().filter(a=>a.stage==='180s').map(a=>a.id),[attempt.id]);
+  h.sender.mode=()=>'ok';
+  await h.tick(1);
+  assert.equal(h.attempts().find(a=>a.id===attempt.id).state,'sent');
+  assert.equal(h.rows("e.alerted_at IS NOT NULL AND e.stage='180s'").length,1);
 });
 
 test('a non-cap suppression abandons the attempt unmarked; once sendable, a fresh attempt pages the open rows exactly once',async t=>{
