@@ -42,6 +42,8 @@ const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),s
 test('substantive progress renews the lease and an exact repeat does not',t=>{
   const a='only_progress_fixture',b='recent_work_fixture';
   const {store,advance}=fixture(t,[a,b]);
+  // This exercises the hour-long renewable lease, not the separate default work-silence window.
+  store.limits.workerClaimSilenceMs={ [worker]:3_600_000 };
   const claim=take(store,{leaseMs:3_600_000});
   const held=claim(a,'idle-work','queued');
   const active=claim(b,'working','queued');
@@ -488,15 +490,17 @@ test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
   const {store,grant,at}=freshPrepFixture(t,ids,{workerMaxClaims:{[worker]:1,[peerWorker]:1}});
   const held=grant(ids[0],'host-charge-first',null);
   const add=store.db.prepare(`INSERT INTO check_jobs
-    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified)
-    VALUES(?,?,?,?,?,?,?,?)`);
-  add.run('fixture-host-completed',ids[0],held.claim_id,'fixture','a'.repeat(64),'completed',new Date(start).toISOString(),0);
-  add.run('fixture-host-running',ids[0],held.claim_id,'fixture','b'.repeat(64),'running',new Date(start).toISOString(),1);
+    (id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified,stop_evidence)
+    VALUES(?,?,?,?,?,?,?,?,?)`);
+  // R-19 P1-3: only a check the bridge admitted to the host, within its own timeout, supervises the claim.
+  const admitted=JSON.stringify({host:{verified:false,reason:'admitted'},admitted_at:new Date(start).toISOString(),timeout_ms:options.leaseMs*2});
+  add.run('fixture-host-completed',ids[0],held.claim_id,'fixture','a'.repeat(64),'completed',new Date(start).toISOString(),0,null);
+  add.run('fixture-host-running',ids[0],held.claim_id,'fixture','b'.repeat(64),'running',new Date(start).toISOString(),1,admitted);
   assert.equal(store.freeLanes(subject,worker,8,8),0);
   assert.equal(store.freeLanes('fixture-peer-subject',peerWorker,8,8),1,'host charge must use the held worker, not the fleet');
 
   at(options.leaseMs+1_000);
-  assert.equal(store.liveWorkerClaims(worker),0,'an elapsed lease is not a live claim');
+  assert.equal(store.liveWorkerClaims(worker),1,'a still-supervised check keeps its exact lease live beyond the ordinary deadline');
   assert.throws(()=>grant(ids[1],'host-charge-during-expiry',null),/capacity_full/,
     'lease expiry must not free a worker cap slot while local host stop is unverified');
 
