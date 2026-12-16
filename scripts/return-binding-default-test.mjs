@@ -234,6 +234,12 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   assert.equal(ghostRetry.isError, undefined, JSON.stringify(bodies[4]));
   assert.equal(bodies[4].delivery, 'none', 'the sealed none stands');
   assert.equal(bodies[4].return_binding_reason, 'session_not_resumable', 'derived from the sealed inbox_only mode, not an opt-out');
+  // R-32: a sealed none with no return mode (the opt-out above), retried naming a resume route,
+  // says session_not_resumable, not no_calling_session.
+  const sealedRetry = (await offer('binding-offer-2', { return_to: 'resume:codex:thr-xyz-9' }, second)).result;
+  assert.equal(sealedRetry.isError, undefined, JSON.stringify(bodies.at(-1)));
+  assert.equal(bodies.at(-1).delivery, 'none', 'the sealed none stands');
+  assert.equal(bodies.at(-1).return_binding_reason, 'session_not_resumable');
 });
 
 // ---- the bridge's receipt ----
@@ -368,6 +374,9 @@ test('an inspector result with no session class never dispatches (W2cont-R13)', 
   const noClass = { state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900 };
   const r = await boundJob({ wakeOn: true, gates: { check: () => null }, inspector: noClass });
   assert.equal(r.calls.length, 0, 'no class proof, no dispatch');
+  // R-32: nativeFollower:false with no class is not proof of terminal either.
+  const noFollower = await boundJob({ wakeOn: true, gates: { check: () => null }, inspector: { ...noClass, nativeFollower: false } });
+  assert.equal(noFollower.calls.length, 0, 'nativeFollower:false alone, no dispatch');
   const ok = await boundJob({ wakeOn: true, gates: { check: () => null } });
   assert.equal(ok.calls.length, 1, 'the terminal fixture does dispatch, so the harness can reach the runner');
 });

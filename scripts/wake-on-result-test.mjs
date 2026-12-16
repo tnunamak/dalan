@@ -184,6 +184,12 @@ async function nestedFix(name,mode,sessionId,extra={}) {
     "    fs.writeFileSync(path.join(dir,id+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\\n');",
     "  if(mode==='hook'){ const {recordSession}=await import(process.env.WAKE_MODULE);",
     "    recordSession(process.env.WAKE_DATA,{pid:process.pid,sessionId:process.env.HOOK_SESSION_ID}); }",
+    "  if(mode==='session-file'){ const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
+    "    const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj');",
+    "    fs.writeFileSync(path.join(dir,process.env.HOOK_SESSION_ID+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z'})+'\\n');",
+    "    fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.HOOK_SESSION_ID})); }",
+    "  if(mode==='env-elsewhere'){ const {recordSession}=await import(process.env.WAKE_MODULE);",
+    "    recordSession(process.env.WAKE_DATA,{pid:process.ppid,sessionId:process.env.CLAUDE_CODE_SESSION_ID}); }",
     "}",
     "if(middle&&mode==='stale'){",
     "  const rec=path.join(process.env.WAKE_DATA,'wake','sessions'); fs.mkdirSync(rec,{recursive:true});",
@@ -195,9 +201,9 @@ async function nestedFix(name,mode,sessionId,extra={}) {
     "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
     "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.CLAUDE_CODE_SESSION_ID,procStart:'1'}));",
     "}",
-    "if(mode!=='hook'&&!middle){",
-    "  const wrapped=mode==='node-codex';",
-    "  const child=spawn(process.execPath,[wrapped?process.env.CODEX_ENTRY:process.argv[1]],",
+    "if(mode!=='hook'&&mode!=='session-file'&&mode!=='env-elsewhere'&&!middle){",
+    "  const wrapped=mode==='node-codex'||mode==='node-flag-codex';",
+    "  const child=spawn(process.execPath,[...(mode==='node-flag-codex'?['--max-old-space-size=4096']:[]),wrapped?process.env.CODEX_ENTRY:process.argv[1]],",
     "    {argv0:wrapped?'node':mode==='stale-unnamed'?'sh':'codex',stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
     "  child.stdout.pipe(process.stdout); child.on('exit',code=>process.exit(code??1));",
     "} else {",
@@ -218,6 +224,29 @@ async function nestedFix(name,mode,sessionId,extra={}) {
   });
 }
 const parentSessionId='7d0a4112-5c6e-4f70-8a82-3c4d5e6f7081';
+// R-32: a numeric procStart is only comparable against /proc. The platform cannot be faked here, so
+// the comparison is a unit seam: no stat fields (macOS) keeps the pid-only check instead of losing
+// the session to a date string that can never equal the number.
+test('a session file start is compared only where /proc gave it',()=>{
+  assert.equal(wake.sessionFileStartMatches(12345,null),true,'no /proc: pid-only, the file still counts');
+  assert.equal(wake.sessionFileStartMatches('12345',null),true);
+  const fields=Array(20).fill('0'); fields[19]='12345';
+  assert.equal(wake.sessionFileStartMatches(12345,fields),true,'same incarnation');
+  assert.equal(wake.sessionFileStartMatches(999,fields),false,'a reused pid still fails where /proc exists');
+  assert.equal(wake.sessionFileStartMatches(undefined,null),true);
+  assert.equal(wake.sessionFileStartMatches(null,fields),true);
+});
+// R-32: runtime flags and a `run` subcommand before the entry still classify as that host.
+test('a runtime flag or run subcommand before the entry still names the host',()=>{
+  assert.equal(wake.hostNameFromArgs(['node','--max-old-space-size=4096','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['node','--max-old-space-size','4096','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['bun','run','codex']),'codex');
+  assert.equal(wake.hostNameFromArgs(['deno','run','--allow-read','/x/gemini.js']),'gemini');
+  assert.equal(wake.hostNameFromArgs(['node','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['node','/x/other.js','codex']),'node','a later argument naming a host is not the entry');
+  assert.equal(wake.hostNameFromArgs(['codex']),'codex');
+  assert.equal(wake.hostNameFromArgs(['sh','-c','codex']),'sh');
+});
 test('stale record and sessions files on a reused Codex pid give no claude route',async()=>{
   const stale=await nestedFix('nearest-stale','stale',parentSessionId);
   assert.equal(stale.out.decision.route,'none','stale files on a Codex pid give no claude route');
@@ -241,6 +270,23 @@ test('a node-wrapped Codex entry between the caller and a Claude ancestor gets n
   assert.equal(wrapped.out.decision.reason,'session_not_resumable');
   assert.equal(wrapped.out.session,null);
   assert.deepEqual(wake.readRecords(wrapped.data),[]);
+});
+test('a node flag before the Codex entry between the caller and a Claude ancestor gets no session',async()=>{
+  const wrapped=await nestedFix('nearest-node-flag-codex','node-flag-codex',parentSessionId);
+  assert.equal(wrapped.out.decision.route,'none','node --flag .../codex.js is the nearest host');
+  assert.equal(wrapped.out.session,null);
+  assert.deepEqual(wake.readRecords(wrapped.data),[]);
+});
+test("a nested Claude with no hook record uses its own sessions file, not the inherited id",async()=>{
+  const innerId='9f2c6334-7e8f-4a9a-8a04-5e6f708192a3';
+  const r=await nestedFix('nearest-session-file','session-file',parentSessionId,{HOOK_SESSION_ID:innerId});
+  assert.equal(r.out.session,innerId,"the sessions file names this process's session");
+  assert.equal(r.out.decision.route,`resume:claude:${innerId}`);
+});
+test('an inherited id whose bridge record names a different live pid yields no session',async()=>{
+  const r=await nestedFix('nearest-env-elsewhere','env-elsewhere',parentSessionId);
+  assert.equal(r.out.session,null,'the inherited session belongs to another live process');
+  assert.equal(r.out.decision.route,'none');
 });
 test("the nearest Claude process's hook record beats an inherited session id",async()=>{
   const innerId='8e1b5223-6d7f-4081-9b93-4d5e6f708192';

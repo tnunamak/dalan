@@ -87,13 +87,27 @@ function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid
 const CLI_HOSTS=new Set(['claude','codex','gemini','opencode']);
 const RUNTIMES=new Set(['node','bun','deno']);
 const normaliseName=value=>path.basename(value??'').toLowerCase().replace(/\.(exe|cmd|bat|js|mjs|cjs)$/,'');
-/** The host a process runs as, by command name. A harness shipped as a JS entry runs under a runtime
- *  (`node .../codex.js`), so when argv[0] is a runtime, argv[1]'s basename is classified the same way. */
-function hostName(pid) {
-  const args=commandArgs(pid), name=normaliseName(args[0]);
-  if(RUNTIMES.has(name)&&args[1]) { const entry=normaliseName(args[1]); if(CLI_HOSTS.has(entry)) return entry; }
+// Flags that take the next argument as their value, so it is never the entry.
+const RUNTIME_VALUE_FLAGS=new Set(['-r','--require','--import','--loader','--experimental-loader','-C','--conditions','--env-file']);
+/** The host an argv runs as. A runtime may carry flags (and a `run` subcommand) before the entry:
+ *  `node --max-old-space-size=4096 .../codex.js`, `bun run codex` and `deno run .../gemini.js` are
+ *  those hosts, not a shell to walk through. Only the first entry-like argument is classified: a
+ *  later argument that merely names a host does not make this process that host. */
+export function hostNameFromArgs(args) {
+  const name=normaliseName(args[0]);
+  if(!RUNTIMES.has(name)) return name;
+  for(let i=1;i<args.length&&i<=8;i++) {
+    const arg=args[i];
+    if(arg==='run') continue;
+    if(arg.startsWith('-')) { if(!arg.includes('=')&&RUNTIME_VALUE_FLAGS.has(arg)) i++; continue; }
+    const entry=normaliseName(arg);
+    if(CLI_HOSTS.has(entry)) return entry;
+    if(arg.includes('/')||/\.(js|mjs|cjs)$/.test(arg)) return name; // the entry, and it is no known host
+    // A bare flag value (a size, a name): keep looking for the entry.
+  }
   return name;
 }
+function hostName(pid) { return hostNameFromArgs(commandArgs(pid)); }
 /** A bridge record marks this process only when it was written for this incarnation of the pid: a record left by an
  *  exited Claude Code process must not class the process that reused its pid. */
 function bridgeRecordMatches(dataDir,pid) {
@@ -110,10 +124,27 @@ function claudeSessionFileMatches(env,pid) {
   const record=readJson(file);
   if(!record||typeof record!=='object') return true;
   if(record.pid!==undefined&&record.pid!==pid) return false;
-  // Claude Code writes procStart (the /proc start time, the same value processStart reads); older names are accepted too.
+  // Claude Code writes procStart (the /proc start time); older names are accepted too. That number is
+  // only comparable where /proc gave it: elsewhere processStart is a date string a numeric procStart
+  // can never equal, so the pid check above is all that can be checked there.
   const start=record.procStart??record.proc_start??record.process_start;
-  if(start!==undefined&&start!==null&&String(start)!==String(processStart(pid)??'')) return false;
-  return true;
+  return sessionFileStartMatches(start,statFields(pid));
+}
+/** Whether a session file's recorded start agrees with this process. `fields` is the /proc stat
+ *  fields (start time at 19), or null where /proc is unavailable (macOS): there a numeric start
+ *  proves nothing either way, so it does not reject the file. Exported as the unit seam for the
+ *  platform this host cannot fake. */
+export function sessionFileStartMatches(start,fields) {
+  if(start===undefined||start===null||!fields) return true;
+  return String(start)===String(fields[19]??'');
+}
+/** The session Claude Code's own per-process file names for this pid, when the file checks out
+ *  against this process (claudeSessionFileMatches) and names a valid session; else null. */
+function claudeSessionFileSession(env,pid) {
+  if(!claudeSessionFileMatches(env,pid)) return null;
+  const record=readJson(path.join(claudeHome(env),'sessions',`${pid}.json`));
+  const id=record?.sessionId??record?.session_id;
+  return claudeSession(id)?id:null;
 }
 
 /** The nearest ancestor that is a requester host, of any kind, or null. The walk stops there: a host started from
@@ -166,8 +197,16 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   const saved=readJson(recordFile(dataDir,pid));
   const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
   const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
+  // With no hook record, an inherited variable is not proof on its own: the nearest process's own
+  // session file names its session, and a bridge record that puts the variable's session on a
+  // different live process means the variable was inherited from that session, not this one.
+  const fileSession=hook?null:claudeSessionFileSession(env,pid);
+  const envElsewhere=fromEnv&&!hook&&readRecords(dataDir).some(r=>r.session_id===env.CLAUDE_CODE_SESSION_ID
+    &&r.pid!==pid&&processAlive(r.pid,r.proc_start));
   const sessionId=hook&&fromEnv&&hook.session_id!==env.CLAUDE_CODE_SESSION_ID?hook.session_id
-    :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
+    :fileSession&&fromEnv&&fileSession!==env.CLAUDE_CODE_SESSION_ID?fileSession
+    :envElsewhere?fileSession
+    :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id??fileSession;
   if(!sessionId) return null;
   const same=hook&&hook.session_id===sessionId?hook:null;
   // A config folder named by CLAUDE_CONFIG_DIR, here or in the hook's record, wins. Otherwise it is the caller's ~/.claude, which
@@ -178,7 +217,7 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:same?.cwd||cwd,
     config_dir:config,config_explicit:explicit,home:callerHome(env),
     transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
-    source:same?same.source:fromEnv?'env':'hook',written_at:now});
+    source:same?same.source:fromEnv&&sessionId===env.CLAUDE_CODE_SESSION_ID?'env':fileSession?'session-file':'hook',written_at:now});
 }
 
 // Automatic continuation runs only through the W2 parts (v3 Amendment 5, lifted 12-14): host receipt, the paired

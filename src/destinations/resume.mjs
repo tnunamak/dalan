@@ -158,8 +158,9 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     // Fail closed (W2cont-R13): only a positively terminal session may dispatch. An inspector result with neither
     // sessionClass nor nativeFollower proves nothing, so it holds while running and retires to the inbox once exited,
     // matching the native-followed/unknown choices. Contradictory proofs (terminal class but a follower) also hold.
-    const terminal=(target.sessionClass==='terminal'||target.nativeFollower===false)&&
-      target.nativeFollower!==true&&target.sessionClass!=='non-terminal'&&target.sessionClass!=='unknown';
+    // Proof of terminal is the class itself: nativeFollower===false without it proves nothing
+    // (the only inspector keeps the two coupled), and a follower contradicts a terminal class.
+    const terminal=target.sessionClass==='terminal'&&target.nativeFollower!==true;
     if(!terminal&&['running','active'].includes(target.state))
       return target.state==='running'
         ?held(target.nativeFollower===true||target.sessionClass==='non-terminal'?NATIVE_FOLLOWER_EXCLUSIVE:'resume session not ready')
