@@ -84,7 +84,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
       assert.fail(`claim ${claim_id} for ${request_id} did not requeue after lease expiry`);
     } finally { db.close(); }
   };
-  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
+  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue, home };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -196,6 +196,35 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
   pass('an opted-in poll returns one existing grant until work starts, then refills another lane');
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
+
+// R-33d: a held list_pending whose connection drops during the wait records nothing (no listing, pickup poll or capacity
+// observation), so a worker that is gone is not credited with a fresh poll. A list that completes is recorded, once.
+{
+  const b = await startBridge('pending-wait-abort', { pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+  const listing = id => {
+    const db = new DatabaseSync(defaultPath(b.home, '.local/share/dot-bridge', 'bridge.db'), { readOnly: true });
+    try { const row = db.prepare('SELECT last_seen_listed_at AS seen, listed_count AS n FROM assignments WHERE request_id=?').get(id); return { seen: row.seen ?? null, n: Number(row.n ?? 0) }; } finally { db.close(); }
+  };
+  try {
+    const id = 'req_pending_wait_abort', ctl = new AbortController();
+    const held = b.ok('list_pending', { free_slots: 1, wait_ms: 8000 }, ctl.signal)
+      .then(() => 'answered', error => { if (error?.name !== 'AbortError') throw error; return 'aborted'; });
+    // A second list on the same connection answers waited_ms 0 at once only while the first one is waiting.
+    for (let probe = 0; probe < 200 && (await b.ok('list_pending', { free_slots: 1, wait_ms: 1 })).waited_ms !== 0; probe++);
+    await b.submit(id);
+    ctl.abort();
+    assert.equal(await held, 'aborted', 'the held list answered before the connection dropped');
+    // Let the server finish the dropped call before reading the ledger.
+    await b.rpc('get', { request_id: id });
+    assert.deepEqual(listing(id), { seen: null, n: 0 }, 'a list whose caller left during the wait records no listing');
+    const reply = await b.ok('list_pending', { free_slots: 1 });
+    assert.ok(reply.assignments.some(x => x.request_id === id), JSON.stringify(reply.assignments));
+    const after = listing(id);
+    assert.ok(after.seen, 'a list that completes is recorded');
+    assert.equal(after.n, 1, 'and counted once');
+  } finally { await b.stop(); }
+  pass('pending_wait: a list whose connection drops during the wait records no poll; a completed list is recorded once');
+}
 
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
