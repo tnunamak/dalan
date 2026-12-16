@@ -3092,7 +3092,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
       // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
       let pickupWarning=null;
-      if(!retry&&body.worker===undefined&&target!==undefined){
+      if(!retry&&body.worker===undefined&&target!==undefined&&!routingBinding){
         const mode=refreshWorkerMode(store.db,target,store.nowMs());
         if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
           pickupWarning={code:'worker_not_listening',worker:target,evidenced_mode:mode.evidenced_mode,
