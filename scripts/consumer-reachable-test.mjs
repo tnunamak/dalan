@@ -11,6 +11,7 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY } from '../src/consumer.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { recordSession } from '../src/wake.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { createRequesterWorkRoute } from '../src/mcp-stdio.mjs';
 import { routeQualifications } from '../src/destinations/index.mjs';
@@ -131,6 +132,11 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
     await refused('t3 route no longer qualified', t3Job);
 
     // Session: the resume route to that same session, or a waiting caller.
+    // A resume route stands only for a session the bridge can inspect, started at the Claude terminal (W2cont-R2/R8).
+    const cfg = path.join(bridge.home, 'claude-terminal'), proj = path.join(cfg, 'projects', 'p'); fs.mkdirSync(proj, { recursive: true });
+    const transcriptPath = path.join(proj, `${CLAUDE_ID}.jsonl`);
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'user', entrypoint: 'cli', timestamp: '2026-01-01T00:00:00.000Z' }) + '\n');
+    recordSession(defaultPath(bridge.home, '.local/share/dot-bridge'), { pid: 2_000_000_301, sessionId: CLAUDE_ID, transcriptPath, configDir: cfg });
     await admitted('session with resume route', { consumer: `session:claude:${CLAUDE_ID}`, delivery: `resume:claude:${CLAUDE_ID}` });
     await admitted('codex session with caller waiting', { consumer: 'session:codex:thr-xyz-9', caller_waiting: true });
     await refused('claude session, delivery none, no wait', { consumer: `session:claude:${CLAUDE_ID}` });

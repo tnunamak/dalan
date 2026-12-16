@@ -26,6 +26,14 @@ process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 const fresh = name => { const dir = path.join(tmp, name); fs.mkdirSync(dir, { recursive: true }); return dir; };
 const claudeId = 'cde64b12-4828-4ac5-8b25-3464a8f9ae50';
 const claudeRoute = `resume:claude:${claudeId}`;
+// A session started at the Claude terminal: its transcript's first entrypoint is `cli`. Only such a session can be woken
+// (W2cont-R2), so the default-binding fixtures name one; host-driven and unverifiable sessions are covered in wake-on-result-test.
+const terminalConfig = (name, dir = fresh(name)) => {
+  const proj = path.join(dir, 'projects', 'p'); fs.mkdirSync(proj, { recursive: true });
+  fs.writeFileSync(path.join(proj, `${claudeId}.jsonl`), JSON.stringify({ type: 'user', entrypoint: 'cli', timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: 'hi' } }) + '\n');
+  return dir;
+};
+const terminalHome = name => { const home = fresh(name); terminalConfig(null, path.join(home, '.claude')); return home; };
 const SESSION_VARS = ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER'];
 const scrub = (home, extra = {}) => {
   const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra };
@@ -83,7 +91,7 @@ test('a resume route is quiet for admission when wake is off, or on and the sess
   assert.equal(quiet(), true, 'wake off: nothing can start a turn, so the route is inbox-only');
   wake.setWake(configDir, 'claude', true);
   assert.equal(quiet(), false, 'wake on and the session was never recorded here');
-  wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: fresh('quiet-claude') });
+  wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: terminalConfig('quiet-claude') });
   assert.equal(quiet(), true, 'wake on and recorded');
   assert.equal(quiet('codex', 'thr-1'), true, 'wake off for that harness');
 });
@@ -95,7 +103,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
   try {
     const sent = async (more, extra) => {
       const before = b.seen.length;
-      const out = await run(submitArgs(...more), fresh('real'), { DALAN_HOME: home, ...extra });
+      const out = await run(submitArgs(...more), terminalHome('real'), { DALAN_HOME: home, ...extra });
       assert.equal(out.code, 0, out.stderr);
       const { sent } = b.seen[before];
       return { delivery: sent.delivery, consumer: sent.consumer, reason: sent.return_binding_reason };
@@ -123,7 +131,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
 // ---- bundled caller 2: MCP dalan_submit ----
 
 test('MCP dalan_submit: the session is the default binding; return_to none stays an opt-out', async () => {
-  const home = fresh('mcp'), b = await standIn(home);
+  const home = terminalHome('mcp'), b = await standIn(home);
   const saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
   try {
     Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
@@ -157,7 +165,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   const dataDir = path.join(home, '.local/share/dot-bridge');
   // The session lookup walks up from this process's parent (claudeAncestor), as a hook-recorded Claude process is. Record it
   // there, so the test does not depend on running under a real Claude Code process.
-  wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: fresh('offer-claude') });
+  wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: terminalConfig('offer-claude') });
   assert.equal(wake.wakeEnabled(path.join(home, '.config/dot-bridge'), 'claude'), false, 'wake is off here');
   const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
   const store = new Store(':memory:'); t.after(() => store.db.close());
@@ -213,7 +221,7 @@ test('the bridge records the binding, answers where the result waits, and never 
   try {
     const stored = id => { const s = bridge.db(); try { const r = s.get(id); return { delivery: r.delivery_mode, consumer: r.consumer }; } finally { s.db.close(); } };
     // The bound session is recorded where the bridge's resume inspector reads; the ghost below is not.
-    wake.recordSession(path.join(bridge.home, '.local/share/dalan'), { pid: process.pid, sessionId: claudeId, configDir: fresh('receipt-claude') });
+    wake.recordSession(path.join(bridge.home, '.local/share/dalan'), { pid: process.pid, sessionId: claudeId, configDir: terminalConfig('receipt-claude') });
     const bound = job();
     const a = await bridge.call('/submit', 'POST', body(bound, { delivery: claudeRoute }));
     assert.equal(a.status, 200, JSON.stringify(a.body));
