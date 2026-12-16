@@ -515,7 +515,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   let p;
   try { p=loadPolicy(); } catch(error) { throw infrastructureError(error.message); }
   let rendered=renderAssignment(assignment);
-  // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) funnels through admission
+  // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) passes through admission
   // here, so strip the bridge's own appended suffix before scanning; admission re-appends a fresh suffix below
   // when files are still dropped. Requester prose before that exact suffix is scanned exactly as before.
   const strippedBrief=withoutBridgeSuffix(rendered.brief);
