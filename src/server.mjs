@@ -2297,26 +2297,30 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     }
     case 'list_pending': {
       const waited_ms=await waitForPending(principal,a,signal);
+      // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
+      const departed=waited_ms!==null&&!!signal?.aborted;
       const handoff=await handOffOnPoll(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const assignments=store.listPending(worker,{pickupIds,generation:pollGeneration(principal)});
-      store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
-      phaseTrace.listed(assignments.map(x=>x.request_id));
+      if(!departed) {
+        store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
+        phaseTrace.listed(assignments.map(x=>x.request_id));
+      }
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
       const resumeGuidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
       // R-33: a long poll that came back empty is the end of a chat worker's turn, not a reason to poll again at once.
       const guidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
-      store.recordPickupPoll({worker,freeSlots:a.free_slots});
-      if(batchClaimProfile&&a.free_slots!==undefined)
+      if(!departed) store.recordPickupPoll({worker,freeSlots:a.free_slots});
+      if(!departed&&batchClaimProfile&&a.free_slots!==undefined)
         store.recordOrdinaryRewakeCapacity({worker,subject,connectionId:principal.connection_id,freeLanes:a.free_slots,accepting:claims_accepted});
       // Only reuse the already-computed offer for this worker/subject. Exclude
       // hosted estimates and never change a poll result if reporting fails.
-      if(workerIdle&&workers.workers.has(worker)&&principal.scopes.has('dalan.work')) {
+      if(!departed&&workerIdle&&workers.workers.has(worker)&&principal.scopes.has('dalan.work')) {
         try {
           const source=connectionId?createHmac('sha256',workerIdleSourceKey)
             .update(JSON.stringify([subject,connectionId])).digest('hex'):'unbound';
