@@ -765,7 +765,7 @@ export class Store {
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
   get w2Effects() {
-    return this.w2EffectsLedger??=createW2Effects({db:this.db,clock:()=>this.nowMs(),
+    return this.w2EffectsLedger??=createW2Effects({db:this.db,clock:()=>this.nowMs(),wallClock:Date.now,
       rootOf:requestId=>this.w2ChainRoot(requestId),readyOf:(requestId,eventId)=>this.w2EventReadyMs(requestId,eventId)});
   }
   /** The root of a job's chain: the root recorded when it was admitted, else the link walk (jobs admitted before the record). */

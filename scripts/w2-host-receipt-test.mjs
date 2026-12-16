@@ -56,7 +56,7 @@ function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan
   const bodyDigest=sha(prompt), generation=w.binding().generation;
   return deliverContinuation({store:w.store,effects:w.effects,command:{argv:['runner'],tail:[],ownerExec:'direct',env:{}},
     installation:w.installation,expectedKey:w.keyFor(requestId),generation,bodyDigest,sessionId:SESSION,stopGeneration:stop,prompt,
-    currentStopGeneration:()=>current,now:()=>w.clock.now,talk:runner.talk,
+    currentStopGeneration:()=>current,now:()=>w.clock.now,wallNow:()=>w.clock.now,talk:runner.talk,
     claim:ctx=>claimed(w,{requestId,bodyDigest,...ctx})});
 }
 
@@ -137,8 +137,8 @@ test('a signature made for one use is refused in the others: auth proof, receipt
   const nonce=randomBytes(32).toString('base64url');
   const authBytes=authMessage({nonce,installationId,incarnation,kid});
   const authProof={payload_b64:authBytes.toString('base64url'),signature:sign(null,authBytes,createPrivateKey(w.keys.privateKeyPem)).toString('base64url'),kid};
-  const asReceipt=s=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now}));
-  const asAnswer=(s,queryId)=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now,source:'query',queryId}));
+  const asReceipt=s=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now,wallNow:w.clock.now}));
+  const asAnswer=(s,queryId)=>w.tx(()=>recordReceipt(w.db,w.effects,s,{now:w.clock.now,wallNow:w.clock.now,source:'query',queryId}));
   const asAuth=signature=>w.tx(()=>authenticateInstallation(w.db,{installationId,incarnation,kid,nonce,signature,now:w.clock.now}));
   // An auth proof is not a receipt or an answer.
   assert.equal(asReceipt(authProof).reason,'receipt_malformed');
@@ -164,8 +164,10 @@ test('an accepted start with no receipt and no readback stays uncertain and is n
   assert.equal((await deliver(w,runner)).state,'uncertain'); assert.equal(runner.calls.talks,2,'one start and one query, no resend');
   // A later readback can still settle it.
   const late=fakeRunner(w,{queryStage:'turn_started'});
-  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000001',talk:late.talk,now:()=>w.clock.now});
+  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000001',talk:late.talk,now:()=>w.clock.now,wallNow:()=>w.clock.now});
   assert.equal(w.row(w.keyFor('req1')).state,'turn_started');
+  assert.equal(w.tx(()=>markContinuationUsed(w.db,w.effects,{requestId:'req1'})),1);
+  assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated;turn_started:readback');
 });
 
 test('a runner that dies before logging in is retried at most 3 times in 15 minutes, with nothing reserved', async t => {
@@ -190,7 +192,7 @@ test('after a bridge restart, sending is released as not accepted; host_accepted
   const cred=()=>w.tx(()=>credentialFor(w));
   const ca=cred(), a=reserve('ra',ca), cb=cred(), b=reserve('rb',cb), cc=cred();
   w.tx(()=>hostAccept(w.db,w.effects,{...w.installation,credential:cc,effectKey:b.effectKey,generation:w.binding().generation,
-    bodyDigest:sha('x'),sessionId:SESSION,stopGeneration:STOP,currentStopGeneration:STOP,now:w.clock.now}));
+    bodyDigest:sha('x'),sessionId:SESSION,stopGeneration:STOP,currentStopGeneration:STOP,now:w.clock.now,wallNow:w.clock.now}));
   assert.equal(w.row(b.effectKey).state,'host_accepted');
   const pending=w.tx(()=>reconcileAfterRestart(w.db,w.effects,{now:w.clock.now}));
   assert.equal(w.row(a.effectKey).state,'rejected_before_accept'); assert.deepEqual(pending,[b.effectKey]);
@@ -206,7 +208,7 @@ test('a same-UID installation continues ordinary work but not protected work', a
   const prompt='protected one', bodyDigest=sha(prompt);
   const out=await deliverContinuation({store:w.store,effects:w.effects,command:{argv:['r'],tail:[],ownerExec:'direct',env:{}},
     installation:w.installation,expectedKey:w.keyFor('prot'),generation:w.binding().generation,bodyDigest,sessionId:SESSION,
-    stopGeneration:STOP,prompt,currentStopGeneration:()=>STOP,protectedWork:true,now:()=>w.clock.now,talk:runner.talk,
+    stopGeneration:STOP,prompt,currentStopGeneration:()=>STOP,protectedWork:true,now:()=>w.clock.now,wallNow:()=>w.clock.now,talk:runner.talk,
     claim:ctx=>claimed(w,{requestId:'prot',bodyDigest,...ctx})});
   assert.equal(out.state,'held'); assert.equal(w.row(w.keyFor('prot')).reason,'preaccept_rejected:installation_unqualified');
   assert.equal(runner.calls.ownerTurns,1);
@@ -302,7 +304,7 @@ test('an owner use recorded while the start was uncertain makes the turn used wh
   assert.equal((await deliver(w,fakeRunner(w,{dieAt:'after-accept'}))).state,'uncertain');
   assert.equal(w.tx(()=>integrate(w,'req1')),0);
   const late=fakeRunner(w,{queryStage:'turn_started'});
-  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now});
+  await readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row:w.row(w.keyFor('req1')),queryId:'qid-0000002',talk:late.talk,now:()=>w.clock.now,wallNow:()=>w.clock.now});
   assert.equal(w.row(w.keyFor('req1')).state,'used');
 });
 

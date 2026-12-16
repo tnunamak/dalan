@@ -182,11 +182,11 @@ test('real gates: policy, installation and incarnation refuse continuation with 
   const sending=cont(good); effects.markSending(sending.effectKey);
   const second=cont(good); assert.equal(second.state,'reserved');
   db.prepare('UPDATE w2_effects SET installation_id=?,incarnation=1 WHERE effect_key IN (?,?,?)').run(pair.installationId,ok.effectKey,sending.effectKey,second.effectKey);
-  tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0+1,fence:w2EffectFence}));
+  tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0+1,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
   assert.deepEqual([effects.get(ok.effectKey).state,effects.get(ok.effectKey).reason],['held','inbox_only:installation_fenced']);
   assert.equal(effects.get(second.effectKey).state,'held');
   assert.equal(effects.get(sending.effectKey).state,'uncertain');
-  tx(()=>depairInstallation(db,{installationId:pair.installationId,now:T0+2,fence:w2EffectFence}));
+  tx(()=>depairInstallation(db,{installationId:pair.installationId,now:T0+2,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
 });
 
 test('startRead withholds after a digest, size or authority change and never returns old bytes', t => {

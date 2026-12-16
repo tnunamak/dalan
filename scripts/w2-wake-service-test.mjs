@@ -28,11 +28,12 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
   // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
-  const w={clock:{now:T0},decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  const w={clock:{now:T0},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  const wallClock=()=>w.clock.now+w.wallOffset;
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
-  const store={db,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
-    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,rootOf:id=>id,readyOf})};
+  const store={db,nowMs:()=>w.clock.now,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
+    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf})};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
@@ -42,7 +43,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     if(args[0]==='start') hooks.beforeStart?.();
     return runner.talk(command,args,...rest);
   };
-  const wake=createW2Wake({store,clock:()=>w.clock.now,talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
+  const wake=createW2Wake({store,clock:wallClock,talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     observeRouteFingerprint:()=>w.fingerprint,servingReleaseId:()=>w.releaseId,
     observeSessionFingerprint:inst=>({...sessionFingerprint(inst),...w.hostOverride}),
     routeDecide:({serving_release_id,paired_route})=>w.decision&&serving_release_id===w.decisionRelease&&paired_route==='chatgpt-dots'
@@ -565,6 +566,67 @@ test('the fetch watch reads the same switch that wake on writes (OWNER_SWITCH_RO
   const {OWNER_SWITCH_ROUTE}=await import('../src/w2-host-receipt.mjs');
   const {MASTER_ROUTE}=await import('../src/w2-wake-service.mjs');
   assert.equal(OWNER_SWITCH_ROUTE,MASTER_ROUTE);
+});
+
+
+test('a slept host accepts in its still-open ledger window and sweeps an unread watch at ten ledger minutes', async t => {
+  const {wake,deliver,db,store,w}=bridge(t);
+  const {sweepResumeFetch,RESUME_FETCH_WINDOW_MS}=await import('../src/w2-host-receipt.mjs');
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  w.wallOffset=8*60*60*1000;
+  assert.equal((await deliver()).state,'delivered');
+  const watch=()=>db.prepare('SELECT started_ms,deadline_ms,missed_ms FROM w2_resume_fetch_watch').get();
+  assert.equal(watch().started_ms,T0);
+  assert.equal(watch().deadline_ms,T0+RESUME_FETCH_WINDOW_MS);
+  const sweep=()=>store.inTransaction(()=>sweepResumeFetch(db,{now:store.nowMs()}));
+  w.clock.now+=RESUME_FETCH_WINDOW_MS-1;
+  assert.equal(sweep(),0);
+  w.clock.now+=1;
+  assert.equal(sweep(),1);
+  assert.equal(watch().missed_ms,w.clock.now);
+  assert.match(wake.status().installation.qualification,/resume_no_fetch/);
+});
+
+test('wake status and reservation agree on the 24-hour cap after wall time jumps', async t => {
+  const {wake,deliver,db,w}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  for(let i=0;i<4;i++) assert.equal((await deliver(`cap-${i}`,`ev-${i}`)).state,'delivered');
+  db.prepare("UPDATE w2_effects SET reserved_ms=? WHERE action_kind='continue'").run(T0-20*60*60*1000);
+  w.wallOffset=8*60*60*1000;
+  const binding=wake.status().ledger.continue.bindings.find(b=>b.route.startsWith('resume:'));
+  assert.equal(binding.remaining_24h,0);
+  assert.equal((await deliver('cap-over','ev-over')).reason,'inbox_only:budget_exhausted:binding');
+});
+
+test('reservation quiet hours follow wall time in both directions after suspend', async t => {
+  for(const [quiet,expected] of [['03:00','delivered'],['11:00','held']]) {
+    const {wake,deliver,db,w}=bridge(t);
+    w.wallOffset=8*60*60*1000;
+    wake.policy({timeZone:'UTC',quiet:[{start:quiet,end:quiet==='03:00'?'04:00':'12:00'}]});
+    assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+    assert.equal(wake.on().ok,true);
+    assert.equal((await deliver()).state,expected);
+    if(expected==='held') assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE action_kind='continue'").get().reason,'inbox_only:quiet_hours');
+  }
+});
+
+test('depair fences reserved ledger rows with ledger time and revokes the installation with wall time', async t => {
+  const {wake,deliver,db,w}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  assert.equal((await deliver()).state,'delivered');
+  // Stand in for a second effect that has reserved but not entered sending.
+  db.prepare("UPDATE w2_effects SET state='reserved' WHERE request_id='req1'").run();
+  w.wallOffset=8*60*60*1000;
+  assert.equal(wake.depair().ok,true);
+  const row=db.prepare("SELECT state,updated_ms FROM w2_effects WHERE request_id='req1'").get();
+  assert.deepEqual({...row},{state:'held',updated_ms:T0});
+  assert.equal(db.prepare('SELECT revoked_at_ms FROM w2_installations').get().revoked_at_ms,T0+w.wallOffset);
 });
 
 test('a missed fetch from a turn started before wake off then on records its reason but does not hold again', async t => {

@@ -129,7 +129,8 @@ function wakingJob(db,consumer,now) {
 /** v3:456. Called inside the admission transaction, after the job's link row is written. Records the root and the depth once;
  *  a stored row is immutable (trigger), so a later link change or a resumed model cannot relabel the job as a fresh root.
  *  The parent's stored row wins over a re-walk, so a root fixed at admission stays fixed. */
-export function recordJobChain(db,{requestId,parentId=null,consumer=null,now=Date.now()}) {
+export function recordJobChain(db,{requestId,parentId=null,consumer=null,now}) {
+  if(!Number.isSafeInteger(now))throw new TypeError('w2_ledger_time_required');
   requireTransaction(db);
   const own=db.prepare('SELECT 1 FROM w2_job_chain WHERE request_id=?').get(requestId);
   if(own) return;
@@ -174,15 +175,15 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
  *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
  *  quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
-  check(db,{binding,installationId=null,incarnation=null,credential=null,now,needCredential=true}) {
+  check(db,{binding,installationId=null,incarnation=null,credential=null,wallNow,needCredential=true}) {
     if(binding.kind==='attention') {
-      const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
+      const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
       return !policy.ok&&policy.reason==='inbox_only:quiet_hours'?{state:'held',reason:policy.reason}:null;
     }
-    const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now});
+    const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
     if(!policy.ok) return {state:'held',reason:policy.reason};
     if(typeof installationId!=='string') return {state:'held',reason:'inbox_only:installation_missing'};
-    const installation=verifyInstallation(db,{installationId,incarnation,credential,now,needCredential});
+    const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow,needCredential});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
     if(installation.owner!==binding.owner_ref) return {state:'held',reason:'inbox_only:installation_owner_mismatch'};
     // Same-UID is visibly unqualified but still allowed to continue (v3:374 ruling); the continuation owner checks qualification at accept.
@@ -195,7 +196,8 @@ export const w2Gates=Object.freeze({
  *  accepted, so it stays counted as uncertain. */
 // A row that was ever fenced stays fenced: a retry holds this marker (plus random hex, so no caller can name it) until its own claim.
 const RETRY_PENDING='pending:';
-export function w2EffectFence(db,{installationId,incarnation,reason='installation_fenced',now=Date.now()}) {
+export function w2EffectFence(db,{installationId,incarnation,reason='installation_fenced',now}) {
+  if(!Number.isSafeInteger(now))throw new TypeError('w2_ledger_time_required');
   requireTransaction(db);
   const typed=`inbox_only:${reason==='incarnation_superseded'||reason==='depaired'?'installation_fenced':reason}`;
   const held=db.prepare(`UPDATE w2_effects SET state='held',reason=?,updated_ms=? WHERE installation_id=? AND incarnation<=? AND state='reserved'`)
@@ -208,7 +210,7 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
+export function createW2Effects({db,clock,wallClock=clock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
     generation:r.generation,bindingId:r.binding_id,rootRef:r.root_ref,costCharged:COUNTING_STATES.includes(r.state)?r.cost:0});
@@ -354,7 +356,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
       if(now>=ready+limits.windowMs) return write('held','inbox_only:window_expired');
     }
     // 5. quiet hours, presence, installation and incarnation.
-    const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,now});
+    const refused=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
     if(refused) return write(refused.state==='suppressed'?'suppressed':'held',refused.reason);
     // 6. caps, counted in this transaction. Attention windows are rolling 24 h; the continuation chain cap is for the whole chain.
     const capped=capRefusal({owner,kind,binding,rootRef,now,cost});
@@ -414,7 +416,7 @@ export function createW2Effects({db,clock,rootOf,readyOf,gates=w2Gates,costCeili
     if(last.action_kind==='continue'&&next>=last.expires_ms) return {ok:false,reason:'retry_window_expired'};
     const binding=db.prepare('SELECT * FROM w2_bindings WHERE binding_id=?').get(last.binding_id);
     if(!binding||binding.enabled!==1||binding.generation!==last.generation) return {ok:false,reason:'retry_binding_changed'};
-    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,now,needCredential});
+    const gated=gates?.check?.(db,{binding,installationId:installationId??last.installation_id,incarnation:incarnation??last.incarnation,credential,wallNow:wallClock(),needCredential});
     if(gated) return {ok:false,reason:gated.reason};
     const capped=capRefusal({owner:last.owner_ref,kind:last.action_kind,binding,rootRef:last.root_ref,now,cost:last.cost});
     if(capped) return {ok:false,reason:capped};
