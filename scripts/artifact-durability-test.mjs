@@ -13,7 +13,9 @@ process.env.DOT_BRIDGE_MIN_FREE_BYTES='0';
 const {Store}=await import('../src/store.mjs');
 const {Workspace}=await import('../src/workspace.mjs');
 const {ARTIFACT_STAGING_HORIZON_MS,ARTIFACT_STAGING_PREFIX}=await import('../src/artifact-durable-write.mjs');
-const MIN=60000,HOUR=60*MIN,now=Date.parse('2026-12-14T00:00:00.000Z');
+// One clock: Workspace.sweepExpired and the w2_return_terminal promise below read the real Date.now(), so the Store's
+// clock starts from the same instant instead of a fixed date that falls further behind every day.
+const MIN=60000,HOUR=60*MIN,now=Date.now();
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR};
 const store=new Store(path.join(home,'bridge.db'),{now:()=>now,capacity:10,limits});
 const ws=new Workspace(store,false);
