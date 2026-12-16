@@ -10,6 +10,7 @@ import { Store } from '../src/store.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
 const h=await harness('timeout-late-finish');
+let passed=false;
 const pass=message=>console.log(`PASS ${message}`);
 try {
   await h.start();
@@ -75,4 +76,5 @@ try {
   assert.equal(again.report.summary,'current summary');
   assert.equal(count('SELECT count(*) n FROM reports WHERE request_id=?',f.id),1,'one receipt exists');
   pass('the requester recovers the current receipt once after the transport timeout, and a later read returns the same one');
-} finally { await h.close(); }
+  passed=true;
+} finally { if(passed)h.beginPassedTeardown(); await h.close(); }

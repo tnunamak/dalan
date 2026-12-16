@@ -17,7 +17,7 @@ const home = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpd
 const env = { PATH: process.env.PATH, HOME: home, DALAN_CONSUMER: 'owner-digest', DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0' };
 const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
-let server, mcp, nextId = 1;
+let server, mcp, nextId = 1, passed = false;
 const pending = new Map();
 const rpc = (method, params) => new Promise((resolve, reject) => {
   const id = nextId++;
@@ -120,8 +120,20 @@ try {
   assert.notEqual(second.isError, true, JSON.stringify(second));
   assert.equal(second.structuredContent.warning, undefined, 'a connected worker leaves no warning');
   console.log('first-mcp-calls-test: ok');
+  passed = true;
 } finally {
+  // kill() only sends SIGTERM; wait for both children to actually exit (SIGKILL after 10 s)
+  // before removing home, or a still-exiting child writing under home races the remove (ENOTEMPTY).
+  const waitForExit = child => !child || child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise(resolve => {
+    // SIGKILL after 10 s; stop waiting 5 s after that, so a child that never reports exit cannot hang the test.
+    let giveUp;
+    const timer = setTimeout(() => { child.kill('SIGKILL'); giveUp = setTimeout(resolve, 5_000); }, 10_000);
+    child.once('exit', () => { clearTimeout(timer); clearTimeout(giveUp); resolve(); });
+  });
+  const exits = [waitForExit(mcp), waitForExit(server)];
   mcp?.kill();
   server?.kill();
-  fs.rmSync(home, { recursive: true, force: true });
+  await Promise.all(exits);
+  // A leftover after a passing run still fails; after a failing run it must not replace the original error.
+  try { fs.rmSync(home, { recursive: true, force: true }); } catch (error) { if (passed) throw error; }
 }

@@ -69,5 +69,6 @@ test('owner reads an artifact of a CLI-submitted job through real stdio: exact b
     assert.ok(!large.content.some(x=>x.type==='resource'));
     const foreign=await rpc('dalan_artifact',{request_id:'fixture_not_this_home',artifact_id:'art_fixture_plain'});
     assert.equal(foreign.isError,true);assert.ok(!foreign.content.some(x=>x.type==='resource'));
+    h.beginPassedTeardown();
   } finally { await h.close(); }
 });

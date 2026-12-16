@@ -14,6 +14,7 @@ const checkTestAlerts=(store,log)=>checkAlerts(store,log,{alert:(title,message,i
 
 const h=await harness('recovery-order',{legacyHome:true});
 const failures=[];
+let passed=false;
 async function check(name,fn) {
   try { await fn(); console.log(`PASS ${name}`); }
   catch(error) { failures.push(name); console.error(`FAIL ${name}: ${error.stack}`); }
@@ -156,6 +157,7 @@ try {
       assert.equal(valid.state,'uncertain_terminal','valid overdue row progresses after bounded batches');
       assert.equal(valid.attempt_started_at,age,'fair probes do not reset original attempt age');
       assert.match(valid.terminal_reason,/delivery unknown, not proven undelivered/);
+      h3.beginPassedTeardown();
     } finally { await h3.close(); }
   });
 
@@ -207,6 +209,7 @@ try {
       assert.deepEqual(accepted.filter(id=>id===event.id),[event.id],'terminal callback never retries');
       assert.deepEqual(await h2.sends(),[],'quiet webhook recovery must not send a T3 message');
       store.db.close();
+      h2.beginPassedTeardown();
     } finally { await h2.close(); }
   });
 
@@ -239,7 +242,10 @@ try {
       assert.deepEqual(after,before,'late owner consumption changes no claim, completion count or assignment state');
       const delivery=owner.body.delivery.find(n=>n.kind==='t3');assert.equal(delivery.state,'uncertain_terminal');
       assert.deepEqual(await h4.sends(),[accepted],'already accepted notice was not sent a second time');
+      h4.beginPassedTeardown();
     } finally { await h4.close(); }
   });
-} finally { await h.close(); }
+  // Only a run whose outer setup and every check passed may treat the teardown reset as expected.
+  passed=true;
+} finally { if(passed&&failures.length===0)h.beginPassedTeardown(); await h.close(); }
 assert.equal(failures.length,0,failures.join('; '));

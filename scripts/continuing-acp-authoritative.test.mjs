@@ -88,6 +88,7 @@ test('real ACP reopen and exact linked follow-up use the owner socket', {timeout
     const refused=await c.prompt(foreign,nextText);
     assert.match(refused.error?.message??'',/does not own the named completed work/);
     assert.deepEqual(rows(),[first,second]);
+    h.beginPassedTeardown();
   } finally {
     for(const a of apps)if(a.child.exitCode===null)await stop(a);
     await h.close();
@@ -160,6 +161,7 @@ test('native ACP restart reports a lost queued withdrawal receipt without making
     await h.waitFor(()=>rows().includes(expired+'_r2'),'ordinary expiry retry');
     h.inspect(s=>{const c=s.claim(expired+'_r2','fixture');s.finish(expired+'_r2',c.claim_id,'completed','done','expiry retry done');});
     assert.equal((await expiring).result?.stopReason,'end_turn');
+    h.beginPassedTeardown();
   } finally {
     for(const app of apps)if(app.child.exitCode===null)await stop(app);
     await h.close();

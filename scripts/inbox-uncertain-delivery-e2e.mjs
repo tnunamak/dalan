@@ -13,6 +13,7 @@ import { harness } from './fault-cancel-finish-e2e.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname), seeded='delivery unknown, not proven undelivered';
 const pass=message=>console.log(`PASS ${message}`);
 const h=await harness('inbox-uncertain',{legacyHome:true});
+let passed=false;
 const env={...process.env,HOME:h.home,DALAN_HOME:h.home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1'};
 for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
 const cli=(args,input='')=>new Promise(done=>{const c=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,env,stdio:['pipe','pipe','pipe']});let out='',err='';c.stdout.on('data',b=>out+=b);c.stderr.on('data',b=>err+=b);c.on('close',code=>done({code,out,err}));c.stdin.end(input);});
@@ -67,4 +68,5 @@ try {
   assert.equal(notifications().find(n=>n.id===notice.terminal).state,'uncertain_terminal','recovery by get does not resend');
   assert.deepEqual(await h.sends(),[],'still zero sends after recovery');
   pass('`dalan get` recovers the result named by the inbox without a resend');
-} finally { await h.close(); }
+  passed=true;
+} finally { if(passed)h.beginPassedTeardown(); await h.close(); }

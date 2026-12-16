@@ -152,6 +152,7 @@ test('selected local text through actual stdio and owner socket survives replay 
     const inheritedAuthority=h.inspect(s=>s.publicationAuthority(noNewAttachment.assignment.request_id));
     assert.equal(inheritedAuthority.publish_restriction,'attachment_standing_publication_forbidden');
     assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
+    h.beginPassedTeardown();
   } finally { await h.close(); }
 });
 

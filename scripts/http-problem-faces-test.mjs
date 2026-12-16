@@ -61,5 +61,6 @@ test('admin and public faces answer errors as problem+json; JSON-RPC and owner f
     const res=await fetch(`http://127.0.0.1:${h.port}/${h.secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:5})});
     assert.match(res.headers.get('content-type'),/^application\/json/);
     const rpc=await res.json();assert.equal(rpc.jsonrpc,'2.0');assert.ok(rpc.error);assert.equal(rpc.type,undefined);
+    h.beginPassedTeardown();
   }finally{await h.close();}
 });
