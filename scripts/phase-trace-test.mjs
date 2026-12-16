@@ -258,9 +258,12 @@ try {
   bridges.push(b);
   await b.submit('req_trace_a');
   await b.ok('list_pending');
-  const claimWindowStart = Date.now();
+  // claimed_at is stamped by the server child on its own clock; measure the window on the filesystem clock,
+  // which both processes share, not this process's Date.now() (a shifted-clock probe moves only the latter).
+  const fsNow = () => { const probe = path.join(root, `.phase-clock-${process.pid}`); fs.writeFileSync(probe, ''); return fs.statSync(probe).mtimeMs; };
+  const claimWindowStart = fsNow();
   const job = await b.ok('claim', { request_id: 'req_trace_a', claimant: 'fixture-worker' });
-  const claimWindowEnd = Date.now();
+  const claimWindowEnd = fsNow();
   await sleep(300);
   await b.ok('get', { request_id: 'req_trace_a' });
   // A retried claim is not a new claim.
