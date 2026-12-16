@@ -6,6 +6,7 @@
   "node scripts/requester-route-share-test.mjs",
   "node scripts/relationship-routing-e2e.mjs",
   "node scripts/relationship-enrollment-test.mjs",
+  "node scripts/worker-readd-test.mjs",
   "node scripts/relationship-grants-e2e.mjs",
   "node scripts/conformance/native-authority-test.mjs",
   "node --test src/test-support/port.test.mjs",
@@ -836,5 +837,6 @@
   "node --test src/inbox-read-budget.test.mjs",
   "node scripts/silence-not-capacity-test.mjs",
   "node --test scripts/dry-run-failure-test.mjs",
-  "node --test src/a2a-owner-reconcile.test.mjs"
+  "node --test src/a2a-owner-reconcile.test.mjs",
+  "node --test scripts/worker-readd-bridge.test.mjs"
 ]

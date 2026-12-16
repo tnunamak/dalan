@@ -64,7 +64,7 @@ export function createReturningPoll(store, options = {}) {
   const db = store.db;
   const envelopeOf = id => db.prepare("SELECT seq,relationship,due_ms FROM settlement_envelopes WHERE kind='job' AND request_id=? AND state='open'").get(id);
   const classOf = id => db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(id)?.execution ?? null;
-  const currentRelationship = worker => db.prepare('SELECT relationship_id FROM relationships WHERE counterpart_ref=? AND ended_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1').get(worker)?.relationship_id ?? null;
+  const currentRelationship = worker => db.prepare('SELECT relationship_id FROM relationships WHERE counterpart_ref=? AND ended_at IS NULL ORDER BY rowid DESC LIMIT 1').get(worker)?.relationship_id ?? null;
   // A job bound to a relationship stays with that relationship; an unbound job, or a worker with no relationship, has none to change.
   const relationshipChanged = (envelope, worker) => {
     if (!envelope || envelope.relationship === UNBOUND_RELATIONSHIP) return false;

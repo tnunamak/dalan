@@ -2558,9 +2558,11 @@ export class Store {
 
   // identity: the assignment as the submitter sent it, when the stored payload differs (scope narrowing); a retry then still matches.
   relationshipForSubmission(worker,relationshipId=null) {
-    const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(worker??'dot');
+    // The latest relationship is the last one inserted (rowid), never the newest wall-clock stamp: a clock that stepped back must not
+    // make a re-paired worker's new relationship sort older than the ended one.
+    const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(worker??'dot');
     if(relationshipId!==null&&relationshipId!==relationship?.relationship_id) throw new Error('relationship_mismatch');
-    if(relationship?.ended_at) throw new Error(refusalText('relationship_ended'));
+    if(relationship?.ended_at) throw new Error(refusalText('relationship_ended',`The relationship for this worker ended at ${relationship.ended_at}.`));
     return relationship;
   }
   // The first job's owner receipt controls this handle, independently of the shared worker relationship.

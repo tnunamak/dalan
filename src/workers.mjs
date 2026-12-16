@@ -19,6 +19,16 @@ export function ensureWorkerRelationship(db,worker,pattern='outbound_only') {
     SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM relationships WHERE counterpart_ref=?)`)
     .run(`rel_${randomUUID()}`,JSON.stringify(['requester']),worker,pattern,'unknown','none',new Date().toISOString(),worker);
 }
+// The explicit transition enrollment must never perform (R-29): a human-confirmed
+// pairing approval (connect approve) for a worker whose relationship ended starts
+// a NEW relationship row with a new id under that pairing's standing scope. The
+// ended row, its ended_at and any revocation are never changed or reused. A worker
+// with a live relationship keeps it; approving again creates nothing.
+export function startWorkerRelationshipAfterApproval(db,worker,pattern='outbound_only') {
+  db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at)
+    SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM relationships WHERE counterpart_ref=? AND ended_at IS NULL)`)
+    .run(`rel_${randomUUID()}`,JSON.stringify(['requester']),worker,pattern,'unknown','none',new Date().toISOString(),worker);
+}
 // finish_handoff: true | {wait_ms, max_jobs, idle_lease_ms, lease, only_when_empty, on_poll}.
 // idle_lease_ms (1000..120000, default 120000) is how long a handed job may stay untouched before it returns to the queue.
 // max_jobs (1..8, default 1) is how many jobs one finish may hand over: it refills every lane the finish frees, up to the free lanes.

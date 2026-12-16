@@ -49,7 +49,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
-import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
+import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -1948,7 +1948,7 @@ async function submitPolicy(body,req,dryRun) {
   for(const worker of routing.allowed_workers)if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
   // Capture each candidate's relationship at the same transaction boundary as admission.
   // Acquisition uses this binding, so ending it later does not revoke accepted work.
-  const excludedWorkers=[];
+  const excludedWorkers=[]; let lastEndedRefusal=null;
   const result=store.inTransaction(()=>{
     const existing=store.pullQueue.row(identity.request_id);
     if(existing) {
@@ -1960,10 +1960,11 @@ async function submitPolicy(body,req,dryRun) {
         try { relationships.push([worker,store.relationshipForSubmission(worker)?.relationship_id??null]); }
         catch(error) {
           if(!error.message.startsWith('relationship_ended'))throw error;
+          lastEndedRefusal=error.message;
           excludedWorkers.push(worker);
         }
       }
-      if(!relationships.length)throw new Error(refusalText('relationship_ended'));
+      if(!relationships.length)throw new Error(excludedWorkers.length&&lastEndedRefusal?lastEndedRefusal:refusalText('relationship_ended'));
       options.relationships=Object.fromEntries(relationships);
     }
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
@@ -3789,7 +3790,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/approved'&&req.method==='POST') return json(res,200,{approved:ops.approvedPairing({code:body.code})});
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
         const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
-        try {ensureWorkerRelationship(store.db,approval.worker);}
+        // Only a fresh human approval starts a relationship. A repeated approval of an already used code (a lost reply) commits nothing
+        // new, so it never revives a worker the owner removed after that pairing.
+        if(!approval.already_approved) try {startWorkerRelationshipAfterApproval(store.db,approval.worker);}
         catch(error) {
           try {log({kind:'connection_relationship_enrollment_failed',worker:approval.worker,connection_id:approval.connection_id,reason:safeDiagnostic(error?.message)});}
           catch { /* The request log must not change the committed outcome. */ }
