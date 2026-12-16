@@ -103,10 +103,16 @@ export const W2_INBOX_UNPROJECTABLE='w2_inbox_unprojectable_event';
 /** W2 scans past unprojectable history without delivering poison or materializing a different route.
  * Facts are shown like events; a row of any other kind is a typed gap the requester's ledger parks. */
 export function readContinuingW2Rows(db,id,{after,limit}) {
-  return untilCheckSettles(db,id,db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
-    .all(id,after,limit)).rows.map(row=>{
+  // The W2 cursor ledger can record held rows and recheck the same event IDs later.
+  // Keep every row at/after the withheld completion held, even on pages whose
+  // cursor has already passed that completion.
+  const heldFrom=verificationOpen(db,id)
+    ?db.prepare("SELECT min(seq) AS seq FROM continuing_events WHERE request_id=? AND kind='completed'").get(id)?.seq:null;
+  return db.prepare('SELECT seq,kind,reason FROM continuing_events WHERE request_id=? AND seq>? ORDER BY seq LIMIT ?')
+    .all(id,after,limit).map(row=>{
       const kind=mapped(row,id).kind, visible=isContinuingEventKind(kind);
       const eventId='event_'+createHash('sha256').update(JSON.stringify([id,row.seq])).digest('hex');
+      if(heldFrom!=null&&row.seq>=heldFrom)return {sequence:row.seq,kind:visible?kind:'unknown',eventId,requestId:id,visible:false,held:'verification_pending'};
       return {sequence:row.seq,kind:visible?kind:'unknown',eventId,visible,...(visible?{}:{gap:W2_INBOX_UNPROJECTABLE})};
     });
 }

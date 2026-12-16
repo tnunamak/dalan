@@ -873,6 +873,10 @@ function cancelOwner(req,requestId) {
 // wait on a pending check (v3 Amendment 3 item 4). Clients treat any status other than finished or cancelled as open.
 const RESULT_CHECKING_STATUS='checking';
 const requesterStatus=(status,requestId)=>status==='finished'&&store.verificationSettling(requestId)?RESULT_CHECKING_STATUS:status;
+const requesterResult=(row,requestId=row.request_id)=>{
+  const status=requesterStatus(row.status,requestId);
+  return status===RESULT_CHECKING_STATUS?{...row,status,report:null}:{...row,status};
+};
 function ownerStateRow(requestId) {
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
   const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
@@ -3366,13 +3370,16 @@ const adminServer=http.createServer(async(req,res)=>{
       res.setHeader('Cache-Control','no-store');
       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
         Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
-      return json(res,200,{...history,work:history.work.map(item=>projectedOwnerRead(item,true))});
+      return json(res,200,{...history,work:history.work.map(item=>projectedOwnerRead(requesterResult(item),true))});
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       // An authorized owner read of this request, peek and recover reads included, ends a woken turn's fetch watch
       // (src/w2-host-receipt.mjs). Called only after adminOwner accepted the caller.
-      const noteFetch=()=>{ try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); } };
+      const noteFetch=()=>{
+        if(store.verificationSettling(requestId))return;
+        try { noteResumeFetch(store.db,{requestId,now:store.nowMs()}); } catch(error) { log({kind:'w2_resume_fetch_note_failed',reason:error.message}); }
+      };
       const heldRead=heldView(store.db,requestId);
       if(heldRead) { adminOwner(req,requestId); noteFetch(); return json(res,200,heldRead); }
       if(serveW2InboxProjection({store,requestId,operation,parameters:url.searchParams,
@@ -3408,11 +3415,12 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
-      store.recordFetched(requestId);
+      if(!store.verificationSettling(requestId))store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
-      const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
-      got.status=requesterStatus(got.status,requestId);
-      if(!operatorPeek) {
+      const got=projectedOwnerRead(requesterResult(withAvailableChecks(store.get(requestId)),requestId),!operatorPeek);
+      // An open owner check does not make the terminal result available to take.
+      const checking=got.status===RESULT_CHECKING_STATUS;
+      if(!operatorPeek&&!checking) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
       }
@@ -3439,8 +3447,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const readers=readersOf(url.searchParams.get('reader')),receiveVia=url.searchParams.get('receive');
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).
-      const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
-        :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
+      const received=!checking&&(url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
+        :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia));
       if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
@@ -3457,6 +3465,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!row) { const gone=deletedArtifactJob(store.db,artifactId); if(gone) { adminOwner(req,gone,{deleted:true}); throw deletedError(gone); } throw new Error('artifact not found'); }
       adminOwner(req,row.request_id);
       const ownerRow=store.get(row.request_id);
+      if(requesterStatus(ownerRow.status,row.request_id)===RESULT_CHECKING_STATUS)
+        return json(res,409,{code:RESULT_CHECKING_STATUS,error:'The result is still being checked.'});
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
       try {

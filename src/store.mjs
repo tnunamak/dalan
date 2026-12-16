@@ -7793,6 +7793,7 @@ export class Store {
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
   markInboxRead(id,via) { return this.transaction(() => {
+    if(this.verificationSettling(id))return false;
     const status=this.get(id).status, v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
     // Marking read moves the inbox marker only. It fetches no result, so it is not a consumption receipt.
