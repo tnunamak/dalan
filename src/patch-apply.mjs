@@ -252,16 +252,19 @@ export function checkReceiptProblem(got,{id,sha256,baseSha}) {
 
 // W3-19 (audit ruling R5; v3:463 "may refuse, never enlarge"): no job carries a W4 disclosure record on this build. Without one, the
 // only destination Dalan may reach is the pinned repository the job's input came from, and the result says so. Any other destination (a
-// fork, a mirror, another repository) is w4_class_missing. `destination` is the repository the caller means to publish to.
-export function w4DisclosureGate(got,{inputRepo,destination}) {
+// fork, a mirror, another repository) is w4_class_missing. `destinations` are the real repositories the publish writes to or
+// opens a pull request against, computed inside materialize from the same values the push and `gh pr create` use (R-05); every
+// one must be the input repository, and an empty or unreadable destination refuses rather than enlarges (v3 W3).
+export function w4DisclosureGate(got,{inputRepo,destinations}) {
   if(got?.report?.delegated_result?.disclosure!==undefined) return {refusal:'w4_class_missing'};
-  return String(destination).toLowerCase()===String(inputRepo).toLowerCase()?{label:'no W4 record'}:{refusal:'w4_class_missing'};
+  const ok=Array.isArray(destinations)&&destinations.length>0&&destinations.every(d=>typeof d==='string'&&d.toLowerCase()===String(inputRepo).toLowerCase());
+  return ok?{label:'no W4 record'}:{refusal:'w4_class_missing'};
 }
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, destination=undefined, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
+  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
@@ -352,7 +355,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const publisher=couldWrite?readPublisherCredential(grantFile):null;
   if(couldWrite && !publisher) return refused(result,decision,'publisher_credential_missing');
   if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
-  const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destination:destination??repo}):null;
+  // The label and the disclosure-present refusal are judged here; the destinations themselves are read live in
+  // materializePatch (checkout push remotes, push URL, PR base/head repository, binding repository) and gated there
+  // before any write and again in the recheck before the push and before the draft (R-05).
+  const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo]}):null;
   if(w4?.refusal) return refused(result,decision,w4.refusal);
   if(w4) result.disclosure=w4.label;
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
@@ -404,7 +410,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const effectiveBase=prBase??jobBase??defaultPrBase;
       // W3.3: the route is read again at the dispatch cut and must still be the one the job started on.
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
-      Object.assign(result,await materializePatch({publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
+      Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
         qualification:startRoute,
         generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
@@ -653,7 +659,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -731,6 +737,18 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
     found.push({remote,values});
     if (values.length === 1 && githubPushRepo(values[0],resolvesToGithub) === repo.toLowerCase()) urls.set(remote,values[0]);
   }
+  // R-05: gate every real destination before any write: the publisher push URL the branch actually goes to and
+  // the repository `gh pr create --repo` opens the draft against (ghRepo is both its base and head repo); binding
+  // and intent repos are added by the assertW4 callers below. A checkout remote is not a destination: remotes are
+  // read only to check one push URL matches this repository, so they keep their prerequisite errors below.
+  const destinations=[githubPushRepo(publisherRemote(repo)), ghRepo.slice('github.com/'.length)];
+  const assertW4=(extra=[],phase='push')=>{
+    if(!w4DisclosureGate(got,{inputRepo:repo,destinations:[...destinations,...extra]}).refusal) return;
+    const detail='this job has no W4 disclosure record, so it may be published only to '+repo+'; a destination here is another repository';
+    throw phase==='pr'?Object.assign(publicationError('authority','materialize: w4_class_missing: '+detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:'w4_class_missing'})
+      :grantError('w4_class_missing',detail+'; nothing pushed');
+  };
+  assertW4();
   if (urls.size !== 1) {
     const seen = found.length ? found.map(({remote,values})=>remote+' '+values.join(' ')).join(', ') : 'none';
     const hosts = found.flatMap(({values})=>values.map(remoteHost)).filter(Boolean);
@@ -961,17 +979,27 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
           earlier.push(reply.op);
         }
         if(earlier.length) {
-          let adopted=null, narrowing=false;
+          let adopted=null, narrowing=false, adoptedOp=null;
           for(const op of earlier) {
             if(op.intent_sha256!==encodePublicationRef(fieldsFor(op.generation)).sha256) continue;
             if(op.binding?.effect?.selected==='draft'&&selectedEffect==='branch') narrowing=true;
-            else { adopted=op.generation; break; }
+            else { adopted=op.generation; adoptedOp=op; break; }
           }
+          // R-05: gate only an earlier operation this publish adopts or links to, never every historical one: a stale
+          // resolved intent naming another repository (say, before a rename) is not a destination of this publish and
+          // must not wedge it. An adopted/linked op whose binding or intent repository cannot be read refuses: the
+          // unreadable value is passed through, never dropped, so the gate sees a destination it cannot qualify.
+          // A legacy op from before the binding migration has binding null by design (publication-operations.mjs view):
+          // it has no binding destination, so its own repository is gated instead.
+          const gateEarlier=op=>assertW4([op.binding==null?op.repo:op.binding.repo_name_at_reserve,
+            ...(Array.isArray(op.intent_fields)?[op.intent_fields[2]+'/'+op.intent_fields[3],op.intent_fields[4]+'/'+op.intent_fields[5]]:[undefined,undefined])]);
+          if(adoptedOp) gateEarlier(adoptedOp);
           if(adopted!==null) { refFields=fieldsFor(adopted); named=encodePublicationRef(refFields); }
           else {
             const first=earlier[0];
             const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
             const reason=!sameBase?'owner_base':narrowing?'owner_narrowed':null;
+            if(reason) gateEarlier(first);
             if(reason) {
               // A conflict ends the lineage, and an unresolved indeterminate send may still land late: neither may be followed by a new link.
               unresolved=earlier.find(op=>!op.terminal||op.terminal==='observed_conflict'||(op.terminal==='publication_indeterminate'&&!op.resolution))?.generation??null;
@@ -982,7 +1010,7 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
           }
         }
       }
-    } catch(error) { throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
+    } catch(error) { if(error?.refusal) throw error; throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
     if(unresolved!==null) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+unresolved+') is not settled, so a later selection is not started; nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
@@ -1014,6 +1042,7 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
     if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
     await recheck('push');
+    assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
     requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
@@ -1069,6 +1098,7 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
       if(draft) {
       // The push can finish after the owner changes or withdraws approval.
       await recheck('pr');
+      assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]],'pr');
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
@@ -1125,7 +1155,7 @@ async function materializePatch({ownerNarrowing=null, declaredEffect=null, publi
       }
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,
-        {cause:error}),{publicationCode:error.publicationCode});
+        {cause:error}),{publicationCode:error.publicationCode,...(error.local_code?{local_code:error.local_code}:{})});
     }
     // The existing scoped branch must identify the exact prepared commit.
     // Refuse success if its head moved before the final observation.
