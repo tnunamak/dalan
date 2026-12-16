@@ -1286,7 +1286,13 @@ async function main() {
         break;
       }
       result = await request('/status');
-      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake:(await import('../src/wake-cli.mjs')).wakeStatus({configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root}),trust:readTrustForHome(home)};
+      // Wake has one source, the bridge's /w2/wake/status, the same answer `dalan wake status` prints (R-26). If only
+      // that request fails, say so in the wake block instead of a silent null set that reads as off and unpaired.
+      const {wakeStatus}=await import('../src/wake-cli.mjs'), wakeDirs={configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root};
+      let wake;
+      try { wake=wakeStatus(wakeDirs,await request('/w2/wake/status','GET',null,{'x-operator-key':operator()})); }
+      catch { wake={...wakeStatus(wakeDirs),reason:'bridge_status_unavailable'}; }
+      result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake,trust:readTrustForHome(home)};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());
       if(native.length) {
