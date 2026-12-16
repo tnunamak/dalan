@@ -16,7 +16,7 @@ Exact steps, including plans managed by an organization: [Claude worker onboardi
 - A Claude chat acts only while you message it. It does not poll in the background, so queued work waits until you open a chat.
 - Claude ends a single tool call after about 240 seconds.
 - A chat ends its turn the first time `list_pending` comes back empty. To let it wait a little for work instead, set `"pending_wait": true` (or `{"max_wait_ms": N}`, at most 45000) on the worker's entry in the bridge's worker configuration, next to `finish_handoff`. The chat then passes `wait_ms` and `free_slots` to `list_pending`; the bridge answers as soon as work is queued, or at the cap with an empty list and `waited_ms`. The wait holds no claim, lane or slot.
-- An empty reply after a wait means the chat should end its turn. On a later turn it polls again after a short random pause, and keeps its total waiting in one turn within a small budget, such as two waits. A `list_pending` right after a finish that already waited for a handoff does not wait again.
+- An empty reply after a wait means the chat should end its turn. On a later turn it polls again after a short random pause, and keeps its total waiting in one turn within a small budget, such as two waits. When a finish held the chat for its `finish_handoff` wait and no job came, the next `list_pending` within a minute that would wait answers at once instead. A call answered at once for another reason, such as no free slot, leaves that for the next one.
 - Usage counts against the Claude plan of the account that owns the chat.
 - Claude Code is a different worker type; see [self-hosted workers](self-hosted.md).
 

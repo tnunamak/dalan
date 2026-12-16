@@ -14,6 +14,7 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
 import { pendingWaitGate } from '../src/pending-wait-gate.mjs';
+import { handoffSkipMarks } from '../src/handoff-skip.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
@@ -274,6 +275,25 @@ if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
   gate.leave('dot'); gate.leave('dot'); gate.leave('other');
   assert.equal(gate.waiting('dot'), 0);
   pass('pending_wait: waiters share one readiness scan per store change, rescanned on an interval, and a worker holds at most the capped waits');
+}
+
+// R-33c: the mark a waited finish handoff leaves for the next list_pending. A take uses it up once; it lapses after the
+// window, and every note or take drops lapsed marks, so the map does not grow with connections that never list again.
+{
+  let clock = 0;
+  const marks = handoffSkipMarks({ windowMs: 60000, now: () => clock });
+  assert.equal(marks.take('a'), false, 'no finish, no skip');
+  marks.note('a');
+  assert.equal(marks.take('b'), false, 'another connection does not use the mark');
+  assert.equal(marks.take('a'), true, 'the first list that would wait skips the wait');
+  assert.equal(marks.take('a'), false, 'only the first');
+  marks.note('a'); clock += 60000;
+  assert.equal(marks.take('a'), false, 'a mark as old as the window has lapsed');
+  marks.note('a'); marks.note('b'); clock += 60001; marks.note('c');
+  assert.equal(marks.size, 1, 'a note drops lapsed marks');
+  clock += 60000; marks.take('x');
+  assert.equal(marks.size, 0, 'a take drops lapsed marks');
+  pass('handoff skip: a waited finish spares only the next list that would wait, and marks lapse after the window');
 }
 
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
@@ -1248,19 +1268,35 @@ try {
     } finally { await b.stop(); }
   }
 
-  // Right after a finish that used finish_handoff the worker has already waited, so its next list_pending does not wait again.
+  // R-33c: right after a finish whose handoff waited for work and found none, the next list_pending that would wait answers at
+  // once. A list answered at once for another reason (no free slot) does not use up that skip, and only the first list is spared.
   {
-    const b = await startBridge('pending-wait-after-handoff', { finish_handoff: { wait_ms: 0 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    const b = await startBridge('pending-wait-after-handoff', { finish_handoff: { wait_ms: 300 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
     try {
       await b.finish(await b.claimNew('req_pw_handoff'));
+      const full = await b.ok('list_pending', { free_slots: 0, wait_ms: 3000 });
+      assert.equal(full.waited_ms, 0);
       const t0 = performance.now();
       const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 3000 });
-      assert.ok(performance.now() - t0 < 1000, 'the list after a handoff finish does not wait');
+      assert.ok(performance.now() - t0 < 1000, 'the list after a waited handoff finish does not wait, even after a refused list');
       assert.equal(reply.waited_ms, 0);
       const t1 = performance.now();
       await b.ok('list_pending', { free_slots: 1, wait_ms: 1000 });
       assert.ok(performance.now() - t1 >= 900, 'the skip covers only the first list after the finish');
-      pass('pending_wait: the list right after a handoff finish does not wait a second time');
+      pass('pending_wait: the list right after a waited handoff finish does not wait a second time, and a refused list leaves the skip');
+    } finally { await b.stop(); }
+  }
+
+  // R-33c: a finish whose handoff did not wait (wait_ms 0) leaves no skip, so the next list waits as usual.
+  {
+    const b = await startBridge('pending-wait-after-instant-handoff', { finish_handoff: { wait_ms: 0 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      await b.finish(await b.claimNew('req_pw_instant'));
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 1000 });
+      assert.ok(performance.now() - t0 >= 900, 'a finish that did not wait leaves no skip');
+      assert.ok(reply.waited_ms >= 900, JSON.stringify(reply.waited_ms));
+      pass('pending_wait: a finish whose handoff did not wait leaves the next list free to wait');
     } finally { await b.stop(); }
   }
 
