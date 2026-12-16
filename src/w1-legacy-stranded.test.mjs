@@ -70,3 +70,55 @@ test('a declined stranded-legacy signal is retried after the wait, not at once',
   await checkAlerts(s, () => {}, publisher(sent));
   assert.equal(sent.length, 1);
 });
+
+const insertOrder = (s, id, { consumer, deadline, child = null, state = 'queued', created = '2026-12-15T00:00:00.000Z' }) => {
+  s.db.prepare(`INSERT INTO policy_work_orders(work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority,state,child_request_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(`work_${id}`, id, 'd', 'h', JSON.stringify({ request_id: id, brief: 'b' }),
+    JSON.stringify(consumer === undefined ? {} : { consumer }),
+    JSON.stringify({ version: 1, allowed_workers: ['muse'], deadline_at: deadline }), '{}', created, 'normal', state, child);
+};
+
+test('work orders: live unnamed childless orders are stranded; expired, named, childed and cancelled are not', () => {
+  const { open, s: before } = fixture(BEFORE);
+  const s = before;
+  insertOrder(s, 'wo_live', { deadline: '2026-12-16T00:00:00.000Z' });
+  insertOrder(s, 'wo_live_legacy', { consumer: UNNAMED_LEGACY, deadline: '2026-12-16T00:00:00.000Z' });
+  insertOrder(s, 'wo_expired', { deadline: '2026-12-14T00:00:00.000Z' });
+  insertOrder(s, 'wo_named', { consumer: 'owner-digest', deadline: '2026-12-16T00:00:00.000Z' });
+  insertOrder(s, 'wo_cancelled', { deadline: '2026-12-16T00:00:00.000Z', state: 'cancelled' });
+  submit(s, 'wo_child', 'owner-digest');
+  insertOrder(s, 'wo_childed', { deadline: '2026-12-16T00:00:00.000Z', child: 'wo_child' });
+  s.db.close();
+  const after = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  assert.deepEqual(after.status().stranded_legacy.request_ids.sort(), ['wo_live', 'wo_live_legacy']);
+  assert.equal(after.status().stranded_legacy.count, 2);
+});
+
+test('cancelled and claimed assignments are excluded; alerting stops after a cancel and its retry row is deleted', async () => {
+  const { open, s: before } = fixture(BEFORE);
+  submit(before, 'to_cancel', UNNAMED_LEGACY);
+  submit(before, 'claimed_job', UNNAMED_LEGACY);
+  submit(before, 'cancelled_job', UNNAMED_LEGACY);
+  before.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id='claimed_job'").run();
+  before.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at='2026-12-15T00:00:00.000Z' WHERE request_id='cancelled_job'").run();
+  before.db.close();
+  const s = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  assert.deepEqual(s.status().stranded_legacy, { count: 1, request_ids: ['to_cancel'] });
+  s.db.prepare("INSERT INTO bridge_state(key,value) VALUES('legacy_stranded_alert_retry:to_cancel','0')").run();
+  s.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at='2026-12-15T01:00:00.000Z' WHERE request_id='to_cancel'").run();
+  const sent = [];
+  await checkAlerts(s, () => {}, publisher(sent));
+  assert.equal(sent.length, 0, 'no alert after cancel');
+  assert.equal(s.db.prepare("SELECT count(*) n FROM bridge_state WHERE key='legacy_stranded_alert_retry:to_cancel'").get().n, 0, 'retry row deleted once job leaves stranded set');
+});
+
+test('status caps request_ids at 20 while count stays exact, and the stranded scan itself is capped', () => {
+  const { open, s: before } = fixture(BEFORE);
+  for (let i = 0; i < 25; i++) submit(before, `legacy_${String(i).padStart(2, '0')}`, UNNAMED_LEGACY);
+  before.db.close();
+  const s = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  const st = s.status().stranded_legacy;
+  assert.equal(st.count, 25);
+  assert.equal(st.request_ids.length, 20);
+  assert.equal(s.strandedLegacyJobs(5).length, 5, 'scan honours its cap');
+});

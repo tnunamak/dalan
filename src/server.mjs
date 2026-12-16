@@ -3136,7 +3136,8 @@ const adminServer=http.createServer(async(req,res)=>{
               message:mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
                 ?`Queued for ${effectiveTarget}, which is declared manual, so nothing shows it will pick this up unattended. Start that worker, or name it explicitly if a person will run it.`
                 :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
-        }catch{ /* fail open: a mode read that throws never blocks or warns on an admitted offer */ }
+        }catch{ pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:'unknown',
+              message:`Queued for ${effectiveTarget}, but pickup evidence could not be read, so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`}; }
       }
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {

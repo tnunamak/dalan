@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -16,6 +17,7 @@ import { ClockedBridge } from './w6a-clocked-bridge.mjs';
 import { resolveContinuingWorker } from '../src/workers.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 
 const MIN = 60000;
 const job = (id, validUntil) => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Name one colour.', inputs: [], expected_output: 'One word',
@@ -160,6 +162,79 @@ test('R-15: the submit preview carries the pickup_warning and writes no worker_m
   assert.deepEqual(rows(bridge), [], 'preview stores nothing');
 });
 
+// The one-worker preview above never reaches candidate(): with no continuing_worker_selection the target is
+// resolved without a candidate list, so a preview that wrote worker_modes per candidate would pass it. Here two
+// paired workers are both candidates for an unpinned continuing offer; the preview can only answer 200 by
+// evaluating that list, and it must do so without writing worker_modes, warning exactly as the real submit does.
+test('R-15: a continuing preview over two candidate workers writes no worker_modes and warns as the real submit does', async t => {
+  const { bridge } = await setup(t);
+  const owner = 'owner-r15-preview-candidates';
+  const post = (route, body) => new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = http.request({ socketPath: adminSocketPath(bridge.data), path: route, method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), 'x-owner-capability': owner, 'x-operator-key': fs.readFileSync(path.join(bridge.config, 'operator.key'), 'utf8').trim() } },
+    res => { let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text || '{}') })); });
+    req.on('error', reject); req.end(data);
+  });
+  const continuing = (id, subagent) => ({ assignment: JSON.parse(job(id)), owner_token: owner, delivery: 'none', execution: 'none',
+    consumer: 'owner-digest', continuing_worker_selection: true, subagent_id: 'sg_' + subagent.repeat(32) });
+  const modes = () => bridge.sql('SELECT * FROM worker_modes ORDER BY worker').map(r => ({ ...r }));
+  // Clear any recorded modes first: refreshWorkerMode writes only on a change, so a stale-but-equal row would
+  // hide a preview write. With no rows, evaluating a candidate through the writing path must insert one.
+  const db = new DatabaseSync(path.join(bridge.data, 'bridge.db'));
+  try { db.exec('PRAGMA busy_timeout=5000'); db.exec('DELETE FROM worker_modes'); } finally { db.close(); }
+  assert.deepEqual(modes(), []);
+
+  const preview = await post('/submit-preview', { ...continuing('req_r15_preview_candidates', 'b'), dry_run: true });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.equal(preview.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(preview.body));
+  assert.ok(['alpha', 'beta'].includes(preview.body.pickup_warning.worker), JSON.stringify(preview.body));
+  assert.deepEqual(modes(), [], 'preview over the candidate list must not write worker_modes');
+  assert.deepEqual(rows(bridge), [], 'preview stores nothing');
+
+  // A fresh subagent id, so the real submit is the same unbound, unpinned choice the preview judged.
+  const real = await post('/submit', continuing('req_r15_real_candidates', 'c'));
+  assert.equal(real.status, 200, JSON.stringify(real.body));
+  assert.deepEqual(real.body.pickup_warning, preview.body.pickup_warning, 'preview warning equals the real submit warning');
+  assert.deepEqual(rows(bridge).map(x => [x.request_id, x.target_worker, x.status]),
+    [['req_r15_real_candidates', preview.body.pickup_warning.worker, 'queued']]);
+  assert.deepEqual(modes().map(r => r.worker), ['alpha', 'beta'],
+    'the real submit evaluated both candidates through the writing mode path');
+});
+
+// Pickup evidence is advisory: when reading it fails, the unnamed submit is still admitted and queued, and the
+// warning says the evidence could not be read instead of claiming the worker has none. Renaming worker_modes
+// forces that read error; nothing else on the unnamed one-worker submit path touches the table first.
+test('R-15: an unreadable pickup-evidence store warns evidenced_mode unknown and does not refuse the submit', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-mode-error-'));
+  const bridge = new ClockedBridge(root, { alpha: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  await bridge.pair('alpha');
+  const db = new DatabaseSync(path.join(bridge.data, 'bridge.db'));
+  try { db.exec('PRAGMA busy_timeout=5000'); db.exec('ALTER TABLE worker_modes RENAME TO worker_modes_hidden'); } finally { db.close(); }
+  let reply;
+  try {
+    reply = await new Promise((resolve, reject) => {
+      const data = JSON.stringify({ assignment: JSON.parse(job('req_r15_mode_error')), owner_token: 'owner-r15-mode-error', delivery: 'none', execution: 'none', consumer: 'owner-digest' });
+      const req = http.request({ socketPath: adminSocketPath(bridge.data), path: '/submit', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), 'x-owner-capability': 'owner-r15-mode-error', 'x-operator-key': fs.readFileSync(path.join(bridge.config, 'operator.key'), 'utf8').trim() } },
+      res => { let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text || '{}') })); });
+      req.on('error', reject); req.end(data);
+    });
+  } finally {
+    const restore = new DatabaseSync(path.join(bridge.data, 'bridge.db'));
+    try { restore.exec('PRAGMA busy_timeout=5000'); restore.exec('ALTER TABLE worker_modes_hidden RENAME TO worker_modes'); } finally { restore.close(); }
+  }
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(reply.body));
+  assert.equal(reply.body.pickup_warning.worker, 'alpha');
+  assert.equal(reply.body.pickup_warning.evidenced_mode, 'unknown', JSON.stringify(reply.body));
+  assert.match(reply.body.pickup_warning.message, /pickup evidence could not be read/);
+  assert.deepEqual(rows(bridge).map(x => [x.request_id, x.target_worker, x.status]),
+    [['req_r15_mode_error', 'alpha', 'queued']], 'admitted and queued, not refused');
+});
+
 test('R-15: a legacy unnamed submit to the unevidenced default worker is queued with the pickup_warning', async t => {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-legacy-'));
   const home = path.join(root, 'home'), config = path.join(home, '.config/dot-bridge'), data = path.join(home, '.local/share/dot-bridge');
@@ -169,12 +244,33 @@ test('R-15: a legacy unnamed submit to the unevidenced default worker is queued 
   const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repoRoot,
     env: { HOME: home, PATH: process.env.PATH, DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1', DALAN_BIND_HOST: '127.0.0.1', DALAN_LEGACY_PROFILE: '1' },
     stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(async () => { if (child.exitCode === null) { child.kill('SIGTERM'); await new Promise(r => child.once('exit', r)); } fs.rmSync(root, { recursive: true, force: true }); });
-  let out = '', errors = '', port;
-  child.stdout.on('data', b => { out += b; port = Number(/MCP listening on [^\n]+:(\d+)/.exec(out)?.[1]); });
+  t.after(async () => { if (child.exitCode === null) { child.kill('SIGTERM');
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), 5000);
+      await new Promise(r => child.once('exit', r)); clearTimeout(killTimer); }
+    fs.rmSync(root, { recursive: true, force: true }); });
+  let errors = '';
+  child.stdout.on('data', () => {});
   child.stderr.on('data', b => { errors += b; });
-  if (!port && child.exitCode === null) await new Promise(r => { child.stdout.on('data', () => { if (port) r(); }); child.once('exit', r); });
-  assert.ok(port, errors);
+  // Wait for the admin socket itself to accept, not the MCP listening line: retry on
+  // data-dir changes / child output, bounded by the child exiting. No fixed sleeps.
+  const adminSock = path.join(data, 'admin.sock');
+  const adminReady = await new Promise(resolve => {
+    let done = false;
+    const finish = ok => { if (!done) { done = true; watcher?.close(); resolve(ok); } };
+    // fs.watch can be refused (EPERM in some sandboxes); child output still drives retries then.
+    let watcher = null; try { watcher = fs.watch(data, () => attempt()); } catch {}
+    child.once('exit', () => finish(false));
+    child.stdout.on('data', () => attempt());
+    child.stderr.on('data', () => attempt());
+    function attempt() {
+      if (done || child.exitCode !== null) return;
+      const probe = net.connect(adminSock);
+      probe.once('connect', () => { probe.end(); finish(true); });
+      probe.once('error', () => probe.destroy());
+    }
+    attempt();
+  });
+  assert.ok(adminReady, errors);
   const reply = await new Promise((resolve, reject) => {
     const bytes = JSON.stringify({ assignment: JSON.parse(job('req_r15_legacy')), owner_token: 'owner-r15-legacy', delivery: 'none', execution: 'none', consumer: 'owner-digest' });
     const req = http.request({ socketPath: path.join(data, 'admin.sock'), path: '/submit', method: 'POST', headers: { 'content-type': 'application/json' } },

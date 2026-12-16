@@ -866,7 +866,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS claims_acquisition ON claims(acquisition_id);
       CREATE INDEX IF NOT EXISTS check_jobs_pending_stop ON check_jobs(request_id,claim_id) WHERE status='running' OR stop_verified IS NOT 1;
       -- History reads use the expression explicitly, so live lane joins keep their existing access path.
-      CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);`);
+      CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);
+      CREATE INDEX IF NOT EXISTS assignments_stranded_legacy ON assignments(status,consumer,created_at,request_id) WHERE cancelled_at IS NULL;`);
   }
   migrate() {
     this.transaction(() => {
@@ -5689,17 +5690,40 @@ export class Store {
   // pickup deadline or listing may treat it as work a claim can start. SQL form for the counts; a held legacy claim is not queued.
   legacyClosedSql(table) { return w1LegacyAdmissionClosed(this.w1Release)?` AND ${table}.consumer<>'${UNNAMED_LEGACY}'`:''; }
   // R-13b: queued legacy rows the cutover strands (no fresh grant: claim gate, chooser, pull selectable). Empty before it.
-  strandedLegacyJobs() {
+  // Bounded: consumer/deadline filter in SQL (named orders' options are never parsed in JS; an order past its routing
+  // deadline is already expired per pull-queue project()/w1OrderSelectable, not stranded) and the scan is capped.
+  // json_valid guards keep a malformed row skipped, as the old JS parse-and-continue did, instead of throwing.
+  strandedLegacySql() {
+    const hasOrders=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
+    const assignments=`SELECT request_id,created_at,'assignment' kind FROM assignments
+      WHERE status='queued' AND consumer=? AND cancelled_at IS NULL`;
+    const orders=`SELECT request_id,created_at,'work_order' kind FROM policy_work_orders
+      WHERE state='queued' AND child_request_id IS NULL AND json_valid(options) AND json_valid(routing)
+        AND (json_extract(options,'$.consumer') IS NULL OR json_extract(options,'$.consumer')=?)
+        AND json_extract(routing,'$.deadline_at')>?`;
+    return {sql:hasOrders?`${assignments} UNION ALL ${orders}`:assignments,
+      params:hasOrders?[UNNAMED_LEGACY,UNNAMED_LEGACY,this.stamp()]:[UNNAMED_LEGACY]};
+  }
+  strandedLegacyJobs(limit=100,{unalertedOnly=false}={}) {
     if(!w1LegacyAdmissionClosed(this.w1Release)) return [];
-    const jobs=this.db.prepare(`SELECT request_id,created_at,'assignment' kind FROM assignments
-      WHERE status='queued' AND consumer=? AND cancelled_at IS NULL ORDER BY created_at,request_id`).all(UNNAMED_LEGACY);
-    if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get())
-      for(const row of this.db.prepare(`SELECT request_id,created_at,options FROM policy_work_orders
-        WHERE state='queued' AND child_request_id IS NULL ORDER BY created_at,request_id`).all()) {
-        let consumer; try { consumer=JSON.parse(row.options).consumer??null; } catch { continue; }
-        if(consumer===null||consumer===UNNAMED_LEGACY) jobs.push({request_id:row.request_id,created_at:row.created_at,kind:'work_order'});
-      }
-    return jobs.sort((a,b)=>a.created_at<b.created_at?-1:a.created_at>b.created_at?1:a.request_id<b.request_id?-1:1);
+    const {sql,params}=this.strandedLegacySql();
+    const unalerted=unalertedOnly?` WHERE NOT EXISTS(SELECT 1 FROM alert_episodes WHERE condition='legacy_stranded:'||request_id AND attention_sent_at IS NOT NULL)`:'';
+    return this.db.prepare(`SELECT * FROM (${sql})${unalerted} ORDER BY created_at,request_id LIMIT ?`).all(...params,limit);
+  }
+  // Status shape stays {count, request_ids (first 20)} with an exact SQL count; only 20 rows materialise.
+  strandedLegacyStatus() {
+    if(!w1LegacyAdmissionClosed(this.w1Release)) return {count:0,request_ids:[]};
+    const {sql,params}=this.strandedLegacySql();
+    const count=this.db.prepare(`SELECT count(*) n FROM (${sql})`).get(...params).n;
+    const request_ids=this.db.prepare(`SELECT request_id FROM (${sql}) ORDER BY created_at,request_id LIMIT 20`).all(...params).map(r=>r.request_id);
+    return {count,request_ids};
+  }
+  // Item 4 cleanup without materialising the stranded set: drop retry rows whose job is no longer stranded.
+  deleteStaleStrandedRetryRows() {
+    if(!w1LegacyAdmissionClosed(this.w1Release)) return;
+    const {sql,params}=this.strandedLegacySql();
+    this.db.prepare(`DELETE FROM bridge_state WHERE key LIKE 'legacy_stranded_alert_retry:%'
+      AND substr(key,length('legacy_stranded_alert_retry:')+1) NOT IN (SELECT request_id FROM (${sql}))`).run(...params);
   }
   pendingVisible(a,worker,batch) {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
@@ -8412,7 +8436,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:(jobs=>({count:jobs.length,request_ids:jobs.slice(0,20).map(j=>j.request_id)}))(this.strandedLegacyJobs()),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),...statusEvidence(this)};
+    return {lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler
