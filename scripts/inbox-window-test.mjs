@@ -8,9 +8,13 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {ownerReceiptFile} from '../src/paths.mjs';
+import {INBOX_READ_HARD_CAP_MS,inboxNoticeOutcome} from '../src/inbox.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
+// The silent-recent notice must land at the hard cap, not merely inside the hook's 10 s kill: cap plus slack
+// for process start and printing. A regression to about 9 s fails this.
+const SILENT_RECENT_BUDGET_MS=INBOX_READ_HARD_CAP_MS+1500;
 const DAY=86400000, now=Date.now();
 const recentId='req_recent_unread_job', staleId='req_older_than_window_job', badPageId='req_recent_on_failing_page';
 const jobs=new Map([[recentId,now-3600000],[staleId,now-10*DAY]]);
@@ -49,6 +53,14 @@ const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
 for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});const deadline=setTimeout(()=>c.kill(),10000);deadline.unref();let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>{clearTimeout(deadline);r({code,stdout,stderr,ms:performance.now()-t});});});
 const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;};
+// The notice deadline decisions, deterministically on an injected clock: a synchronous receipt walk that
+// crosses the cap with nothing owned still prints the timeout notice, and a bare ETIMEDOUT before the cap
+// (a connect timeout, not the wall timer) does not.
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:0}),'timeout');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:0}),'empty');
+assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('connect timed out'),{code:'ETIMEDOUT'})}),'error');
+assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('wall timer'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})}),'timeout');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late page error')}),'timeout');
 try {
   // 0. The session-start notice (`inbox --notice`) is bounded the same way and stays under the hook's 10 s kill.
   // It runs first: a listing by `inbox` marks a job announced, which the notice then skips.
@@ -82,7 +94,7 @@ try {
   reset(); hangRecent=true;
   r=await cli('inbox','--notice','--json');
   assert.equal(r.code,0,r.stderr);
-  assert.ok(r.ms<10000,`notice with a silent recent route took ${Math.round(r.ms)} ms`);
+  assert.ok(r.ms<SILENT_RECENT_BUDGET_MS,`notice with a silent recent route took ${Math.round(r.ms)} ms`);
   assert.match(JSON.parse(r.stdout).notice,/inbox could not be read in time.*dalan inbox/i);
   assert.deepEqual(JSON.parse(r.stdout).items,[]);
   assert.equal(recentCalls,1);

@@ -27,7 +27,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -691,10 +691,13 @@ async function inboxNotice() {
     if(recent?.timed_out||performance.now()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
     const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
-    if(!owned.size) return {notice:null,items:[]};
+    // The walks above are synchronous and can cross the cap after the check before them; re-check before an
+    // empty owned set can return silently past the budget.
+    const beforeRead=inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size});
+    if(beforeRead==='timeout') return timeoutNotice();
+    if(beforeRead==='empty') return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
-    if(read.error&&(performance.now()>=INBOX_READ_HARD_CAP_MS||
-      read.error.code==='ETIMEDOUT'||read.error[Symbol.for('dalan.admin_timed_out')])) return timeoutNotice();
+    if(read.error&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
     return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
