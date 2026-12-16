@@ -13,6 +13,7 @@ import { Store } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { routingPolicy } from './pull-queue.mjs';
 import { UNNAMED_LEGACY } from './consumer.mjs';
+import { withConsumer } from './test-support/fixture-consumer.mjs';
 
 const start = Date.parse('2026-12-15T00:00:00Z');
 const owner = 'owner-capability-w1-pull';
@@ -29,13 +30,14 @@ function fixture(t, more = {}) {
   const workers = profile();
   const store = new Store(file, { workers, destinationProfile: () => workers, now: () => now, capacity: 10, ...more });
   t.after(() => { if (store.db.isOpen) store.db.close(); rmSync(root, { recursive: true, force: true }); });
-  const order = (id, priority = 'normal', allowed = ['alpha', 'beta'], consumer) => {
+  // An order names its reader as a product order does (v3 lines 35, 178); a test of a reader-less order passes null.
+  const order = (id, priority = 'normal', allowed = ['alpha', 'beta'], consumer = 'owner-digest') => {
     const payload = { schema_version: 1, request_id: id, brief: `Pull order ${id}`, inputs: [], expected_output: 'One report.', execution_scope: 'read-only' };
     const routing = routingPolicy({ version: 1, allowed_workers: allowed, deadline_at: new Date(now + 3600000).toISOString() }, payload);
     return store.pullQueue.submit(payload, payload, options(priority, consumer), routing, {}, owner);
   };
-  const job = id => store.submit({ schema_version: 1, request_id: id, brief: `Ordinary ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' },
-    { mode: 'none' }, null, 'owner', false, null, 'normal', null, undefined, null, 'alpha', 'worker');
+  const job = id => store.submit(...withConsumer(Store, [{ schema_version: 1, request_id: id, brief: `Ordinary ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only' },
+    { mode: 'none' }, null, 'owner', false, null, 'normal', null, undefined, null, 'alpha', 'worker'], 'owner-digest'));
   const acquire = (id, worker = 'alpha', acquisitionId = `acq-${id}-${worker}`) =>
     store.pullQueue.acquire(id, { worker, subject: worker, connectionId: null, claimant: worker, acquisitionId, capacity: 10, preflight: null, admit });
   const refusal = run => { try { run(); } catch (error) { try { return JSON.parse(error.message); } catch { return { message: error.message }; } } return null; };
@@ -199,7 +201,7 @@ test('before the legacy cutover, an unnamed-legacy order keeps its place', t => 
 test('after the legacy cutover, a pull child of an order with no consumer is refused; a named order stores its consumer', t => {
   withW1(t, true);
   const f = fixture(t, { release: '0.9.84' });
-  f.order('req_order_noconsumer');
+  f.order('req_order_noconsumer', 'normal', ['alpha', 'beta'], null);
   f.order('req_order_named2', 'normal', ['alpha', 'beta'], 'owner-digest');
   assert.ok(f.acquire('req_order_named2').claim_id, 'the named order is granted, not held back by the consumer-less order');
   assert.equal(f.store.db.prepare("SELECT consumer FROM assignments WHERE request_id='req_order_named2'").get().consumer, 'owner-digest');
