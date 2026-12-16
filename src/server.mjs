@@ -3036,9 +3036,10 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate=true;
             return null;
           }
-          if(!rank)return {worker:name};
+          const evidenced_mode=refreshWorkerMode(store.db,name,store.nowMs()).evidenced_mode;
+          if(!rank)return {worker:name,evidenced_mode};
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
-          return {worker:name,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
+          return {worker:name,evidenced_mode,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
             admission_ms:forecast.latency?.claimed?.p50_ms,ahead:forecast.ahead?.count};
         }catch(error){
           // Keep the first check that refused each worker, so the requester can correct that field.
@@ -3088,6 +3089,15 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate})
         : retry?(body.worker===undefined?storedTarget:submitTarget(workers,body.worker))
         : freshExplicit?submitFreshExplicitTarget(workers,body.worker):submitTarget(workers,body.worker);
+      // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
+      // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
+      let pickupWarning=null;
+      if(!retry&&body.worker===undefined&&target!==undefined){
+        const mode=refreshWorkerMode(store.db,target,store.nowMs());
+        if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
+          pickupWarning={code:'worker_not_listening',worker:target,evidenced_mode:mode.evidenced_mode,
+            message:`Queued for ${target}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
+      }
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
@@ -3279,7 +3289,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       const stamped=store.db.prepare('SELECT delivery,consumer FROM assignments WHERE request_id=?').get(payload.request_id);
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {

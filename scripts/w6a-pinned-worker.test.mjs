@@ -28,6 +28,25 @@ async function setup(t) {
   return { bridge, alpha: await bridge.pair('alpha'), beta: await bridge.pair('beta') };
 }
 
+test('R-15: a fresh one-worker install admits its first unnamed job and the reply warns that the worker has not picked up yet', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-one-'));
+  const bridge = new ClockedBridge(root, { alpha: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  await bridge.pair('alpha');
+  const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_r15_first'));
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  assert.deepEqual(rows(bridge).map(x => [x.target_worker, x.status]), [['alpha', 'queued']], 'admitted and queued, not refused');
+  const reply = JSON.parse(r.stdout);
+  assert.equal(reply.pickup_warning?.code, 'worker_not_listening', r.stdout);
+  assert.equal(reply.pickup_warning.worker, 'alpha');
+  assert.match(reply.pickup_warning.message, /no pickup evidence yet/);
+  // Named explicitly, the same worker is queued with no warning: a pinned offer is unchanged.
+  const pinned = bridge.cli(['submit', '--stdin', '--json', '--worker', 'alpha', '--consumer', 'owner-digest'], job('req_r15_pinned'));
+  assert.equal(pinned.code, 0, pinned.stderr + pinned.stdout);
+  assert.equal(JSON.parse(pinned.stdout).pickup_warning, undefined);
+});
+
 test('with two workers a job with no named worker is refused, and nothing is queued', async t => {
   const { bridge } = await setup(t);
   const r = bridge.cli(['submit', '--stdin', '--json', '--consumer', 'owner-digest'], job('req_pin_none'));
