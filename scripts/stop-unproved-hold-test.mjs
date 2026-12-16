@@ -34,7 +34,7 @@ function fixture({outside=false,declared='legacy',resumeIdleMs}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');
   const workers=declared==='legacy'?undefined:{...LEGACY_PROFILE,workers:new Map([['dot',declared==='undeclared'?dot:{...dot,unmediatedEffects:declared}]])};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base,...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:{...base,workerClaimSilenceMs:{dot:HOUR}},...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
   if(outside) grantTool(s,'fixture_publish','command');
   // A bridge start counts as activity; start the fixture clock after it.
   s.startedMs=clock.now-HOUR;

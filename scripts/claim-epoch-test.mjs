@@ -398,6 +398,27 @@ try {
   }
   pass('abandon requeues, queues an availability event and fences the old claim; claim after abandon is epoch 2');
 
+
+  // A live supervisor is work of this exact epoch, not of an old claim on the same request.
+  {
+    const s=open('supervised-check'), id='req_supervised_check';
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const c=s.claim(id,'dot','subject_a',6);
+    assert.equal(s.recordSuccessfulClaimWork(id,c.claim_id,'subject_a','dot'),true);
+    const check=s.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at) VALUES(?,?,?,?,?,?,?)');
+    check.run('check_supervised',id,c.claim_id,'default','d'.repeat(64),'running',s.stamp());
+    now+=LEASE+1;
+    assert.equal(s.leaseExpired(row(s,id)),false,'a supervised check survives both silence and renewable deadline');
+    assert.equal(s.recordSuccessfulClaimWork(id,c.claim_id,'subject_a','dot'),true,'record check work before closing its live receipt');
+    s.db.prepare("UPDATE check_jobs SET status='completed',stop_verified=1,finished_at=? WHERE id=?").run(s.stamp(),'check_supervised');
+    now+=10*MIN-1;
+    assert.equal(s.leaseExpired(row(s,id)),false,'the fresh work interval still runs after check completion');
+    now+=2;
+    assert.equal(s.leaseExpired(row(s,id)),true,'finished checks do not renew an otherwise silent claim');
+    s.db.close();
+  }
+  pass('a supervised host check keeps its exact claim alive only while it works');
+
   // ---- rebind: workspace and uploads follow resume, takeover and claim-after-abandon; check evidence keeps its claim_id
   {
     const s=open('rebind');

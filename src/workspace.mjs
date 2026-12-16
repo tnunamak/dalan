@@ -2196,12 +2196,15 @@ export class Workspace {
       const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
+      const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
+      const ranAndStopped=finishFacts?.host_invoked===true&&saved.phase!=='not_started'&&saved.evidence?.host_budget?.stop?.verified===true;
+      // Record the observed work before closing the running witness, in the same transaction.
+      // An actual failed check is still work; a refused or unverified invocation isn't.
+      if((type==='check_passed'||ranAndStopped)&&connectionId!==undefined)
+        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
       this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=? WHERE id=?')
         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,saved.id);
-      const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
-      if(type==='check_passed'&&connectionId!==undefined)
-        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
     });
     return saved;
   }

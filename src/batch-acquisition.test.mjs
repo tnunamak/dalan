@@ -42,6 +42,8 @@ const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),s
 test('substantive progress renews the lease and an exact repeat does not',t=>{
   const a='only_progress_fixture',b='recent_work_fixture';
   const {store,advance}=fixture(t,[a,b]);
+  // This exercises the hour-long renewable lease, not the separate default work-silence window.
+  store.limits.workerClaimSilenceMs={ [worker]:3_600_000 };
   const claim=take(store,{leaseMs:3_600_000});
   const held=claim(a,'idle-work','queued');
   const active=claim(b,'working','queued');
@@ -496,7 +498,7 @@ test('WorkerCeilingRetainsUnverifiedHostCharge',async t=>{
   assert.equal(store.freeLanes('fixture-peer-subject',peerWorker,8,8),1,'host charge must use the held worker, not the fleet');
 
   at(options.leaseMs+1_000);
-  assert.equal(store.liveWorkerClaims(worker),0,'an elapsed lease is not a live claim');
+  assert.equal(store.liveWorkerClaims(worker),1,'a still-supervised check keeps its exact lease live beyond the ordinary deadline');
   assert.throws(()=>grant(ids[1],'host-charge-during-expiry',null),/capacity_full/,
     'lease expiry must not free a worker cap slot while local host stop is unverified');
 

@@ -3802,13 +3802,22 @@ export class Store {
     const hold=Math.min(lease,Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
-  // A verified lent command can carry its original renewable claim through a reconciliation gap.
+  // A supervised check or verified lent command can carry its own renewable claim while it works.
   // A malformed deadline, explicit run deadline, pending start, or protocol grant never inherits that exception.
   leaseExpired(claim) {
     if(this.workerRunCapEnded(claim))return true;
     if(!this.deadlineExpired(claim))return this.silenceExpired(claim);
     if(claim.run_timeout_ms!=null||!Number.isFinite(Date.parse(claim.lease_deadline_at)))return true;
-    return !this.hasWorkingLentClaim(claim);
+    return !(this.hasSupervisedCheck(claim)||this.hasWorkingLentClaim(claim));
+  }
+  hasSupervisedCheck(claim) {
+    if(!claim.claim_id||claim.state!=='active'||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
+    if(this.stopUnprovedHold(claim.request_id,claim.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))return false;
+    // A pending, old-epoch or recovered/interrupted row is not a running check.
+    // Workspace marks potentially orphaned checks interrupted at bridge restart.
+    return !!this.db.prepare(`SELECT 1 FROM check_jobs j JOIN assignments a USING(request_id)
+      WHERE j.request_id=? AND j.claim_id=? AND j.status='running' AND a.status='claimed' AND a.cancelled_at IS NULL LIMIT 1`)
+      .get(claim.request_id,claim.claim_id);
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
@@ -3901,15 +3910,18 @@ export class Store {
   silence(claim) {
     const limits=this.limits?.workerClaimSilenceMs;
     if(!claim?.worker) return null;
-    const limitMs=limits&&Object.hasOwn(limits,claim.worker)?limits[claim.worker]:HANDOFF_WORK_LEASE_MS;
+    const configured=limits&&Object.hasOwn(limits,claim.worker);
+    const limitMs=configured?limits[claim.worker]:HANDOFF_WORK_LEASE_MS;
     const row=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(claim.request_id);
     if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return null;
     if(this.callsInFlight.get(row.claim_id)>0) return null;
     if(Date.parse(row.declared_expected_end_at)>this.nowMs()) return null;
     const workTimes=[row.claimed_at,row.last_successful_work_at,row.last_substantive_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite);
     const newest=workTimes.length?Math.max(...workTimes):this.startedMs;
-    if(this.nowMs()-newest<=limitMs) return null;
-    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id)) return null;
+    const age=this.nowMs()-newest;
+    // Preserve the explicit override's existing exact-deadline rule and the default's boundary.
+    if(configured?age<limitMs:age<=limitMs) return null;
+    if(this.hasSupervisedCheck(row)) return null;
     if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
     return {at:newest+limitMs,limitMs};
