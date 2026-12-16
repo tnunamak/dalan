@@ -35,7 +35,7 @@ import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
@@ -2956,7 +2956,14 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.destination_revision!==undefined&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
       const retry=typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id);
-      const delivery=parseDelivery(body.delivery===undefined?'none':body.delivery), destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
+      let delivery=parseDelivery(body.delivery===undefined?'none':body.delivery);
+      // W2cont-R8: a resume route is only as good as the session record the resume inspector reads. A Claude session with
+      // no record here (e.g. a headless session the recording walk missed, bound from the consumer alone) would hold its
+      // result as 'resume session unknown' forever, so admit it inbox-only and tell the sender in the receipt instead.
+      if(delivery.mode==='resume'&&delivery.harness==='claude'&&!readRecords(dataDir).some(r=>r.session_id===delivery.sessionId)) {
+        delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=RETURN_BINDING_NOT_RESUMABLE;
+      }
+      const destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
       if(body.return_binding_reason!==undefined&&!RETURN_BINDING_REASONS.includes(body.return_binding_reason)) throw new Error('invalid return_binding_reason');
       // Profile mode: T3 delivery needs the t3 command on this host. Refuse before anything is stored, with the recovery in the message.
       if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available())) throw new Error('delivery t3:... needs T3 Code, but the t3 command was not found on PATH on the bridge host; submit without --deliver/--thread (quiet delivery) or install T3 Code');
