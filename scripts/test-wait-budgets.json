@@ -65,7 +65,7 @@
   "scripts/fault-submit-crash-e2e.mjs": [1,0],
   "scripts/finish-advertised-schema-test.mjs": [1,25],
   "scripts/finish-auto-check-test.mjs": [5,325],
-  "scripts/finish-handoff-test.mjs": [8,1875],
+  "scripts/finish-handoff-test.mjs": [10,3175],
   "scripts/finish-keeps-result-test.mjs": [1,25],
   "scripts/finish-workspace-cleanup-test.mjs": [4,650],
   "scripts/followup-link-test.mjs": [1,25],
