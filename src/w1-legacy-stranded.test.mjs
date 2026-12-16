@@ -37,6 +37,7 @@ test('a queued legacy job after the cutover gets exactly one owner signal and ap
   submit(before, 'legacy_job', UNNAMED_LEGACY);
   submit(before, 'named_job', 'owner-digest');
   assert.deepEqual(before.status().stranded_legacy, { count: 0, request_ids: [] });
+  assert.equal(before.status().priority_counts.normal.queued, 2);
   const early = [];
   await checkAlerts(before, () => {}, publisher(early));
   assert.equal(early.length, 0, 'no signal before the cutover');
@@ -44,6 +45,7 @@ test('a queued legacy job after the cutover gets exactly one owner signal and ap
 
   const after = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
   assert.deepEqual(after.status().stranded_legacy, { count: 1, request_ids: ['legacy_job'] });
+  assert.equal(after.status().priority_counts.normal.queued, 1, 'a stranded row cannot yield to normal work');
   const sent = [];
   await checkAlerts(after, () => {}, publisher(sent));
   assert.equal(sent.length, 1, 'exactly one signal');
@@ -121,4 +123,33 @@ test('status caps request_ids at 20 while count stays exact, and the stranded sc
   assert.equal(st.count, 25);
   assert.equal(st.request_ids.length, 20);
   assert.equal(s.strandedLegacyJobs(5).length, 5, 'scan honours its cap');
+});
+
+test('deferred alerts do not occupy the batch ahead of a due alert', async () => {
+  const { clock, open, s: before } = fixture(BEFORE);
+  const retry = before.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)');
+  for (let i = 0; i < 100; i++) {
+    const id = `deferred_${String(i).padStart(3, '0')}`;
+    submit(before, id, UNNAMED_LEGACY);
+    retry.run(`legacy_stranded_alert_retry:${id}`, String(clock.now + 10 * MIN));
+  }
+  submit(before, 'later_due', UNNAMED_LEGACY);
+  before.db.close();
+  const s = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  const sent = [];
+  await checkAlerts(s, () => {}, publisher(sent));
+  assert.deepEqual(sent.map(x => x.key), ['alert:legacy_stranded:later_due']);
+});
+
+test('expired legacy assignments are absent from stranded status and alert selection', () => {
+  const { clock, open, s: before } = fixture(BEFORE);
+  submit(before, 'expired', UNNAMED_LEGACY);
+  submit(before, 'still_live', UNNAMED_LEGACY);
+  const setDeadline = before.db.prepare('UPDATE assignments SET valid_until=? WHERE request_id=?');
+  setDeadline.run(new Date(clock.now).toISOString(), 'expired');
+  setDeadline.run(new Date(clock.now + MIN).toISOString(), 'still_live');
+  before.db.close();
+  const s = open(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
+  assert.deepEqual(s.strandedLegacyStatus(), { count: 1, request_ids: ['still_live'] });
+  assert.deepEqual(s.strandedLegacyJobs(100,{unalertedOnly:true}).map(r => r.request_id), ['still_live']);
 });

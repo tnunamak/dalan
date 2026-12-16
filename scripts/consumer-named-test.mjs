@@ -219,6 +219,7 @@ test('existing jobs migrate to unnamed-legacy and are neither decided nor moved'
   store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
   const reopened = new Store(file);
+  assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='assignments_stranded_legacy'").get(), 'the upgrade recreates the stranded-legacy index after adding the consumer column');
   const row = reopened.db.prepare('SELECT consumer,status FROM assignments WHERE request_id=?').get(id);
   assert.deepEqual({ ...row }, { consumer: 'unnamed-legacy', status: 'finished' });
   assert.equal(dump(reopened, 'decisions'), decisionsBefore, 'the migration decides nothing');
@@ -541,6 +542,7 @@ test('a consumed result settles its waiting notice; a one-time migration settles
   store.db.exec('DROP TABLE consumption_receipts; DROP INDEX IF EXISTS assignments_stranded_legacy; ALTER TABLE assignments DROP COLUMN consumer;');
   store.db.close();
   const reopened = new Store(file);
+  assert.ok(reopened.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='assignments_stranded_legacy'").get(), 'the upgrade recreates the stranded-legacy index after adding the consumer column');
   assert.deepEqual({ ...reopened.db.prepare('SELECT state,terminal_reason FROM notifications WHERE id=?').get('n3') }, { state: 'delivered', terminal_reason: 'result consumed' });
   assert.equal(reopened.db.prepare("SELECT state FROM notifications WHERE id='n4'").get().state, 'pending', 'the migration leaves unread results alone');
   // Later opens do not run the backfill again.

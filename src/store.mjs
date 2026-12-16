@@ -5702,20 +5702,26 @@ export class Store {
   // json_valid guards keep a malformed row skipped, as the old JS parse-and-continue did, instead of throwing.
   strandedLegacySql() {
     const hasOrders=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
+    const now=this.stamp();
     const assignments=`SELECT request_id,created_at,'assignment' kind FROM assignments
-      WHERE status='queued' AND consumer=? AND cancelled_at IS NULL`;
+      WHERE status='queued' AND consumer=? AND cancelled_at IS NULL
+        AND (valid_until IS NULL OR valid_until>?)`;
     const orders=`SELECT request_id,created_at,'work_order' kind FROM policy_work_orders
       WHERE state='queued' AND child_request_id IS NULL AND json_valid(options) AND json_valid(routing)
         AND (json_extract(options,'$.consumer') IS NULL OR json_extract(options,'$.consumer')=?)
         AND json_extract(routing,'$.deadline_at')>?`;
     return {sql:hasOrders?`${assignments} UNION ALL ${orders}`:assignments,
-      params:hasOrders?[UNNAMED_LEGACY,UNNAMED_LEGACY,this.stamp()]:[UNNAMED_LEGACY]};
+      params:hasOrders?[UNNAMED_LEGACY,now,UNNAMED_LEGACY,now]:[UNNAMED_LEGACY,now]};
   }
   strandedLegacyJobs(limit=100,{unalertedOnly=false}={}) {
     if(!w1LegacyAdmissionClosed(this.w1Release)) return [];
     const {sql,params}=this.strandedLegacySql();
-    const unalerted=unalertedOnly?` WHERE NOT EXISTS(SELECT 1 FROM alert_episodes WHERE condition='legacy_stranded:'||request_id AND attention_sent_at IS NOT NULL)`:'';
-    return this.db.prepare(`SELECT * FROM (${sql})${unalerted} ORDER BY created_at,request_id LIMIT ?`).all(...params,limit);
+    // Deferrals do not use up the send batch: select due rows before LIMIT.
+    const unalerted=unalertedOnly?`
+      WHERE NOT EXISTS(SELECT 1 FROM alert_episodes WHERE condition='legacy_stranded:'||job.request_id AND attention_sent_at IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM bridge_state WHERE key='legacy_stranded_alert_retry:'||job.request_id AND CAST(value AS REAL)>?)`:'';
+    if(unalertedOnly) params.push(this.nowMs());
+    return this.db.prepare(`SELECT * FROM (${sql}) job${unalerted} ORDER BY created_at,request_id LIMIT ?`).all(...params,limit);
   }
   // Status shape stays {count, request_ids (first 20)} with an exact SQL count; only 20 rows materialise.
   strandedLegacyStatus() {
@@ -8365,7 +8371,7 @@ export class Store {
       SELECT worker,n,oldest,request_id FROM live_queue WHERE rank=1`).all().map(r=>[r.worker,r]));
     const dotQueuedWithoutSubscription=active.length===0&&!!this.db.prepare(`SELECT 1 FROM assignments WHERE target_worker='dot' AND status='queued' AND ${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')} LIMIT 1`).get();
     const subscription={state:!sub?'absent':sub.state==='revoked'?'revoked':sub.rotation_blocked?'rotation_blocked':sub.auth_failures>=3?'callback_blocked':sub.expires_at<=this.stamp()?'expired':'active',expires_at:sub?.expires_at||null,last_verified_at:sub?.verified_at||null,last_event_2xx_at:sub?.last_event_2xx_at||null,last_claim_at:lastClaim,principal:sub?.principal||null,auth_failures:sub?.auth_failures||0};
-    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}))`).get(priority,status).n]))]));
+    const priority_counts=Object.fromEntries(['normal','background'].map(priority=>[priority,Object.fromEntries(['queued','claimed'].map(status=>[status,this.db.prepare(`SELECT count(*) n FROM assignments WHERE priority=? AND status=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}${this.legacyClosedSql('assignments')}))`).get(priority,status).n]))]));
     const throttle=this.rollingUsage(limits);
     const budget={window:'rolling_24h',calls_used:throttle.tool_calls_last_24h,calls_cap:throttle.max_tool_calls_per_24h,
       bytes_used:throttle.response_bytes_last_24h,bytes_cap:throttle.max_response_bytes_per_24h};
