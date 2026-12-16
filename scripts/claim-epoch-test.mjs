@@ -190,9 +190,9 @@ try {
     assert.equal(s.markNotesSeenByHolder('req_touch','subject_a'),true);
     assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'first holder get did not record liveness');
     assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'get renewed the lease');
-    now+=MIN;
+    now+=MIN; // past the work-only interval with no work call: a bare touch no longer records liveness or renews
     s.touchClaim('req_touch',c.claim_id,'subject_a');
-    assert.equal(activity(s,'req_touch'),new Date(now).toISOString(),'holder touch did not record liveness');
+    assert.equal(activity(s,'req_touch'),new Date(now-MIN).toISOString(),'holder touch after work-silence recorded liveness');
     assert.equal(row(s,'req_touch').lease_deadline_at,deadline,'touch renewed the lease');
     s.db.close();
   }
@@ -267,7 +267,7 @@ try {
 
   // ---- expired-lease takeover by another claimant: refused before expiry, fences the old holder after
   {
-    const s=open('takeover',{capacity:1});
+    const s=open('takeover',{capacity:1,limits:{...limits,workerClaimSilenceMs:{dot:LEASE}}}); // lease-expiry takeover case, not work-silence
     s.submit(payload('req_take'),{mode:'none'},null,'owner');
     const c1=s.claim('req_take','dot','subject_a',1);
     now+=LEASE-1;
@@ -453,6 +453,104 @@ try {
     process.env.DOT_BRIDGE_RESUME_IDLE_MS='0';
   }
   pass('queued count excludes the worker\'s own idle claim');
+
+  // ---- work-renewed lease (a): work, then only reads/heartbeats, loses the slot after the short interval
+  {
+    const id='req_work_renewed_a',s=open('work-renewed-a');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
+    now=began+5*MIN; // reads/heartbeats only: no work call
+    s.touchClaim(id,grant.claim_id,'subject_a');
+    s.markNotesSeenByHolder(id,'subject_a');
+    s.progress(id,grant.claim_id,'   ','subject_a');
+    now=began+11*MIN; // past the short work interval, far inside the 60min lease
+    assert.deepEqual(s.sweepStaleLeases(),[id],'reads/heartbeats renewed a work-only lease');
+    assert.equal(status(s,id),'queued','no-outside-effect job was not freed');
+    assert.equal(s.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get(id,grant.claim_id)?.resolution,'epoch_fenced_no_outside_effect');
+    s.db.close();
+  }
+  pass('work-renewed lease (a): reads/heartbeats do not renew; fenced no-outside-effect job frees');
+
+  // ---- work-renewed lease (b): same silence, but an outside-effect grant stays held_stop_unproved
+  {
+    const id='req_work_renewed_b',s=open('work-renewed-b');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
+    // Effect-capable authority (push credential) was disclosed to this epoch: the Store's exposure mark.
+    s.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
+      .run(new Date(began).toISOString(),JSON.stringify({edge:'push_credential',tools:['push']}),id,grant.claim_id);
+    now=began+5*MIN;
+    s.touchClaim(id,grant.claim_id,'subject_a');
+    now=began+11*MIN; // past the short work interval, far inside the 60min lease
+    s.sweepStaleLeases();
+    assert.notEqual(status(s,id),'queued','outside-effect job was freed without stop proof');
+    assert.equal(s.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get(id,grant.claim_id)?.resolution??null,null,'outside-effect hold resolved without stop proof');
+    s.db.close();
+  }
+  pass('work-renewed lease (b): outside-effect job stays held_stop_unproved, nothing freed');
+
+  // ---- work-renewed lease (c): work calls every few minutes keep the lease
+  {
+    const id='req_work_renewed_c',s=open('work-renewed-c');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    for(let i=0;i<5;i++){
+      now=began+i*5*MIN;
+      assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
+      s.touchClaim(id,grant.claim_id,'subject_a'); // reads between work calls neither renew nor break it
+      assert.deepEqual(s.sweepStaleLeases(),[],'periodic work did not keep the lease');
+    }
+    now=began+29*MIN; // 9min after last work: still inside the short interval
+    assert.deepEqual(s.sweepStaleLeases(),[],'lease lapsed inside the work interval');
+    assert.equal(status(s,id),'claimed');
+    s.db.close();
+  }
+  pass('work-renewed lease (c): periodic work calls keep the lease');
+
+  // ---- work-renewed lease: changed substantive progress renews; repeated/blank progress does not
+  {
+    const id='req_work_renewed_progress',s=open('work-renewed-progress');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    now=began+5*MIN;
+    s.progress(id,grant.claim_id,'implemented the parser and ran its tests','subject_a');
+    now=began+9*MIN; // repeated and blank notes are not work
+    s.progress(id,grant.claim_id,'implemented the parser and ran its tests','subject_a');
+    s.progress(id,grant.claim_id,'   ','subject_a');
+    now=began+14*MIN; // 9min after the substantive note: still inside the interval
+    assert.deepEqual(s.sweepStaleLeases(),[],'changed substantive progress did not renew the lease');
+    now=began+16*MIN; // 11min after it; the +9min repeats must not have renewed
+    assert.deepEqual(s.sweepStaleLeases(),[id],'repeated/blank progress renewed a work-only lease');
+    s.db.close();
+  }
+  pass('work-renewed lease: changed substantive progress renews; repeated/blank does not');
+
+  // ---- work-renewed lease (d): declared expected_end exempts silence until declared time (capped); invalid ISO refused
+  {
+    const id='req_work_renewed_d',s=open('work-renewed-d');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    assert.equal(s.recordSuccessfulClaimWork(id,grant.claim_id,'subject_a','dot'),true);
+    const declared=new Date(began+20*MIN).toISOString();
+    s.progress(id,grant.claim_id,'declaring a long silent run','subject_a',false,'dot',undefined,{expected_end:declared});
+    assert.equal(row(s,id).declared_expected_end_at,declared,'declared expected_end not recorded');
+    now=began+14*MIN;assert.deepEqual(s.sweepStaleLeases(),[],'declared run swept at +14min');
+    now=began+19*MIN;assert.deepEqual(s.sweepStaleLeases(),[],'declared run swept at +19min');
+    now=began+21*MIN;assert.deepEqual(s.sweepStaleLeases(),[id],'declared run not swept after declared end + silence');
+    s.db.close();
+  }
+  {
+    const id='req_work_renewed_d_cap',s=open('work-renewed-d-cap');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE,null,null,null,30*MIN);
+    s.progress(id,grant.claim_id,'declaring beyond the cap','subject_a',false,'dot',undefined,{expected_end:new Date(began+120*MIN).toISOString()});
+    assert.ok(Date.parse(row(s,id).declared_expected_end_at)<=began+30*MIN,'declared expected_end not capped to run limit');
+    assert.throws(()=>s.progress(id,grant.claim_id,'bad declaration','subject_a',false,'dot',undefined,{expected_end:'not-a-date'}),'invalid expected_end accepted');
+    s.db.close();
+  }
+  pass('work-renewed lease (d): declared expected_end exempts until declared time, is capped, invalid ISO refused');
 
   console.log('PASS claim epoch test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
