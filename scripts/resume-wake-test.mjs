@@ -38,14 +38,14 @@ function acquisitionRegressions() {
   const claim=(run,acquisition)=>run.claim('req_acquisition','stable-worker','sub',6,null,'lark',acquisition);
   try {
     submit(a,'req_acquisition');
-    const c1=claim(a,'original'); now+=IDLE;
+    const c1=claim(a,'original'); now+=IDLE-1000; // R-27: just inside the threshold, so a sibling run may not take it yet
     const busy=fn=>assert.throws(fn,error=>{
       const e=JSON.parse(error.message);
       assert.equal(e.error,'claim_busy'); assert.equal(e.request_id,'req_acquisition');
-      assert.match(e.message,/req_acquisition.*another run of this worker.*active.*pick other work or retry after its lease expires/i);
+      assert.match(e.message,/req_acquisition.*another run of this worker holds it/i);
       return true;
     },'a different run must never receive the active claim');
-    check('acquisition: idle different or omitted ID cannot rotate before expiry',()=>{
+    check('acquisition: recent different or omitted ID cannot rotate before expiry',()=>{
       busy(()=>claim(b,'a')); busy(()=>claim(b,undefined));
       const exactRetry=claim(a,'original'); assert.equal(exactRetry.claim_id,c1.claim_id); assert.equal(exactRetry.epoch,1); assert.equal(exactRetry.duplicate,true);
       assert.equal(a.get('req_acquisition').claim.activity.acquisition_id,'original');
@@ -58,7 +58,7 @@ function acquisitionRegressions() {
       assert.equal(a.get('req_acquisition').claim.activity.acquisition_id,'a');
     });
     check('acquisition: busy calls do not refresh activity',()=>{
-      const idleAt=now+IDLE; now=idleAt;
+      const idleAt=now+IDLE-1000; now=idleAt; // still recent work: busy, and the busy call must not refresh it
       busy(()=>claim(b,'b'));
       assert.equal(a.isIdleClaim(a.get('req_acquisition').claim),false,'the unexpired lease is not an idle regrant');
     });
@@ -308,7 +308,7 @@ try {
     const queuedBefore=s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='claimed' AND (reason IS NULL OR reason<>'resume')").get().n;
     const exactExpiry=Date.parse(s.get('req_a').claim.lease_expires_at);
     now=exactExpiry-1;
-    assert.throws(()=>newRun.claim('req_a','lark-run-2','sub',6,null,'lark','run-2'),/claim_busy/,'different acquisition cannot rotate before expiry');
+    assert.throws(()=>newRun.claim('req_a','lark-run-2','sub',6,null,'lark','run-2'),/claim_busy/,'an unkeyed holder (no acquisition_id) cannot be told apart from a sibling, so it is not continued before expiry (R-27)');
     now=exactExpiry; // fake clock; no lease-duration sleep
     const b=newRun.claim('req_a','lark-run-2','sub',6,null,'lark','run-2');
     assert.equal(b.epoch,2); assert.equal(b.previous_epoch,1); assert.equal(b.resumed,true); assert.equal(b.duplicate,false);

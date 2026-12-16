@@ -279,6 +279,7 @@
   "node scripts/maintenance-liveness-test.mjs",
   "node scripts/lease-authority-cleanup-grace-test.mjs",
   "node scripts/resume-wake-test.mjs",
+  "node --test scripts/resume-silent-held-test.mjs",
   "node scripts/artifact-provenance-test.mjs",
   "node scripts/late-evidence-test.mjs",
   "node scripts/mirror-repair-test.mjs",

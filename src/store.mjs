@@ -5232,6 +5232,39 @@ export class Store {
     return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=? AND NOT ${expired(this.nowMs())}
       AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id) ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isIdleClaim(c)&&this.fenceReleases(c));
   }
+  // R-27: a held claim whose granting run stopped working, before lease expiry. Silence only ARMS the offer
+  // (v3 Amendment 7: the executor session is observed, never inferred from timestamps); the same worker's next
+  // run presenting a different acquisition_id is the observed act that fences the old epoch. The threshold is
+  // the operator-configured resume-idle limit (0 disables this too; no new silence default, R-19). Excluded:
+  // a running check, a call in flight, a parked or unconsumed question, a handoff awaiting start, a run-cap
+  // end, and a grant recorded without an acquisition_id (no observed run identity to distinguish a successor
+  // from the holder). Whether the fence can release it (fenceRefusal) decides continue vs stop-proof naming.
+  isWorkSilentHeld(c) { const limit=this.resumeIdleMs();
+    return limit>0&&c.state==='active'&&!!c.acquisition_id&&!this.leaseExpired(c)&&!this.workerRunCapEnded(c)&&!this.handoffAwaitingStart(c)&&
+      this.claimIdleMs(c)>=limit&&!(this.callsInFlight.get(c.claim_id)>0)&&
+      !this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(c.request_id)&&
+      !this.db.prepare('SELECT 1 FROM question_parks WHERE claim_id=?').get(c.claim_id)&&
+      !this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(c.request_id,c.claim_id,c.epoch);
+  }
+  heldSilentClaims(worker) {
+    if(this.resumeIdleMs()<=0) return [];
+    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND a.cancelled_at IS NULL AND c.state='active' AND c.worker=?
+      ORDER BY c.last_claim_activity_at`).all(worker).filter(c=>this.isWorkSilentHeld(c));
+  }
+  // Why a same-worker claim on a live held claim is busy, in words the evidence supports: never "is active"
+  // from lease liveness alone. Returns the claim_busy message.
+  heldClaimBusyMessage(id,old,acquisitionId) {
+    const idleS=Math.max(0,Math.floor(this.claimIdleMs(old)/1000)), limitS=Math.ceil(this.resumeIdleMs()/1000);
+    const tail=` This affects only ${id}.`;
+    if(this.isWorkSilentHeld(old)) {
+      const refusal=this.fenceRefusal(old);
+      if(refusal) return `Request ${id}: another run of this worker holds it and has been silent for ${idleS}s, but its grant has effects outside the claim fence (${refusal}), so it stays held until stop proof or retirement; a sibling run cannot continue it. Pick other work.${tail}`;
+      if(!acquisitionId) return `Request ${id}: another run of this worker holds it and has been silent for ${idleS}s. To continue it in a new epoch, claim with your own acquisition_id (a different one from the granting run's); without one the bridge cannot tell a new run from the holder. Or pick other work.${tail}`;
+      return `Request ${id}: another run of this worker holds it and has been silent for ${idleS}s; it cannot be continued from this credential. Pick other work.${tail}`;
+    }
+    if(!old.acquisition_id) return `Request ${id}: another run of this worker holds it (last claim activity ${idleS}s ago) and its grant recorded no acquisition_id, so no sibling run can be told apart from the holder; pick other work or retry after its lease expires.${tail}`;
+    return `Request ${id}: another run of this worker holds it with recent work (last claim activity ${idleS}s ago, resume-idle threshold ${limitS}s); pick other work, or retry once it has been silent for ${limitS}s or its lease expires.${tail}`;
+  }
   workerClaimGapMs(worker) {
     const gaps=this.limits.workerClaimMinGapMs??{};
     return Object.hasOwn(gaps,worker)?gaps[worker]:0;
@@ -5415,10 +5448,14 @@ export class Store {
     if(this.hasQueuedFor([worker]))return true;
     const blocked=this.destinationBlockRecheck();
     const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    return this.idleClaims(worker).some(c=>{
+    if(this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
       return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
-    });
+    })) return true;
+    // R-27: a work-silent held claim the fence can release is continuable now, so it wakes its worker too.
+    // Held work is not a fresh grant, so no chooser gate applies; an outside-effect grant does not wake.
+    return this.heldSilentClaims(worker).some(c=>this.fenceReleases(c)&&!isReleaseProbeRow(assignment.get(c.request_id))&&
+      !blocked(c.request_id,assignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(assignment.get(c.request_id).payload),worker));
   }
   signalPendingCount(worker) {
     if(this.paused())return 0;
@@ -6071,11 +6108,26 @@ export class Store {
     if(batch) return displayed;
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
+    const expiredResumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+    // R-27: name this worker's work-silent held claims (lease still live) with exact continue-or-release
+    // steps. Continuable only where the fence releases the grant; an outside-effect grant is named blocked
+    // on the stop-proof path, never offered. No chooser gate: held work is not a fresh grant.
+    const heldResumes=this.returningPoll.scan(this.heldSilentClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&
+      !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>{
+      const refusal=this.fenceRefusal(c), idleS=Math.floor(this.claimIdleMs(c)/1000);
+      const base={kind:'assignment',request_id:c.request_id,resume:true,held_silent:true,idle_seconds:idleS,previous_epoch:c.epoch};
+      if(refusal) return {...base,blocked:true,block_reason:'stop_unproved',
+        note:`An earlier run of this worker holds this claim and has been silent for ${idleS}s, but its grant has effects outside the claim fence (${refusal}), so it stays held until stop proof or retirement. Do not try to continue it; pick other work.`};
+      return {...base,
+        ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
+          blocked(c.request_id)?{blocked:true}:{}),
+        note:`An earlier run of this worker holds this claim and has been silent for ${idleS}s; its lease is still live. Read progress and owner notes with get first, then call claim(request_id, claimant, acquisition_id) with your own acquisition_id to continue it in a new epoch (the old run is then fenced), or continue it and then release it with the new grant if you will not work it. Do not copy another run's claim ID.`};
+    });
+    const resumes=[...heldResumes,...expiredResumes];
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
@@ -6277,8 +6329,18 @@ export class Store {
       this.w1CommitInTransaction(w1Rotation,id);
       return rotated;
     }
+    // R-27: the same worker's next run continues a work-silent held claim before lease expiry. Silence armed
+    // the offer; this claim, presenting a different acquisition_id, is the observed act. Only a grant the
+    // fence releases (fenceRefusal null: no outside effect, Amendment 6 ruling C) may continue this way;
+    // anything else stays held until stop proof or retirement. Held work is not a fresh grant (Amendment 1
+    // item 3), so no chooser gate and no new lane: the lane is already this worker's.
+    if(takeover&&old.subject===subject&&acquisitionId&&old.acquisition_id&&acquisitionId!==old.acquisition_id&&
+        this.isWorkSilentHeld(old)&&this.fenceReleases(old)&&this.returningPoll.continuesTuple(old,{worker,subject,connectionId})) {
+      this.assertClaimGap(id,subject,worker);
+      return this.rotateSilentHeldClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
+    }
     if(takeover) {
-      if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:`Request ${id}: another run of this worker holds it and is active; pick other work or retry after its lease expires. This affects only ${id}.`,request_id:id}));
+      if(!this.leaseExpired(old)&&old.subject===subject&&this.resumeIdleMs()>0) throw new Error(JSON.stringify({error:'claim_busy',message:this.heldClaimBusyMessage(id,old,acquisitionId),request_id:id}));
       if(!this.leaseExpired(old)) throw new Error('already claimed by another claimant');
     }
     const destinationRefusal=this.destinationAdmissionInTransaction(id);
@@ -6356,6 +6418,28 @@ export class Store {
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
     return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+  }
+  // R-27 silent-held continuation: like rotateIdleClaim, but the lease is still live, so assertRegrantReady's
+  // expiry gate does not apply; its host-work gate does (no running or unverified check may be fenced). The
+  // recovery basis recorded is the fence, never the silence: epoch_fenced_no_outside_effect, reason
+  // silent_held_resume. The caller has already established work-silence, a different acquisition_id, the
+  // returning tuple, and fenceRefusal null.
+  rotateSilentHeldClaim(old,a,claimant,subject,worker,acquisitionId,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
+    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(old.request_id))
+      throw new Error('claim_effects_unverified: prior host work has not verifiably stopped');
+    this.assertLiveConnection(old.request_id,worker,connectionId);
+    const id=old.request_id, idleS=Math.floor(this.claimIdleMs(old)/1000);
+    this.assertWorkerClaimSlot(worker,id);
+    this.assertReservationLane(subject,worker,id);
+    const destinationRefusal=this.destinationAdmissionInTransaction(id);
+    if(destinationRefusal)return destinationRefusal;
+    this.assertNoUncertainDelivery(id);
+    this.recordFencedRecovery(old,'silent_held_resume',`worker:${subject}`);
+    const {claimId,at,epoch}=this.startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs,handoffStartMs,runCap);
+    this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run continued: epoch ${old.epoch} was silent for ${idleS}s with its lease still live; epoch ${epoch} continues under a new claim and the old run is fenced`,at,worker);
+    this.markBatchGrant(id,acquisitionId,batchMode);
+    this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
+    return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,held_silent:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
   }
   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
