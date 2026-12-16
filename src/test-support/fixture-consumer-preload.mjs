@@ -1,4 +1,4 @@
-// Test-only preload (node --import), set by scripts/test-segments.mjs for every test process: when src/store.mjs loads,
+// Test-only preload (node --import), set by scripts/test-runner-env.mjs (the shared test environment) for every test process: when src/store.mjs loads,
 // name the consumer of fixture submits (see fixture-consumer.mjs). Nothing else is loaded or changed.
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';

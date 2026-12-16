@@ -1,8 +1,8 @@
 // Test-only: test fixtures name a consumer for the jobs they submit (v3 lines 35 and 178 require one).
 // A product submit always names its consumer: the server computes it at admission (consumerAtAdmission) and a pull
 // child carries its order's. Only a test fixture reaches Store.submitInTransaction with a null consumer, and the Store
-// then records the job as unnamed-legacy, which from W1_LEGACY_ADMISSION_CUTOVER_RELEASE gets no claim. The test runner
-// (scripts/test-segments.mjs) preloads fixture-consumer-preload.mjs, which applies nameFixtureConsumer to the Store, so a
+// then records the job as unnamed-legacy, which from W1_LEGACY_ADMISSION_CUTOVER_RELEASE gets no claim. The shared test environment
+// (scripts/test-runner-env.mjs, read by the CI runner and the bridge verify check) preloads fixture-consumer-preload.mjs, which applies nameFixtureConsumer to the Store, so a
 // fixture's new job is named FIXTURE_CONSUMER instead. A test of the legacy path passes UNNAMED_LEGACY explicitly.
 export const FIXTURE_CONSUMER = 'owner-digest';
 export const FIXTURE_ACTION = 'Read the fixture result.';
