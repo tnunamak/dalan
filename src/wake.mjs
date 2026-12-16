@@ -81,15 +81,31 @@ export function readRecords(dataDir) {
 }
 function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid),JSON.stringify(record)+'\n'); return record; }
 
-/** The nearest ancestor that is a Claude Code process: one that has a record, else one named claude. */
-export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
-  let named=null;
+// The requester hosts the bridge knows by command name: the CLI harnesses in the client table
+// (src/requester-client-profile.mjs), by the name their process runs under. Desktop apps are not named here.
+const CLI_HOSTS=new Set(['claude','codex','gemini','opencode']);
+const hostName=pid=>commandName(pid).toLowerCase().replace(/\.(exe|cmd|bat|js|mjs)$/,'');
+
+/** The nearest ancestor that is a requester host, of any kind, or null. The walk stops there: a host started from
+ *  another host's terminal is the session that asked, so a Claude Code session above it must not take its results.
+ *  A Claude Code process is marked by a bridge record, by Claude Code's own per-process session file, or by name;
+ *  another CLI harness is marked by name. Shells and other processes between are walked through. */
+function nearestHost(dataDir,start=process.pid,env=process.env) {
   for(let pid=parentOf(start),depth=0;pid&&pid>1&&depth<16;pid=parentOf(pid),depth++) {
-    if(fs.existsSync(recordFile(dataDir,pid))) return pid;
+    if(fs.existsSync(recordFile(dataDir,pid))) return {pid,harness:'claude'};
     // Claude Code keeps its own record per process; either that or the name marks the process.
-    if(!named&&(commandName(pid)==='claude'||fs.existsSync(path.join(claudeHome(env),'sessions',`${pid}.json`)))) named=pid;
+    if(fs.existsSync(path.join(claudeHome(env),'sessions',`${pid}.json`))) return {pid,harness:'claude'};
+    const name=hostName(pid);
+    if(CLI_HOSTS.has(name)) return {pid,harness:name};
   }
-  return named;
+  return null;
+}
+
+/** The nearest host ancestor when it is a Claude Code process, else null: when another host asked, there is no
+ *  Claude session to record or resume, however far up a Claude Code process sits. */
+export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
+  const host=nearestHost(dataDir,start,env);
+  return host?.harness==='claude'?host.pid:null;
 }
 
 /** Called by the SessionStart hook (through `dalan wake record`): the session this Claude Code process now runs. */
@@ -111,7 +127,7 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
 /** The session this MCP server runs under, or null. CLAUDE_CODE_SESSION_ID comes first (the sibling consumer uses the same
  *  order); the hook record is the fallback when the variable is absent. Either way the record is refreshed so the bridge can read it. */
 export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Date.now(),start=process.pid}) {
-  const pid=claudeAncestor(dataDir,start);
+  const pid=claudeAncestor(dataDir,start,env);
   if(!pid) return null;
   const saved=readJson(recordFile(dataDir,pid));
   const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
@@ -187,6 +203,12 @@ export function callerWakeDecision({returnTo,dataDir,env=process.env,cwd,start})
   if(returnTo!==undefined&&returnTo!=='none'&&!(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7))))throw new Error('invalid return_to');
   // Refresh a record only using the actual calling session, never an explicit target supplied by the caller.
   const session=returnTo==='none'?null:currentSession({dataDir,env,cwd,start});
+  if(returnTo===undefined&&!session) {
+    // No session of our own: when the nearest host is another harness, the job is inbox-only and the receipt says
+    // why, the same reason an uninspectable route gets. No host at all keeps the caller's no-session reason.
+    const host=nearestHost(dataDir,start,env);
+    if(host&&host.harness!=='claude') return {route:'none',mode:'inbox_only',reason:RETURN_BINDING_NOT_RESUMABLE};
+  }
   const route=returnTo??(session?`resume:claude:${session.session_id}`:'none');
   return wakeRouteDecision(route,{dataDir});
 }

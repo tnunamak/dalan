@@ -130,6 +130,45 @@ test('no inspector means an inbox-only return even for an explicit route',()=>{
   assert.equal(wake.returnRoute({dataDir,returnTo:'resume:codex:unknown-session'}),'none');
 });
 
+// R-16: the ancestor walk stops at the nearest requester host. A Codex process started from a Claude Code terminal is the
+// session that asked, so the Claude session above it must not take the result; a plain Claude ancestor still does.
+test('the nearest host decides: a Codex-like process between the server and a Claude ancestor yields no claude route',async()=>{
+  const hostScript=path.join(root,'nested-host.mjs');
+  fs.writeFileSync(hostScript,[
+    "import fs from 'node:fs'; import path from 'node:path';",
+    "import {spawn,spawnSync} from 'node:child_process';",
+    "if(!process.env.NESTED_IS_MIDDLE){",
+    "  const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj'); fs.mkdirSync(dir,{recursive:true});",
+    "  fs.writeFileSync(path.join(dir,process.env.CLAUDE_CODE_SESSION_ID+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\\n');",
+    "}",
+    "if(process.env.NESTED_MIDDLE&&!process.env.NESTED_IS_MIDDLE){",
+    "  const child=spawn(process.execPath,[process.argv[1]],{argv0:process.env.NESTED_MIDDLE,stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
+    "  child.stdout.pipe(process.stdout); child.on('exit',code=>process.exit(code??1));",
+    "} else {",
+    "  const probe=spawnSync(process.execPath,['--input-type=module','-e',`import {callerWakeDecision,currentSession} from ${JSON.stringify(process.env.WAKE_MODULE)}; const dataDir=process.env.WAKE_DATA; const decision=callerWakeDecision({dataDir}); const session=currentSession({dataDir}); process.stdout.write(JSON.stringify({decision,session:session?.session_id??null}));`],{encoding:'utf8',env:process.env});",
+    "  process.stdout.write(probe.stdout||JSON.stringify({error:probe.stderr}));",
+    "}",
+  ].join('\n'));
+  const nested=(name,middle,sessionId)=>new Promise((resolve,reject)=>{
+    const data=path.join(root,name); fs.mkdirSync(data,{recursive:true});
+    const child=spawn(process.execPath,[hostScript],{argv0:'claude',stdio:['ignore','pipe','inherit'],
+      env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId,WAKE_DATA:data,WAKE_MODULE:path.join(repo,'src/wake.mjs'),...(middle?{NESTED_MIDDLE:middle}:{}),...(middle?{}:{NESTED_MIDDLE:''})}});
+    sessions.push(child);
+    let text=''; child.stdout.on('data',b=>{text+=b;}); child.on('error',reject);
+    child.on('exit',()=>{ try { resolve({out:JSON.parse(text),data}); } catch { reject(new Error(text)); } });
+  });
+  const plainId='5b8e2f10-3a4c-4d5e-8f60-1a2b3c4d5e6f';
+  const plain=await nested('nearest-plain',null,plainId);
+  assert.equal(plain.out.decision.route,`resume:claude:${plainId}`,'a plain Claude ancestor still yields its route');
+  assert.equal(plain.out.session,plainId);
+  const nestedId='6c9f3011-4b5d-4e6f-9071-2b3c4d5e6f70';
+  const under=await nested('nearest-codex','codex',nestedId);
+  assert.equal(under.out.decision.route,'none','the nearest host is not Claude Code, so no claude route');
+  assert.equal(under.out.decision.reason,'session_not_resumable','the receipt can say why there is no route');
+  assert.equal(under.out.session,null,'no Claude session is recorded for a job another host asked for');
+  assert.deepEqual(wake.readRecords(under.data),[],'the parent Claude session gets no record from this job');
+});
+
 test('an automatic wake tells the caller what it can read and that shell commands are unavailable',async()=>{
   const {promptFor}=await import('../src/destinations/resume.mjs');
   const request_id='req_prompt_tools';
