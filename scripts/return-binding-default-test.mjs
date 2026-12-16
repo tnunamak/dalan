@@ -19,6 +19,7 @@ import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mj
 import { migrateW2Installation } from '../src/w2-installation.mjs';
 import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
 import { callTool, createRequesterWorkRoute, handleFrame } from '../src/mcp-stdio.mjs';
+import { defaultPath } from '../src/paths.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-binding-'));
@@ -28,11 +29,15 @@ const claudeId = 'cde64b12-4828-4ac5-8b25-3464a8f9ae50';
 const claudeRoute = `resume:claude:${claudeId}`;
 // A session started at the Claude terminal: its transcript's first entrypoint is `cli`. Only such a session can be woken
 // (W2cont-R2), so the default-binding fixtures name one; host-driven and unverifiable sessions are covered in wake-on-result-test.
-const terminalConfig = (name, dir = fresh(name)) => {
+const terminalConfig = (name, dir = fresh(name), entrypoint = 'cli', sessionId = claudeId) => {
   const proj = path.join(dir, 'projects', 'p'); fs.mkdirSync(proj, { recursive: true });
-  fs.writeFileSync(path.join(proj, `${claudeId}.jsonl`), JSON.stringify({ type: 'user', entrypoint: 'cli', timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: 'hi' } }) + '\n');
+  fs.writeFileSync(path.join(proj, `${sessionId}.jsonl`), JSON.stringify({ type: 'user', entrypoint, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: 'hi' } }) + '\n');
   return dir;
 };
+// Record the calling session where the stand-in bridge's inspector reads, with a terminal transcript. In CI no claude
+// process is an ancestor, so without this record currentSession() finds nothing and the route cannot stand (R8).
+const recordCallingSession = (home, pid, name) =>
+  wake.recordSession(defaultPath(home, '.local/share/dot-bridge'), { pid, sessionId: claudeId, configDir: terminalConfig(name) });
 const terminalHome = name => { const home = fresh(name); terminalConfig(null, path.join(home, '.claude')); return home; };
 const SESSION_VARS = ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER'];
 const scrub = (home, extra = {}) => {
@@ -100,6 +105,7 @@ test('a resume route is quiet for admission when wake is off, or on and the sess
 
 test('CLI submit: the calling session is the return binding unless the caller chose otherwise, and the bridge is told why when there is none', async () => {
   const home = fresh('cli'), b = await standIn(home);
+  recordCallingSession(home, process.pid, 'cli-claude');
   try {
     const sent = async (more, extra) => {
       const before = b.seen.length;
@@ -109,12 +115,16 @@ test('CLI submit: the calling session is the return binding unless the caller ch
       return { delivery: sent.delivery, consumer: sent.consumer, reason: sent.return_binding_reason };
     };
     assert.deepEqual(await sent([], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: claudeRoute, consumer: `session:claude:${claudeId}`, reason: undefined });
-    assert.deepEqual(await sent([], { CODEX_THREAD_ID: 'thr-xyz-9' }), { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9', reason: undefined });
+    // Changed expectation (W2cont R8): a Codex session has no inspector, so its route is inbox-only, not kept.
+    assert.deepEqual(await sent([], { CODEX_THREAD_ID: 'thr-xyz-9' }), { delivery: 'none', consumer: 'session:codex:thr-xyz-9', reason: 'session_not_resumable' });
     assert.equal((await sent([], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).reason, 'session_not_resumable');
     assert.deepEqual(await sent(['--deliver', 'none'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_opted_out' });
     assert.deepEqual(await sent(['--consumer', 'owner-digest'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: 'owner-digest', reason: 'consumer_not_a_session' });
     assert.deepEqual(await sent(['--thread', 'thread-1234567890'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 't3:thread-1234567890', consumer: 't3:thread-1234567890', reason: undefined }, 'a thread is an explicit destination');
-    assert.equal((await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4', 'an explicit route is kept');
+    // Changed expectation (W2cont R8): an explicit route to an unrecorded/unverifiable session stays inbox-only.
+    assert.deepEqual(await sent(['--deliver', 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'], { CLAUDE_CODE_SESSION_ID: claudeId }),
+      { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'session_not_resumable' }, 'an explicit unverifiable route is not kept');
+    assert.equal((await sent(['--deliver', claudeRoute], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, claudeRoute, 'an explicit recorded terminal route is kept');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).reason, 'caller_is_waiting', 'a caller that reads the result in the same call is not woken for it later');
     assert.equal((await sent(['--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId })).delivery, 'none');
     // No session and no consumer: before the W1 legacy cutover a version 1 submit is still sent (ruling g, e192d19d), and its
@@ -132,6 +142,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
 
 test('MCP dalan_submit: the session is the default binding; return_to none stays an opt-out', async () => {
   const home = terminalHome('mcp'), b = await standIn(home);
+  recordCallingSession(home, process.ppid, 'mcp-claude');
   const saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
   try {
     Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
@@ -148,7 +159,10 @@ test('MCP dalan_submit: the session is the default binding; return_to none stays
     const optOut = await call({ return_to: 'none' });
     assert.equal(optOut.delivery, 'none', 'an explicit opt-out stays none');
     assert.equal(optOut.return_binding_reason, 'caller_opted_out');
-    assert.equal((await call({ return_to: 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4' })).delivery, 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4');
+    // Changed expectation (W2cont R8): an explicit return_to to an unrecorded session stays inbox-only.
+    const ghost = await call({ return_to: 'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4' });
+    assert.equal(ghost.delivery, 'none'); assert.equal(ghost.return_binding_reason, 'session_not_resumable');
+    assert.equal((await call({ return_to: claudeRoute })).delivery, claudeRoute, 'a recorded terminal return_to is kept');
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     await b.close();
@@ -162,7 +176,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
   const mcp = await import('../src/mcp-stdio.mjs');
   t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
-  const dataDir = path.join(home, '.local/share/dot-bridge');
+  const dataDir = defaultPath(home, '.local/share/dot-bridge');
   // The session lookup walks up from this process's parent (claudeAncestor), as a hook-recorded Claude process is. Record it
   // there, so the test does not depend on running under a real Claude Code process.
   wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: terminalConfig('offer-claude') });
@@ -178,7 +192,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
       const scope = { id: p.subagent_id };
       const grant = store.checkSubagentSubmission(p.assignment.request_id, p.owner_token, scope, []);
       const r = store.submit(p.assignment, parseDelivery(p.delivery), null, p.owner_token, false, null, 'normal', null, p.assignment, null,
-        grant?.binding?.target_worker ?? 'dot', null, 'none', null, null, p.command_key, null, null, null, null, null, null, null, undefined, scope);
+        grant?.binding?.target_worker ?? 'dot', null, 'none', null, null, p.command_key, null, null, null, null, null, null, null, undefined, scope, false, undefined, null, p.consumer ?? null, p.action ?? null, null, p.return_mode ? { mode: p.return_mode, route: p.return_route } : null);
       return { ...r, ...store.continuingAttribution(p.assignment.request_id) };
     } });
   const offer = (id, extra = {}, who = handle) => handleFrame({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dalan_work_offer', arguments: { subagent_id: who, worker: 'dot', assignment: { ...job(id), brief: 'Choose Cedar.' }, ...extra } } }, { requesterWork: work });
@@ -190,6 +204,12 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   assert.equal(opted.isError, undefined, JSON.stringify(opted).slice(0, 400));
   assert.equal(bodies[1].delivery, 'none');
   assert.equal(bodies[1].return_binding_reason, 'caller_opted_out');
+  // Retry-sealed (P2-4): even if the session now reads as host-followed, the same request keeps its sealed route.
+  wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: terminalConfig('offer-sdk', undefined, 'sdk-cli') });
+  const retry = (await offer('binding-offer-1')).result;
+  assert.equal(retry.isError, undefined, JSON.stringify(bodies[2]));
+  assert.equal(bodies[2].delivery, claudeRoute, 'a retry is not decided again');
+  assert.equal(bodies[2].return_mode, undefined);
 });
 
 // ---- the bridge's receipt ----
@@ -237,6 +257,29 @@ test('the bridge records the binding, answers where the result waits, and never 
     const uDup = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
     assert.equal(uDup.body.duplicate, true, JSON.stringify(uDup.body));
     assert.equal(uDup.body.return_binding.reason, 'session_not_resumable', 'a retry of the downgraded submit agrees');
+
+    // Server admission applies wakeRouteDecision to every resume route (P2-1): a recorded sdk-cli session is
+    // native_followed, and a non-Claude route (no inspector) is inbox_only/session_not_resumable.
+    const sdkId = '6c936625-78c8-4f4a-885d-0691534db2e4';
+    wake.recordSession(path.join(bridge.home, '.local/share/dalan'), { pid: process.pid + 1, sessionId: sdkId, configDir: terminalConfig('receipt-sdk', undefined, 'sdk-cli', sdkId) });
+    const sdk = job();
+    const s = await bridge.call('/submit', 'POST', body(sdk, { delivery: `resume:claude:${sdkId}`, consumer: `session:claude:${sdkId}` }));
+    assert.equal(s.status, 200, JSON.stringify(s.body));
+    assert.equal(stored(sdk.request_id).delivery, 'none', 'a host-followed session is not stored as a wake route');
+    assert.deepEqual(s.body.return_binding, { route: null, reason: 'native_follower_exclusive', result_waits: { inbox: true, consumer: `session:claude:${sdkId}` } });
+    assert.equal(s.body.return_record?.mode, 'native_followed', 'the sealed disposition matches the clients');
+    const codex = job();
+    const cx = await bridge.call('/submit', 'POST', body(codex, { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9' }));
+    assert.equal(cx.status, 200, JSON.stringify(cx.body));
+    assert.equal(stored(codex.request_id).delivery, 'none', 'a harness with no inspector is inbox-only');
+    assert.equal(cx.body.return_binding.reason, 'session_not_resumable');
+    assert.equal(cx.body.return_record?.mode, 'inbox_only');
+    // Retry-sealed (P2-4): recording the ghost as terminal afterwards does not flip the admitted job on retry.
+    wake.recordSession(path.join(bridge.home, '.local/share/dalan'), { pid: process.pid + 2, sessionId: ghost, configDir: terminalConfig('receipt-ghost', undefined, 'cli', ghost) });
+    const uRetry = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
+    assert.equal(uRetry.body.duplicate, true, JSON.stringify(uRetry.body));
+    assert.equal(stored(unrecorded.request_id).delivery, 'none', 'the sealed disposition stands on retry');
+    assert.equal(uRetry.body.return_binding.reason, 'session_not_resumable');
 
     const absent = job();
     const b = await bridge.call('/submit', 'POST', body(absent, { return_binding_reason: 'no_calling_session', consumer: 'owner-digest' }));

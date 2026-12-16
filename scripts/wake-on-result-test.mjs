@@ -48,7 +48,11 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
   const effects=createW2Effects({db,clock:()=>now(),rootOf,readyOf:(requestId,eventId)=>readyAt.get(eventId)??null,gates:{check:()=>null}});
   // The owner turned wake on; each job below is submitted after it (v3:434: only such a job derives a session binding).
-  const onAt=now(); effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
+  effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
+  // R-23: bind() takes its own clock() for the master binding's updated_ms; stamp submits strictly after the stored
+  // value, not after a clock read taken before bind, or a millisecond tick makes created_at equal updated_ms and the
+  // strict submitted > updated_ms reserve check suppresses the wake.
+  const onAt=db.prepare("SELECT updated_ms FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route='harness:claude'").get(W2_OWNER).updated_ms;
   const store={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,db,w2Effects:effects,
     transaction:fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(error) { db.exec('ROLLBACK'); throw error; } },
     holdDelivery:(id,reason)=>held.set(id,{...held.get(id),id,request_id:id.replace(/^n_/,''),kind:'t3',held_kind:'t3',created_at:'1',reason}),
@@ -78,19 +82,22 @@ test('only the first transcript entrypoint can arm a Claude wake',()=>{
   fs.mkdirSync(dir,{recursive:true});
   const timestamp='2026-01-01T00:00:00.000Z';
   const cases=[
-    ['0a88d798-dc7b-45dd-a5c3-430c59760011','cli','sdk-cli',false],
-    ['0a88d798-dc7b-45dd-a5c3-430c59760012','sdk-cli','cli',true],
-    ['0a88d798-dc7b-45dd-a5c3-430c59760013',undefined,'cli',true],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760011','cli','sdk-cli',false,'terminal'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760012','sdk-cli','cli',true,'non-terminal'],
+    // Changed expectation (P2-3): no entrypoint on the first conversation record is unknown, not native-followed.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760013',undefined,'cli',undefined,'unknown'],
   ];
-  for(const [i,[sessionId,first,latest,nativeFollower]] of cases.entries()){
+  for(const [i,[sessionId,first,latest,nativeFollower,sessionClass]] of cases.entries()){
     const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
     fs.writeFileSync(transcriptPath,[{type:'user',timestamp,entrypoint:first},{type:'user',timestamp,entrypoint:latest}]
       .map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
     wake.recordSession(dataDir,{pid:2_000_000_000+i,sessionId,transcriptPath,configDir:path.dirname(path.dirname(dir))});
     const historic=wake.inspectClaudeSession({dataDir,sessionId});
     assert.equal(historic.nativeFollower,nativeFollower);
+    assert.equal(historic.sessionClass,sessionClass);
     const route=`resume:claude:${sessionId}`;
-    assert.equal(wake.returnRoute({dataDir,returnTo:route}),nativeFollower?'none':route);
+    // Only a terminal session keeps its route; non-terminal and unknown are both inbox-only (P2-3).
+    assert.equal(wake.returnRoute({dataDir,returnTo:route}),sessionClass==='terminal'?route:'none');
   }
 });
 
@@ -100,15 +107,18 @@ test('metadata records before the first entrypoint do not decide the class',()=>
   fs.mkdirSync(dir,{recursive:true});
   const timestamp='2026-01-01T00:00:00.000Z';
   const cases=[
-    ['0a88d798-dc7b-45dd-a5c3-430c59760021',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp,entrypoint:'cli'},{type:'user',timestamp,entrypoint:'sdk-cli'}],false],
-    ['0a88d798-dc7b-45dd-a5c3-430c59760022',[{type:'session-owner'},{type:'queue-operation',timestamp},{type:'user',timestamp,entrypoint:'t3-code'},{type:'user',timestamp,entrypoint:'cli'}],true],
-    ['0a88d798-dc7b-45dd-a5c3-430c59760023',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp},{type:'user',timestamp,entrypoint:'cli'}],true],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760021',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp,entrypoint:'cli'},{type:'user',timestamp,entrypoint:'sdk-cli'}],false,'terminal'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760022',[{type:'session-owner'},{type:'queue-operation',timestamp},{type:'user',timestamp,entrypoint:'t3-code'},{type:'user',timestamp,entrypoint:'cli'}],true,'non-terminal'],
+    // Changed expectation (P2-3): a conversation record with no entrypoint is unknown, not native-followed.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760023',[{type:'custom-title',customTitle:'x'},{type:'user',timestamp},{type:'user',timestamp,entrypoint:'cli'}],undefined,'unknown'],
   ];
-  for(const [i,[sessionId,rows,nativeFollower]] of cases.entries()){
+  for(const [i,[sessionId,rows,nativeFollower,sessionClass]] of cases.entries()){
     const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
     fs.writeFileSync(transcriptPath,rows.map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
     wake.recordSession(dataDir,{pid:2_000_000_100+i,sessionId,transcriptPath,configDir:path.dirname(path.dirname(dir))});
-    assert.equal(wake.inspectClaudeSession({dataDir,sessionId}).nativeFollower,nativeFollower,sessionId);
+    const inspected=wake.inspectClaudeSession({dataDir,sessionId});
+    assert.equal(inspected.nativeFollower,nativeFollower,sessionId);
+    assert.equal(inspected.sessionClass,sessionClass,sessionId);
   }
 });
 

@@ -157,6 +157,10 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     // follower runs the wake never dispatches; when its process has exited nothing guarantees a resume, so the result stays in the inbox.
     if(target.nativeFollower===true&&['running','active'].includes(target.state))
       return target.state==='running'?held(NATIVE_FOLLOWER_EXCLUSIVE):{...held(NO_GUARANTEED_RESUME),retire:true};
+    // Three-state class: unknown (no entrypoint proof) is not native-followed, but it is not resumable either.
+    // While it runs a transcript may still appear; once exited with no proof, the result stays in the inbox.
+    if(target.sessionClass==='unknown'&&target.state==='active')
+      return {...held(NO_GUARANTEED_RESUME),retire:true};
     if(target.state!=='active') return held(target.state==='unknown'?'resume session unknown':'resume session not ready');
     if(!time(target.createdAt)) return held('resume generation unavailable');
     return target.createdAt>saved.offered_at?held('resume binding changed'):{...bound,createdAt:target.createdAt};

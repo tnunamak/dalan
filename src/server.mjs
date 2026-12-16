@@ -35,7 +35,7 @@ import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
+import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
@@ -2947,7 +2947,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const commandKey=body.command_key===undefined?null:body.command_key;
       const w2Horizon=normalizeW2Horizon(body.w2_return);
       // A named return mode can only be refused or confirmed here: the Store seals inbox_only for every job it admits.
-      const returnRequest=body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route};
+      let returnRequest=body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route};
       const supersedes=body.supersedes===undefined?null:body.supersedes;
       // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
@@ -2957,11 +2957,30 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
       const retry=typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id);
       let delivery=parseDelivery(body.delivery===undefined?'none':body.delivery);
-      // W2cont-R8: a resume route is only as good as the session record the resume inspector reads. A Claude session with
-      // no record here (e.g. a headless session the recording walk missed, bound from the consumer alone) would hold its
-      // result as 'resume session unknown' forever, so admit it inbox-only and tell the sender in the receipt instead.
-      if(delivery.mode==='resume'&&delivery.harness==='claude'&&!readRecords(dataDir).some(r=>r.session_id===delivery.sessionId)) {
-        delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=RETURN_BINDING_NOT_RESUMABLE;
+      // W2cont-R8/P2-1/P2-4: a resume route stands only for a terminal session the bridge can inspect, for every harness.
+      // Admission applies the same wakeRouteDecision the clients do and seals the same disposition and reason: a positively
+      // non-terminal (host-followed) session is native_followed, anything unverifiable (unrecorded, no transcript proof, or
+      // a harness with no inspector) is inbox_only/session_not_resumable. A retry of an admitted job is never decided
+      // again: it keeps the sealed delivery and return mode, so the same request cannot flip disposition between attempts.
+      // Only a retry naming a different resume route than the sealed one is left alone, for the retry conflict to refuse.
+      if(retry) {
+        const sealed=store.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(body.assignment.request_id)?.delivery??'none';
+        const requested=body.delivery===undefined?'none':body.delivery;
+        if(requested==='none'||sealed==='none'||requested===sealed) {
+          if(sealed==='none'&&typeof requested==='string'&&requested.startsWith('resume:')&&body.return_binding_reason===undefined)
+            body.return_binding_reason=wakeRouteDecision(requested,{dataDir}).reason??RETURN_BINDING_NOT_RESUMABLE;
+          if(sealed!=='none') delete body.return_binding_reason;
+          delivery=parseDelivery(sealed); body.delivery=sealed;
+          const sealedMode=store.returnRecordFields(body.assignment.request_id).return_record?.mode;
+          if(sealedMode) returnRequest={mode:sealedMode,...(sealedMode==='native_followed'?{route:'claude-transcript'}:{})};
+        }
+      } else if(delivery.mode==='resume') {
+        const decision=wakeRouteDecision(body.delivery,{dataDir});
+        if(decision.route==='none') {
+          delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=decision.reason;
+          if(returnRequest?.mode!=='native_followed'||decision.mode!=='native_followed')
+            returnRequest={mode:decision.mode,...(decision.mode==='native_followed'?{route:'claude-transcript'}:{})};
+        }
       }
       const destination=await destinations.for(delivery), owner=str(body.owner_token,'owner_token',128);
       if((returnRequest?.route==='claude-transcript'&&delivery.mode!=='none')||

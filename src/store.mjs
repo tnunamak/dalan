@@ -2686,7 +2686,7 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
-      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,follows:item.follows??null,
+      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at}:null};
     });

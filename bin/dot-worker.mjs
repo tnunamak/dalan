@@ -1015,9 +1015,18 @@ async function main() {
       } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
       // Replays keep the original disposition. A fresh submit may arm only a terminal route known to its inspector.
       const keptWake=keptReceipt?.wake_intent;
-      if(keptWake&&(delivery===keptWake.requested||delivery===keptReceipt.delivery)) {
-        wakeIntent=keptWake; delivery=keptReceipt.delivery; bindingReason=keptWake.reason;
-      } else if(!keptReceipt&&delivery.startsWith('resume:')) {
+      // A saved receipt alone does not prove admission (it is written before the send): a job the bridge does not know
+      // is decided again, as is a requested route that differs from the sealed one. An admitted job, or one whose
+      // admission cannot be checked, keeps its sealed disposition exactly.
+      let knownAdmitted=null;
+      if(keptReceipt&&!dryRun&&(keptWake||delivery.startsWith('resume:')||keptReceipt.delivery?.startsWith('resume:'))) {
+        const admission=await request('/admission?id='+encodeURIComponent(id)).catch(()=>null);
+        knownAdmitted=admission?.exists===true?true:admission?.exists===false?false:null;
+      }
+      if(knownAdmitted===false&&keptWake&&delivery===keptReceipt.delivery) delivery=keptWake.requested;
+      if(keptReceipt&&knownAdmitted!==false&&(delivery===keptWake?.requested||delivery===keptReceipt.delivery)) {
+        wakeIntent=keptWake??null; delivery=keptReceipt.delivery; bindingReason=keptWake?.reason??(delivery==='none'?bindingReason:null);
+      } else if((!keptReceipt||knownAdmitted===false||delivery!==keptReceipt.delivery)&&delivery.startsWith('resume:')) {
         if(!dryRun&&delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
         const decision=args.includes('--native-tasks')
           ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}

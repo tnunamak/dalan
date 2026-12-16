@@ -993,7 +993,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         }
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
-        await history(handle,token,0,prior===undefined);
+        const priorHistory=await history(handle,token,0,prior===undefined);
         // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
         // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
         if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
@@ -1005,7 +1005,15 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
             if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
           }
         }
-        const selectedReturn=returnRoute(rawArgs.return_to);
+        // A retry keeps the disposition sealed at admission instead of deciding again: the session's class (or its
+        // record) may have changed since, and the same request must not flip between inbox, native-followed and wake.
+        const sealed=priorHistory?.work?.find(w=>w.request_id===a.request_id);
+        const selectedReturn=sealed&&typeof sealed.delivery_mode==='string'&&
+            (rawArgs.return_to===undefined||rawArgs.return_to===sealed.delivery_mode||sealed.delivery_mode==='none')
+          ?{route:sealed.delivery_mode,mode:sealed.return_mode??null,
+            ...(sealed.delivery_mode==='none'?{reason:sealed.return_mode==='native_followed'?'native_follower_exclusive':
+              typeof rawArgs.return_to==='string'&&rawArgs.return_to.startsWith('resume:')?'session_not_resumable':undefined}:{})}
+          :returnRoute(rawArgs.return_to);
         const binding=typeof selectedReturn==='string'?{route:selectedReturn}:selectedReturn;
         const delivery=binding.route;
         const payload={assignment:a,subagent_id:handle,delivery,...(delivery==='none'?{return_binding_reason:binding.reason??noBindingReason(rawArgs.return_to)}:{}),consumer:workConsumer(args,handle,delivery),...(args.action!==undefined?{action:args.action}:{}),owner_token:token,command_key:a.request_id,

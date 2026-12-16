@@ -176,8 +176,8 @@ export function wakeRouteDecision(route,{dataDir}) {
   const target=parseResumeAddress(route.slice(7));
   if(target?.harness!=='claude')return {route:'none',mode:'inbox_only',reason:'session_not_resumable'};
   const inspected=inspectClaudeSession({dataDir,sessionId:target.sessionId});
-  if(inspected.nativeFollower===false)return {route,mode:null};
-  return inspected.nativeFollower===true
+  if(inspected.sessionClass==='terminal')return {route,mode:null};
+  return inspected.sessionClass==='non-terminal'
     ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
     :{route:'none',mode:'inbox_only',reason:'session_not_resumable'};
 }
@@ -196,14 +196,17 @@ export function returnRoute(options) {return callerWakeDecision(options).route;}
 /** The first transcript record that names an entrypoint is the launch declaration, not later resumed turns or submit-time
  *  environment. Claude Code writes metadata records first (custom-title, session-owner, queue-operation) that carry none;
  *  a user or assistant record without one fails closed. */
-function terminalEntrypoint(file,configDir,sessionId) {
+// Three-state session class (W2cont P2-3): 'terminal' (first entrypoint is cli), 'non-terminal' (a host positively
+// follows it: first entrypoint is something else), or 'unknown' (cannot tell: no transcript, compressed, unreadable,
+// or no entrypoint within the window). Unknown is not native-followed; it is simply not resumable.
+function sessionClassOf(file,configDir,sessionId) {
   let fd;
   try {
     const projects=fs.realpathSync(path.join(configDir,'projects'));
     const real=fs.realpathSync(file);
-    if(!real.startsWith(projects+path.sep)||path.basename(real)!==`${sessionId}.jsonl`)return false;
+    if(!real.startsWith(projects+path.sep)||path.basename(real)!==`${sessionId}.jsonl`)return 'unknown';
     fd=fs.openSync(real,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
-    if(!fs.fstatSync(fd).isFile())return false;
+    if(!fs.fstatSync(fd).isFile())return 'unknown';
     const buffer=Buffer.alloc(1<<16),length=fs.readSync(fd,buffer,0,buffer.length,0);
     const lines=buffer.toString('utf8',0,length).split('\n');
     // A last line cut off by the 64 KiB window is not read.
@@ -211,12 +214,12 @@ function terminalEntrypoint(file,configDir,sessionId) {
     for(const line of lines) {
       let row; try { row=JSON.parse(line); } catch { continue; }
       if(!row||typeof row!=='object') continue;
-      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli';
-      // A conversation record without an entrypoint has no launch declaration: fail closed.
-      if(row.type==='user'||row.type==='assistant') return false;
+      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli'?'terminal':'non-terminal';
+      // A conversation record without an entrypoint has no launch declaration: cannot tell, fail closed as unknown.
+      if(row.type==='user'||row.type==='assistant') return 'unknown';
     }
-    return false;
-  } catch {return false;} finally {if(fd!==undefined)fs.closeSync(fd);}
+    return 'unknown';
+  } catch {return 'unknown';} finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 function firstRecordTime(file) {
   let fd;
@@ -234,19 +237,21 @@ function firstRecordTime(file) {
  *  running, unknown: keep the wake pending. Only a positive match of a deletion may end it. */
 export function inspectClaudeSession({dataDir,sessionId}) {
   const records=readRecords(dataDir).filter(r=>r.session_id===sessionId), record=records.sort((a,b)=>b.written_at-a.written_at)[0];
-  if(!record) return {state:'unknown'};
+  if(!record) return {state:'unknown',sessionClass:'unknown'};
   const found=record.transcript_path&&fs.existsSync(record.transcript_path)?{file:record.transcript_path}:
     record.config_dir?locateTranscript(record.config_dir,sessionId):null;
-  const nativeFollower=!(found&&!found.compressed&&terminalEntrypoint(found.file,record.config_dir,sessionId));
+  const sessionClass=found&&!found.compressed?sessionClassOf(found.file,record.config_dir,sessionId):'unknown';
+  // nativeFollower is only the positive non-terminal proof; unknown leaves it undefined, never true.
+  const nativeFollower=sessionClass==='non-terminal'?true:sessionClass==='terminal'?false:undefined;
   // One session can have a record per process: any live one means it is running, not only the newest.
-  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running',nativeFollower};
+  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running',sessionClass,nativeFollower};
   if(!found) {
     const readable=record.config_dir&&fs.existsSync(path.join(record.config_dir,'projects'));
-    return {state:record.transcript_seen&&readable?'deleted':'unknown',nativeFollower};
+    return {state:record.transcript_seen&&readable?'deleted':'unknown',sessionClass,nativeFollower};
   }
-  if(found.compressed) return {state:'unknown',nativeFollower};
+  if(found.compressed) return {state:'unknown',sessionClass,nativeFollower};
   const createdAt=firstRecordTime(found.file);
-  return createdAt===null?{state:'unknown',nativeFollower}:{state:'active',nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
+  return createdAt===null?{state:'unknown',sessionClass,nativeFollower}:{state:'active',sessionClass,nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
 }
 
 // The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the
