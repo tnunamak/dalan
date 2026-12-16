@@ -86,7 +86,7 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
     // Peer accepted the task but the reply was lost: a fresh seam (as after a
     // restart) recovers the original remote task without a second SendMessage,
     // and its final result lands on the original job with a report receipt.
-    const third='fixture_worker_003';job(third);lost=false;lostAccepted=true;state='TASK_STATE_SUBMITTED';
+    const third='fixture_worker_003';job(third);config.reconcile='dedicated_endpoint';lost=false;lostAccepted=true;state='TASK_STATE_SUBMITTED';
     const step3=(run,action,extra={})=>run({requestId:third,ownerCapability:'fixture-owner-token',action,...extra});
     const uncertain3=await step3(run,'offer');
     assert.equal(uncertain3.state,'acceptance_unresolved');assert.equal(sends,4);assert.equal(accepted.size,1);

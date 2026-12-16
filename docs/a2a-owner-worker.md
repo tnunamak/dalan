@@ -9,7 +9,14 @@ revision on normal submission. The worker still acquires its ordinary lane.
 Set an owned mode-0600 absolute JSON file in `DALAN_A2A_WORKER_CONFIG` with
 `worker`, `subject`, `connection_id`, `endpoint`, and its already reviewed
 `card`. The card must advertise the exact HTTPS URL, A2A 1.0 JSON-RPC, and no
-push notifications. Configure the scoped token separately as
+push notifications. List-based reconciliation after a lost reply is off by default: on an
+endpoint shared by several owners, adopting a task from ListTasks would trust
+the peer's list completeness and tenant isolation and pull other owners' task
+history into this process, so a lost reply stays `acceptance_unresolved` and
+ListTasks is never called. Only if the endpoint serves this owner alone, set
+`"reconcile": "dedicated_endpoint"` in the config to declare that and enable
+list-based recovery; any other value is rejected as unqualified. Configure
+the scoped token separately as
 `DALAN_A2A_WORKER_TOKEN` on the authorized bridge. The bridge neither discovers
 alternative endpoints nor allows redirects.
 
@@ -24,7 +31,10 @@ recovery lists tasks on the same approved endpoint and adopts only the single
 task whose history carries the exact operation id, never sending a second
 offer. If no such task (or more than one) is found, or the peer cannot list
 tasks, acceptance may remain unresolved. A new claim
-must not resend the offer. Remote cancel acknowledgment is not physical stop
+must not resend the offer; under a valid current claim on the same route it
+instead rebinds the job's original remote task (bound, or uncertain and then
+reconciled subject to the dedicated-endpoint rule above), so inspect, answer
+and cancel act on that task and its result lands once. Remote cancel acknowledgment is not physical stop
 or automatic local cancellation. Existing built-in worker lanes are unchanged.
 
 Host fixture: `node --test src/a2a-owner-worker.test.mjs src/a2a-worker-adapter.test.mjs`.

@@ -33,7 +33,11 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
   if(endpoint.protocol!=='https:'||endpoint.username||endpoint.password||endpoint.search||endpoint.hash||
     // The two historical built-in pull-worker names stay reserved: one is the legacy default worker, and an A2A route must not shadow either.
     !validId(config.worker)||config.worker==='dot'||config.worker==='muse'||
-    !validId(config.connection_id)||!validId(config.subject)||typeof connectionLive!=='function')fail('a2a_route_unqualified');
+    !validId(config.connection_id)||!validId(config.subject)||typeof connectionLive!=='function'||
+    // List-based reconciliation trusts the peer's list completeness and tenant
+    // isolation and pulls other owners' task history into this process, so it
+    // is off unless the operator explicitly declares a dedicated endpoint.
+    (config.reconcile!==undefined&&config.reconcile!=='dedicated_endpoint'))fail('a2a_route_unqualified');
   const supported=(config.card?.supportedInterfaces??[]).filter(row=>row.url===endpoint.href&&row.protocolBinding==='JSONRPC'&&row.protocolVersion==='1.0');
   if(!supported.length||config.card?.capabilities?.pushNotifications===true)fail('a2a_route_unqualified');
   const route={id:'a2a_'+stable(JSON.stringify([endpoint.href,config.worker,config.subject,config.connection_id])),worker:config.worker,qualified:true};
@@ -83,7 +87,7 @@ export function createA2aOwnerWorker({store,config,authenticatedFetch,connection
       }
       return matches.size===1?{operation_id,task:[...matches.values()][0]}:null;
     };
-    binding??=bindStoreA2aWorker({store,client,route:{...route,reconcileQualified:true},authorizeDestination,reconcileOperation,now});
+    binding??=bindStoreA2aWorker({store,client,route:{...route,reconcileQualified:config.reconcile==='dedicated_endpoint'},authorizeDestination,reconcileOperation,now});
     switch(action){
       case 'offer':{
         const raw=store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(requestId);

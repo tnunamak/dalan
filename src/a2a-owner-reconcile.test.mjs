@@ -15,7 +15,7 @@ import {createA2aOwnerWorker} from './a2a-owner-worker.mjs';
 const runCase=async(buildPages)=>{
   const root=mkdtempSync(join(tmpdir(),'a2a-reconcile-'));
   const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
-  const config={endpoint:url,worker,subject,connection_id:connection,card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
+  const config={endpoint:url,worker,subject,connection_id:connection,reconcile:'dedicated_endpoint',card:{name:'fixture',description:'inert transport',version:'1',capabilities:{},skills:[],
     supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
   let now=Date.now(), sends=0, sentMessage=null;
   const listTokens=[];
@@ -119,4 +119,73 @@ test('recover stays unresolved when a non-matching task returns 100 history mess
     [task('remote-task-2',[message])],
   ]);
   assertUnresolved(recovered);
+});
+
+// R-11b: shared-peer gate and recover-after-reclaim, through the production seam.
+const runSeam=async({dedicated,lost})=>{
+  const root=mkdtempSync(join(tmpdir(),'a2a-r11b-'));
+  const url='https://no-network-fixture.invalid/a2a', connection='fixture-connection', worker='approved-a2a', subject='owner';
+  const config={endpoint:url,worker,subject,connection_id:connection,...(dedicated?{reconcile:'dedicated_endpoint'}:{}),card:{name:'fixture',description:'inert',version:'1',capabilities:{},skills:[],
+    supportedInterfaces:[{url,protocolBinding:'JSONRPC',protocolVersion:'1.0'}]}};
+  let now=Date.now(), sends=0, lists=0, sentMessage=null;
+  const workers=()=>parseWorkers({default_execution:'worker',workers:{[worker]:{destination:{operator:'fixture',provider:url},repos:[]}}},{builtin:true,builtinConnectionIds:()=>[connection]});
+  const store=new Store(join(root,'state.db'),{workers:workers(),destinationProfile:workers,now:()=>now,connectionIsLive:id=>id===connection});
+  try{
+    const a={schema_version:1,request_id:'fixture_r11b_001',title:'Inert',brief:'One scoped fixture',inputs:[],execution_scope:'read-only',expected_output:'text'};
+    const revision=destinationDisclosure(workers(),worker,'worker',a).revision;
+    store.submit(a,{mode:'none'},'','fixture-owner-token',false,null,'normal',{},a,null,worker,'worker','worker',null,null,null,null,revision);
+    const claim=acq=>store.claim(a.request_id,'fixture-run',subject,4,null,worker,acq,60000,null,connection);
+    const first=claim('fixture-acq-1');
+    const remote={id:'remote-task-r11b',contextId:'remote-context-r11b',status:{state:'TASK_STATE_COMPLETED'},artifacts:[{artifactId:'inert',parts:[{text:'Reclaimed result'}]}]};
+    const fake=async (dest,init)=>{
+      const body=JSON.parse(init.body);
+      if(body.method==='SendMessage'){sends++;sentMessage=body.params.message;
+        if(lost)throw Error('synthetic lost reply after peer acceptance');
+        return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{task:{...remote,status:{state:'TASK_STATE_SUBMITTED'},artifacts:undefined}}}),{headers:{'content-type':'application/json'}});}
+      if(body.method==='ListTasks'){lists++;
+        const tasks=[{...remote,status:{state:'TASK_STATE_SUBMITTED'},artifacts:undefined,history:[sentMessage]}];
+        return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:{tasks,nextPageToken:'',pageSize:1,totalSize:1}}),{headers:{'content-type':'application/json'}});}
+      assert.equal(body.method,'GetTask');
+      return new Response(JSON.stringify({jsonrpc:'2.0',id:body.id,result:remote}),{headers:{'content-type':'application/json'}});
+    };
+    const make=()=>createA2aOwnerWorker({store,config,authenticatedFetch:fake,now:()=>now,connectionLive:(id,w)=>id===connection&&w===worker});
+    const step=(action,extra={})=>make()({requestId:a.request_id,ownerCapability:'fixture-owner-token',action,...extra});
+    const offered=await step('offer');
+    const reclaim=()=>{store.releaseWorkerClaim(a.request_id,first.claim_id,first.epoch,'reclaim fixture',{subject,worker,connectionId:connection});const c=claim('fixture-acq-2');assert.notEqual(c.claim_id,first.claim_id);assert.notEqual(c.epoch,first.epoch);};
+    return {offered,step,reclaim,store,id:a.request_id,counts:()=>({sends,lists})};
+  }catch(e){store.db.close();rmSync(root,{recursive:true,force:true});throw e;}
+};
+test('shared endpoint: lost reply stays unresolved and ListTasks is never called',async()=>{
+  const h=await runSeam({dedicated:false,lost:true});
+  try{
+    assert.equal(h.offered.state,'acceptance_unresolved');
+    const r=await h.step('recover',{operationId:h.offered.operation_id});
+    assert.equal(r.state,'acceptance_unresolved');
+    assert.deepEqual(h.counts(),{sends:1,lists:0});
+  }finally{h.store.db.close();}
+});
+test('reclaim: bound task inspect on new claim returns original result, no new send',async()=>{
+  const h=await runSeam({dedicated:false,lost:false});
+  try{
+    assert.equal(h.offered.task_id,'remote-task-r11b');
+    h.reclaim();
+    const done=await h.step('inspect');
+    assert.equal(done.state,'completed');
+    assert.equal(h.store.get(h.id).report.result,'Reclaimed result');
+    assert.equal(done.receipt_id,h.store.get(h.id).report.receipt_id);
+    assert.deepEqual(h.counts(),{sends:1,lists:0});
+  }finally{h.store.db.close();}
+});
+test('reclaim: uncertain lost reply recover on new claim with dedicated endpoint adopts, no new send',async()=>{
+  const h=await runSeam({dedicated:true,lost:true});
+  try{
+    assert.equal(h.offered.state,'acceptance_unresolved');
+    h.reclaim();
+    const r=await h.step('recover',{operationId:h.offered.operation_id});
+    assert.deepEqual([r.state,r.task_id,r.context_id],['accepted','remote-task-r11b','remote-context-r11b']);
+    assert.equal(h.counts().sends,1);
+    const done=await h.step('inspect');
+    assert.equal(done.state,'completed');
+    assert.equal(h.store.get(h.id).report.result,'Reclaimed result');
+  }finally{h.store.db.close();}
 });
