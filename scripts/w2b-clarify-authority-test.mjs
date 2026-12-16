@@ -210,3 +210,179 @@ test('W2b-72: `dalan answer --human` from a pipe is refused and nothing is answe
   assert.equal(store.questions('req_c_k')[0].answered_at,null);
   assert.deepEqual(rows(store),[]);
 });
+
+// W2b-72 review fixes. What the /answer handler passes to the Store for a posted body (src/server.mjs), so a route's envelope is
+// judged exactly as the bridge judges it.
+const serverAnswer=(store,body,headers={})=>store.answerQuestion(body.id,body.question_id,body.text,{key:body.command_key,revision:body.expected_revision},null,
+  headers['x-operator-key']?'operator':'owner',
+  body.answered_by==='model'?{answered_by:'model',authority:body.authority}:body.answered_by==='human'?{answered_by:'human'}:undefined);
+// The T3 question route of integrations/t3/questions.mjs with an isolated Store as its bridge and a parent that answers `answer`.
+async function t3Route(t,store,id,answer='Option T'){
+  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
+  const receiptsDir=fs.mkdtempSync(path.join(os.tmpdir(),'w2b72-t3-'));
+  t.after(()=>fs.rmSync(receiptsDir,{recursive:true,force:true}));
+  const sent=[];
+  const claimRow=()=>store.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
+  const options={sessionId:'fixture-session',ctl:{pending:{rid:id}},notice:{},receiptsDir,say:async()=>{},
+    elicit:async()=>({action:'accept',content:{answer}}),
+    readRow:async()=>({status:store.get(id).status,claim:claimRow(),protocol_revision:null}),
+    call:async(route,job,opts)=>{
+      if(route.startsWith('/questions')) return {questions:store.questions(job)};
+      assert.equal(route,'/answer');
+      sent.push(opts.payload);
+      return serverAnswer(store,opts.payload);
+    }};
+  return {options,sent,receiptsDir};
+}
+const exactAuthority=(store,id,qid,text)=>({request_id:id,question_id:qid,epoch:epochOf(store,id,qid),answer_digest:sha(text)});
+
+test('W2b-72 P1-1: the T3 clarification route answers as a model, with exact authority from the live question, and is charged',async t=>{
+  const {handleQuestions}=await import('../integrations/t3/questions.mjs');
+  const store=fresh(t);
+  asked(store,'req_t3_a','q1');
+  open(store);
+  const {options,sent}=await t3Route(t,store,'req_t3_a');
+  await handleQuestions(options);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].answered_by,'model');
+  assert.deepEqual(sent[0].authority,exactAuthority(store,'req_t3_a','q1','Option T'));
+  assert.equal(store.questions('req_t3_a')[0].answer,'Option T');
+  assert.equal(rows(store).length,1,'charged to the chain budget');
+});
+
+test('W2b-72 P1-1: with the opt-in off the T3 answer is refused, the question stays open and the saved answer is kept',async t=>{
+  const {handleQuestions}=await import('../integrations/t3/questions.mjs');
+  const {journalPath,readJournal}=await import('../src/answer-journal.mjs');
+  const store=fresh(t);
+  asked(store,'req_t3_b','q1');
+  const {options,sent,receiptsDir}=await t3Route(t,store,'req_t3_b');
+  await assert.rejects(()=>handleQuestions(options),{code:'model_answer_not_opted_in'});
+  assert.equal(sent[0].answered_by,'model');
+  assert.equal(store.questions('req_t3_b')[0].answered_at,null);
+  assert.equal(readJournal(journalPath(receiptsDir,'req_t3_b','q1'),'req_t3_b','q1').state,'prepared','not dropped');
+});
+
+test('W2b-72 P1-1: an answer the T3 route saved unmarked before this change replays as a model answer with authority from the live question',async t=>{
+  const {recoverAnswers}=await import('../integrations/t3/questions.mjs');
+  const {prepare,journalPath,readJournal}=await import('../src/answer-journal.mjs');
+  const store=fresh(t);
+  asked(store,'req_t3_c','q1');
+  open(store);
+  const {options,sent,receiptsDir}=await t3Route(t,store,'req_t3_c');
+  // the journal holds no marking: this is the entry the route saved before W2b-72
+  await prepare('req_t3_c','q1','Saved answer',{receiptsDir,readRevision:async()=>null});
+  assert.equal(readJournal(journalPath(receiptsDir,'req_t3_c','q1'),'req_t3_c','q1').answered_by,undefined);
+  await recoverAnswers(options);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].answered_by,'model');
+  assert.deepEqual(sent[0].authority,exactAuthority(store,'req_t3_c','q1','Saved answer'));
+  assert.equal(store.questions('req_t3_c')[0].answer,'Saved answer');
+  assert.equal(readJournal(journalPath(receiptsDir,'req_t3_c','q1'),'req_t3_c','q1').state,'committed');
+});
+
+test('W2b-72 P1-1: when the live question cannot be read, a model route sends nothing and says so; a protocol envelope is unchanged',async()=>{
+  const {modelAnswerPost}=await import('../src/answer-origin.mjs');
+  const posted=[];
+  let reads=0;
+  const post=modelAnswerPost({id:'req_x',questionId:'q1',readQuestion:async()=>{reads++;return undefined;},post:async body=>{posted.push(body);return {};}});
+  await assert.rejects(()=>post({id:'req_x',question_id:'q1',text:'T',command_key:'k'}),e=>e.code==='answer_question_unavailable'&&/stays open/.test(e.message));
+  assert.deepEqual(posted,[]);
+  const protocol={id:'req_x',question_id:'q1',text:'T',command_key:'k',expected_revision:3};
+  await post(protocol);
+  assert.equal(JSON.stringify(posted[0]),JSON.stringify(protocol));
+  assert.equal(reads,1,'a protocol envelope does not read the question');
+});
+
+test('W2b-72 P1-2: a human answer stores the origin it proved; a model answer stores model; audits can count them',async t=>{
+  const {HUMAN_ANSWER_PROOF}=await import('../src/w2-clarify-authority.mjs');
+  assert.equal(HUMAN_ANSWER_PROOF,'operator_key_and_terminal_confirmation');
+  const store=fresh(t);
+  asked(store,'req_p_a','q1');
+  assert.equal(human(store,'req_p_a','q1','Owner answer').answered,true);
+  assert.deepEqual(store.answerOrigin('req_p_a','q1'),{answered_by:'human',proof:HUMAN_ANSWER_PROOF});
+  asked(store,'req_p_b','q1');
+  open(store);
+  modelAnswer(store,'req_p_b','q1','Model answer');
+  assert.deepEqual(store.answerOrigin('req_p_b','q1'),{answered_by:'model'});
+  asked(store,'req_p_c','q1');
+  assert.equal(store.answerOrigin('req_p_c','q1'),null);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w2_human_answers WHERE proof=?').get(HUMAN_ANSWER_PROOF).n,1);
+  const {readFileSync}=await import('node:fs');
+  const limit='proves the operator key and a terminal; not proof against a local process that holds the operator key';
+  for(const file of ['src/cli-help.mjs','src/store.mjs']) assert.ok(readFileSync(new URL('../'+file,import.meta.url),'utf8').includes(limit),file);
+});
+
+test('W2b-72 P1-2: no MCP tool, native Tasks route, T3 route or ACP route can send answered_by human',async()=>{
+  const {readFileSync}=await import('node:fs');
+  const src=file=>readFileSync(new URL('../'+file,import.meta.url),'utf8');
+  const humanMark=/answered_by\s*:\s*['"]human['"]|HUMAN_ANSWER_ORIGIN|--human/;
+  // dalan_answer and dalan_work_answer (src/mcp-stdio.mjs), the native Tasks route (src/mcp-tasks.mjs), T3 and ACP
+  for(const file of ['src/mcp-stdio.mjs','src/mcp-tasks.mjs','integrations/t3/questions.mjs','bin/dot-acp-agent.mjs','src/answer-journal.mjs'])
+    assert.doesNotMatch(src(file),humanMark,file);
+  const mcp=src('src/mcp-stdio.mjs');
+  assert.match(mcp,/runCli\(\['answer', args\.id, args\.question_id, args\.text\]/,'dalan_answer runs `dalan answer` without --human');
+  assert.match(mcp,/'\/answer',token,'POST',\{id:work,question_id:args\.question_id,text:args\.text,answered_by:'model',/,'dalan_work_answer sends a model answer');
+  assert.doesNotMatch(src('bin/dot-worker.mjs'),/DALAN_ANSWERED_BY/,'the environment cannot turn the CLI human');
+  // the native Tasks route answers through dalan_answer, so through `dalan answer` without --human
+  assert.match(src('src/mcp-tasks.mjs'),/await answer\(\{ id: requestId, question_id: question\.question_id, text \}\)/);
+  assert.match(mcp,/answer: args => callTool\('dalan_answer', args\)/);
+  // both parent-agent routes send through the model marking
+  for(const file of ['integrations/t3/questions.mjs','bin/dot-acp-agent.mjs']) assert.match(src(file),/post:modelAnswerPost\(/,file);
+});
+
+test('W2b-72 P2-1: an identical replay returns its recorded reply before the gates; a new answer still meets them',t=>{
+  const store=fresh(t);
+  asked(store,'req_r_a','q1');
+  open(store);
+  const keyed=text=>store.answerQuestion('req_r_a','q1',text,{key:'k1'},null,'owner',model(store,'req_r_a','q1',text));
+  assert.equal(keyed('Option R').answered,true);
+  store.setModelClarificationOptIn(false);
+  // first the recorded receipt, then the gates: the exact keyed replay is returned although the opt-in is now off
+  assert.equal(keyed('Option R').answered,true);
+  // the held answer: an unkeyed replay and one with no command envelope
+  assert.equal(modelAnswer(store,'req_r_a','q1','Option R').answered,true);
+  assert.equal(store.answerQuestion('req_r_a','q1','Option R',null,null,'owner',model(store,'req_r_a','q1','Option R')).answered,true);
+  assert.equal(rows(store).length,1,'no second charge');
+  // a new answer meets the gates first
+  assert.throws(()=>modelAnswer(store,'req_r_a','q1','Other words'),{code:'model_answer_not_opted_in'});
+});
+
+test('W2b-72 P2-1: a recorded conflict replays as a conflict after the opt-in is turned off',t=>{
+  const store=fresh(t);
+  asked(store,'req_r_b','q1');
+  open(store);
+  const keyed=text=>store.answerQuestion('req_r_b','q1',text,{key:'k1'},null,'owner',model(store,'req_r_b','q1',text));
+  assert.equal(keyed('First').answered,true);
+  assert.equal(keyed('Second').disposition,'conflict');
+  store.setModelClarificationOptIn(false);
+  assert.equal(keyed('Second').disposition,'conflict');
+  assert.equal(store.questions('req_r_b')[0].answer,'First');
+});
+
+test('W2b-72 P2-1: the same words from another origin are not an identical replay and meet the gates',t=>{
+  const store=fresh(t);
+  asked(store,'req_r_c','q1');
+  assert.equal(human(store,'req_r_c','q1','Same words').answered,true);
+  assert.throws(()=>modelAnswer(store,'req_r_c','q1','Same words'),{code:'model_answer_not_opted_in'});
+  assert.equal(human(store,'req_r_c','q1','Same words').answered,true,'the person replaying their own answer is identical');
+  assert.deepEqual(rows(store),[]);
+});
+
+test('W2b-72 P2-2: `dalan answer` on a protocol job computes no marking and no prompt, so its envelope is the parent\'s byte for byte',async()=>{
+  const {cliAnswerMarking,answerMarking}=await import('../src/answer-origin.mjs');
+  const person=seam({tty:true});
+  const operatorKey=()=>{ throw new Error('the operator key is not read for a protocol job'); };
+  const envelope={id:'req_x',question_id:'q1',text:'Protocol answer',command_key:'k',expected_revision:4};
+  for(const asHuman of [false,true]) {
+    const marking=await cliAnswerMarking({protocol:true,human:asHuman,id:'req_x',questionId:'q1',epoch:1,text:'Protocol answer',operatorKey,seam:person});
+    assert.deepEqual(marking,{body:{},headers:{}});
+    assert.equal(JSON.stringify({...envelope,...marking.body}),JSON.stringify(envelope));
+  }
+  assert.equal(person.prompts.length,0,'no terminal prompt');
+  assert.deepEqual(person.shown,[]);
+  assert.deepEqual(await cliAnswerMarking({protocol:false,id:'req_x',questionId:'q1',epoch:1,text:'T'}),await answerMarking({id:'req_x',questionId:'q1',epoch:1,text:'T'}));
+  const {readFileSync}=await import('node:fs');
+  const cli=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  assert.match(cli,/cliAnswerMarking\(\{protocol,/,'the CLI decides protocol versus ordinary before it marks');
+  assert.doesNotMatch(cli,/answerMarking\(\{human/);
+});

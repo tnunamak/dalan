@@ -8,6 +8,7 @@ import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
+import { modelAnswerPost } from '../src/answer-origin.mjs';
 import { randomUUID } from 'node:crypto';
 import * as acp from '@agentclientprotocol/sdk';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -986,10 +987,12 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
       }
       text = accepted;
     }
+    // W2b-72: the parent agent is a model. Each ordinary answer, and one saved unmarked before then, is sent marked as a model's.
+    const readQuestion = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id);
     await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
-      post:payload => call('/answer',rid,{method:'POST',payload}),
-      readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+      post:modelAnswerPost({id:rid, questionId:q.question_id, readQuestion, post:payload => call('/answer',rid,{method:'POST',payload})}),
+      readQuestion});
     if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }

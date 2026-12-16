@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:334#9da7ae727b25",
+        "bin/dot-acp-agent.mjs:335#9da7ae727b25",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -33,7 +33,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1193#90fe38fab685",
+        "bin/dot-acp-agent.mjs:1196#90fe38fab685",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -43,7 +43,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:752#56282e4cce61",
+        "bin/dot-acp-agent.mjs:753#56282e4cce61",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -53,7 +53,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:939#3f55e4a05d29",
+        "bin/dot-acp-agent.mjs:940#3f55e4a05d29",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1210#f653187c5747",
+        "bin/dot-acp-agent.mjs:1213#f653187c5747",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -73,7 +73,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1023#e863f6c78c8f",
+        "bin/dot-acp-agent.mjs:1026#e863f6c78c8f",
         "scripts/acp-e2e.mjs"
       ]
     }
@@ -88,7 +88,7 @@
   "limits": [
     "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
-    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:931-940#ea3065318af9)."
+    "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:932-941#ea3065318af9)."
   ],
   "route": {
     "route_id": "t3-child-worker-a",

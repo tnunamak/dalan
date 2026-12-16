@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { compileFunction } from 'node:vm';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
+import { modelAnswerPost } from '../src/answer-origin.mjs';
 
 const src = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
 const start = src.indexOf('async function handleQuestions(');
@@ -28,9 +29,9 @@ try {
     return { ok: true };
   };
   const handler = compileFunction('let elicitationUnsupported = false;\n' + src.slice(start, end) + '\nreturn handleQuestions;',
-    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions'])(
+    ['path','P','call','readRowOrThrow','readJournal','journalPath','answerThroughJournal','acp','liveClaimQuestions','modelAnswerPost'])(
     path, { stateDir }, call, async () => row, readJournal, journalPath, answerThroughJournal,
-    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions);
+    { methods: { client: { elicitation: { create: 'fixture-ask' } } } }, liveClaimQuestions, modelAnswerPost);
   const responses = [{ action: 'accept', content: { answer: '   ' } }, { action: 'accept', content: { answer: 'valid' } }];
   const client = { request: async () => responses.shift() };
   const ctl = { pending: { rid } };

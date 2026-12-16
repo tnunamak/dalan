@@ -1388,11 +1388,13 @@ async function main() {
       try { listing=await request(questionPath,'GET',null,owner()); }
       catch(error) { if([401,403,404,410].includes(error.http_status)) throw unavailable(); throw error; }
       if(listing?.available===false||!Array.isArray(listing?.questions)||!listing.questions.some(q=>q?.question_id===questionId))throw unavailable();
-      // v3 W2.3 (W2b-72): an answer counts as a model's (opt-in, budget, exact authority) unless --human: the operator key and a person typing back its digest here. A protocol job (expected_revision set) keeps its unchanged envelope.
-      const asked=listing.questions.find(q=>q.question_id===questionId), {answerMarking}=await import('../src/answer-origin.mjs');
-      const marking=await answerMarking({human,id,questionId,epoch:asked.epoch,text,questionText:asked.text??'',operatorKey:operator});
-      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,
-        readRevision:async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;},
+      // v3 W2.3 (W2b-72): an answer counts as a model's (opt-in, budget, exact authority) unless --human: the operator key and a person typing back its digest here.
+      // Protocol versus ordinary is decided first: a protocol job (expected_revision set) keeps the parent's envelope byte for byte, with no marking, prompt or operator key.
+      const asked=listing.questions.find(q=>q.question_id===questionId), {cliAnswerMarking}=await import('../src/answer-origin.mjs');
+      const readRevision=async()=>{const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,owner());return Number.isSafeInteger(got.protocol_revision)?got.protocol_revision:null;};
+      const protocol=(await readRevision())!==null;
+      const marking=await cliAnswerMarking({protocol,human,id,questionId,epoch:asked.epoch,text,questionText:asked.text??'',operatorKey:operator});
+      result=await answerThroughJournal({receiptsDir:receipts,job:id,questionId,text,readRevision,
         post:envelope=>{const ordinary=!Number.isSafeInteger(envelope.expected_revision);return request('/answer','POST',{...envelope,...(ordinary?marking.body:{})},{...owner(),...(ordinary?marking.headers:{})},ANSWER_TIMEOUT_MS);},
         readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }

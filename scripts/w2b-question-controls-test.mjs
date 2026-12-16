@@ -169,6 +169,10 @@ function newQuestion(t,id,{leaseMs=100}={}){
   return {store,grant,read,advance:ms=>{now+=ms;}};
 }
 
+// W2b-72: a keyed answer with no mark is a model's (owner opt-in, budget, exact authority) since 01e2f5a6. These receipt tests are
+// about the owner's own answer, so they answer as a person does (dalan answer --human: the operator key and a terminal confirmation).
+const ownerAnswer=(store,id,text,ctx)=>store.answerQuestion(id,'Q',text,ctx,null,'operator',{answered_by:'human'});
+
 test('W2b-14: terminal or lease-lost answers store digests without changing job or wake state',t=>{
   for(const end of ['terminal','expired']){
     const id='req_w2b_stale_'+end, {store,grant,read,advance}=newQuestion(t,id);
@@ -176,8 +180,8 @@ test('W2b-14: terminal or lease-lost answers store digests without changing job 
     else advance(QUESTION_PARK_MAX_MS+1); // the park's own deadline; a lease lapse alone no longer ends the question
     const original=read(), text='Synthetic answer after '+end, key='fixture:'+end;
     const stale={request_id:id,question_id:'Q',disposition:'stale'};
-    assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),stale);
-    assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),stale,'an exact retry does not apply an answer');
+    assert.deepEqual(ownerAnswer(store,id,text,{key}),stale);
+    assert.deepEqual(ownerAnswer(store,id,text,{key}),stale,'an exact retry does not apply an answer');
     assert.deepEqual(read(),original);
     const stored=receipts(store,id);
     assert.equal(stored.length,1);
@@ -193,14 +197,14 @@ test('W2b-15: exact owner retries replay once; altered same-key answers durably 
   const id='req_w2b_keyed', {store,read}=newQuestion(t,id);
   const key='fixture:answer', text='Fixture first answer', altered='Fixture conflicting body';
   const accepted={request_id:id,question_id:'Q',answered:true};
-  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted);
+  assert.deepEqual(ownerAnswer(store,id,text,{key}),accepted);
   const original=read();
-  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted);
+  assert.deepEqual(ownerAnswer(store,id,text,{key}),accepted);
   const conflict={request_id:id,question_id:'Q',disposition:'conflict'};
-  assert.deepEqual(store.answerQuestion(id,'Q',altered,{key}),conflict);
-  assert.deepEqual(store.answerQuestion(id,'Q',altered,{key}),conflict);
-  assert.deepEqual(store.answerQuestion(id,'Q',text,{key}),accepted,'conflict does not replace the original receipt');
-  assert.throws(()=>store.answerQuestion(id,'Q',text,{key:'other:answer'}),/ALREADY_ANSWERED/);
+  assert.deepEqual(ownerAnswer(store,id,altered,{key}),conflict);
+  assert.deepEqual(ownerAnswer(store,id,altered,{key}),conflict);
+  assert.deepEqual(ownerAnswer(store,id,text,{key}),accepted,'conflict does not replace the original receipt');
+  assert.throws(()=>ownerAnswer(store,id,text,{key:'other:answer'}),/ALREADY_ANSWERED/);
   assert.deepEqual(read(),original);
   assert.deepEqual(receipts(store,id).map(({body_digest,disposition})=>[body_digest,disposition]),
     [[digest(text),'answered'],[digest(altered),'conflict']]);
@@ -312,7 +316,12 @@ test('W2b-20: a clarification question stays answerable with no stated authority
   t.after(()=>store.db.close());
   const id='req_w2b_clarification_authority';
   questionFixture(store,id);
-  assert.equal(store.answerQuestion(id,'waiting','Synthetic answer',{key:'k1'}).answered,true);
+  // W2b-72: with no mark a keyed answer is a model's, so it comes with the owner's opt-in and the exact authority. It still states
+  // no answer authority (owner or operator), which is what this test is about.
+  store.setModelClarificationOptIn(true);
+  const epoch=store.db.prepare('SELECT epoch FROM job_questions WHERE request_id=? AND question_id=?').get(id,'waiting').epoch;
+  const origin={answered_by:'model',authority:{request_id:id,question_id:'waiting',epoch,answer_digest:digest('Synthetic answer')}};
+  assert.equal(store.answerQuestion(id,'waiting','Synthetic answer',{key:'k1'},null,undefined,origin).answered,true);
 });
 test('W2b-20: a stale human-only answer without operator authority is refused, not recorded as a stale receipt',t=>{
   let now=1000000;

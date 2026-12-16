@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../../src/answer-journal.mjs';
+import { modelAnswerPost } from '../../src/answer-origin.mjs';
 
 // Replay prepared attempts before checking whether a question is still open. A committed
 // answer can already be consumed (or the job finished) when its reply was lost.
@@ -14,10 +15,12 @@ export async function recoverAnswers({ctl, receiptsDir, call, readRow}) {
     if ((q.purpose ?? 'clarification') !== 'clarification') continue;
     const saved=readJournal(journalPath(receiptsDir,rid,q.question_id),rid,q.question_id);
     if (!saved || saved.state === 'committed') continue;
+    // W2b-72: the parent agent is a model. An answer saved unmarked before then is sent marked, with authority from the live question.
+    const readQuestion=async()=> (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item=>item.question_id===q.question_id);
     await answerThroughJournal({receiptsDir,job:rid,questionId:q.question_id,text:saved.text,
       readRevision:async()=> (await readRow(rid)).protocol_revision ?? null,
-      post:payload=>call('/answer',rid,{method:'POST',payload}),
-      readQuestion:async()=> (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item=>item.question_id===q.question_id)});
+      post:modelAnswerPost({id:rid,questionId:q.question_id,readQuestion,post:payload=>call('/answer',rid,{method:'POST',payload})}),
+      readQuestion});
   }
 }
 
@@ -67,10 +70,12 @@ export async function handleQuestions({sessionId, ctl, say, elicit, notice, rece
       }
       text = response.content?.answer;
     }
+    // W2b-72: the parent agent is a model, so the clarification answer is sent as a model's, opt-in gated and charged.
+    const readQuestion = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id);
     await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRow(rid)).protocol_revision ?? null,
-      post:payload => call('/answer',rid,{method:'POST',payload}),
-      readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+      post:modelAnswerPost({id:rid, questionId:q.question_id, readQuestion, post:payload => call('/answer',rid,{method:'POST',payload})}),
+      readQuestion});
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {

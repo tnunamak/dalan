@@ -59,7 +59,7 @@ import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-questio
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
-import {CLARIFICATION_LIMIT,HUMAN_ANSWER_NEEDS_OPERATOR,HUMAN_ANSWER_ORIGIN,MODEL_ANSWER_ORIGIN,PROTOCOL_UNMARKED_ANSWER_UNCHANGED,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
+import {CLARIFICATION_LIMIT,HUMAN_ANSWER_NEEDS_OPERATOR,HUMAN_ANSWER_ORIGIN,MODEL_ANSWER_ORIGIN,PROTOCOL_UNMARKED_ANSWER_UNCHANGED,answerOriginOf,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordHumanAnswer,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
 import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
@@ -4878,11 +4878,12 @@ export class Store {
     }
   }
   // A human-only question refuses an answer that does not state operator authority, before any row, receipt, wake or event is written.
-  assertAnswerAuthority(id,questionId,authority) {
+  assertAnswerAuthority(id,questionId,authority,{replay=false}={}) {
     if(authority!==undefined&&!ANSWER_AUTHORITIES.includes(authority)) throw new Error(`invalid answer authority: use ${ANSWER_AUTHORITIES.join(' or ')}`);
     const purpose=this.questionPurpose(id,questionId);
-    // W2b-72: the operator key alone does not prove a person, so it does not lift the model gate on a clarification.
-    if(purpose==='clarification'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
+    // W2b-72: the operator key alone does not prove a person, so it does not lift the model gate on a clarification. An identical
+    // replay of a recorded reply (P2-1) does not meet the model gate again; the human-only check below still applies to it.
+    if(purpose==='clarification'&&this.modelAnswer&&!replay) this.assertModelAnswerAllowed(id,questionId);
     if(purpose===null||purpose==='clarification'||authority==='operator') return;
     throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`);
   }
@@ -4898,14 +4899,27 @@ export class Store {
     assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
   }
   recordModelAnswerEffect(id,question,authority) {
+    // W2b-72 (P1-2): an answer marked human is stored with exactly what it proved (HUMAN_ANSWER_PROOF), so audits can count these.
+    if(this.humanAnswer) recordHumanAnswer(this.db,{requestId:id,questionId:question.question_id,epoch:question.epoch,digest:this.humanAnswer.digest});
     if(!this.modelAnswer||(question.purpose??'clarification')!=='clarification') return;
     recordModelAnswer(this.db,{requestId:id,questionId:question.question_id,rootId:this.clarificationChain(id).root,epoch:question.epoch,digest:this.modelAnswer.digest});
+  }
+  /** The origin stored with an answer: {answered_by:'human',proof}, {answered_by:'model'}, or null when it was stored without a mark. */
+  answerOrigin(id,questionId) { return answerOriginOf(this.db,id,questionId); }
+  // W2b-72 (P2-1): a replay is identical only from the origin its recorded answer has (human, model, or none for an unmarked one).
+  sameOriginReplay(id,questionId) {
+    const sending=this.humanAnswer?HUMAN_ANSWER_ORIGIN:this.modelAnswer?MODEL_ANSWER_ORIGIN:null;
+    return (this.answerOrigin(id,questionId)?.answered_by??null)===sending;
   }
   answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined,origin=undefined) {
     if(origin!==undefined&&![MODEL_ANSWER_ORIGIN,HUMAN_ANSWER_ORIGIN].includes(origin?.answered_by)) throw new Error(`invalid answer origin: use ${MODEL_ANSWER_ORIGIN} or ${HUMAN_ANSWER_ORIGIN}, or omit it`);
     if(origin?.answered_by===HUMAN_ANSWER_ORIGIN) {
       if(authority!=='operator') throw questionError(HUMAN_ANSWER_NEEDS_OPERATOR,`an answer marked human needs the operator key and a person at a terminal (dalan answer --human); question ${questionId} on ${id} stays parked`);
-      return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
+      // W2b-72 (owner ruling): the only branch that stores an answer as a person's. What it proves, and its limit:
+      // proves the operator key and a terminal; not proof against a local process that holds the operator key.
+      // The answer is stored with exactly that proof, HUMAN_ANSWER_PROOF, so audits can count these answers.
+      this.humanAnswer={digest:hash(text)};
+      try { return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority); } finally { this.humanAnswer=null; }
     }
     // The in-process Store primitive (no command envelope; no surface reaches it) and, by the named default, protocol jobs keep the prior unmarked rule.
     if(origin===undefined&&(ctx===null||(PROTOCOL_UNMARKED_ANSWER_UNCHANGED&&this.isProtocolJob(id)))) return this.answerQuestionUnmarked(id,questionId,text,ctx,ownerToken,authority);
@@ -4921,8 +4935,6 @@ export class Store {
   }
   answerOrdinaryWithReceipt(id,questionId,text,key,authority) {
     if(!this.db.isTransaction)protocolError('transaction_required');
-    // Stale and conflict outcomes commit a receipt, so a human-only question is refused before any of them.
-    this.assertAnswerAuthority(id,questionId,authority);
     validateQuestion(questionId,text);
     const keyed=key!==undefined&&key!==null;
     if(keyed&&(typeof key!=='string'||key.length<1||key.length>512))throw new Error('invalid command_key');
@@ -4937,6 +4949,10 @@ export class Store {
     const reply=disposition=>({request_id:id,question_id:questionId,...(disposition==='answered'?{answered:true}:{disposition})});
     const exact=this.db.prepare(`SELECT disposition FROM ordinary_question_answer_receipts
       WHERE request_id=? AND question_id=? AND key_digest=? AND body_digest=?`).get(...values);
+    // W2b-72 (P2-1): the recorded reply is looked up first. An identical replay (same question, text digest and origin; a stale or
+    // conflict reply stored no answer) returns it without meeting the model gate again; a new answer meets every gate. Stale and
+    // conflict outcomes commit a receipt, so a human-only question is still refused before any of them.
+    this.assertAnswerAuthority(id,questionId,authority,{replay:Boolean(exact)&&(exact.disposition!=='answered'||this.sameOriginReplay(id,questionId))});
     if(exact)return reply(exact.disposition);
     const record=disposition=>{
       this.db.prepare(`INSERT INTO ordinary_question_answer_receipts
