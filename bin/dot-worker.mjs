@@ -889,7 +889,9 @@ async function main() {
         // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
         if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
         const set=setWorkerSelfPush(file,name,repo==='on');
-        result=json?set:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; restart the service for it to apply':' (already so)'}`;
+        // R-25: the running bridge re-reads workers.json for the push decision (the same
+        // reload repository allow/deny use), so this takes effect without a restart.
+        result=json?{...set,restart_required:false}:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; takes effect on the running bridge, no restart needed':' (already so)'}`;
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');

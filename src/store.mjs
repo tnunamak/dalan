@@ -5346,8 +5346,15 @@ export class Store {
     try {
       const ask=this.workerPushAsk(id);
       const repo=assignment.inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo;
-      const decision=workerPushDecision({worker,assignment,setting:this.workers.workers.get(worker)?.workerSelfPush,ask,
-        allowed:typeof repo==='string'&&this.workers.allowsRepo?.(worker,repo)===true,authority:this.publicationAuthority(id)});
+      // R-25: read the setting and allowlist from the same live reload that repository
+      // allow/deny already use (the server's destinationProfile re-reads workers.json),
+      // so `dalan worker push NAME on|off` takes effect on the running bridge instead
+      // of only at the next restart. Without a resolver (a Store built directly), the
+      // startup profile is the only profile there is. A reload that fails is caught
+      // below and means patch only, never push guidance on a stale setting.
+      const profile=typeof this.destinationProfile==='function'?this.destinationProfile():this.workers;
+      const decision=workerPushDecision({worker,assignment,setting:profile?.workers?.get(worker)?.workerSelfPush,ask,
+        allowed:typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true,authority:this.publicationAuthority(id)});
       if(!decision) return {};
       this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
       return {workerPush:{branch:decision.branch}};

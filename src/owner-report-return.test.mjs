@@ -171,7 +171,10 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {formatGetSummary} from './get-summary.mjs';
-import {setWorkerSelfPush} from './workers.mjs';
+import {setWorkerSelfPush,loadWorkers} from './workers.mjs';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {withConsumer} from './test-support/fixture-consumer.mjs';
 
 test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
   const make=push=>parseWorkers({workers:{helper:{repos:['owner/example'],...(push===undefined?{}:{worker_push:push})}}},{builtin:true});
@@ -244,6 +247,48 @@ test('A12-2 push guidance names a branch outside the publisher namespace and sti
   assert.equal(mark().guided_branch,`worker/helper/${id}`,'the guidance and the outside-effects mark are written together');
   // A reserved branch is never accepted, whoever supplies it.
   assert.equal(pushes(implementationGuidance('x',{execution_scope:'implementation'},{workerPush:{branch:'dalan/v1/anything'}})),false);
+});
+
+test('R-25 worker push turned on through the CLI takes effect on the running bridge without a restart',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'r25-push-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'workers.json');
+  fs.writeFileSync(file,JSON.stringify({workers:{helper:{repos:['owner/example']}}})+'\n',{mode:0o600});
+  // The running bridge as server.mjs wires it: the startup profile is read once, and the
+  // destinationProfile resolver re-reads workers.json (the reload allow/deny already use).
+  const store=new Store(':memory:',{workers:loadWorkers(file,{builtin:true}),
+    destinationProfile:()=>loadWorkers(file,{builtin:true})});
+  t.after(()=>store.db.close());
+  const dalan=(...args)=>spawnSync(process.execPath,
+    [fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),...args],
+    {encoding:'utf8',env:{...process.env,HOME:dir,DALAN_HOME:dir,
+      XDG_CONFIG_HOME:path.join(dir,'.config'),DALAN_WORKERS_FILE:file}});
+  const job=id=>{
+    const assignment={schema_version:1,request_id:id,brief:'Change it.',
+      inputs:[{github_repo:'owner/example',base_sha:'a'.repeat(40)}],
+      expected_output:'patch',execution_scope:'implementation'};
+    store.submit(...withConsumer(Store,[assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper'],'owner-digest'));
+    store.recordWorkerPushAsk(id,'owner');
+    return JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
+  };
+  const first=job('r25_push_job_0001');
+  assert.equal(pushes(store.guidanceFor('helper',first)),false,'push is off at bridge start');
+  let run=dalan('worker','push','helper','on','--json');
+  assert.equal(run.status,0,run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout),
+    {worker:'helper',worker_push:true,changed:true,restart_required:false},
+    'the CLI reply says no restart is needed');
+  const text=store.guidanceFor('helper',first);
+  assert.equal(pushes(text),true,'the running bridge gives push guidance after the CLI change, with no restart');
+  assert.ok(text.includes('named worker/helper/r25_push_job_0001 '));
+  run=dalan('worker','push','helper','off');
+  assert.equal(run.status,0,run.stderr);
+  assert.match(run.stdout,/no restart/i,'the plain reply also says no restart is needed');
+  const second=job('r25_push_job_0002');
+  assert.equal(pushes(store.guidanceFor('helper',second)),false,'turning push off also takes effect without a restart');
+  run=dalan('help','worker');
+  assert.equal(run.status,0,run.stderr);
+  assert.match(run.stdout,/push NAME on\|off[^\n]*no restart/i,'the help names that no restart is needed');
 });
 
 test('A12-2 every job that is not eligible is told to return the sealed patch and not push, and is not marked',t=>{
