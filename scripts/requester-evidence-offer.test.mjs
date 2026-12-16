@@ -91,6 +91,31 @@ test('a duplicate or wrong execution flag never calls the owner route',async t=>
   }
 });
 
+
+test('recovery receipts identify the detected calling session for plain and continuing work', async()=>{
+  const session='67cb1b1f-cb69-42d0-91a7-e3732cc72f1e';
+  const handle='sg_'+'q'.repeat(43);
+  const job='fixture_detected_recovery_reader';
+  const reads=[];
+  const recover=createRequesterWorkRoute({
+    readingSession:()=>session,
+    savedOwnerCredential:()=> 'fixture-plain-owner',
+    credential:()=> 'fixture-continuing-owner',
+    call:async route=>{
+      const url=new URL(route,'https://fixture.invalid');
+      assert.equal(url.pathname,'/get');
+      reads.push((url.searchParams.get('reader')??'').split(',').filter(Boolean));
+      return {request_id:job,status:'queued',
+        ...(url.searchParams.has('subagent_id')?{subagent_id:handle}:{})};
+    },
+  });
+  assert.equal((await recover('dalan_work_recover',{request_id:job})).structuredContent.request_id,job);
+  assert.equal((await recover('dalan_work_recover',{request_id:job,subagent_id:handle})).structuredContent.request_id,job);
+  assert.ok(reads[0].includes(`session:claude:${session}`));
+  assert.ok(reads[1].includes(`session:claude:${session}`));
+  assert.ok(reads[1].includes(`subagent:${handle}`));
+});
+
 test('CLI and standard MCP preserve a scoped implementation offer and recover its one receipt', async t=>{
   const {createRequesterWorkRoute,handleFrame}=await import('../src/mcp-stdio.mjs');
   const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');

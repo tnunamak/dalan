@@ -790,6 +790,11 @@ export function workOfferRepositoryRefusal(args) {
 
 export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
+  // Audit a recovery under the calling process's identity, not a name in tool arguments.
+  const recoveryReaders=()=>consumerCandidates({env:{
+    CLAUDE_CODE_SESSION_ID:readingSession()??process.env.CLAUDE_CODE_SESSION_ID,
+    CODEX_THREAD_ID:process.env.CODEX_THREAD_ID,
+  }});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
     if(!remember)return {};
@@ -869,7 +874,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
-      try { rawArgs=args=withResolvedConsumer(rawArgs,name==='dalan_work_recover'?{otherSession:'keep'}:undefined); }
+      try { if(name!=='dalan_work_recover') rawArgs=args=withResolvedConsumer(rawArgs); }
       catch(e) { throw unavailable(e.code??'invalid_consumer',e.message,{fix:e.fix}); }
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
@@ -962,7 +967,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         if(args.after!==undefined)throw fail('after requires subagent_id');
         const work=args.request_id, owner=savedOwnerCredential?.(work);
         if(!owner)throw unavailable('owner_access_unavailable','The original owner receipt for this job is not available in this bridge home.');
-        const reader=consumerCandidates({explicit:args.consumer,env:process.env}).join(',');
+        const reader=recoveryReaders().join(',');
         let result;
         try { result=await send('/get?id='+esc(work)+'&peek=1&receive=recover&reader='+esc(reader),owner); }
         catch(e) {
@@ -1033,7 +1038,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const fingerprint=args.offer_fingerprint;
         const unverified=()=>asResult({isError:true,value:{request_id:work,subagent_id:handle,
           code:'work_offer_unverified',error:'The bridge could not verify this offer. No result was returned.'}});
-        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(consumerCandidates({explicit:args.consumer,env:process.env}).concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
+        const route='/get'+suffix+'&peek=1&receive=recover&reader='+esc(recoveryReaders().concat('subagent:'+handle).join(','))+'&subagent_id='+esc(handle)+
           (fingerprint===undefined?'':'&offer_fingerprint='+esc(fingerprint));
         let result;
         try { result=await sendOwner(work,route,token,'GET',undefined,holder); }
