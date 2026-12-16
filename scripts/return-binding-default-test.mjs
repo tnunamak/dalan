@@ -212,11 +212,23 @@ test('the bridge records the binding, answers where the result waits, and never 
   const bridge = await bridgeUp('receipt');
   try {
     const stored = id => { const s = bridge.db(); try { const r = s.get(id); return { delivery: r.delivery_mode, consumer: r.consumer }; } finally { s.db.close(); } };
+    // The bound session is recorded where the bridge's resume inspector reads; the ghost below is not.
+    wake.recordSession(path.join(bridge.home, '.local/share/dalan'), { pid: process.pid, sessionId: claudeId, configDir: fresh('receipt-claude') });
     const bound = job();
     const a = await bridge.call('/submit', 'POST', body(bound, { delivery: claudeRoute }));
     assert.equal(a.status, 200, JSON.stringify(a.body));
     assert.deepEqual(stored(bound.request_id), { delivery: claudeRoute, consumer: `session:claude:${claudeId}` }, 'recorded with wake off');
     assert.deepEqual(a.body.return_binding, { route: claudeRoute, result_waits: { inbox: true, consumer: `session:claude:${claudeId}` } });
+
+    // W2cont-R8: a resume route for a session with no record here is not kept; the receipt says why at submit time.
+    const ghost = '6c936625-78c8-4f4a-885d-0691534db2e4', unrecorded = job();
+    const u = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
+    assert.equal(u.status, 200, JSON.stringify(u.body));
+    assert.deepEqual(stored(unrecorded.request_id), { delivery: 'none', consumer: `session:claude:${ghost}` }, 'uninspectable route is not stored');
+    assert.deepEqual(u.body.return_binding, { route: null, reason: 'session_not_resumable', result_waits: { inbox: true, consumer: `session:claude:${ghost}` } });
+    const uDup = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
+    assert.equal(uDup.body.duplicate, true, JSON.stringify(uDup.body));
+    assert.equal(uDup.body.return_binding.reason, 'session_not_resumable', 'a retry of the downgraded submit agrees');
 
     const absent = job();
     const b = await bridge.call('/submit', 'POST', body(absent, { return_binding_reason: 'no_calling_session', consumer: 'owner-digest' }));
