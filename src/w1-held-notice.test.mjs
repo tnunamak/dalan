@@ -162,9 +162,11 @@ test('A12-4 only a job that asked AND was given push guidance has outside effect
   implementation(s, 'a12_pushed_job', { ask: 'owner' });           // asked, allowed, guidance given
   implementation(s, 'a12_no_ask_job');                              // setting on, did not ask
   implementation(s, 'a12_denied_job', { ask: 'owner', repo: 'owner/other' }); // asked, but the repository is off the allowlist
+  // Claim in submission order: with W1 live an exact-ID call cannot bypass the chosen
+  // order (docs/design/target-architecture-v3.md:210), so the head job goes first.
+  const pushedClaim = claimFor(s, 'a12_pushed_job');
   const noAskClaim = claimFor(s, 'a12_no_ask_job');
   const deniedClaim = claimFor(s, 'a12_denied_job');
-  const pushedClaim = claimFor(s, 'a12_pushed_job');
   assert.ok(noAskClaim.claim_id && deniedClaim.claim_id && pushedClaim.claim_id);
   assert.equal(s.workerPushGuided('a12_pushed_job'), true);
   assert.equal(s.workerPushGuided('a12_no_ask_job'), false, 'a worker with the setting on that was not asked has no mark');

@@ -344,11 +344,14 @@ try {
     const gap=30*MIN;
     const s=new Store(join(home,'resume.db'),{now:()=>now,capacity:6,backgroundMaxInFlight:2,limits:{...limits,workerClaimMinGapMs:{dot:gap}}});
     s.submit(payload('resume_job'),{mode:'none'},'','owner');
-    s.submit(payload('resume_other'),{mode:'none'},'','owner');
     const claimed=s.claim('resume_job','dot','local-principal',6);
     assert(s.db.prepare('SELECT claimed_at FROM claims WHERE request_id=?').get('resume_job').claimed_at===iso(now),'R1 fixture claimed_at');
     now+=2*HOUR; // past the 1 h lease: the claim is old and expired
+    // W1 (v3:210/212): resuming after lease expiry is a new epoch+1 grant through
+    // the chooser, not held-work same-epoch resume, so an older queued job would
+    // correctly refuse it allocation_order. Submit the throttle probe after.
     const resumed=s.resume('resume_job');
+    s.submit(payload('resume_other'),{mode:'none'},'','owner');
     assert(resumed.epoch===claimed.epoch+1,'R1 epoch: '+JSON.stringify(resumed));
     const row=s.db.prepare('SELECT claimed_at,last_claim_activity_at FROM claims WHERE request_id=?').get('resume_job');
     assert(row.claimed_at===iso(now),'R1 claimed_at not restamped on resume: '+JSON.stringify(row));
