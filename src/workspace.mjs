@@ -1547,7 +1547,7 @@ export class Workspace {
     if(kind==='owner-report') bytes=ownerReportArtifactBytes(bytes);
     else if(kind!=='patch') bytes=Buffer.from(redactSecrets(bytes.toString('utf8')).text);
     if(!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact id');
-    const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+    const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!grant) throw new Error('invalid claim');
     this.store.assertClaim(requestId,claimId,grant.subject,grant.worker);
     const current=this.store.get(requestId);
@@ -1878,9 +1878,9 @@ export class Workspace {
       this.store.assertClaim(requestId,claimId,subject,worker);
       if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       if(queuedCheckRunId) {
-        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}),checkRunId,requestId,claimId,checkId);
+        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}),checkRunId,requestId,claimId,checkId);
         if(!started.changes) throw new Error('queued check is no longer pending');
-      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}));
+      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'}}));
       this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
@@ -1924,7 +1924,7 @@ export class Workspace {
       assertCurrentAuthority();
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         onStarted:phase=>{
-          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
+          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
         },cancelled:()=>{
           try { assertCurrentAuthority(); return false; } catch { return true; }
@@ -2193,18 +2193,15 @@ export class Workspace {
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
     const saved=redactOutput(withCheckCoverage({...result,outcome:checkRunOutcome(result)},output.toString('utf8')));
     this.store.transaction(()=>{
-      const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
+      const grant=this.store.db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
-      const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
-      const ran=finishFacts?.host_invoked===true&&saved.phase!=='not_started';
-      // Record the observed work before closing the running witness, in the same transaction.
-      // Any outcome of a check that actually ran is work; refused/not-started checks stay unstamped.
-      if(type==='check_passed'||ran)
-        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId??grant.connection_id);
       this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=? WHERE id=?')
         .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,saved.id);
+      const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
+      if(type==='check_passed'&&connectionId!==undefined)
+        this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId);
     });
     return saved;
   }

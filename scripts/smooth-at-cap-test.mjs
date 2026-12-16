@@ -42,39 +42,31 @@ try {
     const s=open('silence',{workerClaimSilenceMs:{[W]:SILENCE}});
     at(0);submit(s,'quiet');const quiet=claim(s,'quiet');
     submit(s,'polled');const polled=claim(s,'polled');
-    submit(s,'worked');const worked=claim(s,'worked');
-    // R-19: a read is not work. Only successful work renews the silence interval;
-    // a get-only claim expires with the quiet one, a worked claim stays.
     at(5);call(s,'polled',polled,'get');
-    assert.equal(s.recordSuccessfulClaimWork('worked',worked.claim_id,SUBJECT,W),true,'fixture records successful work');
     at(8.9);assert.deepEqual(s.sweepStaleLeases(),[],'inside the silence limit nothing expires');
     at(9);
-    assert.deepEqual(s.sweepStaleLeases(),['quiet','polled'],'quiet and get-only claims expire; the worked claim stays');
+    assert.deepEqual(s.sweepStaleLeases(),['quiet'],'a claim with no call for the limit expires; the polled claim stays');
     assert.equal(status(s,'quiet'),'queued','the silent claim is requeued exactly as after a lease expiry');
-    assert.equal(status(s,'polled'),'queued','a get does not renew under R-19');
     assert.match(reasons(s,'quiet')[0],/^silent: /,'the lifecycle reason is its own: silent');
+    assert.equal(s.freeLanes(SUBJECT,W,4,4),3,'the lane of the silent claim is free at once');
+    assert.equal(status(s,'polled'),'claimed');
+    // The same keepalive traffic does not extend the lease deadline: silence is the only thing it prevents.
+    at(13.9);assert.deepEqual(s.sweepStaleLeases(),[],'a call 8.9 minutes ago keeps the claim');
+    at(14);assert.deepEqual(s.sweepStaleLeases(),['polled'],'the polled claim expires once its own calls stop for the limit');
     assert.match(reasons(s,'polled')[0],/^silent: 1 call, last get at 00:05:00Z/,'the summary names the last call');
-    assert.equal(s.freeLanes(SUBJECT,W,4,4),3,'the lanes of the silent claims are free at once');
-    assert.equal(status(s,'worked'),'claimed');
-    at(13.9);assert.deepEqual(s.sweepStaleLeases(),[],'work 8.9 minutes ago keeps the claim');
-    at(14);assert.deepEqual(s.sweepStaleLeases(),['worked'],'the worked claim expires once its work stops for the limit');
-    assert.match(reasons(s,'worked')[0],/^silent: /,'the worked claim also expires as silent');
     const again=claim(s,'quiet');
     assert.equal(again.epoch,2,'a silent claim can be claimed again at once');
     assert.throws(()=>s.progress('polled',polled.claim_id,'late',SUBJECT,false,W),/lease_expired|claim/,'a late call from the expired session is refused');
-    pass('silence expiry: quiet and get-only claims expire, worked claim stays until its work stops, reason is silent, reclaim works');
+    pass('silence expiry: quiet claim expires, polled claim stays until its own calls stop, reason is silent, reclaim works');
   }
-  { // R-19: an absent limit takes the 10-minute HANDOFF_WORK_LEASE_MS default. Another worker's
-    // limit is not applied to this worker (its own configured limit governs instead).
+  { // Absent limit: nothing changes. A worker without a limit is not affected by another worker's.
     const s=open('silence-absent');
     at(0);submit(s,'idle');claim(s,'idle');
-    at(10);assert.deepEqual(s.sweepStaleLeases(),[],'inside the default silence limit nothing expires');
-    at(11);assert.deepEqual(s.sweepStaleLeases(),['idle'],'no configured limit: the default work-silence limit expires the claim');
-    assert.match(reasons(s,'idle')[0],/^silent: /,'default expiry is silent, not lease_expired');
-    const other=open('silence-other',{workerClaimSilenceMs:{another:1*MIN,[W]:60*MIN}});
+    at(30);assert.deepEqual(s.sweepStaleLeases(),[],'no silence limit: only the lease expires a claim');
+    const other=open('silence-other',{workerClaimSilenceMs:{another:SILENCE}});
     at(0);submit(other,'idle');claim(other,'idle');
     at(30);assert.deepEqual(other.sweepStaleLeases(),[],'a limit for another worker is not applied');
-    pass('without worker_claim_silence_ms the 10-minute default applies; another worker limit is not applied');
+    pass('without worker_claim_silence_ms for the worker, behaviour is unchanged');
   }
   { // Exceptions the lease path has.
     const s=open('silence-exceptions',{workerClaimSilenceMs:{[W]:SILENCE}});
@@ -82,11 +74,8 @@ try {
     submit(s,'handoff');claim(s,'handoff',{handoffStartMs:30*MIN});
     submit(s,'bounded');claim(s,'bounded',{runTimeoutMs:30*MIN});
     submit(s,'check');const check=claim(s,'check');
-    // R-19: only a bridge-admitted running check counts as work, so the fixture row carries
-    // the admission stamp recordCheckLaunchForDeadline writes.
-    s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified,stop_evidence) VALUES(?,?,?,?,?,'running',?,0,?)")
-      .run('check-fixture','check',check.claim_id,'fixture','a'.repeat(64),new Date(now).toISOString(),
-        JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'admitted'},admitted_at:new Date(now).toISOString(),timeout_ms:30*MIN}));
+    s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,?,?,'running',?,0)")
+      .run('check-fixture','check',check.claim_id,'fixture','a'.repeat(64),new Date(now).toISOString());
     submit(s,'plain');claim(s,'plain');
     at(12);
     assert.deepEqual(s.sweepStaleLeases(),['plain'],'a pending handoff start, a run timeout and a running check are not expired for silence');
@@ -200,11 +189,8 @@ try {
     at(0);submit(s,'long');const c=claim(s,'long');
     assert.equal(s.beginCall('long',c.claim_id,SUBJECT,W),true,'a live claim is marked in flight');
     at(30);assert.deepEqual(s.sweepStaleLeases(),[],'a call running longer than the limit is not expired mid-call');
-    call(s,'long',c,'apply_patch');
-    // R-19: the finishing call renews only because it is successful work, as the server stamps it.
-    assert.equal(s.recordSuccessfulClaimWork('long',c.claim_id,SUBJECT,W),true,'fixture stamps the successful work call');
-    s.endCall(c.claim_id);
-    at(38);assert.deepEqual(s.sweepStaleLeases(),[],'the successful work call finishing renews the interval');
+    call(s,'long',c,'apply_patch');s.endCall(c.claim_id);
+    at(38);assert.deepEqual(s.sweepStaleLeases(),[],'the call finishing counts as a call');
     at(39);assert.deepEqual(s.sweepStaleLeases(),['long']);
 // v3 W1.1 (line 104): the expired job requeues at the head of its class, and an exact-ID claim cannot bypass it; cancel it first.
     s.transaction(()=>s.cancelInTransaction('long','fixture: free the head'));
