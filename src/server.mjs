@@ -15,6 +15,7 @@ import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs
 import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
+import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -958,6 +959,9 @@ if(batchClaimProfile) {
   const list=tools.find(item=>item.name==='list_pending');
   list.description+=' Declare free_slots reserved by your local executor, including zero if it cannot start work.';
   list.inputSchema.properties.free_slots={type:'integer',minimum:0,maximum:maxBatchPull};
+  // R-33: a bounded wait for work, honoured only for a worker whose owner set pending_wait.
+  list.description+=' If your owner enabled pending_wait for you, wait_ms (up to 45000) waits that long for work when none is listed; the reply then has waited_ms. An empty reply after a wait means end your turn.';
+  list.inputSchema.properties.wait_ms={type:'integer',minimum:0,maximum:PENDING_WAIT_MAX_MS};
   Object.assign(claim.inputSchema.properties,{
     next:{type:'integer',minimum:1,maximum:maxBatchPull},
     heartbeat_ms:{type:'integer',minimum:10000,maximum:300000},
@@ -1646,11 +1650,40 @@ const nap=(ms,signal)=>new Promise(resolve=>{
 // One handoff per finished claim at a time: a retried finish that arrives while the first is still waiting or
 // claiming queues behind it, then finds the first one's grant instead of taking a second job.
 const handoffsInFlight=new Map();
+// R-33: when a finish ran its handoff, the worker's next list_pending on that connection does not wait again.
+const handoffFinishedAt=new Map();
+const pendingWaitKey=principal=>JSON.stringify([principal.worker,principal.subject,principal.builtin?(principal.connection_id??''):null]);
 async function handOffNextJob(args) {
   const key=`${args.principal.worker}\0${args.principal.subject}\0${args.claimId}`;
   while(handoffsInFlight.has(key)) await handoffsInFlight.get(key);
-  const run=runHandoff(args).finally(()=>handoffsInFlight.delete(key));
+  const run=runHandoff(args).finally(()=>{ handoffsInFlight.delete(key); handoffFinishedAt.set(pendingWaitKey(args.principal),Date.now()); });
   handoffsInFlight.set(key,run);
+  return run;
+}
+
+// R-33 list_pending wait. Returns null when the caller sent no wait_ms, else the milliseconds waited (0 when not allowed or not
+// needed). It holds no claim, lane or slot and writes no ledger row: it only sleeps in abort-aware slices and re-checks for work,
+// pause and quiesce. One waiter per (worker, subject, connection); a second concurrent call answers at once.
+const pendingWaitsInFlight=new Map(), HANDOFF_SKIP_WINDOW_MS=60000;
+const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
+async function waitForPending(principal,a,signal) {
+  if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
+  const {worker}=principal, setting=workers.workers.get(worker)?.pendingWait, key=pendingWaitKey(principal);
+  const finishedAt=handoffFinishedAt.get(key); handoffFinishedAt.delete(key);
+  if(!batchClaimProfile||!setting||!principal.scopes.has('dalan.work')||!(Number.isInteger(a.free_slots)&&a.free_slots>0)||
+      (finishedAt!==undefined&&Date.now()-finishedAt<HANDOFF_SKIP_WINDOW_MS)||pendingWaitsInFlight.has(key)) return 0;
+  const stop=()=>signal?.aborted||quiescing()||store.paused();
+  const ready=()=>store.signalPendingCount(worker)>0||store.hasWakeFor(worker);
+  if(stop()||ready()) return 0;
+  const cap=Math.min(a.wait_ms,setting.maxWaitMs), started=Date.now();
+  const run=(async()=>{
+    for(let left=cap;left>0;left=started+cap-Date.now()) {
+      await nap(Math.min(HANDOFF_POLL_MS,left),signal);
+      if(stop()||ready()) break;
+    }
+    return Date.now()-started;
+  })().finally(()=>pendingWaitsInFlight.delete(key));
+  pendingWaitsInFlight.set(key,run);
   return run;
 }
 
@@ -2245,6 +2278,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
+      const waited_ms=await waitForPending(principal,a,signal);
       const handoff=await handOffOnPoll(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
@@ -2254,7 +2288,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
       phaseTrace.listed(assignments.map(x=>x.request_id));
       const hint=store.claimHint(worker),baseGuidance=hint===null?listGuidance:hintGuidance(hint);
-      const guidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
+      const resumeGuidance=workers.workers.get(worker)?.guidance==='resume'?`${baseGuidance} ${resumeNudge(store.resumeIdleMs()||undefined)}`:baseGuidance;
+      // R-33: a long poll that came back empty is the end of a chat worker's turn, not a reason to poll again at once.
+      const guidance=waited_ms>0&&!assignments.length?`${resumeGuidance} ${emptyWaitGuidance}`:resumeGuidance;
       // Say outright whether a claim would be accepted now: a worker that once saw a pause refusal must not keep listing without claiming.
       const claims_accepted=!quiescing()&&!store.paused();
       store.recordPickupPoll({worker,freeSlots:a.free_slots});
@@ -2272,7 +2308,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       }
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null,generation:pollGeneration(principal)}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance,...(waited_ms===null?{}:{waited_ms})};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {

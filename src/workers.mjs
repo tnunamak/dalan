@@ -57,6 +57,17 @@ function parseFinishHandoff(value,name) {
   if(value.on_poll&&lease!=='working') fail(`${name}.finish_handoff.on_poll requires lease 'working'`);
   return {waitMs,maxJobs,...(value.max_jobs!==undefined?{declaredMaxJobs:maxJobs}:{}),...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
 }
+// pending_wait: true or {max_wait_ms}. Lets list_pending wait up to its wait_ms argument (capped here) for work when nothing is listed,
+// so a chat worker is not ended by its first empty listing. Chat clients end a held tool call after about 60 s to 240 s, so the cap is 45 s.
+export const PENDING_WAIT_DEFAULT_MS=20000, PENDING_WAIT_MAX_MS=45000;
+function parsePendingWait(value,name) {
+  if(value===undefined||value===false) return null;
+  if(value===true) return {maxWaitMs:PENDING_WAIT_DEFAULT_MS};
+  object(value,['max_wait_ms']);
+  const maxWaitMs=value.max_wait_ms===undefined?PENDING_WAIT_DEFAULT_MS:value.max_wait_ms;
+  if(!Number.isInteger(maxWaitMs)||maxWaitMs<1||maxWaitMs>PENDING_WAIT_MAX_MS) fail(`${name}.pending_wait.max_wait_ms must be an integer from 1 to ${PENDING_WAIT_MAX_MS}`);
+  return {maxWaitMs};
+}
 const repoPart=/^[A-Za-z0-9_.-]+$/;
 function validRepoName(repo) {
   if(typeof repo!=='string'||repo.split('/').length!==2) return false;
@@ -107,12 +118,13 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(name==='pool'||name==='unknown') fail(`worker name "${name}" is reserved and unsupported`);
     if(!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) fail('invalid worker name');
     if(Object.hasOwn(config??{},'pool')) fail(`${name}.pool is not supported`);
-    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','auto_implementation','max_concurrent','publish','unmediated_effects','worker_push']);
+    object(config,['connections','capabilities','guidance','repos','repo_access','denied_repos','destination','workspaceAllowed','adapter','finish_handoff','pending_wait','auto_implementation','max_concurrent','publish','unmediated_effects','worker_push']);
     // worker_push (v3 Amendment 12): the owner lets Dalan's job guidance tell this worker it may push a branch under its own
     // access. Off unless exactly true; `publish` above no longer grants any guidance and is kept only so old files still load.
     if(config.worker_push!==undefined&&typeof config.worker_push!=='boolean') fail(`${name}.worker_push must be boolean`);
     if(config.publish!==undefined&&!['patch','draft_pr'].includes(config.publish)) fail(`${name}.publish must be "patch" or "draft_pr"`);
     const finishHandoff=parseFinishHandoff(config.finish_handoff,name);
+    const pendingWait=parsePendingWait(config.pending_wait,name);
     if(Object.hasOwn(config,'max_concurrent')&&(!Number.isSafeInteger(config.max_concurrent)||config.max_concurrent<1||config.max_concurrent>8)) fail(`${name}.max_concurrent must be an integer from 1 to 8`);
     if(Object.hasOwn(config,'adapter')&&(typeof config.adapter!=='string'||!Object.hasOwn(ADAPTER_QUALIFICATIONS,config.adapter))) fail(`${name}.adapter must name a qualified adapter: ${Object.keys(ADAPTER_QUALIFICATIONS).join(', ')}`);
     const repoSettings=normalizeRepoSettings(config,name);
@@ -138,7 +150,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
     if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
-    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
+    workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(pendingWait?{pendingWait}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }
   if(!workers.size) fail('workers must not be empty');
