@@ -13,6 +13,7 @@ import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
 const h = await harness('job-delete');
+let passed = false;
 try {
   await h.start();
   const auth = f => ({ 'x-owner-capability': f.owner });
@@ -127,4 +128,5 @@ try {
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');
-} finally { await h.close(); }
+  passed = true;
+} finally { if (passed) h.beginPassedTeardown(); await h.close(); }

@@ -57,7 +57,6 @@ export function childFailureCategory(result) {
   if (code === 'ETIMEDOUT') return 'timeout';
   if (code === 'ENOBUFS') return 'output-too-large';
   if (result?.error) return typeof code === 'string' && /^E[A-Z]+$/.test(code) ? `spawn-${code}` : 'spawn-error';
-  if (result?.signal === 'SIGTERM') return 'timeout';
   if (typeof result?.signal === 'string' && /^SIG[A-Z]+$/.test(result.signal)) return `signal-${result.signal}`;
   if (Number.isInteger(result?.status) && result.status > 0) return `exit-${result.status}`;
   return 'internal';

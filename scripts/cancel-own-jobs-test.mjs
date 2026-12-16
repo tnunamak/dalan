@@ -22,6 +22,7 @@ const sessionBToken = id => derive(id); // CLI/ACP lane, different session label
 const defaultHandleToken = id => derive('ordinary-stdio-work:sg_' + createHash('sha256').update(id).digest('base64url'));
 
 const h = await harness('cancel-own-jobs', { isolatedServiceHome: true });
+let passed = false;
 const assignment = id => ({ schema_version: 1, request_id: id, brief: 'cancel own jobs fixture', inputs: [], expected_output: 'one report', execution_scope: 'read-only' });
 async function submit(id, ownerToken, extra = {}) {
   const r = await h.admin('/submit', { delivery: 'none', owner_token: ownerToken, assignment: assignment(id), ...extra },
@@ -84,7 +85,9 @@ try {
   assert.match(unattributable.body.error, /owner receipt|bridge home that submitted/);
   assert.equal((unattributable.body.error.match(/\./g) || []).length, 1, 'one specific sentence');
   console.log('PASS same-owner cross-session get/cancel, foreign refused, unknown and unattributable named');
+  passed = true;
 } finally {
+  if (passed) h.beginPassedTeardown();
   await h.close();
   delete process.env.DOT_ACP_SECRET_FILE;
 }

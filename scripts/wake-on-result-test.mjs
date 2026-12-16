@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import http from 'node:http';
 import { test, after } from 'node:test';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
@@ -378,6 +379,48 @@ test('wake status is qualified only when the installation is, not merely when th
   assert.equal(s.qualified,false); assert.equal(s.installation.qualified,false); assert.equal(s.reason,'installation_unqualified');
   const isolated=wakeStatus({configDir,dataDir},{...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
   assert.equal(isolated.qualified,true); assert.equal('reason' in isolated,false);
+});
+
+// R-26: `dalan status` and `dalan wake status` read wake from the one bridge answer (`/w2/wake/status`), so an owner
+// is never told wake is off and unpaired by one command while the other says it is on and qualified.
+test('dalan status wake matches dalan wake status, and a failed wake request names its reason',async()=>{
+  const r26Home=path.join(root,'r26-home'), r26Socket=path.join(r26Home,'.local/share/dot-bridge/admin.sock');
+  fs.mkdirSync(path.dirname(r26Socket),{recursive:true,mode:0o700});
+  fs.mkdirSync(path.join(r26Home,'.config/dot-bridge'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(r26Home,'.config/dot-bridge/wake.json'),JSON.stringify({harnesses:{claude:{enabled:true}}}));
+  fs.writeFileSync(path.join(r26Home,'.config/dot-bridge/operator.key'),'fixture-operator-key\n',{mode:0o600});
+  const bridgeWake={live:true,on:true,clarify:false,
+    installation:{paired:true,isolation:'isolated-account',qualified:true},
+    policy:{time_zone:'America/Chicago'},ledger:{wakes_24h:1}};
+  let wakeFails=false;
+  const server=http.createServer((req,res)=>{
+    const send=(code,value)=>{ const body=JSON.stringify(value);
+      res.writeHead(code,{'content-type':'application/json','content-length':Buffer.byteLength(body)}); res.end(body); };
+    if(req.method==='GET'&&req.url==='/w2/wake/status') return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
+    if(req.method==='GET'&&req.url==='/status') return send(200,{configured_workers:{},by_worker:{},effects:null});
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve,reject)=>{ server.once('error',reject); server.listen(r26Socket,resolve); });
+  fs.chmodSync(r26Socket,0o600);
+  const run=args=>new Promise((resolve,reject)=>{
+    const child=spawn(process.execPath,['bin/dalan.mjs',...args],{cwd:repo,
+      env:{...process.env,HOME:r26Home,DALAN_HOME:''},stdio:['ignore','pipe','pipe']});
+    let stdout='',stderr=''; child.stdout.on('data',c=>stdout+=c); child.stderr.on('data',c=>stderr+=c);
+    child.once('error',reject); child.once('close',code=>resolve({code,stdout,stderr}));
+  });
+  try {
+    const status=await run(['status','--json']); assert.equal(status.code,0,status.stderr);
+    const wakeOnly=await run(['wake','status','--json']); assert.equal(wakeOnly.code,0,wakeOnly.stderr);
+    const statusWake=JSON.parse(status.stdout).wake, wakeWake=JSON.parse(wakeOnly.stdout);
+    for(const field of ['enabled','qualified','installation','policy','ledger'])
+      assert.deepEqual(statusWake[field],wakeWake[field],`status wake.${field} matches wake status`);
+    assert.equal(statusWake.enabled,true); assert.equal(statusWake.qualified,true);
+    wakeFails=true;
+    const down=await run(['status','--json']); assert.equal(down.code,0,down.stderr);
+    const downWake=JSON.parse(down.stdout).wake;
+    assert.equal(downWake.enabled,false); assert.equal(downWake.qualified,false);
+    assert.equal(downWake.reason,'bridge_status_unavailable','a failed wake request names its reason, not a silent unpaired null set');
+  } finally { await new Promise(resolve=>server.close(resolve)); }
 });
 
 // The help states the ledger's continuation caps and names no caps file.

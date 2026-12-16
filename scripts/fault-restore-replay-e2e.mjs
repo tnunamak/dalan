@@ -10,6 +10,7 @@ import { harness } from './fault-cancel-finish-e2e.mjs';
 // event ID permits deduplication; it does not prove ChatGPT uses such a ledger.
 async function main() {
   const h=await harness('restore-replay');
+  let passed=false;
   let releaseFirst;
   try {
     await h.start();
@@ -123,6 +124,7 @@ async function main() {
     assert.equal((await h.ownerGet(f)).claim.claim_id,claim.claim_id,'owner get changed claim identity');
     assert.equal(row.status,'finished');
     console.log('PASS DB-only restore with ACK suppresses callback replay; loss of both DB and ACK replays once (at-least-once); stale-claim fencing and terminal owner-wake preservation');
-  } finally {releaseFirst?.();await h.close();}
+    passed=true;
+  } finally {if(passed)h.beginPassedTeardown();releaseFirst?.();await h.close();}
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

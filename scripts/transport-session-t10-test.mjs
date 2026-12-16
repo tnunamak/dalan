@@ -141,5 +141,6 @@ test('ending one worker session leaves acknowledged, lost-reply and unfinished w
     assert.equal(stillTwo.status,'claimed');
     // Nothing anywhere was closed as a lost session.
     assert.equal(db(d=>d.prepare("SELECT count(*) n FROM reports WHERE summary LIKE 'worker_session_lost:%' OR summary LIKE 'lease_expired_repeatedly:%'").get().n),0);
+    h.beginPassedTeardown();
   } finally { await h.close(); }
 });

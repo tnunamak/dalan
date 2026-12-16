@@ -54,6 +54,7 @@ test('two installations keep independent positions over HTTP',async t=>{
   assert.equal(f.rows('w2_inbox_positions'),1);
   await f.h.stop();await f.h.start(); // positions are durable
   assert.equal((await f.page('install-1')).body.position,first.body.through);
+  f.h.beginPassedTeardown();
 });
 
 test('an ack from another binding is refused',async t=>{
@@ -71,6 +72,7 @@ test('an ack from another binding is refused',async t=>{
   assert.equal(noOwner.status,400);
   assert.equal(f.rows('w2_inbox_positions'),0,'no refused acknowledgement moved a position');
   assert.equal((await f.page('install-1')).body.position,0);
+  f.h.beginPassedTeardown();
 });
 
 test('paging and acking never enqueue a notification',async t=>{
@@ -83,6 +85,7 @@ test('paging and acking never enqueue a notification',async t=>{
   assert.equal((await f.page('install-1')).body.hasMore,false);
   assert.equal(f.rows('notifications'),before);
   assert.equal(f.rows('continuing_events'),events);
+  f.h.beginPassedTeardown();
 });
 
 // Walk one installation to the end, acknowledging every page; returns everything each page showed.
@@ -114,6 +117,7 @@ test('a bad source row is parked with a durable reason and later items still pag
   const other=(await f.page('install-2',{kind:'result_accepted',limit:'64'})).body;
   assert.deepEqual(other.gaps.map(g=>[g.sequence,g.reason]),[[f.poison,'w2_inbox_unprojectable_event']]);
   assert.equal(other.events.length,2);
+  f.h.beginPassedTeardown();
 });
 
 test('pages replay one job in its own event order, apart from another job, and a forged read mark is refused',async t=>{
@@ -151,6 +155,7 @@ test('pages replay one job in its own event order, apart from another job, and a
   // A fact kind can be the filter, and then only that fact shows.
   const facts=await walk(f,'install-3',{kind:'provider_timeout'});
   assert.deepEqual(facts.events.map(e=>e.kind),['provider_timeout']);
+  f.h.beginPassedTeardown();
 });
 
 test('every parked row stays listed at page size 1, and the owner counts each parked event once',async t=>{
@@ -167,6 +172,7 @@ test('every parked row stays listed at page size 1, and the owner counts each pa
   await walk(f,'install-2',{kind:'result_accepted'});
   assert.equal(f.h.inspect(s=>s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE disposition='parked'").get().n),6,'three readers each parked both rows');
   assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),2,'one count per parked event');
+  f.h.beginPassedTeardown();
 });
 
 test('past the parked bound a page lists the oldest parked rows in order and says the list is cut',async t=>{
@@ -180,4 +186,5 @@ test('past the parked bound a page lists the oldest parked rows in order and say
   assert.equal(p.parked_truncated,true);
   assert.equal(f.rows('w2_inbox_dispositions')>PARKED_LIST_LIMIT,true,'every parked row is kept in the ledger');
   assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),PARKED_LIST_LIMIT+1,'and counted for the owner');
+  f.h.beginPassedTeardown();
 });

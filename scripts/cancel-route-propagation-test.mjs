@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
 const h=await harness('cancel-route-propagation');
+let passed=false;
 try {
   await h.start();
   const auth=f=>({'x-owner-capability':f.owner});
@@ -50,4 +51,5 @@ try {
   assert.ok(row('SELECT cancelled_at FROM assignments WHERE request_id=?',v1.id).cancelled_at,'the plain cancel route cancels a claimed job');
 
   console.log('PASS cancel routes: the withdraw routes (legacy and /owner/v1/job/withdraw) use cancel-if-queued, and a claimed job is never cancelled by them');
-} finally { await h.close(); }
+  passed=true;
+} finally { if(passed)h.beginPassedTeardown(); await h.close(); }

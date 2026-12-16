@@ -26,5 +26,6 @@ test('owner v1 routes reuse job authority and preserve withdrawal and legacy beh
     const first=await h.admin('/owner/v1/job/withdraw',withdrawal,good);
     const again=await h.admin('/owner/v1/job/withdraw',withdrawal,good);
     assert.equal(first.status,200);assert.equal(first.body.disposition,'withdrawn_while_queued');assert.deepEqual(again.body,first.body);
+    h.beginPassedTeardown();
   }finally{await h.close();}
 });

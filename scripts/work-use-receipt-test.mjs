@@ -92,6 +92,7 @@ test('record use: typed receipt, exact retry returns the original, wrong owner r
     assert.notEqual(denied.status, 200);
     assert.equal(h.inspect(s => s.db.prepare('SELECT count(*) n FROM requester_use_receipts').get().n), 2);
     assert.equal(h.inspect(s => s.latestDecision(first).decision), 'applied');
+    h.beginPassedTeardown();
   } finally { await h.close(); }
 });
 
@@ -117,6 +118,7 @@ test('CS-24: a claim holder whose connection was revoked is recorded once, and t
     assert.equal(outcome.events.length, 1);
     assert.equal(outcome.events[0].claim_id, outcome.claim_id);
     assert.equal(outcome.events[0].reason, 'connection_not_live');
+    h.beginPassedTeardown();
   } finally { await h.close(); }
 });
 

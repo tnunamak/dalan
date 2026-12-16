@@ -26,9 +26,22 @@ test('child failure categories come only from spawnSync result fields', () => {
   assert.equal(childFailureCategory({ ...noisy, error: { code: 'ENOENT' }, status: null, signal: null }), 'spawn-ENOENT');
   assert.equal(childFailureCategory({ ...noisy, error: { code: 'not a code!' }, status: null, signal: null }), 'spawn-error');
   assert.equal(childFailureCategory({ ...noisy, error: null, status: null, signal: 'SIGKILL' }), 'signal-SIGKILL');
-  assert.equal(childFailureCategory({ ...noisy, error: null, status: null, signal: 'SIGTERM' }), 'timeout');
+  assert.equal(childFailureCategory({ ...noisy, error: null, status: null, signal: 'SIGTERM' }), 'signal-SIGTERM');
   assert.equal(childFailureCategory({ ...noisy, error: null, status: 3, signal: null }), 'exit-3');
   assert.equal(childFailureCategory({ ...noisy, error: null, status: 0, signal: null }), 'internal');
+});
+
+test('a real spawnSync timeout categorizes as timeout', () => {
+  const result = spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { timeout: 300 });
+  assert.equal(result.error?.code, 'ETIMEDOUT');
+  assert.equal(childFailureCategory(result), 'timeout');
+});
+
+test('a child stopped by an outside SIGTERM categorizes as signal-SIGTERM', () => {
+  const result = spawnSync(process.execPath, ['-e', "process.kill(process.pid, 'SIGTERM')"], { timeout: 10000 });
+  assert.equal(result.signal, 'SIGTERM');
+  assert.equal(result.error, undefined);
+  assert.equal(childFailureCategory(result), 'signal-SIGTERM');
 });
 
 test('FAIL line names phase and category and omits sentinel and secret', () => {

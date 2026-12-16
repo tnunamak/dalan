@@ -15,6 +15,7 @@ import { test } from 'node:test';
 import { ClockedBridge } from './w6a-clocked-bridge.mjs';
 import { resolveContinuingWorker } from '../src/workers.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { spawn } from 'node:child_process';
 
 const MIN = 60000;
 const job = (id, validUntil) => JSON.stringify({ schema_version: 1, request_id: id, brief: 'Name one colour.', inputs: [], expected_output: 'One word',
@@ -135,4 +136,52 @@ test('a pin outranks capacity: the pinned worker is kept even when another worke
   assert.throws(() => resolveContinuingWorker({ pin: 'beta', boundTarget: 'alpha', candidates: [free] }), error => error.continuing_selection_code === 'continuing_worker_conflict',
     'a job already bound to a worker is not re-pinned elsewhere');
   assert.equal(resolveContinuingWorker({ boundTarget: 'alpha', candidates: [free] }), 'alpha', 'a bound job stays bound');
+});
+
+test('R-15: the submit preview carries the pickup_warning and writes no worker_modes', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-preview-'));
+  const bridge = new ClockedBridge(root, { alpha: {} });
+  t.after(async () => { await bridge.stop(); fs.rmSync(root, { recursive: true, force: true }); });
+  await bridge.start();
+  await bridge.pair('alpha');
+  const modes = () => bridge.sql('SELECT * FROM worker_modes ORDER BY worker').map(r => ({ ...r }));
+  const before = modes();
+  const preview = await new Promise((resolve, reject) => {
+    const data = JSON.stringify({ assignment: JSON.parse(job('req_r15_preview')), owner_token: 'owner-r15-preview', delivery: 'none', consumer: 'owner-digest', dry_run: true });
+    const req = http.request({ socketPath: adminSocketPath(bridge.data), path: '/submit-preview', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data), 'x-owner-capability': 'owner-r15-preview', 'x-operator-key': fs.readFileSync(path.join(bridge.config, 'operator.key'), 'utf8').trim() } },
+    res => { let text = ''; res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text || '{}') })); });
+    req.on('error', reject); req.end(data);
+  });
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.equal(preview.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(preview.body));
+  assert.equal(preview.body.pickup_warning.worker, 'alpha');
+  assert.deepEqual(modes(), before, 'preview must not write worker_modes');
+  assert.deepEqual(rows(bridge), [], 'preview stores nothing');
+});
+
+test('R-15: a legacy unnamed submit to the unevidenced default worker is queued with the pickup_warning', async t => {
+  const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6a-pin-legacy-'));
+  const home = path.join(root, 'home'), config = path.join(home, '.config/dot-bridge'), data = path.join(home, '.local/share/dot-bridge');
+  fs.mkdirSync(config, { recursive: true, mode: 0o700 }); fs.mkdirSync(data, { recursive: true, mode: 0o700 });
+  // No workers.json: the legacy profile, where submitTarget returns undefined and the job goes to the default worker.
+  const repoRoot = path.resolve(new URL('..', import.meta.url).pathname);
+  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repoRoot,
+    env: { HOME: home, PATH: process.env.PATH, DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1', DALAN_BIND_HOST: '127.0.0.1', DALAN_LEGACY_PROFILE: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => { if (child.exitCode === null) { child.kill('SIGTERM'); await new Promise(r => child.once('exit', r)); } fs.rmSync(root, { recursive: true, force: true }); });
+  let out = '', errors = '', port;
+  child.stdout.on('data', b => { out += b; port = Number(/MCP listening on [^\n]+:(\d+)/.exec(out)?.[1]); });
+  child.stderr.on('data', b => { errors += b; });
+  if (!port && child.exitCode === null) await new Promise(r => { child.stdout.on('data', () => { if (port) r(); }); child.once('exit', r); });
+  assert.ok(port, errors);
+  const reply = await new Promise((resolve, reject) => {
+    const bytes = JSON.stringify({ assignment: JSON.parse(job('req_r15_legacy')), owner_token: 'owner-r15-legacy', delivery: 'none', execution: 'none', consumer: 'owner-digest' });
+    const req = http.request({ socketPath: path.join(data, 'admin.sock'), path: '/submit', method: 'POST', headers: { 'content-type': 'application/json' } },
+      res => { let body = ''; res.on('data', b => { body += b; }); res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) })); });
+    req.on('error', reject); req.end(bytes);
+  });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.pickup_warning?.code, 'worker_not_listening', JSON.stringify(reply.body));
+  assert.equal(reply.body.pickup_warning.worker, 'dot');
 });

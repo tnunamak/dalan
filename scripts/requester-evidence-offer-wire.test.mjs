@@ -45,5 +45,6 @@ test('offer CLI returns matching durable IDs and a typed refusal before creating
     const repeat=JSON.parse((await offer('Evidence.md')).stdout);
     assert.equal(repeat.subagent_id,reply.subagent_id);
     assert.equal(repeat.duplicate,true);
+    h.beginPassedTeardown();
   }finally{await h.close();}
 });

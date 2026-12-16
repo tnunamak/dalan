@@ -30,6 +30,7 @@ export async function withDisposableNativeBridge(caller, exercise) {
   const socket=adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge'));
   const env=fixtureEnv(h.home,{DALAN_HOME:h.home,DOT_ACP_SOCKET:socket,DOT_ACP_SECRET_FILE:join(h.home,'synthetic-capability')});
   const open=new Set();
+  let passed=false;
   async function client(socketPath=socket) {
     // The only negative target is a non-existent socket inside this same fixture.
     if(socketPath!==socket&&socketPath!==join(h.home,'wrong.sock'))throw Error('fixture endpoint not allowed');
@@ -52,10 +53,13 @@ export async function withDisposableNativeBridge(caller, exercise) {
     await h.start();
     // Assert the actual owned admin socket is serving, not a loopback echo.
     assert.equal((await h.admin('/status')).status,200);
-    return await exercise({caller,home:h.home,env,client,complete,hasJob:id=>h.inspect(s=>s.hasAssignment(id)),
+    const result=await exercise({caller,home:h.home,env,client,complete,hasJob:id=>h.inspect(s=>s.hasAssignment(id)),
       wrongSocket:join(h.home,'wrong.sock')});
+    passed=true;
+    return result;
   }finally{
     await Promise.allSettled([...open].map(c=>c.close()));
+    if(passed)h.beginPassedTeardown();
     await h.close();
   }
 }

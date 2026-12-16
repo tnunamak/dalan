@@ -6,6 +6,7 @@ import { defaultPath } from '../src/paths.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
 const h=await harness('narrow-supersede');
+let passed=false;
 let waitingRequest,deadline;
 try {
   await h.start();
@@ -54,6 +55,8 @@ try {
   assert.match(claimed.error,/assignment cancelled/);
   h.inspect(s=>assert.ok(!s.get(T.id).claim));
   console.log('PASS H1 owner checks, immutable retry, attached target waiter and later claim fence');
+  passed=true;
 } finally {
+  if(passed)h.beginPassedTeardown();
   clearTimeout(deadline);waitingRequest?.destroy();await h.close();
 }

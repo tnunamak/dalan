@@ -5,6 +5,7 @@ import { harness } from './fault-cancel-finish-e2e.mjs';
 import { w1Live } from '../src/w1-chooser.mjs';
 
 const h=await harness('narrow-supersede-cap');
+let passed=false;
 try {
   await h.start();
   const A=h.fixture(),P=h.fixture(),R=h.fixture(),R1=h.fixture(),R2=h.fixture();
@@ -54,4 +55,5 @@ try {
   }
   console.log('PASS waiting caller HTTP preview, admission, cap and boolean validation');
   console.log('PASS H2 at-cap replacement over HTTP (refuse_defer, preview, defer_queued), forged target token, plain at-cap refusal, two concurrent replacements');
-} finally { await h.close(); }
+  passed=true;
+} finally { if(passed)h.beginPassedTeardown(); await h.close(); }

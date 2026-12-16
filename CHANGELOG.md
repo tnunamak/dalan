@@ -2,6 +2,16 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.88
+
+A worker's slot is freed when a job stops doing real work, so a silent job no longer blocks new work for hours. `dalan status` and `dalan wake status` now agree about wake, and unnamed work always prefers a worker that is listening.
+
+- **Slots follow real work.** A claim keeps its worker slot only while the worker does work on it: the claim itself, a successful workspace call, changed progress, or a bridge-run check. Reading the job or polling no longer keeps it alive. The limit is set per worker with `worker_claim_silence_ms` in `limits.json`; a worker without a value has no silence limit.
+- **Sending work.** Unnamed work always prefers a listening worker, and a preview warns as the real send does. After the 0.9.84 cutover, the owner is told about old jobs that can never run.
+- **Wake.** `dalan status` reads wake from the bridge, the same source as `dalan wake status`, so the two no longer disagree.
+- **Live trials.** A live-trial dry run reports an outside stop as a signal, not a timeout.
+- The database stays at schema 88. 0.9.88 adds two nullable claims columns (last substantive progress, and a declared expected end that nothing sets yet), which 0.9.87 ignores (it names its columns on every write), so going back to 0.9.87 needs no restore.
+
 ## 0.9.87
 
 Workers can push their own branches when the owner allows it, work goes only to workers that are listening, and a woken session is one the bridge can actually reach. Jobs that can never start are refused when you send them, and the computer that runs checks clears out old dependency copies on its own.

@@ -41,6 +41,7 @@ try {
   assert.throws(()=>new AckLedger(corrupt),/unavailable|integrity/i,'corrupt proof ledger fails closed');
 
   const h=await harness('uncertainty-age');
+  let passed=false;
   try {
     await h.start(); const f=h.fixture(); await h.submit(f);
     const claim=await h.tool('claim',{request_id:f.id,claimant:'age-test',acquisition_id:'age-test-run'});
@@ -131,6 +132,7 @@ try {
     const restarted=new Store(h.dbPath,{now:()=>now});
     assert.equal(restarted.get(f.id).delivery.find(n=>n.kind==='t3').state,'uncertain_terminal','terminal state survives restart');
     restarted.db.close();
-  } finally { await h.close(); }
+    passed=true;
+  } finally { if(passed)h.beginPassedTeardown(); await h.close(); }
   console.log('PASS webhook/T3 ACK matching, body/target binding, fail-closed ledger, slow single-flight manual probe, bounded periodic lookup, age threshold, durable release, gate release and terminal no-retry');
 } finally { await rm(dir,{recursive:true,force:true}); }

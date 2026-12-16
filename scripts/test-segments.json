@@ -832,6 +832,7 @@
   "node --test scripts/w3-publication-binding-test.mjs",
   "node --test src/decision-question-turn-back.test.mjs",
   "node --test src/w1-held-notice.test.mjs",
+  "node --test src/w1-legacy-stranded.test.mjs",
   "node --test src/inbox-read-budget.test.mjs",
   "node scripts/silence-not-capacity-test.mjs",
   "node --test scripts/dry-run-failure-test.mjs",

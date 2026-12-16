@@ -34,7 +34,7 @@ function fixture({outside=false,declared='legacy',resumeIdleMs}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const {unmediatedEffects:_,...dot}=LEGACY_PROFILE.workers.get('dot');
   const workers=declared==='legacy'?undefined:{...LEGACY_PROFILE,workers:new Map([['dot',declared==='undeclared'?dot:{...dot,unmediatedEffects:declared}]])};
-  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:base,...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
+  const s=new Store(join(home,`s${n++}.db`),{now:()=>clock.now,capacity:2,limits:{...base,workerClaimSilenceMs:{dot:HOUR}},...(workers?{workers}:{}),...(resumeIdleMs?{resumeIdleMs}:{})});
   if(outside) grantTool(s,'fixture_publish','command');
   // A bridge start counts as activity; start the fixture clock after it.
   s.startedMs=clock.now-HOUR;
@@ -405,4 +405,25 @@ test('cancelling a running job of an undeclared worker holds its run', ()=>{
   submit(s,'cancel-undeclared'); claim(s,'cancel-undeclared','acq-first');
   s.cancel('cancel-undeclared','owner stop');
   assert.equal(hold(s,'cancel-undeclared').fence_refused,'worker_unmediated_effects_undeclared'); assert.equal(lane(s),1);
+});
+
+test('a held return earns one silence interval, and bare repeats do not extend it', ()=>{
+  const {s,clock}=fixture({outside:true});
+  submit(s,'bounded'); const c=expire(s,clock,'bounded'); s.sweepStaleLeases();
+  const back=claim(s,'bounded','acq-first'); // the legitimate held return, at T
+  assert.equal(back.claim_id,c.claim_id); assert.equal(back.duplicate,true);
+  assert.equal(hold(s,'bounded').resolution,'holder_returned');
+  const resumes=()=>s.db.prepare("SELECT at FROM lifecycle_events WHERE request_id='bounded' AND type='claimed' AND reason='resume' ORDER BY rowid").all();
+  assert.equal(resumes().length,1,'the return records exactly one resume');
+  assert.equal(s.db.prepare('SELECT last_successful_work_at FROM claims WHERE request_id=?').get('bounded').last_successful_work_at,null,'returning is not stamped as work');
+  const row=()=>s.db.prepare('SELECT * FROM claims WHERE request_id=?').get('bounded');
+  const resumeAt=resumes()[0].at;
+  clock.now+=30*MIN;
+  assert.equal(claim(s,'bounded','acq-first').duplicate,true,'a bare repeat claim within the interval');
+  assert.equal(resumes().length,1,'the bare repeat records no new resume'); assert.equal(resumes()[0].at,resumeAt,'and does not move the baseline');
+  clock.now+=29*MIN; // T+59min: still inside the one interval the return earned
+  assert.equal(s.silenceExpired(row()),false,'the returned run keeps its slot for one interval');
+  clock.now+=2*MIN; // T+61min: the interval is over; the T+30 bare repeat did not extend it to T+90
+  assert.equal(s.silenceExpired(row()),true,'one interval only, then silence expires again');
+  assert.deepEqual(s.sweepStaleLeases().held,['bounded'],'and the sweep holds it again');
 });

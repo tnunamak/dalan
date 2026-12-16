@@ -256,6 +256,20 @@ async function checkAlertsNow(store,log,ownerAttention) {
     if(await send('Dalan attention',message,`alert:held_stop_unproved:${h.request_id}:${h.claim_id}:${h.epoch}:${h.held_at}`)) store.markStopUnprovedHoldsAlerted([h]);
     else store.deferStopUnprovedHoldAlert(h);
   }
+  // R-13b: a queued legacy job stranded by the cutover will never be granted; tell the owner once per job (ids only).
+  // The alert_episodes row remembers delivery; a declined send defers the retry, as held_stop_unproved does.
+  for(const job of store.strandedLegacyJobs()) {
+    const condition=`legacy_stranded:${job.request_id}`;
+    if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
+    const retryKey=`legacy_stranded_alert_retry:${job.request_id}`;
+    const retryAfter=Number(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(retryKey)?.value??0);
+    if(retryAfter>store.nowMs())continue;
+    const message=`legacy_stranded: job ${job.request_id} was queued before the cutover with no named consumer, so it will never be granted. Cancel it, or resubmit it with a named consumer.`;
+    if(await send('Dalan attention',message,`alert:legacy_stranded:${job.request_id}`)) {
+      store.db.prepare('INSERT INTO alert_episodes(condition,active,started_at,last_change_at,attention_sent_at) VALUES(?,0,NULL,?,?) ON CONFLICT(condition) DO UPDATE SET attention_sent_at=excluded.attention_sent_at').run(condition,store.stamp(),store.stamp());
+      store.db.prepare('DELETE FROM bridge_state WHERE key=?').run(retryKey);
+    } else store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(retryKey,String(store.nowMs()+600000));
+  }
   // v3 Amendment 12 item 3a: a job whose guidance let the worker push keeps its lane held (the fence is never proof of no outside effect).
   // Once that lane has been held past the cooling floor, tell the owner once per hold episode. Ids, times and the retire route only.
   for(const lane of store.pendingWorkerPushHeldAlerts()) {

@@ -48,7 +48,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode } from './worker-mode.mjs';
+import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
 import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship } from './workers.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -3036,6 +3036,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const kind=typeof body.meta?.task_kind==='string'?body.meta.task_kind:payload.execution_scope;
       const priority=body.background===true?'background':'normal';
       const refusals=new Map();
+      const candidateModes=new Map();
       let unavailableCandidate=false;
       const candidate=(name,rank=false)=>{
         try{
@@ -3065,7 +3066,9 @@ const adminServer=http.createServer(async(req,res)=>{
             unavailableCandidate=true;
             return null;
           }
-          const evidenced_mode=refreshWorkerMode(store.db,name,store.nowMs()).evidenced_mode;
+          const mode=url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,name,store.nowMs()):refreshWorkerMode(store.db,name,store.nowMs());
+          candidateModes.set(name,mode);
+          const evidenced_mode=mode.evidenced_mode;
           if(!rank)return {worker:name,evidenced_mode};
           const forecast=store.admissionAnswer(name,kind,priority,{callerWaiting:body.caller_waiting===true});
           return {worker:name,evidenced_mode,free_lanes:store.holdingBreak(name)?0:Math.max(...principals.map(p=>store.freeLanes(p.subject,name,redeliveryLimits.laneCapacity,claimCapacity))),
@@ -3121,11 +3124,18 @@ const adminServer=http.createServer(async(req,res)=>{
       // R-15 (audit ruling 12-15): an unpinned offer whose chosen worker has no evidence it is listening is still admitted and queued
       // (a fresh install's worker has not pulled yet), but the reply says so, so the wait is never silent. Pinned offers are unchanged.
       let pickupWarning=null;
-      if(!retry&&body.worker===undefined&&target!==undefined&&!routingBinding){
-        const mode=refreshWorkerMode(store.db,target,store.nowMs());
-        if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
-          pickupWarning={code:'worker_not_listening',worker:target,evidenced_mode:mode.evidenced_mode,
-            message:`Queued for ${target}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
+      // The effective target: on a legacy profile submitTarget returns undefined and the job goes to the default worker,
+      // so warn for that effective target too. A preview reads the mode without writing worker_modes.
+      const effectiveTarget=target??'dot';
+      if(!retry&&body.worker===undefined&&!routingBinding){
+        try{
+          const mode=candidateModes.get(effectiveTarget)??(url.pathname==='/submit-preview'?readOnlyWorkerMode(store.db,effectiveTarget,store.nowMs()):refreshWorkerMode(store.db,effectiveTarget,store.nowMs()));
+          if(mode.evidenced_mode!=='push'&&mode.evidenced_mode!=='poll')
+            pickupWarning={code:'worker_not_listening',worker:effectiveTarget,evidenced_mode:mode.evidenced_mode,
+              message:mode.declared_mode==='manual'||mode.evidenced_mode==='manual'
+                ?`Queued for ${effectiveTarget}, which is declared manual, so nothing shows it will pick this up unattended. Start that worker, or name it explicitly if a person will run it.`
+                :`Queued for ${effectiveTarget}, which has no pickup evidence yet (no verified subscription and no repeated pulls), so nothing shows it will pick this up. Start that worker so it subscribes or pulls, or name a worker explicitly.`};
+        }catch{ /* fail open: a mode read that throws never blocks or warns on an admitted offer */ }
       }
       if(!retry) assertTarget(workers,target??'dot');
       if(existingRequest) {
@@ -3248,7 +3258,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{})});
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
