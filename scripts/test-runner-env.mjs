@@ -26,8 +26,15 @@ export function testRunnerEnv(root, base = process.env) {
   if (existsSync(preload)) flags.push(`--import=${JSON.stringify(preload)}`);
   const options = [base.NODE_OPTIONS, ...flags.filter(flag => !base.NODE_OPTIONS?.includes(flag))]
     .filter(Boolean).join(' ');
+  // A bridge sandbox may carry node only at its absolute path (/runtime/node), with no PATH entry
+  // for it, while each listed segment and each npm script runs a bare `node`. The running node's
+  // directory goes first, so those children run this same node; applying it twice changes nothing.
+  const nodeDir = path.dirname(process.execPath);
+  const PATH = [nodeDir, ...(base.PATH ?? '').split(path.delimiter).filter(entry => entry && entry !== nodeDir)]
+    .join(path.delimiter);
   return {
     ...base,
+    PATH,
     NODE_OPTIONS: options,
     // Tests are scripts, not agent sessions: a submit must name its consumer, and the suite
     // names one for all of them. A test that checks the refusal clears this variable itself.
@@ -37,7 +44,8 @@ export function testRunnerEnv(root, base = process.env) {
 
 /** Apply testRunnerEnv to `env` in place, for a runner whose children inherit its environment. */
 export function applyTestRunnerEnv(root, env = process.env) {
-  const { NODE_OPTIONS, DALAN_CONSUMER } = testRunnerEnv(root, env);
+  const { PATH, NODE_OPTIONS, DALAN_CONSUMER } = testRunnerEnv(root, env);
+  env.PATH = PATH;
   env.NODE_OPTIONS = NODE_OPTIONS;
   env.DALAN_CONSUMER = DALAN_CONSUMER;
   return env;

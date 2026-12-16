@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { testRunnerEnv } from './test-runner-env.mjs';
 
@@ -47,6 +48,32 @@ const verify = spawnSync(process.execPath, ['scripts/verify-check.mjs', 'scripts
 assert.equal(verify.status, 0,
   `verify-check path failed a listed test CI passes:\n${verify.stdout.slice(-2000)}${verify.stderr.slice(-2000)}`);
 assert.match(verify.stdout, /VERIFY PASS/);
+// The bridge sandbox may carry node only at its absolute path (/runtime/node), with no PATH entry
+// for it, while each listed segment and each npm script runs a bare `node`. The shared environment
+// puts the running node's directory first on PATH, so the listed test still finds that node.
+// A PATH with every command of the caller's PATH except node.
+const nodeless = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-nodeless-'));
+try {
+  const linked = new Set();
+  for (const dir of (clean.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    // The first PATH entry wins, as in a shell lookup; a dangling link still takes its name.
+    for (const name of names) if (!/^node(js)?$/.test(name) && !linked.has(name))
+      { linked.add(name); fs.symlinkSync(path.join(dir, name), path.join(nodeless, name)); }
+  }
+  const noNode = { ...clean, PATH: nodeless };
+  assert.notEqual(spawnSync('/bin/sh', ['-c', 'command -v node'], { env: noNode }).status, 0, 'the nodeless PATH still finds node');
+  const pathless = spawnSync(process.execPath, ['scripts/verify-check.mjs', 'scripts/claim-epoch-test.mjs'],
+    { cwd: root, env: noNode, encoding: 'utf8', timeout: 300_000 });
+  assert.equal(pathless.status, 0,
+    `verify-check did not find node on a PATH without it:\n${pathless.stdout.slice(-2000)}${pathless.stderr.slice(-2000)}`);
+  assert.match(pathless.stdout, /VERIFY PASS/);
+} finally { fs.rmSync(nodeless, { recursive: true, force: true }); }
+const nodeDir = path.dirname(process.execPath);
+assert.equal(testRunnerEnv(root, { PATH: '/x' }).PATH.split(path.delimiter)[0], nodeDir, 'node directory is not first on PATH');
+assert.equal(testRunnerEnv(root, testRunnerEnv(root, { PATH: '/x' })).PATH, testRunnerEnv(root, { PATH: '/x' }).PATH,
+  'PATH is not idempotent');
 
 // An unlisted file is refused, not run some other way.
 const unlisted = spawnSync(process.execPath, ['scripts/verify-check.mjs', 'scripts/no-such-test.mjs'],
