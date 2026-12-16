@@ -915,7 +915,7 @@ const tools = [
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
-  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
+  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut. Optional expected_end (ISO timestamp) declares when this work is expected to end.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool,expected_end:{type:'string',maxLength:64}},['request_id','claim_id','note']) },
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
   // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
@@ -942,7 +942,7 @@ if(batchClaimProfile) {
   const claim=tools.find(item=>item.name==='claim');
   claim.description+=' Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.';
   const progress=tools.find(item=>item.name==='progress');
-  progress.description='Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim.';
+  progress.description='Append progress. A note over 4096 bytes is cut. A note that starts with BLOCKED: or QUESTION: only notifies the owner; it is not a question the requester can answer. To ask the requester, call ask_question, then release your claim. Optional expected_end (ISO timestamp) declares when this work is expected to end.';
   const list=tools.find(item=>item.name==='list_pending');
   list.description+=' Declare free_slots reserved by your local executor, including zero if it cannot start work.';
   list.inputSchema.properties.free_slots={type:'integer',minimum:0,maximum:maxBatchPull};
@@ -2339,7 +2339,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         catch { /* Telemetry never changes a tool result. */ }
       }
       const beforeProgress=!strictJob?store.liveHeldClaim(requestId,claimId,subject,worker):null;
-      const receipt=store.progress(requestId,claimId,note,subject,a.blocker===true,worker,null,commandContext('progress',{note,blocker:a.blocker===true}),connectionId);
+      const progressCtx=commandContext('progress',{note,blocker:a.blocker===true,...(a.expected_end?{expected_end:a.expected_end}:{})});
+      const receipt=store.progress(requestId,claimId,note,subject,a.blocker===true,worker,null,(progressCtx||a.expected_end?{...(progressCtx??{}),...(a.expected_end?{expected_end:a.expected_end}:{})}:undefined),connectionId);
       if(dispatchClaim?.last_progress_at===null) {
         try { phaseTrace.progress({requestId,claimId,claimedAt:dispatchClaim.claimed_at,first:true,note}); }
         catch { /* Telemetry never changes a tool result. */ }
