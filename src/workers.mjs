@@ -826,9 +826,18 @@ export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllow
     if(availabilityHint)detail.push(availabilityHint);
     fail('no_eligible_worker','No configured worker is currently eligible for this request.',detail.join('; ')||undefined);
   }
+  // R-15 (silence is not capacity): while any candidate has evidence it is listening, an unpinned offer never selects a worker
+  // with none. Candidates carry evidenced_mode from worker_modes
+  // (push = verified subscription, poll = repeated pulls); manual/unknown are not
+  // evidence. A candidate with no evidenced_mode field is a caller that already
+  // checked eligibility itself. Pinned and bound targets above are unchanged.
+  // Audit ruling 12-15: when no candidate has that evidence (a fresh install whose worker has not pulled yet), the offer is still
+  // admitted to the best-ranked candidate, and the submit reply carries a pickup_warning (server /submit) instead of a refusal.
+  const listening=candidates.filter(c=>c.evidenced_mode===undefined||c.evidenced_mode==='push'||c.evidenced_mode==='poll');
+  const evidenced=listening.length?listening:candidates;
   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
-  return [...candidates].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
+  return [...evidenced].sort((a,b)=>capacity(b.free_lanes)-capacity(a.free_lanes)||
     score(a.admission_ms)-score(b.admission_ms)||score(a.ahead)-score(b.ahead)||
     (a.worker<b.worker?-1:a.worker>b.worker?1:0))[0].worker;
 }

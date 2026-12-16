@@ -25,3 +25,26 @@ test('the hint neither approves a worker nor replaces the existing selection and
   assert.throws(()=>resolveContinuingWorker({autoAllowed:false,unavailableCandidate:true}),error=>
     error.continuing_selection_code==='worker_pin_required'&&error.continuing_selection_detail===undefined);
 });
+
+test('R-15: an unpinned offer never selects an unevidenced worker',()=>{
+  // Evidenced (poll/push) beats unevidenced even when unevidenced has more free lanes.
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'silent',free_lanes:8,evidenced_mode:'unknown'},
+    {worker:'polling',free_lanes:1,evidenced_mode:'poll'}]}),'polling');
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'manual-one',free_lanes:8,evidenced_mode:'manual'},
+    {worker:'subscribed',free_lanes:1,evidenced_mode:'push'}]}),'subscribed');
+});
+
+test('R-15: with no evidenced worker the offer is still admitted to the best-ranked one (the submit reply warns)',()=>{
+  // Audit ruling 12-15: a fresh install's worker has not pulled yet; refusing would block onboarding.
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'silent',free_lanes:8,evidenced_mode:'unknown'},
+    {worker:'quiet',free_lanes:1,evidenced_mode:'manual'}]}),'silent');
+});
+
+test('R-15: a pinned offer to an unevidenced worker behaves as before',()=>{
+  assert.equal(resolveContinuingWorker({pin:'silent',candidates:[
+    {worker:'silent',free_lanes:8,evidenced_mode:'unknown'},
+    {worker:'polling',free_lanes:1,evidenced_mode:'poll'}]}),'silent');
+});
