@@ -236,6 +236,7 @@
   "node scripts/submit-command-key-test.mjs",
   "node scripts/submit-command-key-http-e2e.mjs",
   "node scripts/claim-epoch-test.mjs",
+  "node scripts/verify-check-test.mjs",
   "node scripts/claim-metadata-redaction-test.mjs",
   "node scripts/claims-admin-e2e.mjs",
   "node scripts/claim-capacity-test.mjs",
