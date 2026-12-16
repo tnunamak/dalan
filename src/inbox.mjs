@@ -188,6 +188,15 @@ export function claimNotices(dir,items,{now=Date.now()}={}) {
   }
   return fresh;
 }
+// The session-start notice after a read that succeeded. A read that ends past the hard cap with nothing new is not
+// silent: the session is told the check was slow and found nothing new, in the same voice as the timeout notice. Within
+// the cap an empty read stays quiet; a slow read that found jobs announces them as usual.
+export const INBOX_SLOW_EMPTY_NOTICE='The inbox check was slow and found nothing new. Run `dalan inbox` to see everything.';
+export function noticeAfterRead(fresh,{nowMs,capMs=INBOX_READ_HARD_CAP_MS}={}) {
+  const items=fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}));
+  if(!fresh.length&&nowMs>=capMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
+  return {notice:formatNotice(fresh),items};
+}
 // One line for every job announced at this session start.
 export function formatNotice(items,{shown=5}={}) {
   if(!items.length) return null;

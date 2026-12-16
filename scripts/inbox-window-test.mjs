@@ -8,7 +8,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {ownerReceiptFile} from '../src/paths.mjs';
-import {INBOX_READ_HARD_CAP_MS,inboxNoticeOutcome} from '../src/inbox.mjs';
+import {INBOX_READ_HARD_CAP_MS,INBOX_SLOW_EMPTY_NOTICE,inboxNoticeOutcome,noticeAfterRead} from '../src/inbox.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
@@ -67,6 +67,16 @@ assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,legacy:true}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:1,legacy:true}),'legacy');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late local read failed')}),'timeout');
+// A read that succeeds but ends past the cap with nothing new is not silent: the session is told the check was
+// slow and found nothing new, in the timeout notice's voice. Within the cap an empty read stays quiet, and a slow
+// read that did find a job still announces the job.
+assert.match(INBOX_SLOW_EMPTY_NOTICE,/inbox check was slow and found nothing new.*dalan inbox/i);
+assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
+assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS+2500}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
+assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS-1}),{notice:null,items:[]});
+const slowFound=noticeAfterRead([{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z',group:'finished_unread'}],{nowMs:INBOX_READ_HARD_CAP_MS});
+assert.match(slowFound.notice,/^Dalan: 1 finished job you have not read: req_slow_but_found/);
+assert.deepEqual(slowFound.items,[{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z'}]);
 try {
   // 0. The session-start notice (`inbox --notice`) is bounded the same way and stays under the hook's 10 s kill.
   // It runs first: a listing by `inbox` marks a job announced, which the notice then skips.
