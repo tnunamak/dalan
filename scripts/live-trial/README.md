@@ -143,6 +143,8 @@ node scripts/live-trial/dry-run.mjs
 
 The script removes its temporary home after every run. It opens no public route, and it does not contact an external connector provider.
 
+If the dry run fails, it prints exactly one `FAIL dry-run phase=<phase> category=<category>` line, with a `child=<script>` token when a child script failed. The category is a closed set derived only from the child's exit status, signal, or spawn error (for example `exit-1`, `timeout`, `output-too-large`, `signal-SIGKILL`, `spawn-ENOENT`), or `assertion`/`internal` for non-child failures. The FAIL line never contains subprocess output or a free-form error message. Cleanup output can follow that line; a cleanup failure after an earlier failure is reported on a separate `cleanup_after_failure:` line so it does not mask the original phase.
+
 ## Wake signal for a hook
 
 For a worker that supports periodic hooks, a hook can run a script without connector credentials. It can poll the public wake signal and wake an agent that then claims through the connector. Save the URL on the bridge computer. Configure the hook on that computer to read the private file; keep the value out of terminal output and logs:
