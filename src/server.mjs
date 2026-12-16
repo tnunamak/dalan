@@ -16,6 +16,7 @@ import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mj
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { PENDING_WAIT_MAX_MS } from './workers.mjs';
+import { handoffSkipMarks } from './handoff-skip.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -1635,13 +1636,19 @@ const nap=(ms,signal)=>new Promise(resolve=>{
 // One handoff per finished claim at a time: a retried finish that arrives while the first is still waiting or
 // claiming queues behind it, then finds the first one's grant instead of taking a second job.
 const handoffsInFlight=new Map();
-// R-33: when a finish ran its handoff, the worker's next list_pending on that connection does not wait again.
-const handoffFinishedAt=new Map();
+// R-33: when a finish's handoff waited for work and found none, the worker's next list_pending on that connection does not
+// wait again. R-33c: only for a worker with pending_wait, and the mark lapses after HANDOFF_SKIP_WINDOW_MS.
+const HANDOFF_SKIP_WINDOW_MS=60000, handoffSkips=handoffSkipMarks({windowMs:HANDOFF_SKIP_WINDOW_MS});
 const pendingWaitKey=principal=>JSON.stringify([principal.worker,principal.subject,principal.builtin?(principal.connection_id??''):null]);
 async function handOffNextJob(args) {
   const key=`${args.principal.worker}\0${args.principal.subject}\0${args.claimId}`;
   while(handoffsInFlight.has(key)) await handoffsInFlight.get(key);
-  const run=runHandoff(args).finally(()=>{ handoffsInFlight.delete(key); handoffFinishedAt.set(pendingWaitKey(args.principal),Date.now()); });
+  const run=runHandoff(args).then(result=>{
+    // Only a handoff that held the finish for a wait and found nothing counts as having waited.
+    if(result?.empty&&args.waitMs>0&&workers.workers.get(args.principal.worker)?.pendingWait)
+      handoffSkips.note(pendingWaitKey(args.principal));
+    return result;
+  }).finally(()=>handoffsInFlight.delete(key));
   handoffsInFlight.set(key,run);
   return run;
 }
@@ -1649,17 +1656,18 @@ async function handOffNextJob(args) {
 // R-33 list_pending wait. Returns null when the caller sent no wait_ms, else the milliseconds waited (0 when not allowed or not
 // needed). It holds no claim, lane or slot and writes no ledger row: it only sleeps in abort-aware slices and re-checks for work,
 // pause and quiesce. One waiter per (worker, subject, connection); a second concurrent call answers at once.
-const pendingWaitsInFlight=new Map(), HANDOFF_SKIP_WINDOW_MS=60000;
+const pendingWaitsInFlight=new Map();
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
   if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
   const {worker}=principal, setting=workers.workers.get(worker)?.pendingWait, key=pendingWaitKey(principal);
-  const finishedAt=handoffFinishedAt.get(key); handoffFinishedAt.delete(key);
   if(!batchClaimProfile||!setting||!principal.scopes.has('dalan.work')||!(Number.isInteger(a.free_slots)&&a.free_slots>0)||
-      (finishedAt!==undefined&&Date.now()-finishedAt<HANDOFF_SKIP_WINDOW_MS)||pendingWaitsInFlight.has(key)) return 0;
+      pendingWaitsInFlight.has(key)) return 0;
   const stop=()=>signal?.aborted||quiescing()||store.paused();
   const ready=()=>store.signalPendingCount(worker)>0||store.hasWakeFor(worker);
   if(stop()||ready()) return 0;
+  // The call would wait now: right after a finish that already waited, it answers at once and uses up the mark.
+  if(handoffSkips.take(key)) return 0;
   const cap=Math.min(a.wait_ms,setting.maxWaitMs), started=Date.now();
   const run=(async()=>{
     for(let left=cap;left>0;left=started+cap-Date.now()) {
