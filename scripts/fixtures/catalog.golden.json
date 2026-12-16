@@ -151,7 +151,7 @@
    },
    {
     "name": "progress",
-    "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.",
+    "description": "Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut. On a changed substantive note, expected_end (ISO timestamp) declares when long quiet work will end; it is capped to the current lease.",
     "inputSchema": {
      "type": "object",
      "properties": {
@@ -167,6 +167,10 @@
       },
       "blocker": {
        "type": "boolean"
+      },
+      "expected_end": {
+       "type": "string",
+       "maxLength": 64
       }
      },
      "required": [

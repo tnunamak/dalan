@@ -427,3 +427,17 @@ test('a held return earns one silence interval, and bare repeats do not extend i
   assert.equal(s.silenceExpired(row()),true,'one interval only, then silence expires again');
   assert.deepEqual(s.sweepStaleLeases().held,['bounded'],'and the sweep holds it again');
 });
+
+test('a held-return cycle on an outside-effect grant is capped like other grants (max_claim_expiries_per_job)', ()=>{
+  const {s,clock}=fixture({outside:true});
+  s.limits={...s.limits,maxClaimExpiriesPerJob:2};
+  submit(s,'cycle'); const c=expire(s,clock,'cycle'); s.sweepStaleLeases();
+  const back=claim(s,'cycle','acq-first'); // first return: inside the cap
+  assert.equal(back.claim_id,c.claim_id); assert.equal(status(s,'cycle'),'claimed');
+  clock.now+=HOUR+MIN; s.sweepStaleLeases();
+  assert.equal(hold(s,'cycle').resolved_at,null,'second expiry holds again');
+  assert.match(refusal(()=>s.progress('cycle',c.claim_id,'back again'))??'',/lease_expired/,'return past the cap revived the claim');
+  assert.equal(status(s,'cycle'),'claimed','past the cap the grant stays held: outside effects, stop unproved');
+  assert.equal(hold(s,'cycle').resolved_at,null,'the capped return does not resolve the hold');
+  assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='cycle' AND type='claimed' AND reason='resume'").get().n,1,'no further resume is recorded past the cap');
+});

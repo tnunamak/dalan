@@ -8,13 +8,14 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 // Modern catalogs advertise the 90-second T3 wait bound and the optional test-file selector; the frozen legacy hash stays unchanged.
 // The stable and questions-v1 pins include the direct checkpoint tool and the release text that points to it.
 // The questions-v1 and protocol-v0 pins include the parked-question wording of the ask and consume tools (678b3aea).
+// The stable, questions-v1 and protocol-v0 pins include progress's optional expected_end argument and its sentence (R-19b/c/d).
 const hashes={
-  'stable/t3-0':'f0f0e055d66087413f2dd0006ae6195cfc8754e70eaf5e115f1749a246e9a01e',
-  'stable/t3-1':'700b92de7f024e99f01bbfd35b21aca93c6dda939543a81911cbbc7eba37c058',
-  'questions-v1/t3-0':'91c148f7b898e9c1fa820e2ba50d3c15b7a3f41da135b2dde8f813da5b8886e0',
-  'questions-v1/t3-1':'266acf2468fc128c1c9d58272e7ebf36376fa033eaf8394d5b124a29298ec118',
-  'protocol-v0/t3-0':'b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c',
-  'protocol-v0/t3-1':'2d8bf8638fe989b811dbf1042d60cf17a1d5b837c4fbbf22eb8bbc5123b9907b',
+  'stable/t3-0':'386c4475945031ec48da3ca0706c66b2f1784446e8a87f578ff1e9957a706a74',
+  'stable/t3-1':'127546e16c12811d77129fb817dbbeb1d7d5d7f948996c4e806af2a4edb4e0e6',
+  'questions-v1/t3-0':'adfb39d7e829db96e56ab64dc7fd18d3ae103a25ea55aac2c6914053c61df30e',
+  'questions-v1/t3-1':'067c20978848af327ecdad5c39d049fa9a103f10aca933b232cf4c1ae796a053',
+  'protocol-v0/t3-0':'7aa779de45cc1940c39895296575b69c794e349be39c3a1bf2d0f00530e93d3d',
+  'protocol-v0/t3-1':'be53b8094f1bc327f9728a89612c821fc47d3874c22f9835e0c3e661a79bbad4',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };

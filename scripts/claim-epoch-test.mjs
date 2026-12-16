@@ -647,6 +647,68 @@ try {
   }
   pass('R-19 P2c: bridge restart earns one interval from store start');
 
+
+  // ---- R-19b/c/d lease holes
+  {
+    // 1: trivially-differing alternating notes are heartbeat, not changed substantive progress
+    const id='req_r19b_trivial',s=open('r19b-trivial',{limits:{...limits,workerClaimSilenceMs:{dot:10*MIN}}});
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    now=began+5*MIN; s.progress(id,grant.claim_id,'working','subject_a');
+    now=began+9*MIN; s.progress(id,grant.claim_id,'working.','subject_a');
+    s.progress(id,grant.claim_id,'Working!','subject_a');
+    s.progress(id,grant.claim_id,'still working','subject_a');
+    s.progress(id,grant.claim_id,'working','subject_a');
+    now=began+20*MIN;
+    assert.deepEqual(s.sweepStaleLeases(),[id],'trivial alternating notes renewed a work-only lease');
+    s.db.close();
+  }
+  {
+    // 3+6: supervised window runs from host admission; no timeout_ms fails closed (no guessed 30min)
+    const id='req_r19b_check_window',s=open('r19b-check-window',{limits:{...limits,workerClaimSilenceMs:{dot:10*MIN}}});
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    const ins=(cid,started,ev)=>s.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)')
+      .run(cid,id,grant.claim_id,'tests','d'.repeat(64),'running',new Date(started).toISOString(),JSON.stringify(ev));
+    // Row created at began, admitted 15min later, 20min timeout: at +25 it is inside admission window, past creation window.
+    ins('chk_late_admit',began,{host:{verified:false,reason:'admitted'},admitted_at:new Date(began+15*MIN).toISOString(),timeout_ms:20*MIN});
+    now=began+25*MIN;
+    assert.equal(s.hasSupervisedCheck(row(s,id)),true,'supervised window did not start at host admission');
+    now=began+36*MIN;
+    assert.equal(s.hasSupervisedCheck(row(s,id)),false,'supervised window outlived admission+timeout');
+    s.db.prepare('DELETE FROM check_jobs').run();
+    ins('chk_no_timeout',began+30*MIN,{host:{verified:false,reason:'admitted'},admitted_at:new Date(began+30*MIN).toISOString()});
+    now=began+36*MIN;
+    assert.equal(s.hasSupervisedCheck(row(s,id)),false,'missing timeout_ms guessed a supervised window');
+    s.db.close();
+  }
+  {
+    // 4: a phase object with no verified flag counts unverified; admission facts do not
+    const id='req_r19b_phase',s=open('r19b-phase');
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES('chk_phase',?,?,'tests','','completed',?,?)")
+      .run(id,grant.claim_id,s.stamp(),JSON.stringify({admitted_at:s.stamp(),timeout_ms:60000}));
+    s.recordSandboxStop('chk_phase','host',{verified:true,reason:'stopped'});
+    assert.equal(s.db.prepare("SELECT stop_verified FROM check_jobs WHERE id='chk_phase'").get().stop_verified,1,'admission facts counted as a phase');
+    s.recordSandboxStop('chk_phase','check',{reason:'no flag recorded'});
+    assert.equal(s.db.prepare("SELECT stop_verified FROM check_jobs WHERE id='chk_phase'").get().stop_verified,0,'phase with no verified flag was ignored');
+    s.db.close();
+  }
+  {
+    // 5+7: invalid expected_end refused even on a blank note; cap follows the current (renewed) lease
+    const id='req_r19b_expected',s=open('r19b-expected',{limits:{...limits,workerClaimSilenceMs:{dot:40*MIN}}});
+    s.submit(payload(id),{mode:'none'},null,'owner');
+    const began=now,grant=s.claim(id,'fixture','subject_a',6,null,'dot',null,LEASE);
+    assert.throws(()=>s.progress(id,grant.claim_id,'   ','subject_a',false,'dot',undefined,{expected_end:'not-a-date'}),/expected_end/,'invalid expected_end on blank note silently ignored');
+    now=began+30*MIN;
+    s.progress(id,grant.claim_id,'halfway: parser done, tests next','subject_a'); // renews lease to began+90
+    s.progress(id,grant.claim_id,'declaring the long test run','subject_a',false,'dot',undefined,{expected_end:new Date(began+180*MIN).toISOString()});
+    assert.equal(Date.parse(row(s,id).declared_expected_end_at),began+90*MIN,'expected_end cap did not follow the renewed lease');
+    s.db.close();
+  }
+  pass('R-19b/c/d: trivial notes, admission window, missing timeout/verified fail closed, expected_end refused/capped by current lease');
+
   console.log('PASS claim epoch test');
 } catch(error) { console.error(`FAIL ${error.stack||error}`); process.exitCode=1; }
 finally { rmSync(dir,{recursive:true,force:true}); }
