@@ -1596,6 +1596,9 @@ export class Store {
       if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
       // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='requester_route'").get())this.db.exec('ALTER TABLE assignments ADD COLUMN requester_route TEXT');
+      // R-19 work-renewed lease: stamped only by changed substantive progress; an older binary ignores it.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='last_substantive_progress_at'").get())this.db.exec('ALTER TABLE claims ADD COLUMN last_substantive_progress_at TEXT');
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='declared_expected_end_at'").get())this.db.exec('ALTER TABLE claims ADD COLUMN declared_expected_end_at TEXT');
       migrateScopeConfirmations(this.db);
       // W4 settlement envelopes: additive, after assignments, claims and reports exist (its triggers read them).
       migrateSettlement(this.db);
@@ -1891,14 +1894,19 @@ export class Store {
   recordSandboxStop(checkRunId,phase,stop) {
     const row=this.db.prepare('SELECT stop_verified,stop_evidence FROM check_jobs WHERE id=?').get(checkRunId);
     const phases={...(row?.stop_evidence?JSON.parse(row.stop_evidence):{}),[phase]:stop};
-    this.db.prepare('UPDATE check_jobs SET stop_verified=?,stop_evidence=? WHERE id=?').run(Object.values(phases).every(x=>x.verified)?1:0,JSON.stringify(phases),checkRunId);
+    // stop_evidence also carries non-phase admission facts (admitted_at, timeout_ms, stamped by
+    // recordCheckLaunchForDeadline / check start); only phase objects decide verification, or a
+    // verified host stop would read unverified and reconcileHostStops would overwrite host.reason
+    // with its durable-receipt reason.
+    const phaseStops=Object.values(phases).filter(x=>x&&typeof x==='object'&&'verified' in x);
+    this.db.prepare('UPDATE check_jobs SET stop_verified=?,stop_evidence=? WHERE id=?').run(phaseStops.length&&phaseStops.every(x=>x.verified)?1:0,JSON.stringify(phases),checkRunId);
   }
   // "Cancel requested" and "compute stopped" are separate facts. compute_stopped is true only when the assignment is cancelled, a host
   // sandbox ran for it, no check is still running, and the bridge verified after every phase that nothing of that sandbox remained.
   // Anything else stays false and says why. The bridge cannot see a remote worker's own compute, so this speaks of the bridge host only.
   sandboxStop(id,cancelled) {
     const jobs=this.db.prepare('SELECT id,status,stop_verified,stop_evidence FROM check_jobs WHERE request_id=? ORDER BY started_at').all(id);
-    const unverified=jobs.filter(j=>j.status==='running'||j.stop_verified!==1).map(j=>({check_run_id:j.id,status:j.status,reason:j.status==='running'?'check_still_running':j.stop_evidence?Object.values(JSON.parse(j.stop_evidence)).find(x=>!x.verified)?.reason:'stop_not_verified'}));
+    const unverified=jobs.filter(j=>j.status==='running'||j.stop_verified!==1).map(j=>({check_run_id:j.id,status:j.status,reason:j.status==='running'?'check_still_running':j.stop_evidence?Object.values(JSON.parse(j.stop_evidence)).find(x=>x&&typeof x==='object'&&!x.verified)?.reason:'stop_not_verified'}));
     const reason=!cancelled?'not_cancelled':!jobs.length?'no_host_sandbox_ran':unverified.length?'stop_not_verified':'verified';
     return {compute_stopped:reason==='verified',sandbox_stop:{reason,host_sandboxes:jobs.length,unverified}};
   }
@@ -3726,9 +3734,10 @@ export class Store {
     }
 
   }); }
-  recordCheckLaunchForDeadline(requestId,claimId,worker) { return this.inTransaction(()=>{
+  recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId=null) { return this.inTransaction(()=>{
     if(!this.deadlineClaimActive({request_id:requestId,claim_id:claimId}))return;
     const at=this.stamp();
+    if(checkRunId){const r=this.db.prepare('SELECT stop_evidence FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND status=?').get(checkRunId,requestId,claimId,'running');if(r){let e;try{e=JSON.parse(r.stop_evidence??'{}')}catch{e={}}e.admitted_at=at;if(e.host)e.host={...e.host,reason:'admitted'};this.db.prepare('UPDATE check_jobs SET stop_evidence=? WHERE id=?').run(JSON.stringify(e),checkRunId);}}
     this.deadlines.started(claimId,at,'registered_check_launch');
     this.updatePickupClock(worker,at);
   }); }
@@ -3800,13 +3809,25 @@ export class Store {
     const hold=Math.min(lease,Object.hasOwn(holds,claim.worker)?holds[claim.worker]:Infinity);
     return activity<this.startedMs&&this.nowMs()<this.startedMs+hold;
   }
-  // A verified lent command can carry its original renewable claim through a reconciliation gap.
+  // A supervised check or verified lent command can carry its own renewable claim while it works.
   // A malformed deadline, explicit run deadline, pending start, or protocol grant never inherits that exception.
   leaseExpired(claim) {
     if(this.workerRunCapEnded(claim))return true;
     if(!this.deadlineExpired(claim))return this.silenceExpired(claim);
     if(claim.run_timeout_ms!=null||!Number.isFinite(Date.parse(claim.lease_deadline_at)))return true;
-    return !this.hasWorkingLentClaim(claim);
+    return !(this.hasSupervisedCheck(claim)||this.hasWorkingLentClaim(claim));
+  }
+  hasSupervisedCheck(claim) {
+    if(!claim.claim_id||claim.state!=='active'||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
+    if(this.stopUnprovedHold(claim.request_id,claim.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))return false;
+    // A pending, old-epoch or recovered/interrupted row is not a running check.
+    // Workspace marks potentially orphaned checks interrupted at bridge restart.
+    const rows=this.db.prepare(`SELECT j.started_at,j.stop_evidence FROM check_jobs j JOIN assignments a USING(request_id)
+      WHERE j.request_id=? AND j.claim_id=? AND j.status='running' AND a.status='claimed' AND a.cancelled_at IS NULL`)
+      .all(claim.request_id,claim.claim_id);
+    return rows.some(r=>{let e;try{e=JSON.parse(r.stop_evidence??'null')}catch{return false}
+      const timeout=Number.isFinite(e?.timeout_ms)&&e.timeout_ms>0?e.timeout_ms:1800000;
+      return Number.isFinite(Date.parse(e?.admitted_at))&&e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=Date.parse(r.started_at)+timeout;});
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
@@ -3887,8 +3908,10 @@ export class Store {
     this.afterCommit(()=>this.onRepeatedExpiry?.(id,receipt));
     return receipt;
   }
-  // limits.json worker_claim_silence_ms: the newest call on the claim that names the assignment (claim, read, progress, workspace tool, check; thread-control and notify_owner calls are not counted) is
-  // older than the limit. Reads and retries never extend the lease deadline, but they do prove the session is alive, so they count here.
+  // Work-only lease renewal (R-19): the newest WORK on the claim (claim time, last successful work call, or changed substantive
+  // progress, which stamps last_substantive_progress_at) is older than the limit. Reads, heartbeats and blank/repeated progress do
+  // not renew. Applies only to a worker with a configured limits.json worker_claim_silence_ms entry; no entry means no
+  // work-silence expiry (no default), so a deployment sets the limit per worker deliberately.
   // Exempt, as the lease path is: a pending handoff start (its own start window), protocol jobs (renew_claim), a claim with its own
   // run timeout, and a running check (one long call). A bridge start counts as activity, so a restart never expires a claim by itself.
   // Also exempt: a call still running (callsInFlight, kept by the server), and a claim whose current epoch has a question the
@@ -3897,16 +3920,27 @@ export class Store {
   // {at, limitMs}: when the claim went silent and the worker's limit, or null while the claim is not silence-expired.
   silence(claim) {
     const limits=this.limits?.workerClaimSilenceMs;
-    if(!limits||!claim?.worker||!Object.hasOwn(limits,claim.worker)) return null;
+    if(!claim?.worker) return null;
+    if(!limits||!Object.hasOwn(limits,claim.worker)) return null;
+    const limitMs=limits[claim.worker];
     const row=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(claim.request_id);
     if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return null;
     if(this.callsInFlight.get(row.claim_id)>0) return null;
-    const newest=Math.max(this.startedMs,...[row.claimed_at,row.last_claim_activity_at,row.last_tool_at,row.last_progress_at].map(t=>Date.parse(t)).filter(Number.isFinite));
-    if(this.nowMs()-newest<limits[claim.worker]) return null;
-    if(this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND status='running' LIMIT 1").get(row.request_id)) return null;
+    if(Date.parse(row.declared_expected_end_at)>this.nowMs()) return null;
+    // A recorded resume (a legitimate held return, reviveHeldClaim) is one more baseline time, like claimed_at: it earns
+    // one silence interval from the moment it was recorded. A bare poll records no resume, so it never moves the baseline,
+    // and last_successful_work_at is not stamped: returning is not work. Same resumed_at query as recordListed.
+    const resumed=this.db.prepare("SELECT e.at FROM lifecycle_events e WHERE e.request_id=? AND e.claim_id=? AND e.epoch=? AND e.type='claimed' AND e.reason='resume' ORDER BY e.rowid DESC LIMIT 1").get(row.request_id,row.claim_id,row.epoch);
+    const consumed=this.db.prepare('SELECT max(consumed_at) at FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=?').get(row.request_id,row.claim_id,row.epoch);
+    const workTimes=[row.claimed_at,resumed?.at,consumed?.at,row.last_successful_work_at,row.last_substantive_progress_at,new Date(this.startedMs).toISOString()].map(t=>Date.parse(t)).filter(Number.isFinite);
+    const newest=workTimes.length?Math.max(...workTimes):this.startedMs;
+    const age=this.nowMs()-newest;
+    // Preserve the configured limit's existing exact-deadline rule.
+    if(age<limitMs) return null;
+    if(this.hasSupervisedCheck(row)) return null;
     if(this.hasWorkingLentClaim(row)) return null;
     if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? AND consumed_at IS NULL').get(row.request_id,row.claim_id,row.epoch)) return null;
-    return {at:newest+limits[claim.worker],limitMs:limits[claim.worker]};
+    return {at:newest+limitMs,limitMs};
   }
   // The server marks a call in flight from its start to its end (a long patch, clone or finish makes no other call meanwhile).
   // Only a claim that is live at the start is marked, so a refused call cannot revive an expired claim.
@@ -4214,6 +4248,9 @@ export class Store {
     return this.inTransaction(()=>{
       const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(c.request_id,c.claim_id);
       if(!live||!this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'holder_returned',`${late?'late_finish: ':''}worker:${c.subject}`)) return false;
+      // Record the legitimate held return as a resume, so silence() grants one fresh interval from now. Revive only fires
+      // from an unresolved hold, so a later bare poll or repeat claim records no new resume and cannot extend the interval.
+      if(!late) this.lifecycle(c.request_id,'claimed',`worker:${c.subject}`,'resume',{claim_id:c.claim_id,epoch:c.epoch,worker:c.worker});
       this.observeClaimActivity(c.request_id,c.claim_id);
       this.setClaimDeadlineInTransaction(c.request_id,this.claimLeaseMs(live),late?null:live.run_timeout_ms??null,null,late?null:this.workerRunCap(live));
       this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
@@ -6252,7 +6289,7 @@ export class Store {
     const claimId=`claim_${randomUUID()}`;
     const claimedAt=this.stamp(), seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
     if(old) {
-      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
+      this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,subject=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=epoch+1,state='active',abandoned_at=NULL,abandon_reason=NULL,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,declared_expected_end_at=NULL,last_substantive_progress_at=NULL,lane_key=?,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,claimedAt,subject,claimedAt,seen,laneKey,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
       this.rebindClaim(id,claimId);
     } else this.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at,subject,last_claim_activity_at,last_seen_note_seq,worker,lane_key,lane_scope,acquisition_id,lease_ms,connection_id,transport_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimant,claimId,claimedAt,subject,claimedAt,seen,worker,laneKey,laneScope,acquisitionId,leaseMs,connectionId??null,currentTransportSession());
     this.recordNoteDeliveries(id,claimId,old?old.epoch+1:1);
@@ -6311,7 +6348,7 @@ export class Store {
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
-    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
+    this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,declared_expected_end_at=NULL,last_substantive_progress_at=NULL,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
     this.recordNoteDeliveries(id,claimId,epoch);
     this.stampExposureInTransaction(id,claimId,'claim_next_epoch');
     this.setClaimDeadlineInTransaction(id,leaseMs,runTimeoutMs,handoffStartMs,runCap);
@@ -6862,11 +6899,11 @@ export class Store {
           return saveWorkCheckpoint(this,{work:id,claimId,subject,worker,connectionId},note);
         }
         this.assertMutationConnection(id,this.assertClaim(id,claimId,subject,worker),connectionId);
-        return this.progressInTransaction(id,claimId,note,subject,blocker,worker,question);
+        return this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end});
       }
       const receipt=this.protocolMutationInTransaction(id,claimId,subject,worker,
         {...ctx,operation:question?'ask':'progress',args:{note,blocker,question}},()=>{
-          const value=this.progressInTransaction(id,claimId,note,subject,blocker,worker,question);
+          const value=this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end});
           if(value.duplicate===true)protocolError('question_exists');
           this.protocolEventInTransaction(id,question?'questioned':'progressed',
             question?{question_id:question.questionId}:{note,blocker},this.assertClaim(id,claimId,subject,worker).epoch);
@@ -6877,7 +6914,7 @@ export class Store {
     // Decorate after replay validation too, including receipts stored before this field existed.
     return question?result:nonterminalOutcome(id,{...result,...this.heartbeatForHeldClaim(id,claimId,worker)});
   }
-  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,{acceptedCheckpoint=false}={}) {
+  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,{acceptedCheckpoint=false,expectedEnd=null}={}) {
     if(!this.db.isTransaction) throw new Error('progress requires a caller-owned transaction');
     const claim=this.assertClaim(id,claimId,subject,worker);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
@@ -6922,6 +6959,15 @@ export class Store {
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    if(expectedEnd!=null&&changed) {
+      const declared=Date.parse(expectedEnd);
+      if(!Number.isFinite(declared)) throw new Error('expected_end must be an ISO timestamp');
+      const capRow=this.db.prepare('SELECT claimed_at,run_timeout_ms,run_cap_deadline_at,lease_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claim.claim_id);
+      const caps=[Date.parse(capRow?.run_cap_deadline_at),capRow?.run_timeout_ms!=null?Date.parse(capRow.claimed_at)+capRow.run_timeout_ms:NaN,Number.isFinite(capRow?.lease_ms)?Date.parse(capRow.claimed_at)+capRow.lease_ms:NaN].filter(Number.isFinite);
+      const capped=caps.length?Math.min(declared,...caps):declared;
+      this.db.prepare('UPDATE claims SET declared_expected_end_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(new Date(capped).toISOString(),id,claim.claim_id,claim.epoch);
+    }
     if(question&&!protocol)this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(at,id,claim.claim_id);
     // An explicit start/progress report is meaningful; dispatcher telemetry is not.
     const started=(!note.startsWith('dispatched_at=')||question)&&this.startHandoff(claim);
