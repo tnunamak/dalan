@@ -330,7 +330,7 @@ function effectLedger(gates) {
   const db = new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
-  const w2Effects = createW2Effects({ db, clock: () => 1000, rootOf: id => id, readyOf: () => 1000, gates });
+  const w2Effects = createW2Effects({ db, clock: () => 1000, wallClock: () => 1000, rootOf: id => id, readyOf: () => 1000, gates });
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }

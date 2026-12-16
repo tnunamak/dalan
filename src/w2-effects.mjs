@@ -191,9 +191,10 @@ export const w2Gates=Object.freeze({
   },
 });
 
-/** Called by pairInstallation/depairInstallation inside their transaction. Nothing live calls those yet; the first caller passes
- *  `fence: w2EffectFence` (the installation owner wires it). Unstarted work is held; an effect already `sending` may have been
- *  accepted, so it stays counted as uncertain. */
+/** Called by pairInstallation/depairInstallation inside their transaction. Live callers must wrap it and override `now`
+ *  with the ledger clock (`fence:(db,args)=>w2EffectFence(db,{...args,now:store.nowMs()})`, as src/w2-wake-service.mjs
+ *  does), because pair/depair's own `now` is wall time and the fence stamps ledger `updated_ms`. Unstarted work is held;
+ *  an effect already `sending` may have been accepted, so it stays counted as uncertain. */
 // A row that was ever fenced stays fenced: a retry holds this marker (plus random hex, so no caller can name it) until its own claim.
 const RETRY_PENDING='pending:';
 export function w2EffectFence(db,{installationId,incarnation,reason='installation_fenced',now}) {
@@ -210,7 +211,11 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
   return {held,uncertain};
 }
 
-export function createW2Effects({db,clock,wallClock=clock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
+export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
+  // The default gates judge quiet hours and credentials on wall time; silently reusing the ledger clock for them
+  // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a).
+  if(gates===w2Gates&&typeof wallClock!=='function') throw new TypeError('w2_clocks_required');
+  wallClock??=clock;
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
     generation:r.generation,bindingId:r.binding_id,rootRef:r.root_ref,costCharged:COUNTING_STATES.includes(r.state)?r.cost:0});
@@ -488,7 +493,7 @@ export function createW2Effects({db,clock,wallClock=clock,rootOf,readyOf,gates=w
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,at:new Date(r.updated_ms).toISOString()}));
+      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,ledger_updated_ms:r.updated_ms})); // ledger time, not wall time: no ISO rendering (R-31e)
     return out;
   }
 

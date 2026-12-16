@@ -114,6 +114,7 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
  *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
   currentStopGeneration,protectedWork=false,now,wallNow}) {
+  if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
   if(!row) return {ok:false,stage:'preaccept_rejected',reason:'effect_unknown'};
@@ -166,6 +167,7 @@ function applyStage(effects,row,stage,reason) {
 /** Store a signed receipt from the installation and promote the effect. Verified against the current-incarnation key, and
  *  bound to the exact effect, generation and body: a receipt for anything else is refused and changes nothing. */
 export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null}) {
+  if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const decoded=decodeSigned(signed??{});
   if(!decoded) return {ok:false,reason:'receipt_malformed'};
@@ -198,7 +200,7 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
 
 /** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
  *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
-export function reconcileAfterRestart(db,effects,{now}) {
+export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
   const sending=db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue'").all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');

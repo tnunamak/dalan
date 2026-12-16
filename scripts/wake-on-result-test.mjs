@@ -514,11 +514,15 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
   const bridgeWake={live:true,on:true,clarify:false,
     installation:{paired:true,isolation:'isolated-account',qualified:true},
     policy:{time_zone:'America/Chicago'},ledger:{wakes_24h:1}};
-  let wakeFails=false;
+  let wakeFails=false, wakeHangs=false;
   const server=http.createServer((req,res)=>{
     const send=(code,value)=>{ const body=JSON.stringify(value);
       res.writeHead(code,{'content-type':'application/json','content-length':Buffer.byteLength(body)}); res.end(body); };
-    if(req.method==='GET'&&req.url==='/w2/wake/status') return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
+    if(req.method==='GET'&&req.url==='/w2/wake/status') {
+      if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key required'});
+      if(wakeHangs) return; // never answers: status must time out short, not after 30 s (R-31i)
+      return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
+    }
     if(req.method==='GET'&&req.url==='/status') return send(200,{configured_workers:{},by_worker:{},effects:null});
     res.writeHead(404).end();
   });
@@ -542,6 +546,17 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
     const downWake=JSON.parse(down.stdout).wake;
     assert.equal(downWake.enabled,false); assert.equal(downWake.qualified,false);
     assert.equal(downWake.reason,'bridge_status_unavailable','a failed wake request names its reason, not a silent unpaired null set');
+    wakeFails=false;
+    // A local operator-key failure names the key, not the bridge, and status still succeeds (R-31g).
+    fs.chmodSync(path.join(r26Home,'.config/dot-bridge/operator.key'),0o644);
+    const badKey=await run(['status','--json']); assert.equal(badKey.code,0,badKey.stderr);
+    assert.equal(JSON.parse(badKey.stdout).wake.reason,'operator_key_unavailable');
+    fs.chmodSync(path.join(r26Home,'.config/dot-bridge/operator.key'),0o600);
+    wakeHangs=true;
+    const started=Date.now(), hung=await run(['status','--json']);
+    assert.equal(hung.code,0,hung.stderr);
+    assert.equal(JSON.parse(hung.stdout).wake.reason,'bridge_status_unavailable');
+    assert.ok(Date.now()-started<10000,'a hung wake-status request delays status by seconds, not 30 s');
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });
 

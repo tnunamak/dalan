@@ -19,7 +19,7 @@ function effectLedger(gates={check:()=>null}) {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
-  const w2Effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
+  const w2Effects=createW2Effects({db,clock:()=>offeredAt,wallClock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
   // The owner turned wake on (v3:434: only a job submitted after that derives a session binding).
   w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };

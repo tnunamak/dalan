@@ -256,7 +256,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   /** At bridge start: release starts no runner can still accept, then read back accepted starts that have no receipt. */
   async function reconcile() {
-    const pending=tx(()=>reconcileAfterRestart(db,effects,{now:store.nowMs()}));
+    const pending=tx(()=>reconcileAfterRestart(db,effects));
     const inst=installation();
     for(const key of pending) {
       const row=effects.get(key);

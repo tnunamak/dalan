@@ -148,11 +148,20 @@ test('attention: 3rd in a chain, 7th per binding and 13th per owner are suppress
   state.now+=DAY_MS+1; assert.equal(alert('t3:thread-b','chain-after').state,'reserved');
 });
 
+test('the default gates require an explicit wall clock; custom gates may omit it (R-30a)', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  migrateW2Effects(db);
+  assert.throws(()=>createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0}),/w2_clocks_required/);
+  assert.throws(()=>createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates}),/w2_clocks_required/);
+  assert.ok(createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:{check:()=>null}}));
+});
+
 test('real gates: policy, installation and incarnation refuse continuation with typed reasons; attention only honours quiet hours', t => {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   const state={now:T0};
-  const effects=createW2Effects({db,clock:()=>state.now,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates});
+  const WALL=T0+3*60*MIN; // wall 15:00 UTC while the ledger reads 12:00: quiet hours/credentials must follow WALL (R-30a)
+  const effects=createW2Effects({db,clock:()=>state.now,wallClock:()=>WALL,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates});
   const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   effects.bind({owner:'o',kind:'continue',route:'resume:claude:s1',enabled:true,maxUnitCost:5});
   effects.bind({owner:'o',kind:'attention',route:'t3:thread',enabled:true,maxUnitCost:0});
@@ -161,32 +170,35 @@ test('real gates: policy, installation and incarnation refuse continuation with 
   const attn=()=>tx(()=>effects.reserve({owner:'o',requestId:'',eventId:`a${++n}`,kind:'attention',route:'t3:thread',caller:'receiver',bodyDigest:digest('b'),cost:0}));
   assert.equal(cont().reason,'inbox_only:policy_missing');
   assert.equal(attn().state,'reserved','attention is not gated on the continuation policy being sealed');
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:T0}));
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:WALL}));
   assert.equal(cont().reason,'inbox_only:installation_missing');
   const keys=generateReceiptKeyPair();
-  const pair=tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0,fence:w2EffectFence}));
+  const pair=tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:keys.publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:WALL,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
   const login=tx(()=>{ const nonce=randomBytes(32).toString('base64url'), {installationId,kid}=pair;
-    return authenticateInstallation(db,{installationId,incarnation:1,kid,nonce,now:T0,
+    return authenticateInstallation(db,{installationId,incarnation:1,kid,nonce,now:WALL,
       signature:sign(null,authMessage({nonce,installationId,incarnation:1,kid}),createPrivateKey(keys.privateKeyPem)).toString('base64url')}); });
   assert.equal(login.ok,true);
   const good={installationId:pair.installationId,incarnation:1,credential:login.credential};
   assert.equal(cont({...good,credential:'wrong'}).reason,'inbox_only:credential_invalid');
   assert.equal(cont({...good,incarnation:2}).reason,'inbox_only:incarnation_superseded');
   const ok=cont(good); assert.equal(ok.state,'reserved');
-  // quiet hours: 12:00 UTC inside [11:00,13:00)
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'11:00',end:'13:00'}],now:T0}));
+  // quiet hours on wall time: wall 15:00 UTC inside [14:00,16:00); the ledger's 12:00 is outside it
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'14:00',end:'16:00'}],now:WALL}));
   assert.equal(cont(good).reason,'inbox_only:quiet_hours');
   assert.equal(attn().reason,'inbox_only:quiet_hours','attention honours quiet hours');
   // re-pair fences the unaccepted reservation and keeps a sending one counted as uncertain
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:T0}));
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:WALL}));
   const sending=cont(good); effects.markSending(sending.effectKey);
   const second=cont(good); assert.equal(second.state,'reserved');
   db.prepare('UPDATE w2_effects SET installation_id=?,incarnation=1 WHERE effect_key IN (?,?,?)').run(pair.installationId,ok.effectKey,sending.effectKey,second.effectKey);
-  tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:T0+1,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
+  state.now=T0+5000; // ledger advances a little; the re-pair's own now is wall time, the fence must stamp ledger time (R-30b)
+  tx(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:ISOLATION.isolated,osUid:1,now:WALL+1,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
   assert.deepEqual([effects.get(ok.effectKey).state,effects.get(ok.effectKey).reason],['held','inbox_only:installation_fenced']);
   assert.equal(effects.get(second.effectKey).state,'held');
+  assert.equal(effects.get(ok.effectKey).updated_ms,T0+5000,'the fence stamps ledger time, not the wall time pair was called with');
+  assert.equal(effects.get(sending.effectKey).updated_ms,T0+5000);
   assert.equal(effects.get(sending.effectKey).state,'uncertain');
-  tx(()=>depairInstallation(db,{installationId:pair.installationId,now:T0+2,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
+  tx(()=>depairInstallation(db,{installationId:pair.installationId,now:WALL+2,fence:(db,args)=>w2EffectFence(db,{...args,now:state.now})}));
 });
 
 test('startRead withholds after a digest, size or authority change and never returns old bytes', t => {
@@ -209,6 +221,8 @@ test('status reports counters and the last dispositions, typed reasons included'
   assert.equal(s.continue.owner_24h.used,2); assert.equal(s.continue.owner_24h.remaining,6);
   assert.equal(s.continue.bindings[0].remaining_24h,2);
   assert.equal(s.recent[0].reason,'inbox_only:budget_exhausted:chain');
+  assert.equal(s.recent[0].ledger_updated_ms,state.now,'recent times are labelled ledger time (R-31e)');
+  assert.equal('at' in s.recent[0],false,'no ISO wall rendering of a ledger stamp');
 });
 
 test('the Store derives the chain root and the readiness time itself', async t => {
