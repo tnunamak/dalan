@@ -8,10 +8,36 @@ import { gitEnv } from '../src/git-env.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareAssignment, prepareAssignmentWithContext, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
-import { validateSubmission, submissionLimits, outputPathsHeading } from '../src/submission-policy.mjs';
-import { withoutBridgeSuffix } from '../src/acp-context.mjs';
+import { createHash } from 'node:crypto';
+import { validateSubmission, submissionLimits, outputPathsHeading, allowListHeading } from '../src/submission-policy.mjs';
+import { withoutBridgeSuffix, stripPacked } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
+// Only builder-shaped suffixes strip: prose lines, a wrong note count, an inexact trailer and a
+// trailing newline all keep the requester's text.
+{
+  const fakeAllow = `Brief text\n\n${allowListHeading}\ncheck the thing\n- item`;
+  assert.equal(withoutBridgeSuffix(fakeAllow), fakeAllow, 'fake allow-list with prose lines');
+  const fakeOutput = `Brief text\n\n${outputPathsHeading}\nwrite the summary here`;
+  assert.equal(withoutBridgeSuffix(fakeOutput), fakeOutput, 'fake output block with prose');
+  const wrongCount = 'Brief text\n\nBridge scope note: 2 sensitive file(s) are outside scope_paths; do not read them: codex-rs/core/.env.';
+  assert.equal(withoutBridgeSuffix(wrongCount), wrongCount, 'note count must equal listed paths');
+  assert.equal(withoutBridgeSuffix('Brief text\n\nBridge scope note: 1 sensitive file(s) are withheld from the workspace; do not read them: codex-rs/core/.env.'), 'Brief text', 'builder-shaped note strips');
+  assert.equal(withoutBridgeSuffix(`Brief text\n\n${allowListHeading}\ndocs\n...and 3 more paths in scope_paths, all readable`), 'Brief text', 'exact allow-list trailer strips');
+  const inexactTrailer = `Brief text\n\n${allowListHeading}\ndocs\n...and three more paths, all readable`;
+  assert.equal(withoutBridgeSuffix(inexactTrailer), inexactTrailer, 'inexact allow-list trailer');
+  const trailing = `Brief text\n\n${outputPathsHeading}\nnotes/a.md\n`;
+  assert.equal(withoutBridgeSuffix(trailing), trailing, 'trailing newline is not stripped');
+  // stripPacked's attach guard rejects a fake heading followed by arbitrary lines, and still
+  // accepts a builder-shaped tail.
+  const original = 'Original brief.';
+  const packed = tail => `<!-- dot-context v1 ${createHash('sha256').update(original).digest('hex')} ${original.length} -->\nctx\n<!-- dot-context end -->\n\n${original}${tail}`;
+  const fakeTail = packed(`\n\n${allowListHeading}\ncheck the thing\n- item`);
+  assert.equal(stripPacked(fakeTail), fakeTail, 'stripPacked rejects a fake allow-list tail');
+  assert.equal(stripPacked(packed(`\n\n${allowListHeading}\ndocs/guide.md`)), original, 'stripPacked accepts a builder-shaped tail');
+  const fakeOutputTail = packed(`\n\n${outputPathsHeading}\nwrite the summary here`);
+  assert.equal(stripPacked(fakeOutputTail), fakeOutputTail, 'stripPacked rejects a fake output tail');
+}
 
 // Exercise only artifact completion with inert emitters and a deterministic clock.
 {
