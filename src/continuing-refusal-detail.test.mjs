@@ -48,3 +48,16 @@ test('R-15: a pinned offer to an unevidenced worker behaves as before',()=>{
     {worker:'silent',free_lanes:8,evidenced_mode:'unknown'},
     {worker:'polling',free_lanes:1,evidenced_mode:'poll'}]}),'silent');
 });
+
+test('R-15: a candidate with no evidenced_mode field never beats an explicitly evidenced one',()=>{
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'unlabelled',free_lanes:8},
+    {worker:'polling',free_lanes:1,evidenced_mode:'poll'}]}),'polling');
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'unlabelled',free_lanes:8},
+    {worker:'subscribed',free_lanes:1,evidenced_mode:'push'}]}),'subscribed');
+  // With no field anywhere, the caller already checked eligibility: ranking is unchanged.
+  assert.equal(resolveContinuingWorker({candidates:[
+    {worker:'unlabelled',free_lanes:8},
+    {worker:'other',free_lanes:1}]}),'unlabelled');
+});

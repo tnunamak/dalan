@@ -64,3 +64,12 @@ export function workerModeView(db, worker) {
     since: row?.since ?? null, unattended: evidenced === 'push' || evidenced === 'poll',
     ...(evidenced === 'manual' || evidenced === 'unknown' ? { unattended_note: evidenced === 'manual' ? 'manual: someone must start this worker; it is not unattended' : 'unknown: nothing shows this worker runs without someone starting it' } : {}) };
 }
+
+// The same view refreshWorkerMode would return, computed without writing worker_modes: a submit
+// preview must agree with the real submit while recording nothing.
+export function readOnlyWorkerMode(db, worker, now = Date.now()) {
+  const row = db.prepare('SELECT * FROM worker_modes WHERE worker=?').get(worker);
+  const seen = observe(db, worker, now, row?.declared_mode ?? null);
+  return { declared_mode: row?.declared_mode ?? null, evidenced_mode: seen.mode, evidence: seen.evidence,
+    since: row?.evidenced_mode === seen.mode ? row.since : null, unattended: seen.mode === 'push' || seen.mode === 'poll' };
+}

@@ -833,7 +833,11 @@ export function resolveContinuingWorker({pin,boundTarget,candidates=[],autoAllow
   // checked eligibility itself. Pinned and bound targets above are unchanged.
   // Audit ruling 12-15: when no candidate has that evidence (a fresh install whose worker has not pulled yet), the offer is still
   // admitted to the best-ranked candidate, and the submit reply carries a pickup_warning (server /submit) instead of a refusal.
-  const listening=candidates.filter(c=>c.evidenced_mode===undefined||c.evidenced_mode==='push'||c.evidenced_mode==='poll');
+  // A candidate with no evidenced_mode field counts as listening only when no candidate carries the field:
+  // beside an explicitly evidenced worker it must never win, and beside a labelled unevidenced one it is
+  // not evidence either.
+  const explicit=candidates.filter(c=>c.evidenced_mode==='push'||c.evidenced_mode==='poll');
+  const listening=explicit.length?explicit:candidates.some(c=>c.evidenced_mode!==undefined)?[]:candidates;
   const evidenced=listening.length?listening:candidates;
   const score=n=>Number.isFinite(n)&&n>=0?n:Infinity;
   const capacity=n=>Number.isInteger(n)&&n>=0?n:-1;
