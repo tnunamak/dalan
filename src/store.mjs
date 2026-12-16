@@ -5431,6 +5431,11 @@ export class Store {
     if(this.paused())return 0;
     return this.listPending(worker,{batch:true,signalCount:true});
   }
+  // R-33b: a value that changes when this process writes the database or another connection commits to it.
+  changeStamp() {
+    this.changeStampReads??={written:this.db.prepare('SELECT total_changes() AS n'),committed:this.db.prepare('PRAGMA data_version')};
+    return `${this.changeStampReads.written.get().n}:${Object.values(this.changeStampReads.committed.get())[0]}`;
+  }
   // The slot plan is written before preflight. Each grant writes its historical
   // receipt in the claim transaction, and closing the plan fences every later
   // attempt to grant one of its remaining slots.

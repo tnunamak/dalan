@@ -13,6 +13,7 @@ import { defaultPath } from '../src/paths.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
+import { pendingWaitGate } from '../src/pending-wait-gate.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
@@ -196,6 +197,46 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
   pass('an opted-in poll returns one existing grant until work starts, then refills another lane');
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
+
+// R-33b: the per-slice re-check of a waiting list_pending. Many waiters of one worker share one readiness scan; the scan
+// runs again only after a store change or the rescan interval; a worker holds at most maxWaiters waits at once.
+{
+  let scans = 0, stamp = 0, clock = 0, queued = false;
+  const gate = pendingWaitGate({ scan: () => { scans++; return queued; }, stamp: () => stamp, now: () => clock, rescanMs: 5000, maxWaiters: 2 });
+  // Twenty waiters, eight quiet slices of 500 ms: one scan, where each waiter used to scan every slice (160 scans).
+  for (let slice = 0; slice < 8; slice++, clock += 500) for (let waiter = 0; waiter < 20; waiter++) assert.equal(gate.ready('dot'), false);
+  assert.equal(scans, 1, `quiet slices scanned ${scans} times`);
+  // With no write, the rescan interval still bounds how stale the shared answer can be (a lease can lapse without a write).
+  clock = 5000;
+  assert.equal(gate.ready('dot'), false);
+  assert.equal(scans, 2, 'the rescan interval forces one scan');
+  // A write (a submit or a wake) changes the stamp: the next slice scans and sees the work, so the wait still ends early.
+  stamp++; queued = true;
+  assert.equal(gate.ready('dot'), true);
+  assert.equal(scans, 3);
+  for (let waiter = 0; waiter < 20; waiter++) assert.equal(gate.ready('dot'), true);
+  assert.equal(scans, 3, 'the other waiters read the shared answer');
+  // A fresh check always scans, and each worker has its own answer.
+  assert.equal(gate.ready('dot', true), true);
+  assert.equal(gate.ready('other'), true);
+  assert.equal(scans, 5);
+  // A scan that writes does not make the next slice scan again.
+  const writing = pendingWaitGate({ scan: () => { scans++; stamp++; return false; }, stamp: () => stamp, now: () => clock });
+  scans = 0;
+  for (let waiter = 0; waiter < 5; waiter++) writing.ready('dot');
+  assert.equal(scans, 1, 'a scan that writes is not repeated');
+  // The waiter cap: two waits for a worker, the third refused; a leave frees a place; another worker is not affected.
+  assert.equal(gate.enter('dot'), true);
+  assert.equal(gate.enter('dot'), true);
+  assert.equal(gate.enter('dot'), false, 'the third concurrent waiter is refused');
+  assert.equal(gate.enter('other'), true);
+  gate.leave('dot');
+  assert.equal(gate.waiting('dot'), 1);
+  assert.equal(gate.enter('dot'), true);
+  gate.leave('dot'); gate.leave('dot'); gate.leave('other');
+  assert.equal(gate.waiting('dot'), 0);
+  pass('pending_wait: waiters share one readiness scan per store change, rescanned on an interval, and a worker holds at most the capped waits');
+}
 
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {

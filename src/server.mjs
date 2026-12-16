@@ -16,6 +16,7 @@ import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mj
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { PENDING_WAIT_MAX_MS } from './workers.mjs';
+import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -1649,7 +1650,12 @@ async function handOffNextJob(args) {
 // R-33 list_pending wait. Returns null when the caller sent no wait_ms, else the milliseconds waited (0 when not allowed or not
 // needed). It holds no claim, lane or slot and writes no ledger row: it only sleeps in abort-aware slices and re-checks for work,
 // pause and quiesce. One waiter per (worker, subject, connection); a second concurrent call answers at once.
+// R-33b: the per-slice re-check reads one readiness result per worker, shared by all its waiters and rescanned only after a
+// store change or PENDING_WAIT_RESCAN_MS. A worker holds at most PENDING_WAITERS_PER_WORKER waits; more answer waited_ms 0.
 const pendingWaitsInFlight=new Map(), HANDOFF_SKIP_WINDOW_MS=60000;
+const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
+const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0||store.hasWakeFor(worker),stamp:()=>store.changeStamp(),
+  rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER});
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
   if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
@@ -1658,8 +1664,12 @@ async function waitForPending(principal,a,signal) {
   if(!batchClaimProfile||!setting||!principal.scopes.has('dalan.work')||!(Number.isInteger(a.free_slots)&&a.free_slots>0)||
       (finishedAt!==undefined&&Date.now()-finishedAt<HANDOFF_SKIP_WINDOW_MS)||pendingWaitsInFlight.has(key)) return 0;
   const stop=()=>signal?.aborted||quiescing()||store.paused();
-  const ready=()=>store.signalPendingCount(worker)>0||store.hasWakeFor(worker);
-  if(stop()||ready()) return 0;
+  const ready=()=>pendingGate.ready(worker);
+  if(stop()||!pendingGate.enter(worker)) return 0;
+  // The first check is a fresh scan: work queued before the call is answered at once, as before.
+  let queued;
+  try { queued=pendingGate.ready(worker,true); } catch(error) { pendingGate.leave(worker); throw error; }
+  if(queued) { pendingGate.leave(worker); return 0; }
   const cap=Math.min(a.wait_ms,setting.maxWaitMs), started=Date.now();
   const run=(async()=>{
     for(let left=cap;left>0;left=started+cap-Date.now()) {
@@ -1667,7 +1677,7 @@ async function waitForPending(principal,a,signal) {
       if(stop()||ready()) break;
     }
     return Date.now()-started;
-  })().finally(()=>pendingWaitsInFlight.delete(key));
+  })().finally(()=>{ pendingWaitsInFlight.delete(key); pendingGate.leave(worker); });
   pendingWaitsInFlight.set(key,run);
   return run;
 }
