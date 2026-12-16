@@ -2731,11 +2731,11 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
-    // W1-19 (Amendment 5, v3 lines 35 and 178): from the legacy cutover a new job must name its consumer. The server already
-    // refuses one with none (admissionConsumer); a direct Store caller is refused the same way instead of storing the job as
-    // unnamed-legacy, which no claim would ever grant. A pull child carries its order's consumer; an order admitted before the
-    // contract has none and keeps legacy_admission_closed at claim, so policy work (inheritedOwnerHash) is not refused here.
-    if(consumer==null&&!inheritedOwnerHash&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
+    // W1-19 (Amendment 5, v3 lines 35 and 178) + R-13 backstop: from the legacy cutover a new job must name its consumer.
+    // Any NEW row whose final consumer would be null or unnamed-legacy is refused here, whoever the caller is: a pull child
+    // (inheritedOwnerHash) must carry its order's consumer, with no exemption, so no path creates a row no claim can grant.
+    // A retry under an existing request_id returned above and keeps its admitted consumer.
+    if((consumer==null||consumer===UNNAMED_LEGACY)&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
     admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
@@ -2793,7 +2793,7 @@ export class Store {
       ? this.verificationRequirements(payload,execution??defaultExecution) : acceptedFrozenRequirements;
     admitWholeRoute(payload,{execution:execution??defaultExecution,requirements}); // W4: one whole-route predicate (w4-route.mjs)
     // The target is a column, not payload: an omitted worker means 'dot'.
-    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0);
+    this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold,consumer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0,consumer??UNNAMED_LEGACY);
     consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
     // What publication needs from this job is frozen here whether or not it has an owner plan: the requester's declared intent,
@@ -2801,7 +2801,7 @@ export class Store {
     recordFrozenPublication(this.db,id,freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload)}));
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
     recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
-    if(consumer) this.db.prepare('UPDATE assignments SET consumer=? WHERE request_id=?').run(consumer,id);
+    // consumer is written in the INSERT above (explicit legacy stamp pre-cutover), so the column default never applies.
     // Every admitted job gets a return record in this same transaction: inbox_only unless the MCP Tasks route marked it native.
     // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.
     if(w2Horizon)bindW2Return(this.db,id,w2Horizon);

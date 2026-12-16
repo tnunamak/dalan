@@ -182,7 +182,8 @@ test('after the legacy cutover, an unnamed-legacy order does not hold back a nam
   f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
   assert.notEqual(f.listed()[0], 'req_order_legacy', 'the ungrantable legacy order is not listed as the head');
   assert.ok(f.acquire('req_order_named').claim_id, 'the named order is granted');
-  assert.equal(f.refusal(() => f.acquire('req_order_legacy')).error, 'legacy_admission_closed');
+  assert.match(f.refusal(() => f.acquire('req_order_legacy')).message ?? '', /consumer_required/, 'the child insert itself is refused at admission');
+  assert.equal(f.store.hasAssignment('req_order_legacy'), false, 'a refused child leaves no assignments row');
 });
 test('before the legacy cutover, an unnamed-legacy order keeps its place', t => {
   withW1(t, true);
@@ -191,4 +192,17 @@ test('before the legacy cutover, an unnamed-legacy order keeps its place', t => 
   f.order('req_order_named', 'normal', ['alpha', 'beta'], 'owner-digest');
   assert.equal(f.refusal(() => f.acquire('req_order_named')).head_request_id, 'req_order_legacy');
   assert.ok(f.acquire('req_order_legacy').claim_id);
+});
+
+// R-13 backstop: a pull child must carry its order's consumer; an order with none is refused at child
+// admission after the cutover (no row), a named order's child stores that consumer.
+test('after the legacy cutover, a pull child of an order with no consumer is refused; a named order stores its consumer', t => {
+  withW1(t, true);
+  const f = fixture(t, { release: '0.9.84' });
+  f.order('req_order_noconsumer');
+  f.order('req_order_named2', 'normal', ['alpha', 'beta'], 'owner-digest');
+  assert.ok(f.acquire('req_order_named2').claim_id, 'the named order is granted, not held back by the consumer-less order');
+  assert.equal(f.store.db.prepare("SELECT consumer FROM assignments WHERE request_id='req_order_named2'").get().consumer, 'owner-digest');
+  assert.match(f.refusal(() => f.acquire('req_order_noconsumer')).message ?? '', /consumer_required/);
+  assert.equal(f.store.hasAssignment('req_order_noconsumer'), false, 'a refused child leaves no assignments row');
 });
