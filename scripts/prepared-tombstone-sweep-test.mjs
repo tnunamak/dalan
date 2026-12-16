@@ -22,6 +22,7 @@ const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
 const { preparedNodeStore } = await import('../src/prepared-node-modules.mjs');
 const { preparedGoStore } = await import('../src/prepared-go-modules.mjs');
+const { bridgePreparedRetentionOptions, pruneBridgePreparedStore, rememberBridgePreparation } = await import('../src/bridge-prepared-retention.mjs');
 
 const H = 3600e3;
 const dalan = path.join(home, '.dalan');
@@ -73,6 +74,39 @@ test('a tombstone is held while a check that started before its rename may still
     assert.ok((await sweep()).summary.prepared_tombstones_removed >= 1);
     assert.equal(fs.existsSync(dir), false, 'deleted once that check has ended');
   } finally { Date.now = realNow; store.db.prepare("DELETE FROM check_jobs WHERE id='chk_live'").run(); }
+});
+
+test('default pruning renames an old attributed entry only when its repository still has a newer kept entry', () => {
+  const base=fs.mkdtempSync(path.join(root,'bridge-retention-'));
+  const otherBase=fs.mkdtempSync(path.join(root,'bridge-retention-other-kind-'));
+  const now=Date.now();
+  const seed=(lock,repo,ageHours,inBase=base)=>{
+    const key=lock.repeat(64)+'/'+ 'd'.repeat(64);
+    const dir=path.join(inBase,key),tree=path.join(dir,inBase===base?'node_modules':'modcache');
+    fs.mkdirSync(tree,{recursive:true,mode:0o700});
+    const meta=path.join(dir,'metadata.json');
+    fs.writeFileSync(meta,'{}\n',{mode:0o400});
+    const when=(now-ageHours*H)/1000;
+    fs.utimesSync(meta,when,when);
+    if(repo) assert.ok(rememberBridgePreparation(tree,repo));
+    return {dir,key};
+  };
+  const cold=seed('a','local/repo',48);
+  const replacement=seed('b','local/repo',2);
+  const sole=seed('c','local/other',240);
+  const unknown=seed('e',null,240);
+  const otherKind=seed('f','local/other',2,otherBase);
+  const options={bases:[base,otherBase],capBytes:2**30,keep:1,now};
+  const held=pruneBridgePreparedStore({...options,mayEvict:()=>false});
+  assert.deepEqual(held.renamed,[]);
+  const invalid=bridgePreparedRetentionOptions({DALAN_PREPARED_DEFAULTS_JSON:'{'});
+  assert.deepEqual(pruneBridgePreparedStore({...options,...invalid,mayEvict:()=>true}).renamed,[]);
+  const pass=pruneBridgePreparedStore({...options,mayEvict:()=>true});
+  assert.deepEqual(pass.renamed,[cold.key]);
+  assert.deepEqual(pass.deleted,[], 'rename first; no deletion in the same pass');
+  assert.ok(!fs.existsSync(cold.dir));
+  for(const entry of [replacement,sole,unknown,otherKind]) assert.ok(fs.existsSync(entry.dir),entry.key);
+  assert.equal(pass.unattributed_entries,1);
 });
 
 test('a store that fails its safety check is reported as a cleanup error, not skipped silently', async () => {
