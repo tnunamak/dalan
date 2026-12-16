@@ -408,6 +408,7 @@
   "node scripts/neutral-schema-upgrade-test.mjs",
   "node scripts/integration-candidate-size-test.mjs",
   "node scripts/patch-apply-path-spaces-test.mjs",
+  "node scripts/patch-apply-index-test.mjs",
   "node scripts/downgrade-guard-test.mjs",
   "node scripts/alert-debounce-test.mjs",
   "node --test scripts/worker-push-alert-test.mjs",

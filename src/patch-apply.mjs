@@ -1285,6 +1285,16 @@ export function applyPatch({ dir, patch, sha256, baseSha, env, checkOnly = false
   const check = runGit(dir, ['apply', '--check', '-'], body, env);
   if (check.status !== 0) throw new Error(`not applied: git apply --check failed: ${(check.stderr || '').trim().slice(0, 300)}`);
   const files = listPatchFiles(dir, body, env, runGit);
+  // A matching worktree file isn't necessarily owned by this checkout's index.
+  // Protect an existing untracked path in both preflight and the actual apply.
+  const existing = files.filter(file => statIfPresent(path.join(dir, file)));
+  if (existing.length) {
+    const indexed = runGit(dir, ['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', ...existing], undefined, env, 'buffer');
+    if (indexed.status !== 0) throw new Error('not applied: could not verify tracked paths in the checkout');
+    const tracked = new Set(decodePatchPathOutput(indexed.stdout).split('\0'));
+    const untracked = existing.find(file => !tracked.has(file));
+    if (untracked !== undefined) throw new Error(`not applied: patch touches untracked path ${JSON.stringify(untracked)}`);
+  }
   if (checkOnly) return files;
   // git apply checks everything first but writes file by file, so a write error can leave some files changed. Keep what it
   // may touch and put it back on any failure: the tree is the one it was, or the error names what could not be restored.
