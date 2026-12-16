@@ -8,6 +8,7 @@
 //   stop: a bridge that ignores SIGTERM is killed after the grace period.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -36,6 +37,12 @@ verdict('equality on two low-cardinality columns fails',
   "SELECT count(*) n FROM notifications WHERE subscription_id=? AND state='delivered' AND wake_kind IN ('submit','rewake')", 'fails');
 verdict('a range with no LIMIT fails', 'SELECT count(*) n FROM claims WHERE claimed_at>?', 'fails');
 verdict('a range with a LIMIT passes', 'SELECT claimed_at FROM claims WHERE claimed_at>? ORDER BY claimed_at LIMIT 5', 'passes');
+db.exec('CREATE INDEX zz_history_id ON zz_new_history(id)');
+const sortedRange = 'SELECT v FROM zz_new_history INDEXED BY zz_history_id WHERE id>? ORDER BY v LIMIT 5';
+const sortedPlan = db.prepare(`EXPLAIN QUERY PLAN ${sortedRange}`).all();
+assert.ok(sortedPlan.some(p => /SEARCH .*zz_history_id.*\(id>\?\)/.test(p.detail)), 'fixture must exercise the indexed range');
+assert.ok(sortedPlan.some(p => /USE TEMP B-TREE FOR ORDER BY/.test(p.detail)), 'fixture must sort the range before LIMIT');
+verdict('a range with a full sort before LIMIT fails', sortedRange, 'fails');
 verdict('a whole-table scan fails', 'SELECT count(*) n FROM lifecycle_events', 'fails');
 // History by default.
 verdict('a table nobody listed is history', 'SELECT count(*) n FROM zz_new_history', 'fails');
@@ -103,7 +110,7 @@ const spied = await new Promise((resolve, reject) => {
 });
 const by = text => spied.filter(l => l.sql.includes(text));
 assert.equal(by('FROM zz_new_history').length, 1, 'db.exec text is recorded');
-assert.equal(by('FROM zz_new_history')[0].db, file, 'db.exec is recorded with its database file');
+assert.equal(by('FROM zz_new_history')[0].db, realpathSync(file), 'db.exec is recorded with its database file');
 console.log('ok db.exec is recorded with its database file');
 assert.equal(by('memory_probe').length, 1);
 assert.equal(by('memory_probe')[0].db, null, 'a statement on no file is recorded with no file, not dropped');

@@ -129,7 +129,7 @@ export function schemaOf(db) {
 
 // What one SEARCH or SCAN step of a plan reads. selective: true when the step names one row or one job, or ends at a LIMIT
 // after a range; otherwise says why not.
-function judgeStep(step, sql, table, schema) {
+function judgeStep(step, sql, table, schema, blockingSort) {
   if (step.kind === 'SCAN') return { selective: false, why: 'whole-table scan' };
   if (/USING INTEGER PRIMARY KEY/.test(step.rest)) return { selective: true };
   if (/AUTOMATIC/.test(step.rest)) return { selective: false, why: 'builds a temporary index over the whole table' };
@@ -138,7 +138,8 @@ function judgeStep(step, sql, table, schema) {
   if ([...equal].some(c => JOB_KEYS.has(c))) return { selective: true };
   if (schema.get(table)?.unique.some(set => set.length > 0 && set.every(c => equal.has(c)))) return { selective: true };
   if (equal.has('status') && openStatusOnly(sql)) return { selective: true };
-  if (ranged.length && /\bLIMIT\b/i.test(sql)) return { selective: true };
+  if (ranged.length && /\bLIMIT\b/i.test(sql)) return blockingSort
+    ? { selective: false, why: 'range must be sorted before LIMIT can stop the read' } : { selective: true };
   if (equal.size && [...equal].every(c => LOW_CARDINALITY.has(c))) return { selective: false, why: `equality only on low-cardinality column ${[...equal].join(', ')}` };
   if (ranged.length) return { selective: false, why: `range on ${ranged.map(t => t[1]).join(', ')} without a LIMIT` };
   return { selective: false, why: `no key of one row or one job in (${[...equal].join(', ')})` };
@@ -157,7 +158,11 @@ export function historyReads(db, executed, { bounded = BOUNDED_TABLES } = {}) {
     if (!/^\s*(SELECT|WITH)\b/i.test(sql)) continue;
     explained++;
     const aliases = aliasesOf(sql);
-    for (const { detail } of db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()) {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
+    // SQLite emits the input scans/searches and the full ORDER BY sort as siblings.
+    // A sort in a different subquery need not block this scan's own ordered LIMIT.
+    const blockingSorts = new Set(plan.filter(p => /^USE TEMP B-TREE FOR ORDER BY\b/.test(p.detail)).map(p => p.parent));
+    for (const { detail, parent } of plan) {
       const m = /^(SCAN|SEARCH) (\w+)(.*)$/.exec(detail);
       if (!m) continue;
       // An index the plan names says which table an ambiguous alias means.
@@ -165,7 +170,7 @@ export function historyReads(db, executed, { bounded = BOUNDED_TABLES } = {}) {
       const owner = indexed ? db.prepare("SELECT lower(tbl_name) t FROM sqlite_master WHERE type='index' AND name=?").get(indexed)?.t : null;
       for (const table of owner ? [owner] : aliases.get(m[2].toLowerCase()) ?? [m[2].toLowerCase()]) {
         if (!schema.has(table) || bounded.has(table)) continue;
-        const verdict = judgeStep({ kind: m[1], rest: m[3] }, sql, table, schema);
+        const verdict = judgeStep({ kind: m[1], rest: m[3] }, sql, table, schema, blockingSorts.has(parent));
         if (!verdict.selective) reads.push({ sql: flat(sql), table, detail, why: verdict.why, keys: [...keys] });
       }
     }
