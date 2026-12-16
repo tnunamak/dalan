@@ -1898,7 +1898,7 @@ export class Store {
     // recordCheckLaunchForDeadline / check start); only phase objects decide verification, or a
     // verified host stop would read unverified and reconcileHostStops would overwrite host.reason
     // with its durable-receipt reason.
-    const phaseStops=Object.values(phases).filter(x=>x&&typeof x==='object'&&'verified' in x);
+    const phaseStops=Object.values(phases).filter(x=>x&&typeof x==='object'); // a phase with no verified flag is unverified (fail closed); admitted_at/timeout_ms are not objects
     this.db.prepare('UPDATE check_jobs SET stop_verified=?,stop_evidence=? WHERE id=?').run(phaseStops.length&&phaseStops.every(x=>x.verified)?1:0,JSON.stringify(phases),checkRunId);
   }
   // "Cancel requested" and "compute stopped" are separate facts. compute_stopped is true only when the assignment is cancelled, a host
@@ -3826,8 +3826,10 @@ export class Store {
       WHERE j.request_id=? AND j.claim_id=? AND j.status='running' AND a.status='claimed' AND a.cancelled_at IS NULL`)
       .all(claim.request_id,claim.claim_id);
     return rows.some(r=>{let e;try{e=JSON.parse(r.stop_evidence??'null')}catch{return false}
-      const timeout=Number.isFinite(e?.timeout_ms)&&e.timeout_ms>0?e.timeout_ms:1800000;
-      return Number.isFinite(Date.parse(e?.admitted_at))&&e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=Date.parse(r.started_at)+timeout;});
+      // The window is the check's real configured timeout from host admission. No timeout_ms recorded
+      // means no supervised window is known: fail closed rather than guess one.
+      if(!(Number.isFinite(e?.timeout_ms)&&e.timeout_ms>0))return false;
+      return Number.isFinite(Date.parse(e?.admitted_at))&&e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=Date.parse(e.admitted_at)+e.timeout_ms;});
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
@@ -3870,6 +3872,15 @@ export class Store {
     const max=this.limits?.maxClaimExpiriesPerJob;
     if(!max||this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
     const count=this.claimExpiries(id);
+    return count>=max?{count,max}:null;
+  }
+  // A held return is an expiry that did not abandon: count it (plus prior abandoned expiries and this
+  // return) against the same max_claim_expiries_per_job cap, or an outside-effect grant cycles forever.
+  repeatedHeldReturn(id) {
+    const max=this.limits?.maxClaimExpiriesPerJob;
+    if(!max||this.isProtocolJob(id)||this.pullQueue.row(id)||this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return null;
+    const resumes=this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='claimed' AND reason='resume'").get(id).n;
+    const count=this.claimExpiries(id)+resumes+1;
     return count>=max?{count,max}:null;
   }
   // Ends the job as a failed report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
@@ -4247,7 +4258,12 @@ export class Store {
     if(!late&&(this.workerRunCapEnded(c)||this.hardDeadlineReached(c))) return false;
     return this.inTransaction(()=>{
       const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(c.request_id,c.claim_id);
-      if(!live||!this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'holder_returned',`${late?'late_finish: ':''}worker:${c.subject}`)) return false;
+      if(!live) return false;
+      // Past the cap the return does not revive: the grant stays held (outside effects, stop unproved),
+      // so the cycle is capped without freeing the lane or fabricating a terminal report in a transaction
+      // the refusal itself would roll back.
+      if(!late&&this.repeatedHeldReturn(c.request_id)) return false;
+      if(!this.resolveStopUnprovedInTransaction(c.request_id,c.claim_id,'holder_returned',`${late?'late_finish: ':''}worker:${c.subject}`)) return false;
       // Record the legitimate held return as a resume, so silence() grants one fresh interval from now. Revive only fires
       // from an unresolved hold, so a later bare poll or repeat claim records no new resume and cannot extend the interval.
       if(!late) this.lifecycle(c.request_id,'claimed',`worker:${c.subject}`,'resume',{claim_id:c.claim_id,epoch:c.epoch,worker:c.worker});
@@ -6948,23 +6964,31 @@ export class Store {
     const substantive=!protocol&&!handoff&&!question&&!acceptedCheckpoint&&text!==''&&!text.startsWith('dispatched_at=');
     // Only ordinary substantive progress replaces its repeat marker. The
     // marker survives non-work notes and restarts, but belongs to one claim.
-    const fingerprint=substantive?createHash('sha256').update(text).digest('hex'):null;
-    const prior=fingerprint===null?null:this.db.prepare(
+    // Work-versus-heartbeat rule (R-19): only changed substantive progress renews. Trivial variants
+    // (case/punctuation/spacing) normalize to the same fingerprint, and a short history of recent
+    // fingerprints stops A/B/A alternation renewing where a single repeat marker could not.
+    const normalized=text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+    const fingerprint=substantive&&normalized!==''?createHash('sha256').update(normalized).digest('hex'):null;
+    const priorRaw=fingerprint===null?null:this.db.prepare(
       'SELECT note_digest FROM claim_progress_dedup WHERE request_id=? AND claim_id=?'
     ).get(id,claimId)?.note_digest;
-    const changed=fingerprint!==null&&prior!==fingerprint;
+    let prior=[]; try { const parsed=JSON.parse(priorRaw??'null'); prior=Array.isArray(parsed)?parsed.filter(x=>typeof x==='string'):(priorRaw?[priorRaw]:[]); } catch { prior=priorRaw?[priorRaw]:[]; }
+    const changed=fingerprint!==null&&!prior.includes(fingerprint);
     if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
-      ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
+      ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,JSON.stringify([...prior,fingerprint].slice(-16)));
     const at=this.stamp();
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,note,at,worker);
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    // An invalid declaration is refused even when the note itself is blank/repeated and so cannot declare.
+    if(expectedEnd!=null&&(typeof expectedEnd!=='string'||!Number.isFinite(Date.parse(expectedEnd)))) throw new Error('expected_end must be an ISO timestamp');
     if(expectedEnd!=null&&changed) {
       const declared=Date.parse(expectedEnd);
-      if(!Number.isFinite(declared)) throw new Error('expected_end must be an ISO timestamp');
-      const capRow=this.db.prepare('SELECT claimed_at,run_timeout_ms,run_cap_deadline_at,lease_ms FROM claims WHERE request_id=? AND claim_id=?').get(id,claim.claim_id);
-      const caps=[Date.parse(capRow?.run_cap_deadline_at),capRow?.run_timeout_ms!=null?Date.parse(capRow.claimed_at)+capRow.run_timeout_ms:NaN,Number.isFinite(capRow?.lease_ms)?Date.parse(capRow.claimed_at)+capRow.lease_ms:NaN].filter(Number.isFinite);
+      const capRow=this.db.prepare('SELECT claimed_at,run_timeout_ms,run_cap_deadline_at,lease_ms,lease_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(id,claim.claim_id);
+      // The cap follows the current lease deadline (renewals move it), not claimed_at+lease_ms.
+      const leaseCap=Number.isFinite(Date.parse(capRow?.lease_deadline_at))?Date.parse(capRow.lease_deadline_at):Number.isFinite(capRow?.lease_ms)?Date.parse(capRow.claimed_at)+capRow.lease_ms:NaN;
+      const caps=[Date.parse(capRow?.run_cap_deadline_at),capRow?.run_timeout_ms!=null?Date.parse(capRow.claimed_at)+capRow.run_timeout_ms:NaN,leaseCap].filter(Number.isFinite);
       const capped=caps.length?Math.min(declared,...caps):declared;
       this.db.prepare('UPDATE claims SET declared_expected_end_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(new Date(capped).toISOString(),id,claim.claim_id,claim.epoch);
     }
