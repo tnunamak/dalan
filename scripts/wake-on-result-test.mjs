@@ -187,9 +187,12 @@ async function nestedFix(name,mode,sessionId,extra={}) {
     "  if(mode==='session-file'){ const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
     "    const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj');",
     "    fs.writeFileSync(path.join(dir,process.env.HOOK_SESSION_ID+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z'})+'\\n');",
-    "    fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.HOOK_SESSION_ID})); }",
+    "    const stat=(()=>{try{const s=fs.readFileSync('/proc/self/stat','utf8');return s.slice(s.lastIndexOf(')')+2).split(' ')[19];}catch{return undefined;}})();",
+    "    fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.HOOK_SESSION_ID,procStart:stat})); }",
     "  if(mode==='env-elsewhere'){ const {recordSession}=await import(process.env.WAKE_MODULE);",
     "    recordSession(process.env.WAKE_DATA,{pid:process.ppid,sessionId:process.env.CLAUDE_CODE_SESSION_ID}); }",
+    "  if(mode==='env-elsewhere-null'){ const rec=path.join(process.env.WAKE_DATA,'wake','sessions'); fs.mkdirSync(rec,{recursive:true});",
+    "    fs.writeFileSync(path.join(rec,process.ppid+'.json'),JSON.stringify({harness:'claude',session_id:process.env.CLAUDE_CODE_SESSION_ID,pid:process.ppid,proc_start:null})); }",
     "}",
     "if(middle&&mode==='stale'){",
     "  const rec=path.join(process.env.WAKE_DATA,'wake','sessions'); fs.mkdirSync(rec,{recursive:true});",
@@ -201,7 +204,7 @@ async function nestedFix(name,mode,sessionId,extra={}) {
     "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
     "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.CLAUDE_CODE_SESSION_ID,procStart:'1'}));",
     "}",
-    "if(mode!=='hook'&&mode!=='session-file'&&mode!=='env-elsewhere'&&!middle){",
+    "if(mode!=='hook'&&mode!=='session-file'&&mode!=='env-elsewhere'&&mode!=='env-elsewhere-null'&&!middle){",
     "  const wrapped=mode==='node-codex'||mode==='node-flag-codex';",
     "  const child=spawn(process.execPath,[...(mode==='node-flag-codex'?['--max-old-space-size=4096']:[]),wrapped?process.env.CODEX_ENTRY:process.argv[1]],",
     "    {argv0:wrapped?'node':mode==='stale-unnamed'?'sh':'codex',stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
@@ -235,6 +238,14 @@ test('a session file start is compared only where /proc gave it',()=>{
   assert.equal(wake.sessionFileStartMatches(999,fields),false,'a reused pid still fails where /proc exists');
   assert.equal(wake.sessionFileStartMatches(undefined,null),true);
   assert.equal(wake.sessionFileStartMatches(null,fields),true);
+  // P2-3: matching-or-uncheckable is not verified. Only a positive start match may prefer the
+  // sessions file over the inherited env id; no /proc (macOS) or no start is unverified.
+  assert.equal(wake.sessionFileStartVerified(12345,null),false,'no /proc: start cannot be verified');
+  assert.equal(wake.sessionFileStartVerified('12345',null),false);
+  assert.equal(wake.sessionFileStartVerified(12345,fields),true,'same incarnation is verified');
+  assert.equal(wake.sessionFileStartVerified(999,fields),false);
+  assert.equal(wake.sessionFileStartVerified(undefined,fields),false,'no start is unverified');
+  assert.equal(wake.sessionFileStartVerified(null,null),false);
 });
 // R-32: runtime flags and a `run` subcommand before the entry still classify as that host.
 test('a runtime flag or run subcommand before the entry still names the host',()=>{
@@ -246,6 +257,31 @@ test('a runtime flag or run subcommand before the entry still names the host',()
   assert.equal(wake.hostNameFromArgs(['node','/x/other.js','codex']),'node','a later argument naming a host is not the entry');
   assert.equal(wake.hostNameFromArgs(['codex']),'codex');
   assert.equal(wake.hostNameFromArgs(['sh','-c','codex']),'sh');
+  // P1-1: a value flag's path value is not the entry; the real host entry after it decides.
+  for(const flag of ['--cpu-prof-dir','--heap-prof-dir','--diagnostic-dir','--report-dir'])
+    assert.equal(wake.hostNameFromArgs(['node',flag,'/tmp/prof','/x/codex.js']),'codex',flag);
+  assert.equal(wake.hostNameFromArgs(['node','--cpu-prof-name','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--inspect-port','9229','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['node','--env-file','.env','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['node','--conditions','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','-C','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--import','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','-r','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--input-type','module','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['deno','run','--allow-read','--allow-write','--allow-net','--allow-env','--allow-run','--allow-sys','--allow-ffi','--unstable','/x/codex.js']),'codex','no fixed flag cap');
+  // P1-2: a flag value or a script argument naming a host does not invent that host.
+  assert.equal(wake.hostNameFromArgs(['node','--title','codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--title=codex','/x/other.js']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','-e','codex']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--eval','codex']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','-p','codex']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','--print','codex']),'node');
+  assert.equal(wake.hostNameFromArgs(['node','other','codex']),'node','extensionless entry is the entry');
+  assert.equal(wake.hostNameFromArgs(['node','run','codex']),'node','node has no run subcommand');
+  assert.equal(wake.hostNameFromArgs(['bun','run','other','codex']),'bun');
+  assert.equal(wake.hostNameFromArgs(['deno','run','--allow-read=/tmp','/x/codex.js']),'codex');
+  assert.equal(wake.hostNameFromArgs(['node','--inspect','/x/codex.js']),'codex','optional-value flag takes no space value');
+  assert.equal(wake.hostNameFromArgs(['node','--','/x/codex.js']),'codex');
 });
 test('stale record and sessions files on a reused Codex pid give no claude route',async()=>{
   const stale=await nestedFix('nearest-stale','stale',parentSessionId);
@@ -287,6 +323,10 @@ test('an inherited id whose bridge record names a different live pid yields no s
   const r=await nestedFix('nearest-env-elsewhere','env-elsewhere',parentSessionId);
   assert.equal(r.out.session,null,'the inherited session belongs to another live process');
   assert.equal(r.out.decision.route,'none');
+});
+test('a null-start bridge record elsewhere does not prove the env session lives elsewhere',async()=>{
+  const r=await nestedFix('nearest-env-elsewhere-null','env-elsewhere-null',parentSessionId);
+  assert.equal(r.out.session,parentSessionId,'null proc_start is not proof of another live incarnation');
 });
 test("the nearest Claude process's hook record beats an inherited session id",async()=>{
   const innerId='8e1b5223-6d7f-4081-9b93-4d5e6f708192';

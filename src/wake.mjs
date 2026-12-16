@@ -87,23 +87,63 @@ function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid
 const CLI_HOSTS=new Set(['claude','codex','gemini','opencode']);
 const RUNTIMES=new Set(['node','bun','deno']);
 const normaliseName=value=>path.basename(value??'').toLowerCase().replace(/\.(exe|cmd|bat|js|mjs|cjs)$/,'');
-// Flags that take the next argument as their value, so it is never the entry.
-const RUNTIME_VALUE_FLAGS=new Set(['-r','--require','--import','--loader','--experimental-loader','-C','--conditions','--env-file']);
-/** The host an argv runs as. A runtime may carry flags (and a `run` subcommand) before the entry:
- *  `node --max-old-space-size=4096 .../codex.js`, `bun run codex` and `deno run .../gemini.js` are
- *  those hosts, not a shell to walk through. Only the first entry-like argument is classified: a
- *  later argument that merely names a host does not make this process that host. */
+// Runtime argv grammar: flags that take the next argument as their value, per runtime, so that
+// value is never mistaken for the entry script (and the entry after it is never skipped past).
+// `--flag=value` is one token and needs no table entry. Optional-value flags (--inspect and kin)
+// take no space-separated value, so the token after them is the entry. A flag in no table is
+// treated the same way: where the grammar is ambiguous this fails toward inbox-only -- a following
+// host name stops the ancestor walk instead of being skipped past to a Claude session that did
+// not ask, at the cost of a wake that might have been kept.
+const RUNTIME_VALUE_FLAGS={
+  node:new Set(['-r','--require','--import','--loader','--experimental-loader','-C','--conditions',
+    '--env-file','--env-file-if-exists','--title','--input-type','--cpu-prof-dir','--cpu-prof-name',
+    '--cpu-prof-interval','--heap-prof-dir','--heap-prof-name','--heap-prof-interval','--diagnostic-dir',
+    '--report-dir','--report-filename','--report-signal','--inspect-port','--inspect-publish-uid',
+    '--max-old-space-size','--max-semi-space-size','--stack-size','--max-http-header-size',
+    '--allow-fs-read','--allow-fs-write','--build-snapshot-config','--disable-proto','--disable-warning',
+    '--dns-result-order','--experimental-default-type','--experimental-policy','--heapsnapshot-near-heap-limit',
+    '--heapsnapshot-signal','--icu-data-dir','--openssl-config','--policy-integrity','--redirect-warnings',
+    '--secure-heap','--secure-heap-min','--snapshot-blob','--test-concurrency','--test-name-pattern',
+    '--test-reporter','--test-reporter-destination','--test-rerun-failures','--test-shard','--test-skip-pattern',
+    '--test-timeout','--tls-cipher-list','--tls-keylog','--trace-event-categories','--trace-event-file-pattern',
+    '--trace-rejections','--unhandled-rejections','--v8-pool-size','--watch-path']),
+  bun:new Set(['-c','--config','--cwd','--env-file','--preload','-r','--require','--import','--conditions','-C',
+    '--main-fields','--extension-order','--tsconfig-override','--define','-d','--external','--loader','--drop',
+    '--target','--format','--port','--hostname','--max-http-header-size','--fetch-preconnect','--elide-lines',
+    '--jsx-factory','--jsx-fragment','--jsx-import-source','--jsx-runtime']),
+  deno:new Set(['-c','--config','--import-map','--lock','--cert','--env-file','--location','--log-level',
+    '--seed','--v8-flags','--jobs','--filter','--ignore','--exclude','--reporter','--ext','--output','-o',
+    '--target','--include']),
+};
+// Eval/print flags run code from the command line: there is no entry script, whatever the code names.
+const RUNTIME_EVAL_FLAGS={node:new Set(['-e','--eval','-p','--print']),bun:new Set(['-e','--eval','-p','--print']),deno:new Set()};
+const entryHost=(name,arg)=>{ const entry=normaliseName(arg); return CLI_HOSTS.has(entry)?entry:name; };
+/** The host an argv runs as. A runtime may carry flags (and, for bun/deno only, a `run` subcommand)
+ *  before the entry: `node --max-old-space-size=4096 .../codex.js`, `bun run codex` and
+ *  `deno run .../gemini.js` are those hosts, not a shell to walk through. The first token left
+ *  after flags and their values is the entry; if it names no known host the answer is the runtime
+ *  and its arguments are never scanned, so a script argument naming a host invents nothing. */
 export function hostNameFromArgs(args) {
   const name=normaliseName(args[0]);
   if(!RUNTIMES.has(name)) return name;
-  for(let i=1;i<args.length&&i<=8;i++) {
+  const valueFlags=RUNTIME_VALUE_FLAGS[name], evalFlags=RUNTIME_EVAL_FLAGS[name];
+  for(let i=1;i<args.length;i++) {
     const arg=args[i];
-    if(arg==='run') continue;
-    if(arg.startsWith('-')) { if(!arg.includes('=')&&RUNTIME_VALUE_FLAGS.has(arg)) i++; continue; }
-    const entry=normaliseName(arg);
-    if(CLI_HOSTS.has(entry)) return entry;
-    if(arg.includes('/')||/\.(js|mjs|cjs)$/.test(arg)) return name; // the entry, and it is no known host
-    // A bare flag value (a size, a name): keep looking for the entry.
+    if(arg==='--') return i+1<args.length?entryHost(name,args[i+1]):name;
+    if(arg==='-') return name; // entry is stdin
+    if(name!=='node'&&arg==='run') continue; // a subcommand only for bun and deno; for node it is the script
+    if(name==='deno'&&arg==='eval') return name; // code from the command line, no entry script
+    if(!arg.startsWith('-')) return entryHost(name,arg);
+    const flag=arg.split('=',1)[0];
+    if(evalFlags.has(flag)) return name;
+    if(arg.includes('=')) continue;
+    if(valueFlags.has(flag)) { i++; continue; } // skip the flag's value; it is never the entry
+    // An attached short-flag value (-rfoo, -efoo) rides in the same token.
+    if(/^-[a-zA-Z]/.test(arg)&&arg.length>2) {
+      if(evalFlags.has(arg.slice(0,2))) return name;
+      continue;
+    }
+    // A boolean or optional-value flag: the next token may be the entry, so do not consume it.
   }
   return name;
 }
@@ -118,18 +158,21 @@ function bridgeRecordMatches(dataDir,pid) {
 /** Claude Code's own per-process session file, trusted only as far as it can be checked: a pid or process-start it
  *  carries must agree with this process. Callers check the command name first, so a file left on a reused pid never
  *  overrides a recognised non-Claude host. */
-function claudeSessionFileMatches(env,pid) {
+function readClaudeSessionFile(env,pid) {
   const file=path.join(claudeHome(env),'sessions',`${pid}.json`);
-  if(!fs.existsSync(file)) return false;
+  if(!fs.existsSync(file)) return null;
   const record=readJson(file);
-  if(!record||typeof record!=='object') return true;
-  if(record.pid!==undefined&&record.pid!==pid) return false;
+  if(!record||typeof record!=='object') return {record:null,verified:false};
+  if(record.pid!==undefined&&record.pid!==pid) return null;
   // Claude Code writes procStart (the /proc start time); older names are accepted too. That number is
   // only comparable where /proc gave it: elsewhere processStart is a date string a numeric procStart
   // can never equal, so the pid check above is all that can be checked there.
   const start=record.procStart??record.proc_start??record.process_start;
-  return sessionFileStartMatches(start,statFields(pid));
+  const fields=statFields(pid);
+  if(!sessionFileStartMatches(start,fields)) return null;
+  return {record,verified:sessionFileStartVerified(start,fields)};
 }
+function claudeSessionFileMatches(env,pid) { return readClaudeSessionFile(env,pid)!==null; }
 /** Whether a session file's recorded start agrees with this process. `fields` is the /proc stat
  *  fields (start time at 19), or null where /proc is unavailable (macOS): there a numeric start
  *  proves nothing either way, so it does not reject the file. Exported as the unit seam for the
@@ -138,13 +181,20 @@ export function sessionFileStartMatches(start,fields) {
   if(start===undefined||start===null||!fields) return true;
   return String(start)===String(fields[19]??'');
 }
-/** The session Claude Code's own per-process file names for this pid, when the file checks out
- *  against this process (claudeSessionFileMatches) and names a valid session; else null. */
+/** Whether a session file's recorded start positively proves this incarnation of the pid, as
+ *  opposed to merely not contradicting it. No /proc (macOS) or no recorded start is unverified:
+ *  such a file may be stale on a reused pid, so it must not outrank the inherited env id (P2-3). */
+export function sessionFileStartVerified(start,fields) {
+  if(start===undefined||start===null||!fields) return false;
+  return String(start)===String(fields[19]??'');
+}
+/** The session Claude Code's own per-process file names for this pid, read once (P3-5): {id,verified}
+ *  when the file checks out against this process and names a valid session, else null. `verified`
+ *  says whether the file's start positively matched this process (sessionFileStartVerified). */
 function claudeSessionFileSession(env,pid) {
-  if(!claudeSessionFileMatches(env,pid)) return null;
-  const record=readJson(path.join(claudeHome(env),'sessions',`${pid}.json`));
-  const id=record?.sessionId??record?.session_id;
-  return claudeSession(id)?id:null;
+  const found=readClaudeSessionFile(env,pid);
+  const id=found?.record?.sessionId??found?.record?.session_id;
+  return claudeSession(id)?{id,verified:found.verified}:null;
 }
 
 /** The nearest ancestor that is a requester host, of any kind, or null. The walk stops there: a host started from
@@ -200,11 +250,17 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   // With no hook record, an inherited variable is not proof on its own: the nearest process's own
   // session file names its session, and a bridge record that puts the variable's session on a
   // different live process means the variable was inherited from that session, not this one.
-  const fileSession=hook?null:claudeSessionFileSession(env,pid);
+  const file=hook?null:claudeSessionFileSession(env,pid);
+  const fileSession=file?.id??null;
+  // P3-6: a record with no start proves nothing about which incarnation holds the env session:
+  // processAlive is pid-only then, so it must not count as proof the session lives elsewhere.
   const envElsewhere=fromEnv&&!hook&&readRecords(dataDir).some(r=>r.session_id===env.CLAUDE_CODE_SESSION_ID
-    &&r.pid!==pid&&processAlive(r.pid,r.proc_start));
+    &&r.pid!==pid&&r.proc_start&&processAlive(r.pid,r.proc_start));
+  // P2-3: the sessions file beats the inherited env id only when its start was positively
+  // verified against this process. Unverified (no /proc, or no start recorded) it may be a stale
+  // file on a reused pid, so the env id is kept; with no env id the file still names the session.
   const sessionId=hook&&fromEnv&&hook.session_id!==env.CLAUDE_CODE_SESSION_ID?hook.session_id
-    :fileSession&&fromEnv&&fileSession!==env.CLAUDE_CODE_SESSION_ID?fileSession
+    :fileSession&&fromEnv&&fileSession!==env.CLAUDE_CODE_SESSION_ID?(file.verified?fileSession:env.CLAUDE_CODE_SESSION_ID)
     :envElsewhere?fileSession
     :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id??fileSession;
   if(!sessionId) return null;
