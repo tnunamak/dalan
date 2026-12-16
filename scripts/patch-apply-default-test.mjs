@@ -509,7 +509,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -542,7 +542,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
-    publisherCommitIdentity,
+    publisherCommitIdentity, w4DisclosureGate,
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
