@@ -69,7 +69,7 @@ test('TenantPartitionAndServiceOrder', () => {
   assert.deepEqual(seen.map(g => g.id), ['h1', 'h2', 'h3', 'l1', 'h4', 'h5', 'h6', 'l2']);
   assert.equal(count(api, 't1'), 8);
   assert.equal(count(api, 't2'), 1);
-  eq(take(api, b), 'capacity');
+  eq(take(api, b), 'hold'); // b's seat already charges b-held
   eq(take(api, {...a, seat: 's2'}, 'exchange'), 'unauthorized');
   store.close();
 });
@@ -77,8 +77,6 @@ test('TenantPartitionAndServiceOrder', () => {
 test('PointerAdvancesOnlyAfterServedIndex', () => {
   const store = adapter(); const api = store.open(); const a = fact();
   api.enqueue(todo('only-low', 'L'));
-  eq(acquire(api, {...a, held: true}), 'hold');
-  eq(acquire(api, {...a, contended: true}), 'contended');
   eq(acquire(api, {...a, authorized: false}), 'unauthorized');
   assert.equal(next(api), 0); assert.equal(count(api), 0);
   const low = take(api);
@@ -154,7 +152,7 @@ test('ConfigWritesRequireScopedWitness', () => {
   eq(api.reconfigure({next: cut, witness}), 'configured');
   eq(api.reconfigure({next: cut, witness}), 'config-witness-required');
   const now = fact('t1', {configGeneration: 2});
-  eq(take(api, now), 'capacity');
+  eq(take(api, now), 'hold'); // own charge survives the cap cut
   assert.equal(api.observe().charges[0].id, held.id);
   assert.equal(api.observe().audit.at(-1).kind, 'configure');
   assert.equal(api.observe().audit.at(-1).actor, actor);
@@ -211,4 +209,49 @@ test('StaleScanHeadRewalksToNextCandidate', () => {
   eq(nextGrant, 'granted');
   assert.equal(nextGrant.id, 'h-next');
   store.close();
+});
+
+test('HeldAndContendedDerivedFromAllocationState', () => {
+  // Caller flags alone prove nothing: with no charge in state they are
+  // ignored and the queued row is granted.
+  {
+    const store = adapter(); const api = store.open(); const a = fact();
+    api.enqueue(todo('flag-only', 'H'));
+    eq(take(api, {...a, held: true, contended: true}), 'granted');
+    // Now the seat really charges flag-only, so a re-acquire is a hold
+    // even when the caller claims held:false.
+    eq(acquire(api, a), 'hold');
+    store.close();
+  }
+  // Exact target already charged by another seat: the racing loser is
+  // contended (allocation_contended), flags notwithstanding.
+  {
+    const twoSeats = {...settings, cap: 4, tenants: [{id: 't1', cap: 2}, settings.tenants[1]],
+      seats: [...settings.seats, {id: 's3', tenant: 't1', profile: 'p'}]};
+    const store = w1.createW1AllocationFixture({enabled: true, settings: twoSeats});
+    const api = store.open(); const a = fact();
+    api.enqueue(todo('raced', 'H')); api.enqueue(todo('next-row', 'H'));
+    eq(take(api, a, 'exact', 'raced'), 'granted');
+    eq(acquire(api, {...a, seat: 's3'}, 'exact', 'raced'), 'contended');
+    eq(take(api, {...a, seat: 's3'}), 'granted');
+    store.close();
+  }
+  // Tenant credit exhausted by another seat's charge is contended, while
+  // a zero cap with no charge taking the credit stays capacity.
+  {
+    const tight = {...settings, cap: 4, tenants: [{id: 't1', cap: 1}, settings.tenants[1]],
+      seats: [...settings.seats, {id: 's3', tenant: 't1', profile: 'p'}]};
+    const store = w1.createW1AllocationFixture({enabled: true, settings: tight});
+    const api = store.open(); const a = fact();
+    api.enqueue(todo('first', 'H')); api.enqueue(todo('waiting', 'H'));
+    eq(take(api, a), 'granted');
+    eq(acquire(api, {...a, seat: 's3'}), 'contended');
+    store.close();
+    const zero = {...settings, tenants: [{id: 't1', cap: 0}, settings.tenants[1]]};
+    const store2 = w1.createW1AllocationFixture({enabled: true, settings: zero});
+    const api2 = store2.open();
+    api2.enqueue(todo('no-credit', 'H'));
+    eq(acquire(api2, a), 'capacity');
+    store2.close();
+  }
 });

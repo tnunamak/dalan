@@ -100,15 +100,28 @@ function acquireIn(s, command, pageSize) {
   const f = command.fact;
   const matchedWitness = boundFact(s, f);
   if (!matchedWitness) return result('unauthorized');
-  if (f.held) return result('hold');
-  if (f.contended) return result('contended');
+  // held/contended are derived from allocation state, never caller flags:
+  // hold = this seat/scope already charges a row; contended = the exact
+  // target is already charged by another seat (allocation_contended).
+  if (s.charges.some(x => x.seat === f.seat && forScope(x, f))) return result('hold');
+  if (command.route === 'exact' &&
+      s.charges.some(x => x.id === command.exact && x.seat !== f.seat)) return result('contended');
   let exchange;
   if (command.route === 'exchange') {
     exchange = s.releases.find(x => sameHeld(x, f, f.exchangeId, f.exchangeEpoch) && !x.exchanged &&
       s.jobs.some(job => job.id === x.id && job.epoch === x.epoch && job.state === 'released'));
     if (!exchange) return result('stale');
   }
-  if (!nextAvailable(s, f)) return result('capacity');
+  if (!nextAvailable(s, f)) {
+    // Credit taken by other charges is contention; capacity is only the
+    // no-credit case (e.g. a zero cap nobody has charged against).
+    const tenantCap = s.config.tenants.find(x => x.id === f.tenant)?.cap ?? 0;
+    const tenantCharges = s.charges.filter(x => x.tenant === f.tenant);
+    const takenByOthers =
+      (s.charges.length >= s.config.cap && s.charges.some(x => x.seat !== f.seat)) ||
+      (tenantCharges.length >= tenantCap && tenantCharges.some(x => x.seat !== f.seat));
+    return result(takenByOthers ? 'contended' : 'capacity');
+  }
   const d = openDomain(s, f, matchedWitness.domain);
   const found = discover(s, f, d, pageSize);
   if (found.status !== 'candidate') return found;
