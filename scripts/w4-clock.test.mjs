@@ -19,11 +19,13 @@ const payload = id => ({ schema_version: 1, request_id: id, brief: `clock test $
 const quiet = { intervalMs: 0, horizonMs: 10 * MIN, maxDrainAgeMs: 1_000_000, maxOldestDueAgeMs: 1_000_000, clockUncertaintyMs: U };
 let n = 0;
 // c.wall is the host wall clock, c.mono the same-boot monotonic clock; they move together unless a test splits them.
+// c.susp, when a test sets it, is the suspend-inclusive elapsed clock (Linux CLOCK_BOOTTIME); without it the Store has none.
 function open(settlement = {}, { c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a' }, file = join(home, `c${++n}.db`) } = {}) {
-  const store = new Store(file, { elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot, capacity: 8, settlement: { ...quiet, ...settlement } });
+  const store = new Store(file, { elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot, capacity: 8, settlement: { ...quiet, ...settlement },
+    ...('susp' in c ? { suspendNow: c.susp === null ? null : () => c.susp } : {}) });
   return { store, c, file };
 }
-const advance = (c, ms) => { c.mono += ms; c.wall += ms; };
+const advance = (c, ms) => { c.mono += ms; c.wall += ms; if (Number.isFinite(c.susp)) c.susp += ms; };
 const atWall = (c, wall) => advance(c, wall - c.wall);
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
 const claim = (s, id) => s.claim(id, 'dot', 'local-principal', 8);
@@ -152,6 +154,88 @@ test('W4-30: a wall clock that keeps creeping ahead never requalifies while it c
   assert.equal(clockRow(store).state, 'unverified');
   assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
   assert.equal(env(store, 'creeping').state, 'open', 'a job due after true time is not ended by the crept wall clock');
+  store.db.close();
+});
+
+test('M-500: a wall clock stepped a day ahead within one boot never requalifies by itself, so no job ends early', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 2_000_000 };
+  const { store } = open({ horizonMs: 60 * MIN }, { c });
+  store.settlement.drain();
+  submit(store, 'step1'); submit(store, 'step2');
+  const hw0 = clockRow(store).high_water_ms, due = env(store, 'step1').due_ms;
+  // The owner's wall clock steps forward one day; no time passes on either elapsed clock (this is not a suspend).
+  c.wall += 24 * 60 * MIN;
+  for (let t = 0; t < 10 * W4_CLOCK_REQUALIFY_MS; t += 20 * SEC) {
+    advance(c, 20 * SEC);
+    const round = store.settlement.drain();
+    assert.equal(round.ended.length, 0, `a job ended early at t=${t / SEC} s`);
+    assert.equal(clockRow(store).state, 'unverified', `the stepped clock requalified at t=${t / SEC} s`);
+    assert.equal(clockRow(store).high_water_ms, hw0, 'L does not move while the step is unexplained');
+  }
+  assert.equal(clockRow(store).reason, 'wall_stepped_ahead');
+  assert.equal(env(store, 'step1').state, 'open');
+  assert.equal(env(store, 'step1').due_ms, due, 'no deadline moved');
+  assert.equal(refusal(() => claim(store, 'step1'))?.code, 'clock_unverified');
+  assert.equal(store.settlement.status().clock.step_witness, 'suspend_inclusive');
+  // The host clock is set right again: the anchor fits, nothing is overdue, and the clock reopens without an operator.
+  c.wall -= 24 * 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).state, 'verified');
+  assert.ok(claim(store, 'step1').claim_id);
+  store.db.close();
+});
+
+test('M-500: an operator can attest a stepped wall clock; it then drains the overdue work before reopening', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 2_000_000 };
+  const { store } = open({ horizonMs: 60 * MIN }, { c });
+  store.settlement.drain();
+  submit(store, 'att');
+  c.wall += 24 * 60 * MIN;
+  steady(store, c, 2 * W4_CLOCK_REQUALIFY_MS);
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(store.settlement.attestClock('test').status, 'draining');
+  assert.deepEqual(store.settlement.drain().ended, ['att'], 'attested time is trusted: the overdue job ends then, not before');
+  store.db.close();
+});
+
+test('M-500: a suspend (wall and suspend-inclusive time advance together, monotonic stalls) still requalifies by itself', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 2_000_000 };
+  const { store } = open({ horizonMs: 30 * MIN }, { c });
+  store.settlement.drain();
+  submit(store, 'slept');
+  // Laptop asleep for an hour: CLOCK_MONOTONIC stops, wall and CLOCK_BOOTTIME both move.
+  c.wall += 60 * MIN; c.susp += 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
+  steady(store, c, W4_CLOCK_REQUALIFY_MS);
+  assert.notEqual(clockRow(store).state, 'unverified', 'the suspend requalified after the steady window');
+  for (let i = 0; i < 3 && clockRow(store).state !== 'verified'; i++) store.settlement.drain();
+  assert.equal(clockRow(store).state, 'verified');
+  assert.equal(env(store, 'slept').outcome, 'capacity_timeout', 'the job that fell due during the sleep ends after requalification');
+  assert.equal(clockRow(store).anchor_susp_ms, c.susp, 'the new anchor records the suspend-inclusive reading');
+  // A second, genuine step after the re-anchor is still caught.
+  c.wall += 24 * 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).reason, 'wall_stepped_ahead');
+  store.db.close();
+});
+
+test('M-500: without a suspend-inclusive clock the platform falls back: a step is treated like a suspend', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: null };
+  const { store } = open({ horizonMs: 60 * MIN }, { c });
+  store.settlement.drain();
+  submit(store, 'fb');
+  assert.equal(clockRow(store).anchor_susp_ms, null);
+  assert.equal(store.settlement.status().clock.step_witness, 'unavailable_fallback');
+  c.wall += 24 * 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
+  steady(store, c, W4_CLOCK_REQUALIFY_MS - 20 * SEC);
+  assert.equal(clockRow(store).state, 'unverified');
+  // Today's behaviour, the documented limit of such platforms: the gap requalifies and the stepped day is drained.
+  advance(c, 20 * SEC);
+  assert.deepEqual(store.settlement.drain().ended, ['fb']);
   store.db.close();
 });
 
@@ -387,4 +471,21 @@ test('W4-29: a forward wall step beyond the envelope refuses the admission and a
   assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE request_id='stepped'").get().n, 0, 'no job');
   assert.equal(env(store, 'stepped'), undefined, 'no deadline was stamped from the stepped wall');
   store.db.close();
+});
+
+test('M-500: a clock table written before the suspend-inclusive anchor gains the column and keeps the fallback for that anchor', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: null };
+  const { store, file } = open({ horizonMs: 60 * MIN }, { c });
+  store.settlement.drain();
+  store.db.exec('ALTER TABLE settlement_clock DROP COLUMN anchor_susp_ms');
+  store.db.close();
+  c.susp = 2_000_000;
+  const again = open({ horizonMs: 60 * MIN }, { c, file }).store;
+  assert.equal(clockRow(again).anchor_susp_ms, null, 'the old anchor has no reading');
+  assert.equal(clockRow(again).state, 'verified');
+  again.db.close();
+  const third = open({ horizonMs: 60 * MIN }, { c, file }).store; // the migration is idempotent
+  third.settlement.drain();
+  assert.equal(clockRow(third).state, 'verified');
+  third.db.close();
 });

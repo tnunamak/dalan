@@ -8,7 +8,12 @@
 //
 // The monotonic clock stops while the host is suspended and restarts at a new boot. Wall time that moved ahead of it
 // (suspend, a manual step forward, fast creep) or a new boot is ambiguity, never progress: rights stay frozen until the
-// relation holds steady again for W4_CLOCK_REQUALIFY_MS and the overdue rows are drained. While frozen, L stays at the
+// relation holds steady again for W4_CLOCK_REQUALIFY_MS and the overdue rows are drained. Where the host has a
+// suspend-inclusive elapsed clock (Linux CLOCK_BOOTTIME, src/suspend-clock.mjs) the anchor also records it, and a gap is
+// requalifiable only when that clock explains it (a suspend). Wall time ahead of the suspend-inclusive clock is a step
+// (wall_stepped_ahead): it stays clock_unverified until the clock is set right or an operator attests (M-500, v3:338).
+// Without that clock (other platforms) a step is indistinguishable from a suspend and requalifies as before; status()
+// reports this as clock.step_witness 'unavailable_fallback'. While frozen, L stays at the
 // high-water: the elapsed clock detects invalid authority evidence but never supplies a replacement L or U, so nothing
 // is ended early and the debt is kept for the drain that follows requalification.
 //
@@ -43,7 +48,7 @@ const schema = `
 CREATE TABLE IF NOT EXISTS settlement_clock(
   id INTEGER PRIMARY KEY CHECK(id=1),
   state TEXT NOT NULL CHECK(state IN ('verified','draining','unverified')), reason TEXT, since TEXT,
-  anchor_boot TEXT, anchor_wall_ms INTEGER, anchor_mono_ms REAL,
+  anchor_boot TEXT, anchor_wall_ms INTEGER, anchor_mono_ms REAL, anchor_susp_ms REAL,
   high_water_ms INTEGER NOT NULL,
   steady_boot TEXT, steady_wall_ms INTEGER, steady_mono_ms REAL,
   restored_cutoff_ms INTEGER, incident_id TEXT
@@ -62,6 +67,8 @@ CREATE TABLE IF NOT EXISTS settlement_incidents(
 
 export function migrateSettlementClock(db) {
   db.exec(schema);
+  // M-500: the suspend-inclusive anchor reading. NULL on rows written before it, or without the clock: the fallback rule.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('settlement_clock') WHERE name='anchor_susp_ms'").get()) db.exec('ALTER TABLE settlement_clock ADD COLUMN anchor_susp_ms REAL');
   db.prepare("INSERT OR IGNORE INTO settlement_profile(id,version_state,skew_base_seq) VALUES(1,'verified',0)").run();
 }
 
@@ -79,11 +86,22 @@ export function evaluateClock(row, s, k) {
       const off = s.wall - (row.anchor_wall_ms + dt);
       if (dt < 0) reason = 'elapsed_rollback';
       else if (off < -env(dt)) reason = 'wall_behind_elapsed';
-      else if (off > env(dt)) reason = 'wall_ahead_elapsed';
+      else if (off > env(dt)) reason = stepOrSuspend(row, s, env);
     }
   }
   if (reason) return { status: 'unverified', reason, L: hw, U: Infinity };
   return { status: 'verified', reason: null, L: Math.max(s.wall - k.uncertaintyMs, hw), U: s.wall + k.uncertaintyMs };
+}
+
+// Wall time is ahead of the monotonic anchor. A suspend moves the suspend-inclusive clock with the wall clock; a step
+// does not. Without a reading on both sides the gap stays ambiguous (fallback); an unreadable sample fails closed.
+function stepOrSuspend(row, s, env) {
+  if (!Number.isFinite(row.anchor_susp_ms)) return 'wall_ahead_elapsed';
+  if (!Number.isFinite(s.susp)) return 'suspend_clock_unreadable';
+  const ds = s.susp - row.anchor_susp_ms;
+  if (ds < 0) return 'elapsed_rollback';
+  const off = s.wall - (row.anchor_wall_ms + ds);
+  return off > env(ds) ? 'wall_stepped_ahead' : off < -env(ds) ? 'wall_behind_elapsed' : 'wall_ahead_elapsed';
 }
 
 export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = true } = {}) {
@@ -92,7 +110,9 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   // Without a boot id (non-Linux, or an injected clock) the process itself is the boot: a restart is a new relation.
   const processBoot = `proc:${randomUUID()}`;
   const k = { uncertaintyMs, stepMs: W4_CLOCK_STEP_MS, driftPpm: W4_CLOCK_DRIFT_PPM, witness: elapsedWitness };
-  const sample = () => ({ wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), boot: store.leaseBootId ?? processBoot });
+  const suspendNow = store.suspendNow ?? null;
+  const sample = () => ({ wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), susp: suspendNow ? suspendNow() : NaN, boot: store.leaseBootId ?? processBoot });
+  const susp = s => Number.isFinite(s.susp) ? s.susp : null;
   const get = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
   const profile = () => db.prepare('SELECT * FROM settlement_profile WHERE id=1').get();
   const early = { count: 0, last: null };
@@ -122,8 +142,8 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     const row = get(), s = sample(), now = store.stamp();
     if (!row) {
       const L = s.wall - uncertaintyMs;
-      db.prepare(`INSERT INTO settlement_clock(id,state,since,anchor_boot,anchor_wall_ms,anchor_mono_ms,high_water_ms)
-        VALUES(1,'verified',?,?,?,?,?)`).run(now, s.boot, s.wall, s.mono, L);
+      db.prepare(`INSERT INTO settlement_clock(id,state,since,anchor_boot,anchor_wall_ms,anchor_mono_ms,anchor_susp_ms,high_water_ms)
+        VALUES(1,'verified',?,?,?,?,?,?)`).run(now, s.boot, s.wall, s.mono, susp(s), L);
       return { status: 'verified', reason: null, L, U: s.wall + uncertaintyMs };
     }
     const v = evaluateClock(row, s, k);
@@ -149,9 +169,9 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     if (!fits) steady = { boot: s.boot, wall: s.wall, mono: s.mono };
     if (REQUALIFIABLE.has(v.reason) && (!k.witness || fits) && s.mono - steady.mono >= W4_CLOCK_REQUALIFY_MS) {
       const L = Math.max(s.wall - uncertaintyMs, hw);
-      db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,
+      db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,
         high_water_ms=?,steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=?,incident_id=? WHERE id=1`)
-        .run(v.reason, now, s.boot, s.wall, s.mono, L, L, incident);
+        .run(v.reason, now, s.boot, s.wall, s.mono, susp(s), L, L, incident);
       return { status: 'draining', reason: 'overdue_draining', L, U: s.wall + uncertaintyMs };
     }
     db.prepare(`UPDATE settlement_clock SET state='unverified',reason=?,since=?,
@@ -221,9 +241,9 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
         }
         const L = Math.max(s.wall - uncertaintyMs, row.high_water_ms);
-        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,high_water_ms=?,
+        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,high_water_ms=?,
           steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=? WHERE id=1`)
-          .run(`attested:${by}`, store.stamp(), s.boot, s.wall, s.mono, L, L);
+          .run(`attested:${by}`, store.stamp(), s.boot, s.wall, s.mono, susp(s), L, L);
         return { status: 'draining', restored_cutoff: new Date(L).toISOString() };
       });
     },
@@ -297,6 +317,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
           high_water: row ? new Date(row.high_water_ms).toISOString() : null,
           monitor: elapsedWitness ? 'verified' : 'clock_monitor_unverified',
+          step_witness: suspendNow ? 'suspend_inclusive' : 'unavailable_fallback',
           early_refusals: early.count, ...(early.last ? { last_early_refusal: early.last } : {}) },
         version: p.version_state, incidents,
       };
