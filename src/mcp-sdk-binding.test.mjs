@@ -10,8 +10,16 @@ import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
 import {canonicalGithubRepo} from "./submission-policy.mjs";
 import {Store} from "./store.mjs";
-import {cancelHttpRequest,decodeMcpRequestBody,sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
+import {cancelHttpRequest,cancellableHttpRequestCount,decodeMcpRequestBody,sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
+
+test('a malformed or notification id does not count as a cancellable sibling',()=>{
+  assert.equal(cancellableHttpRequestCount([
+    {method:'tools/call',id:1},{method:'tools/call',id:null},{method:'ping',id:false},
+    {method:'ping',id:{}},{method:'notifications/cancelled'},null,
+  ]),1);
+  assert.equal(cancellableHttpRequestCount([{method:'ping',id:'x'},{method:'ping',id:2}]),2);
+});
 
 test('MCP text decoding refuses malformed UTF-8 without replacing it or retaining decoder state',()=>{
   assert.equal(decodeMcpRequestBody(Buffer.from('sample ☕')), 'sample ☕');

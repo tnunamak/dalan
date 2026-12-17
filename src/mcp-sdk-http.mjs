@@ -56,6 +56,10 @@ export function cancelHttpRequest({requestId,headers,session}){
   return controllers.length;
 }
 
+const cancellableHttpId=id=>typeof id==='string'||typeof id==='number';
+export const cancellableHttpRequestCount=rpc=>(Array.isArray(rpc)?rpc:[rpc])
+  .filter(m=>cancellableHttpId(m?.id)&&typeof m.method==='string').length;
+
 // The caller has already bounded the body, validated the route, and resolved the
 // authenticated principal. Do not pass its bearer/route secret into the transport.
 // dispatch receives a second argument: a signal aborted by client disconnect
@@ -64,7 +68,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
   const scopes=[requestScope(headers,session)];
   const registrations=[];
   // A batch holds several requests; cancelling one must not end the exchange its siblings still answer on.
-  const requestCount=(Array.isArray(rpc)?rpc:[rpc]).filter(m=>m?.id!==undefined&&typeof m.method==='string').length;
+  const requestCount=cancellableHttpRequestCount(rpc);
   let cancelled=false,endCancelled;
   // The SDK transport never settles handleRequest once it is closed under a pending request, so a cancelled exchange ends here.
   const cancelEnded=new Promise(resolve=>{endCancelled=resolve;});
@@ -90,7 +94,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       return;
     }
     let entry=null;
-    if(typeof message.id==='string'||typeof message.id==='number'){
+    if(cancellableHttpId(message.id)){
       entry={keys:scopes.map(scope=>httpRequestKey(scope,message.id)),controller:new AbortController()};
       for(const key of entry.keys){
         if(!httpInflight.has(key))httpInflight.set(key,new Set());
@@ -98,8 +102,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       }
       registrations.push(entry);
       entry.controller.signal.addEventListener('abort',()=>{
-        cancelled=true;
-        if(requestCount<=1){endCancelled();void sdk.close().catch(()=>{});}
+        if(requestCount<=1){cancelled=true;endCancelled();void sdk.close().catch(()=>{});}
       },{once:true});
     }
     const requestSignal=entry?(signal?AbortSignal.any([signal,entry.controller.signal]):entry.controller.signal):signal;
