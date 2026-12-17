@@ -351,7 +351,8 @@ for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel', 'tasks/result
     assert.equal(reply.error?.code, -32602, method + ' malformed params: ' + JSON.stringify(variant.params));
     assert.equal(reply.result, undefined);
   }
-  assert.equal((await handleFrame({ ...frame, params: { taskId: 'fixture-task' } })).error?.code, -32601);
+  // M-293 (v3:295): a task method in a session that negotiated no Tasks gets the typed -32021 refusal in every era, not -32601.
+  assert.equal((await handleFrame({ ...frame, params: { taskId: 'fixture-task' } })).error?.code, method === 'tasks/result' ? -32601 : -32021);
   const modern = await handleFrame({ ...frame, params: { taskId: 'fixture-task', _meta: taskMeta } });
   assert.equal(modern.error?.code, method === 'tasks/result' ? -32601 : -32602);
 }
@@ -488,7 +489,7 @@ try {
   const unknown = (await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(unknown.protocolVersion, '2025-11-25');
   const unsupportedTasks = await rpc('tasks/get', { taskId: 'fixture-task' });
-  assert.equal(unsupportedTasks.error?.code, -32601, 'Tasks methods require the modern MCP wire format');
+  assert.equal(unsupportedTasks.error?.code, -32021, 'a legacy session gets the typed Tasks refusal (M-293, v3:295)');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
   const TASKS = 'io.modelcontextprotocol/tasks';
