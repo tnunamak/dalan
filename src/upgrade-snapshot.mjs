@@ -64,6 +64,7 @@ export function sealFile(plainFile, destFile, key, meta) {
     let position = 0, counter = 0;
     do {
       const length = fs.readSync(input, buffer, 0, Math.min(CHUNK, size - position), position);
+      if (length === 0 && position < size) throw new Error(`sealFile: ${plainFile} shrank during the read (ended before ${size} bytes, at ${position}); the sealed copy was not finished.`);
       position += length;
       const final = position >= size;
       const cipher = createCipheriv('aes-256-gcm', key, ivOf(prefix, counter));
