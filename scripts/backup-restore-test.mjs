@@ -15,7 +15,7 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
-import { homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
+import { historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 import { scratchDir } from '../src/test-support/scratch.mjs';
@@ -741,4 +741,28 @@ test('healing a lagging head before writing on: a crash on the second head write
   assert.equal(headWrites, 2, 'the heal wrote the head, then the post-checkpoint head write failed');
   assert.equal(JSON.parse(fs.readFileSync(headFile, 'utf8')).witness_generation, 2, 'the heal left the head naming checkpoint 2');
   assert.equal(latestWitness(root, 'home1').witness_generation, 3, 'one behind and chained: restore still passes');
+});
+
+test('restore digest covers durable batch admission while ignoring pickup observations', () => {
+  const {db:file}=makeHome();
+  const db=new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID');
+    const put=db.prepare('INSERT INTO bridge_state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+    const batch='claim_batch_v1_'+'a'.repeat(64);
+    put.run(batch,'{"settlement":{"sealed":false}}');
+    put.run('pickup_scan','initial');
+    const first=historyState(file);
+    put.run('pickup_scan','later');
+    const observed=historyState(file);
+    assert.equal(first.digest_version,4);
+    assert.equal(first.fact_digest,observed.fact_digest);
+    assert.notEqual(first.fact_digest_v2,observed.fact_digest_v2);
+    put.run(batch,'{"settlement":{"sealed":true}}');
+    const settled=historyState(file);
+    assert.equal(first.history_digest,settled.history_digest);
+    assert.equal(first.fact_digest_v3,settled.fact_digest_v3);
+    assert.notEqual(first.fact_digest,settled.fact_digest);
+    assert.notEqual(first.fact_tables.bridge_state,settled.fact_tables.bridge_state);
+  } finally { db.close(); }
 });

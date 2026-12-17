@@ -9,7 +9,7 @@
 // - `history_digest` (version 1, written since 0.9.83): assignments (id, payload hash, creation time, whether cancelled), claims and reports (receipt id,
 //   outcome), and the W4 settlement decisions: every settled or fault-isolated obligation and every admitted one (v3 W4.2, Amendment 2
 //   `RestoreResurrectsSettledRow`). It stays because its columns survive schema upgrades and older checkpoints and `dalan service update` use it.
-// - `fact_digest` (version 2, and version 3 without bridge_state): the full rows of every table in bridge.db except the named caches and counters in NOT_FACTS, so a revocation, a
+// - `fact_digest` (versioned; v4 covers durable bridge_state rows): the full rows of every table in bridge.db except the named caches and counters in NOT_FACTS, so a revocation, a
 //   decision, a deletion tombstone, an effect or publication record, an owner receipt or a report's text committed after the copy is seen (Amendment 2
 //   item 5, Amendment 11 item 3). checkRestore compares the live database with the copy over it whatever the checkpoint's version.
 // Neither covers as.sqlite (grants and revocations of the built-in authorization server) or files outside bridge.db; the docs say so.
@@ -78,11 +78,11 @@ const TABLES = [
   ['reports', ['receipt_id', 'request_id', 'outcome'], 'receipt_id'],
   ['settlement_envelopes', ['seq', 'kind', 'obligation_id', 'state', 'outcome'], 'seq', "state<>'open' OR due_source='admission'"],
 ];
-export const DIGEST_VERSION = 3;
-// Version 3 also leaves out bridge_state, the bridge's own key-value store for retry and growth timers, observation records, scan results and cursors:
-// it is rewritten on timers with no accepted fact, so a restore of a copy taken a minute ago was refused as "work committed since". A copy is still
-// compared with a version 2 checkpoint over the version 2 digest (`fact_digest_v2`), so checkpoints written before this version keep working.
+export const DIGEST_VERSION = 4;
+// Preserve historical v3 checkpoint verification. The current digest must also cover exact batch plans and settlements.
 const NOT_FACTS_V3 = new Set(['bridge_state']);
+// Exclude only known observation/retry bookkeeping; unknown keys are durable by default.
+const volatileBridgeState = key => typeof key === 'string' && (key === 'pickup_scan' || key.startsWith('legacy_stranded_alert_retry:'));
 // Version 2 leaves out only tables that hold no accepted fact: SQLite's own tables, virtual tables and their shadow tables (derived indexes), and the
 // caches, counters, cursors, heartbeats and leases below, which the bridge rewrites while it runs or opens without anyone deciding anything. Changing
 // this list changes what version 2 means: add a new version instead.
@@ -118,22 +118,34 @@ function factShape(db) {
 // compared, because an upgrade adds tables and columns (see checkRestore).
 function factDigest(db, shape) {
   const present = new Set(db.prepare("PRAGMA table_list").all().filter(row => row.schema === 'main' && row.type === 'table').map(row => row.name));
-  const hash = createHash('sha256'), hashV2 = createHash('sha256'), tables = {};
+  const hash = createHash('sha256'), hashV2 = createHash('sha256'), hashV3 = createHash('sha256'), tables = {};
   for (const [table, columns] of Object.entries(shape)) {
-    const one = createHash('sha256');
-    one.update(`${table}\x1e${columns.join('\x1f')}\x1e`);
+    const prefix = `${table}\x1e${columns.join('\x1f')}\x1e`;
+    const one = createHash('sha256').update(prefix);
+    const keyIndex = table === 'bridge_state' ? columns.indexOf('key') : -1;
+    const durable = keyIndex >= 0 ? createHash('sha256').update(prefix) : null;
     if (present.has(table) && columns.length) {
       const have = new Set(db.prepare(`PRAGMA table_info(${quote(table)})`).all().map(column => column.name));
       const select = columns.map(column => have.has(column) ? quote(column) : 'NULL').join(',');
       const statement = db.prepare(`SELECT ${select} FROM ${quote(table)} ORDER BY ${columns.map((_, i) => i + 1).join(',')}`);
       statement.setReturnArrays?.(true);
-      for (const row of statement.iterate()) { for (const value of Array.isArray(row) ? row : Object.values(row)) feedValue(one, value); one.update('\n'); }
+      for (const row of statement.iterate()) {
+        const values = Array.isArray(row) ? row : Object.values(row);
+        for (const value of values) feedValue(one, value);
+        one.update('\n');
+        if (durable && !volatileBridgeState(values[keyIndex])) {
+          for (const value of values) feedValue(durable, value);
+          durable.update('\n');
+        }
+      }
     }
-    tables[table] = one.digest('hex');
-    hashV2.update(`${table}:${tables[table]}\n`);
-    if (!NOT_FACTS_V3.has(table)) hash.update(`${table}:${tables[table]}\n`);
+    const full = one.digest('hex');
+    tables[table] = durable ? durable.digest('hex') : full;
+    hash.update(`${table}:${tables[table]}\n`);
+    hashV2.update(`${table}:${full}\n`);
+    if (!NOT_FACTS_V3.has(table)) hashV3.update(`${table}:${full}\n`);
   }
-  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), tables };
+  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), tables };
 }
 
 // What a database file holds, read without changing it. `history_digest` (version 1) changes if any row it covers is added, removed or changed;
@@ -154,7 +166,7 @@ export function historyState(file, { shape = null } = {}) {
     }
     const factShapeUsed = shape ?? factShape(db), facts = factDigest(db, factShapeUsed);
     return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex'),
-      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_tables: facts.tables, fact_shape: factShapeUsed };
+      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_tables: facts.tables, fact_shape: factShapeUsed };
   } finally { db.close(); }
 }
 
@@ -318,7 +330,9 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   const witness = latestWitness(witnessRoot, homeId);
   const version = witness.digest_version ?? 1;
   if (witness.issuer_generation !== issuer) throw unverifiedRestore('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
-  if (candidate.history_digest !== witness.history_digest || (version >= 2 && (version >= 3 ? candidate.fact_digest : candidate.fact_digest_v2 ?? candidate.fact_digest) !== witness.fact_digest)) {
+  if (![1,2,3,DIGEST_VERSION].includes(version)) throw unverifiedRestore('restore_witness_invalid', 'the checkpoint uses an unsupported digest version. Nothing was changed.');
+  const checkpointFacts = version === 2 ? candidate.fact_digest_v2 : version === 3 ? candidate.fact_digest_v3 : candidate.fact_digest;
+  if (candidate.history_digest !== witness.history_digest || (version >= 2 && checkpointFacts !== witness.fact_digest)) {
     throw unverifiedRestore('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
   }
   if (!live) {
@@ -328,7 +342,7 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports, ${live.high_water.settlement_envelopes ?? 0} settlement records now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports}, ${witness.high_water.settlement_envelopes ?? 0} in the copy). Going back would discard accepted rows or bring back settled ones, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   if (typeof live.fact_digest !== 'string' || live.fact_digest !== candidate.fact_digest) {
-    const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => !NOT_FACTS_V3.has(table) && live.fact_tables?.[table] !== candidate.fact_tables[table]);
+    const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => live.fact_tables?.[table] !== candidate.fact_tables[table]);
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds records that differ from this copy${changed.length ? ` (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? `, and ${changed.length - 8} more` : ''})` : ''}: decisions, revocations, deletions, effects or results were committed after it was made. Going back would discard them or bring back what was revoked or deleted, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   return witness;
