@@ -8,7 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV } from './lent-run.mjs';
+import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
 const suffix = `t${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -492,4 +492,20 @@ test('M-042: a real lent command sees none of the manager\'s environment beyond 
     const seen = JSON.parse(/ENV (.*)/.exec(fs.readFileSync(path.join(r.dir, 'out.log'), 'utf8'))[1]);
     assert.deepEqual(seen.filter(name => expected.includes(name)), [], 'manager variables reached the command');
   } finally { f.cleanup(); }
+});
+
+// M-030: env values (env_files secrets included) must not ride in systemd-run's argv, where other local users can read
+// /proc/<pid>/cmdline. Only the names go in argv (--setenv=K); systemd-run takes each value from its own environment,
+// which is owner-only in /proc/<pid>/environ.
+test('launch argv carries env names only, never values; values travel in systemd-run own environment', () => {
+  const secret = 's3cr3t-' + randomUUID();
+  const { args, env } = systemdRunInvocation({ unit: 'dalan-run-x.service', properties: ['Type=exec'], cwd: '/tmp',
+    env: { MY_SECRET: secret, PLAIN: 'visible-value' }, argv: ['/bin/true'] }, { PATH: '/usr/bin' });
+  assert.ok(args.includes('--setenv=MY_SECRET'), args.join(' '));
+  assert.ok(args.includes('--setenv=PLAIN'), args.join(' '));
+  assert.ok(!args.some(a => a.includes(secret)), 'secret value leaked into systemd-run argv: ' + args.join(' '));
+  assert.ok(!args.some(a => a.includes('visible-value')), 'env value leaked into systemd-run argv: ' + args.join(' '));
+  assert.equal(env.MY_SECRET, secret, 'systemd-run own environment must carry the value for --setenv=K to pick up');
+  assert.equal(env.PLAIN, 'visible-value');
+  assert.equal(env.PATH, '/usr/bin', 'the bridge environment systemd-run itself needs is preserved');
 });

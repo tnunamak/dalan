@@ -64,9 +64,21 @@ export function programDirs(nodePath, wrapper, pathValue = '') {
 }
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
-const run = (file, args, { timeoutMs = 15_000 } = {}) => new Promise(resolve => {
-  execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
+const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolve => {
+  execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
 });
+// How one lent run is handed to systemd-run. Env values (env_files secrets included) never ride in argv, where other local
+// users can read /proc/<pid>/cmdline under the default hidepid: argv carries only `--setenv=K` names, and systemd-run takes
+// each value from its own environment (owner-only in /proc/<pid>/environ). Only the named keys are forwarded into the unit,
+// so the rest of the bridge environment in systemd-run's own env does not leak into the run.
+export function systemdRunInvocation({ unit, properties, env, cwd, argv }, baseEnv = process.env) {
+  const entries = Object.entries(env ?? {});
+  return {
+    args: ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
+      ...properties.map(p => `--property=${p}`), ...entries.map(([k]) => `--setenv=${k}`), '--', ...argv],
+    env: { ...baseEnv, ...Object.fromEntries(entries.map(([k, v]) => [k, String(v)])) },
+  };
+}
 
 // ---- reading what a command wrote ----------------------------------------------------------------------------------------
 // A lent command can write its run directory while the bridge reads it, so the bridge never follows a link there and never looks
@@ -141,10 +153,9 @@ export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_S
       if (!result.ok) throw new LentError('launch_failed', 'cannot read the user service manager environment');
       return result.stdout.split('\n').map(line => /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(line)?.[1]).filter(Boolean);
     },
-    async launch({ unit, properties, env, cwd, argv }) {
-      const args = ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
-        ...properties.map(p => `--property=${p}`), ...Object.entries(env).map(([k, v]) => `--setenv=${k}=${v}`), '--', ...argv];
-      const result = await run('/usr/bin/systemd-run', args, { timeoutMs: 20_000 });
+    async launch(spec) {
+      const { args, env } = systemdRunInvocation(spec);
+      const result = await run('/usr/bin/systemd-run', args, { timeoutMs: 20_000, env });
       if (!result.ok) throw new LentError('launch_failed', `systemd-run failed: ${result.stderr.trim().slice(0, 200)}`);
     },
     async show(unit) {
