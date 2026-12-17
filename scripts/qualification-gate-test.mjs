@@ -97,7 +97,8 @@ bridgeDb?.close();
 }
 // A route record that claims a capability without a live receipt is refused, and each parity route cites real evidence.
 for(const id of ['t3-child-worker-a','t3-child-worker-b','mcp-stdio','cli']) {
-  const record=routeRecords.find(r=>r.route.route_id===id);
+  // The T3 child routes were qualified by the 2026-12-17 live wave; the receipt rule is checked on their records from before it.
+  const record=id.startsWith('t3-child-worker-')?JSON.parse(fs.readFileSync(new URL(`fixtures/route-records-prewave/${id}.json`,import.meta.url),'utf8')):routeRecords.find(r=>r.route.route_id===id);
   assert(record.capabilities.length>0&&record.capabilities.every(c=>c.declared==='yes'&&c.observed==='not_tested'),`${id} claims only what is declared, none observed`);
   const claimed=structuredClone(record);claimed.capabilities[0].observed='passed';
   assert(stateProblems(claimed).length>0,`${id}: a passed capability without a receipt must be refused`);
