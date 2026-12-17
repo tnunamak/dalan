@@ -1544,13 +1544,19 @@ async function main() {
     }
     // The owner's view of one publication, and the three ways to settle one the bridge could not confirm (v3:496). Neither writes to the forge.
     case 'publication': {
-      const usage='usage: dalan publication show OPERATION_ID [--json] | dalan publication resolve OPERATION_ID accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT [--json]';
+      const usage='usage: dalan publication show OPERATION_ID [--json] | dalan publication nonapplication OPERATION_ID branch|draft --evidence TEXT [--json] | dalan publication resolve OPERATION_ID accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT [--json]';
       const [sub,opId,action]=args, requestId=publicationRequestOf(opId);
-      if(!requestId||!['show','resolve'].includes(sub)) throw new Error(usage);
+      if(!requestId||!['show','nonapplication','resolve'].includes(sub)) throw new Error(usage);
       const headers={'x-owner-capability':receipt(requestId).token};
       if(sub==='show') {
         if(args.slice(2).some(a=>a!=='--json')) throw new Error(usage);
         result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers)).op;
+      } else if(sub==='nonapplication') {
+        // The owner's record of GitHub's own statement that a stage did not happen (v3:609), which proved_nonapplication needs. Nothing is sent to GitHub.
+        if(!['branch','draft'].includes(action)||!option('--evidence')||option('--evidence').startsWith('--')) throw new Error(usage);
+        const reply=await request('/publication/observe','POST',{op_id:opId,kind:'provider_nonapplication',stage:action,evidence:option('--evidence')},headers);
+        if(reply.ok!==true) throw Object.assign(new Error('evidence not recorded: '+reply.code),{local_code:reply.code});
+        result=reply.op;
       } else {
         if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
         const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);

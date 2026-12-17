@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { materialize, publicationFailureText as publicationFailure } from '../src/patch-apply.mjs';
 import { Store } from '../src/store.mjs';
@@ -826,4 +827,142 @@ test('W3.4 a clock that moves back after the branch claim sends nothing through 
     assert.deepEqual(f.remoteBranches(), []);
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// A branch sent and read back exactly; the draft stage is next.
+const branchSeen = (store, id) => {
+  const r = reserveBranch(store, id); assert.equal(r.ok, true);
+  assert.equal(store.publication.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'sent' }).ok, true);
+  store.publication.observe({ op_id: r.op.op_id, kind: 'branch_head', head: r.op.commit_oid });
+  assert.equal(store.publication.show(r.op.op_id).stage, 'observed_branch');
+  return r.op;
+};
+const PR = n => 'https://github.com/' + REPO + '/pull/' + n;
+
+test('W3.4 the recheck just before a send refuses once the issue deadline has passed (v3:600)', async () => {
+  const root = tmp('w3-iss-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), op = branchSeen(store, 'ledger_iss_1');
+    clock.t = op.issue_deadline_ms - 1000;
+    const d = store.publication.reserve({ stage: 'draft', ...intent('ledger_iss_1') });
+    assert.equal(d.ok, true, 'the draft claim is granted one second before the deadline');
+    assert.equal(store.publication.check({ op_id: op.op_id, claim: d.claim, epoch: d.epoch }).ok, true, 'a recheck before the deadline passes');
+    clock.t = op.issue_deadline_ms + 30_000;
+    const late = store.publication.check({ op_id: op.op_id, claim: d.claim, epoch: d.epoch });
+    assert.equal(late.ok, false, 'no send starts after the issue deadline'); assert.equal(late.code, 'issue_deadline_passed');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-43 a terminal set while a claim is held spends the claim, and a later settle changes nothing (v3:575)', async () => {
+  const root = tmp('w3-term-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), P = store.publication;
+    const claimOf = opId => store.db.prepare('SELECT claim_id FROM publication_operations WHERE op_id=?').get(opId).claim_id;
+    // Branch: another head is read back while the branch claim is active.
+    const r = reserveBranch(store, 'ledger_term_1'); assert.equal(r.ok, true);
+    P.observe({ op_id: r.op.op_id, kind: 'branch_head', head: sha(9) });
+    assert.equal(P.show(r.op.op_id).terminal, 'observed_conflict');
+    assert.equal(claimOf(r.op.op_id), null, 'the terminal clears the claim');
+    const settled = P.settle({ op_id: r.op.op_id, claim: r.claim, outcome: 'sent' });
+    assert.equal(settled.ok, false); assert.equal(P.show(r.op.op_id).stage, 'reserved_branch', 'the stage of an ended row does not move');
+    // Draft: a contradicting pull request is read back while the draft claim is active.
+    const op = branchSeen(store, 'ledger_term_2');
+    const d = P.reserve({ stage: 'draft', ...intent('ledger_term_2') }); assert.equal(d.ok, true);
+    P.observe({ op_id: op.op_id, kind: 'draft', exact: false, contradicts: true, pr_url: PR(4), head: sha(8), base: 'other' });
+    assert.equal(P.show(op.op_id).terminal, 'observed_conflict'); assert.equal(claimOf(op.op_id), null);
+    const late = P.settle({ op_id: op.op_id, claim: d.claim, outcome: 'unknown' });
+    assert.equal(late.ok, false); assert.equal(P.show(op.op_id).stage, 'reserved_draft');
+    assert.equal(P.show(op.op_id).observations.filter(o => o.kind === 'dispatch_uncertain').length, 0, 'no uncertain stage is recorded on an ended row');
+    // A settle on a row that ended with the claim still set (a row from before this change) is refused as terminal.
+    const r3 = reserveBranch(store, 'ledger_term_3'); assert.equal(r3.ok, true);
+    store.db.prepare("UPDATE publication_operations SET terminal='observed_conflict',terminal_ms=?,terminal_detail='{}' WHERE op_id=?").run(clock.t, r3.op.op_id);
+    const old = P.settle({ op_id: r3.op.op_id, claim: r3.claim, outcome: 'sent' });
+    assert.equal(old.code, 'terminal'); assert.equal(P.show(r3.op.op_id).stage, 'reserved_branch');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-45 accept_observed takes only a draft read back under the current draft claim, never one recorded before it (v3:609)', async () => {
+  const root = tmp('w3-acc-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), P = store.publication;
+    const op = branchSeen(store, 'ledger_acc_1');
+    // An exact-looking draft read back before any draft was claimed is not attributable to Dalan.
+    P.observe({ op_id: op.op_id, kind: 'draft', exact: true, pr_url: PR(3), state: 'open' });
+    const d = P.reserve({ stage: 'draft', ...intent('ledger_acc_1') }); assert.equal(d.ok, true);
+    assert.equal(P.settle({ op_id: op.op_id, claim: d.claim, outcome: 'unknown' }).ok, true);
+    clock.t = op.reconcile_deadline_ms + 1;
+    assert.equal(P.show(op.op_id).terminal, 'publication_indeterminate');
+    const early = P.resolve({ op_id: op.op_id, action: 'accept_observed', reason: 'owner saw a pull request' });
+    assert.equal(early.ok, false); assert.equal(early.code, 'observation_does_not_match');
+    assert.equal(P.show(op.op_id).pr_url, null);
+    // The same read-back under the current draft claim is attributable and is accepted.
+    P.observe({ op_id: op.op_id, kind: 'draft', exact: true, pr_url: PR(5), state: 'open' });
+    const seen = P.show(op.op_id).observations.filter(o => o.kind === 'draft');
+    assert.deepEqual(seen.map(o => [o.data.attributable, o.data.epoch]), [[false, 1], [true, d.epoch]]);
+    const accepted = P.resolve({ op_id: op.op_id, action: 'accept_observed', reason: 'owner checked the pull request' });
+    assert.equal(accepted.ok, true); assert.equal(accepted.op.stage, 'observed_draft'); assert.equal(accepted.op.pr_url, PR(5));
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-45 proved_nonapplication on a draft needs evidence for the draft, keeps the branch and opens no second draft (v3:609)', async () => {
+  const root = tmp('w3-pna-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), P = store.publication;
+    const op = branchSeen(store, 'ledger_pna_1');
+    const d = P.reserve({ stage: 'draft', ...intent('ledger_pna_1') }); assert.equal(d.ok, true);
+    assert.equal(P.settle({ op_id: op.op_id, claim: d.claim, outcome: 'unknown' }).ok, true);
+    const resolve = () => P.resolve({ op_id: op.op_id, action: 'proved_nonapplication', reason: 'GitHub shows no pull request was created' });
+    P.observe({ op_id: op.op_id, kind: 'provider_nonapplication', stage: 'branch', evidence: 'audit log shows no push' });
+    assert.equal(resolve().code, 'no_affirmative_observation', 'evidence about the branch does not prove the draft did not apply');
+    P.observe({ op_id: op.op_id, kind: 'provider_nonapplication', stage: 'draft', evidence: 'audit log shows no pull request created by the publisher' });
+    const proved = resolve();
+    assert.equal(proved.ok, true); assert.equal(proved.op.stage, 'observed_branch');
+    assert.equal(proved.op.terminal, 'published', 'the branch stays the one effect of this publication');
+    assert.deepEqual(proved.op.terminal_detail, { stage: 'branch', draft: 'proved_nonapplication' });
+    const again = P.reserve({ stage: 'draft', ...intent('ledger_pna_1') });
+    assert.equal(again.ok, false, 'no second draft for this lineage'); assert.equal(again.code, 'terminal');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('W3-45 the owner records the provider evidence with dalan publication nonapplication, then resolves', async () => {
+  const root = tmp('w3-cli-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  const home = path.join(root, 'home'), bridge = path.join(home, '.local/share/dot-bridge'), receipts = path.join(bridge, 'receipts');
+  fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
+  const store = openStore(root, clock), P = store.publication;
+  const opId = uncertain(store, 'ledger_cli_1');
+  fs.writeFileSync(path.join(receipts, createHash('sha256').update('ledger_cli_1').digest('hex') + '.json'),
+    JSON.stringify({ request_id: 'ledger_cli_1', token: 't'.repeat(64), body: 'x', delivery: 'none' }) + '\n', { mode: 0o600 });
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let raw = ''; req.on('data', c => { raw += c; }); req.on('end', () => {
+      const route = new URL(req.url, 'http://bridge').pathname, body = raw ? JSON.parse(raw) : {};
+      seen.push([route, req.headers['x-owner-capability'], body]);
+      const reply = route === '/publication/observe' ? P.observe(body) : route === '/publication/resolve' ? P.resolve(body) : { ok: false, code: 'unexpected' };
+      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise(r => server.listen(path.join(bridge, 'admin.sock'), r));
+  const cli = (...argv) => new Promise(resolve => {
+    const child = spawn(process.execPath, [new URL('../bin/dot-worker.mjs', import.meta.url).pathname, ...argv], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = ''; child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { err += c; });
+    child.on('close', status => resolve({ status, out, err }));
+  });
+  try {
+    const usage = await cli('publication', 'nonapplication', opId, 'branch');
+    assert.notEqual(usage.status, 0, 'evidence text is required'); assert.equal(seen.length, 0);
+    const recorded = await cli('publication', 'nonapplication', opId, 'branch', '--evidence', 'audit log shows no push by the publisher', '--json');
+    assert.equal(recorded.status, 0, recorded.err);
+    assert.deepEqual(seen[0], ['/publication/observe', 't'.repeat(64), { op_id: opId, kind: 'provider_nonapplication', stage: 'branch', evidence: 'audit log shows no push by the publisher' }]);
+    assert.equal(JSON.parse(recorded.out).observations.at(-1).kind, 'provider_nonapplication');
+    const resolved = await cli('publication', 'resolve', opId, 'proved_nonapplication', '--reason', 'GitHub says nothing was pushed', '--json');
+    assert.equal(resolved.status, 0, resolved.err);
+    assert.equal(JSON.parse(resolved.out).terminal, 'refused_before_write');
+  } finally {
+    await new Promise(r => server.close(r)); store.db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
