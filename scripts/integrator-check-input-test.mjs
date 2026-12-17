@@ -57,3 +57,14 @@ test('a malformed configured check fails integration planning instead of disappe
   if(saved===undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE=saved;
  }
 });
+
+test('integrator verification stays marked test-only while it has no runtime caller',()=>{
+ const source=fs.readFileSync(new URL('../src/integrator.mjs',import.meta.url),'utf8');
+ assert.match(source,/TEST-ONLY \/ NOT WIRED INTO PUBLICATION/);
+ assert.match(source,/checkReceiptProblem/);
+ // If a runtime caller appears, this fails until the marker above is removed.
+ for(const dir of ['../src/','../bin/']) for(const name of fs.readdirSync(new URL(dir,import.meta.url))) {
+  if(!name.endsWith('.mjs')||name==='integrator.mjs') continue;
+  assert.doesNotMatch(fs.readFileSync(new URL(dir+name,import.meta.url),'utf8'),/verifySealedResult/,`${dir}${name} calls verifySealedResult; wire it fully and drop the test-only marker`);
+ }
+});

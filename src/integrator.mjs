@@ -1,3 +1,12 @@
+// TEST-ONLY / NOT WIRED INTO PUBLICATION: verifySealedResult, loadSealedResult
+// and runEvidencePlan have no runtime caller in src/ or bin/; only
+// scripts/*-test.mjs call them (the --confined-check-runner entry below is
+// spawned by runEvidencePlan itself). Publication does not gate on this
+// module's verdicts (conflict, owner_approval_required, skipped); it gates on
+// checkReceiptProblem in src/patch-apply.mjs (e5_check_runs). Do not read this
+// module as the W3 verifier. Wiring it into publication must remove this
+// marker and the guard test in scripts/integrator-check-input-test.mjs in the
+// same change.
 import { readEnv } from './env.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -252,6 +261,7 @@ function isPatchConflict(error) {
   return /not applied:|git apply --check failed|different line of history|not an ancestor|base [0-9a-f]{12} is not in this checkout/i.test(message);
 }
 
+// Test-only today: see the module header. No runtime caller gates publication on this verdict.
 export async function verifySealedResult({store,sealedResult,repoDir,targetBaseRef,scratchRoot=path.join(buildScratch,'integrator')}) {
   if(!store||typeof store.putIntegrationCandidate!=='function'||typeof store.beginIntegrationVerification!=='function') throw new Error('a migration-ready Store is required');
   const requestId=sealedResult?.request_id,assignment=sealedResult?.assignment;
