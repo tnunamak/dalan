@@ -181,11 +181,20 @@ test('an accepted start with no receipt and no readback stays uncertain and is n
   assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated;turn_started:readback');
 });
 
-test('a runner that dies before logging in is retried at most 3 times in 15 minutes, with nothing reserved', async t => {
+test('a runner that dies before logging in returns pending with backoff once per call, keeping the real reason (M-359)', async t => {
   const w=world(t), runner=fakeRunner(w,{dieAt:'hello'});
-  const out=await deliver(w,runner);
-  assert.equal(out.state,'held'); assert.equal(out.reason,'inbox_only:delivery_attempts_exhausted');
+  const first=await deliver(w,runner);
+  assert.equal(first.state,'pending'); assert.equal(first.reason,'inbox_only:host_runner_died_before_reserve');
+  assert.equal(first.retryInMs,5000); assert.equal(runner.calls.talks,1,'one spawn per call, no in-loop burn');
+  const second=await deliver(w,runner);
+  assert.equal(second.state,'pending'); assert.equal(second.retryInMs,10000); assert.equal(runner.calls.talks,2);
+  const third=await deliver(w,runner);
+  assert.equal(third.state,'held'); assert.equal(third.reason,'inbox_only:host_runner_died_before_reserve','real reason, not exhausted');
   assert.equal(runner.calls.talks,DELIVERY_ATTEMPTS); assert.equal(w.row(w.keyFor('req1')),undefined);
+  // A stale runner state file (installation_mismatch, not_observed) keeps its reason the same way.
+  const stale={talk:async()=>({final:{stage:'not_observed',reason:'installation_mismatch'},code:2})};
+  const out=await deliver(w,stale,{requestId:'req2'});
+  assert.equal(out.state,'pending'); assert.equal(out.reason,'inbox_only:host_installation_mismatch'); assert.ok(out.retryInMs>0);
 });
 
 test('the chain cap holds the third continuation without reaching the runner owner turn', async t => {

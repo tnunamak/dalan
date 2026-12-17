@@ -347,7 +347,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         // gets them up front and `claim` still refuses the start. Every other runner gets only what the start read returned.
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt:runnerClaims?prompt:startBytes,effectId:effectFor(item),
           kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
-        if(!sendStarted) return result?.state==='uncertain'?uncertain(false):answer('suppressed',typedReason(result?.reason));
+        if(!sendStarted) return result?.state==='uncertain'?uncertain(false):result?.state==='pending'?answer('pending',typedReason(result?.reason)):answer('suppressed',typedReason(result?.reason));
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
         // receipt; these interim edges are only for a runner without one.
         if(store.w2Effects.get(effectKey)?.state==='sending')
