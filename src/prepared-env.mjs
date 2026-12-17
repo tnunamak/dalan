@@ -70,16 +70,27 @@ function unwrap(name, file, cwd, env) {
 // One the bridge can run but not read (mode 0111) is identified by those stat fields instead of failing the check.
 const IDENTITY_CACHE_MAX = 64, RACY_MS = 2000;
 const identityCache = new Map();
+const toolStamp = st => `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+const changingTool = () => Object.assign(new Error('Toolchain binary changed while its identity was read; retry'), { code: 'TOOL_IDENTITY_CHANGED' });
 export const fileIdentity = (name, real, now = Date.now()) => {
-  const st = fs.statSync(real), stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`, hit = identityCache.get(real);
+  const st = fs.statSync(real), stamp = toolStamp(st), hit = identityCache.get(real);
   if (hit?.stamp === stamp) { identityCache.delete(real); identityCache.set(real, hit); return { name, ...hit.identity }; }
-  let identity;
-  try { identity = { path: real, size: st.size, sha256: hash(fs.readFileSync(real)) }; }
-  catch (error) {
+  let identity, fd;
+  try {
+    fd = fs.openSync(real, 'r');
+    if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+    const bytes = fs.readFileSync(fd);
+    if (toolStamp(fs.fstatSync(fd)) !== stamp || toolStamp(fs.statSync(real)) !== stamp || bytes.length !== st.size) throw changingTool();
+    identity = { path: real, size: st.size, sha256: hash(bytes) };
+  } catch (error) {
     if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+    if (toolStamp(fs.statSync(real)) !== stamp) throw changingTool();
     identity = { path: real, size: st.size, sha256: null, mtime_ms: st.mtimeMs, ctime_ms: st.ctimeMs, ino: st.ino };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
   if (now - Math.max(st.mtimeMs, st.ctimeMs) > RACY_MS) {
+    identityCache.delete(real);
     identityCache.set(real, { stamp, identity });
     if (identityCache.size > IDENTITY_CACHE_MAX) identityCache.delete(identityCache.keys().next().value);
   }

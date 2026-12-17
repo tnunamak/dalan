@@ -257,7 +257,7 @@ test('R-168: a quiet toolchain binary is hashed once, and an unreadable one is s
   const file = path.join(bin, 'cache-tool'), later = Date.now() + 3600_000; // an hour on: the file is long quiet
   fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const reads = [], realRead = fs.readFileSync;
-  fs.readFileSync = (target, ...rest) => { if (target === file) reads.push(target); return realRead(target, ...rest); };
+  fs.readFileSync = (target, ...rest) => { if (typeof target === 'number' && fs.fstatSync(target).ino === fs.statSync(file).ino) reads.push(file); return realRead(target, ...rest); };
   try {
     const first = fileIdentity('cache-tool', file, later);
     assert.deepEqual(fileIdentity('cache-tool', file, later), first);
@@ -269,7 +269,7 @@ test('R-168: a quiet toolchain binary is hashed once, and an unreadable one is s
     assert.equal(reads.length, 2);
     // A file changed in the last moments is never cached: a second write in the same clock tick could share its ctime.
     const fresh = path.join(bin, 'fresh-tool'); fs.writeFileSync(fresh, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    fs.readFileSync = (target, ...rest) => { if (target === fresh) reads.push(target); return realRead(target, ...rest); };
+    fs.readFileSync = (target, ...rest) => { if (typeof target === 'number' && fs.fstatSync(target).ino === fs.statSync(fresh).ino) reads.push(fresh); return realRead(target, ...rest); };
     const before = reads.length;
     fileIdentity('fresh-tool', fresh, Date.now()); fileIdentity('fresh-tool', fresh, Date.now());
     assert.equal(reads.length - before, 2, 'a file changed in the last moments is read each time');
@@ -282,4 +282,20 @@ test('R-168: a quiet toolchain binary is hashed once, and an unreadable one is s
     assert.equal(identity.sha256, null);
     assert.ok(Number.isFinite(identity.ctime_ms) && identity.ino > 0);
   }
+});
+
+test('a replaced tool path never caches old metadata with new bytes', () => {
+  const dir = fs.mkdtempSync(path.join(home, 'identity-replace-'));
+  const tool = path.join(dir, 'tool'), replacement = path.join(dir, 'replacement');
+  fs.writeFileSync(tool, 'original');
+  fs.writeFileSync(replacement, 'replacement bytes');
+  const realRead = fs.readFileSync;
+  try {
+    fs.readFileSync = (input, ...rest) => {
+      if (typeof input === 'number' || input === tool) fs.renameSync(replacement, tool);
+      return realRead(input, ...rest);
+    };
+    assert.throws(() => fileIdentity('tool', tool, Date.now()+3_600_000), { code: 'TOOL_IDENTITY_CHANGED' });
+  } finally { fs.readFileSync = realRead; }
+  assert.equal(fileIdentity('tool', tool).size, Buffer.byteLength('replacement bytes'));
 });
