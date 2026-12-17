@@ -1440,13 +1440,13 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
   try {
     const refsBefore = git(bare, 'for-each-ref');
-    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000' };
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } };
     const first = buildFixCommit(input);
     assert.equal(first.ready, true);
     assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
     assert.equal(git(clone, 'rev-parse', `${first.sha}^`), base);
     assert.equal(git(clone, 'show', `${first.sha}:a.txt`), 'one\ntwo');
-    assert.equal(git(clone, 'log', '-1', '--format=%an <%ae> %s', first.sha), 'Fixture Owner <owner@example.test> Fix CI');
+    assert.equal(git(clone, 'log', '-1', '--format=%an <%ae> %cn <%ce> %s', first.sha), 'dalan-steward <dalan-steward@users.noreply.github.com> dalan-steward <dalan-steward@users.noreply.github.com> Fix CI', 'the fix commit carries the bridge steward (publisher) identity, not the clone owner identity');
     assert.equal(git(clone, 'status', '--porcelain'), '');
     // The remote branch is where it was, and no push reached the remote at all.
     assert.equal(git(bare, 'for-each-ref'), refsBefore);
@@ -1477,7 +1477,7 @@ test('a fix for a branch that moved is stale and is not built over it', () => {
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
   const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
-  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000' });
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } });
   assert.deepEqual(result, { stale: true });
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });

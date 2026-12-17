@@ -15,6 +15,7 @@ import { baseTipOrNull, buildFixCommit, changesOnBase, remoteForRepo } from './s
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
+import { readPublisherCredential } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -51,8 +52,10 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
+      const publisher = readPublisherCredential(grantFile);
       return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message,
-        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null });
+        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null,
+        publisher: publisher?.covers(repo) ? publisher : null });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
     decide: (id, decision, note) => deps.request('/decide', 'POST', { id, decision, note }, headers(id)),
