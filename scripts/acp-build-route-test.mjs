@@ -105,8 +105,10 @@ test('a build from a clean pushed checkout works in that checkout', async () => 
   const { calls, resolveCommit } = resolver();
   const { assignment, repositoryContext } = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
   assert.equal(assignment.execution_scope, 'implementation');
-  assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
+  // The checkout is on main: that branch is the build's explicit publication target (M-509).
+  assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head(), base_ref: 'main' }]);
   assert.match(repositoryContext, /^Repository input: acme\/own at pushed commit/);
+  assert.match(repositoryContext, /Target branch: main \(this session's branch\)\./);
   // Linking the checkout's own repository changes nothing and resolves nothing.
   const linked = await prepare(own.work, '[dot-build]\nIn github.com/acme/own and github.com/acme/elsewhere, add a test.', { resolveCommit });
   assert.deepEqual(linked.assignment.inputs, assignment.inputs);
@@ -146,7 +148,7 @@ test('an explicit pin or pull request link selects the build base', async () => 
 test('a brief that names the current checkout builds there; a pin cited for reference does not move the build', async () => {
   const { calls, resolveCommit } = resolver();
   const cited = await prepare(own.work, `[dot-build]\nIn github.com/acme/own, port the fix from acme/target@${'e'.repeat(40)}.`, { resolveCommit });
-  assert.deepEqual(cited.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
+  assert.deepEqual(cited.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head(), base_ref: 'main' }]);
   const head = await prepare(own.work, `[dot-build]\nBuild on acme/own@${own.head()}.`, { resolveCommit });
   assert.deepEqual(head.assignment.inputs, cited.assignment.inputs);
   // A pin of the checkout's own repository at another commit, or its pull request, keeps the earlier refusal.
@@ -155,6 +157,33 @@ test('a brief that names the current checkout builds there; a pin cited for refe
   // A pin of one repository and a link to another, neither the checkout, are ambiguous.
   await assert.rejects(prepare(other.work, `[dot-build]\nPort acme/one@${'e'.repeat(40)} into github.com/acme/two.`, { resolveCommit }), refused('ambiguous_repo'));
   assert.deepEqual(calls, []);
+});
+
+// M-509 (v3:577): a build is published as a branch, so it needs a target someone selected. The editor session's own branch is that
+// selection: read once, when the assignment is made, and sent as base_ref. Nothing else is guessed, least of all a default branch.
+test('a build sends the branch its session is on as the explicit target, and nothing when there is no such branch', async () => {
+  const { calls, resolveCommit } = resolver();
+  run(own.work, 'checkout', '-qb', 'feature/x');
+  try {
+    const onBranch = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
+    assert.equal(onBranch.assignment.publication, 'branch');
+    assert.equal(onBranch.assignment.inputs[0].base_ref, 'feature/x', 'the branch the session is on, not main');
+    assert.match(onBranch.repositoryContext, /Target branch: feature\/x \(this session's branch\)\./);
+    // A detached HEAD selects no branch: the build is sent without one, and the bridge refuses it at submit.
+    run(own.work, 'checkout', '-q', '--detach');
+    const detached = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
+    assert.equal(Object.hasOwn(detached.assignment.inputs[0], 'base_ref'), false);
+    assert.match(detached.repositoryContext, /Target branch: none\./);
+  } finally { run(own.work, 'checkout', '-q', 'main'); run(own.work, 'branch', '-qD', 'feature/x'); }
+  // Another repository's default branch is resolved to a commit to work on, never taken as the target.
+  const elsewhere = await prepare(own.work, '[dot-build]\nRepository: github.com/acme/target.\nAdd a test.', { resolveCommit });
+  assert.equal(Object.hasOwn(elsewhere.assignment.inputs[0], 'base_ref'), false);
+  assert.match(elsewhere.repositoryContext, /Target branch: none\./);
+  // A read is never published and carries no target.
+  const read = await prepare(own.work, 'Explain a.txt.', { resolveCommit });
+  assert.equal(Object.hasOwn(read.assignment.inputs[0], 'base_ref'), false);
+  assert.doesNotMatch(read.repositoryContext, /Target branch/);
+  assert.deepEqual(calls, [['acme/target', undefined]]);
 });
 
 test('a build that cannot get a published repository is refused at submit with a typed reason', async () => {

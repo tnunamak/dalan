@@ -85,7 +85,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, freezePublication, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -622,6 +622,8 @@ export class Store {
     this.readOwnerVerificationConfig=options.readOwnerVerificationConfig??(()=>({}));
     // The owner's base_advance choice for one repository, read once at admission and frozen with the job (W3-37). undefined: no choice.
     this.readBaseAdvance=options.readBaseAdvance??(()=>undefined);
+    // The owner's enrolled target branch (steward pr_base) for one repository, read at admission (M-509). undefined: none bound.
+    this.readPrBase=options.readPrBase??(()=>undefined);
     this.onVerificationConfigWarning=options.onVerificationConfigWarning??(()=>{});
     this.admissionOpen=options.admissionOpen??(()=>true);
     // Server-side diagnostic only: receives the raw configuration error that destinationConfigurationError hides from callers.
@@ -2726,7 +2728,20 @@ export class Store {
     // An owner file that cannot be read is not "no choice": the job takes the conservative value, never the wider default.
     try { return this.readBaseAdvance(repo); } catch { return 'refuse'; }
   }
+  // The owner's enrolled target branch for the job's repository. A file that cannot be read binds nothing: the job is refused
+  // rather than published to a branch nobody selected.
+  ownerPrBaseAtAdmission(payload) {
+    const repo=(payload.inputs??[]).find(input=>typeof input?.github_repo==='string')?.github_repo;
+    if(repo===undefined) return undefined;
+    try { return this.readPrBase(repo); } catch { return undefined; }
+  }
+  // The target branch the requester selected for this job, frozen at admission (pr_base), or null when it named none.
+  publicationTarget(requestId) {
+    return readFrozenPublication(this.db,requestId)?.base_ref??null;
+  }
   verificationRequirements(payload,execution,{warn=true}={}) {
+    // M-509: a job that must be published and has no selected target is refused here, at admission and in its preview alike.
+    requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
     return evaluateFrozenAdmission(payload,{execution,readConfig:this.readOwnerVerificationConfig,
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }

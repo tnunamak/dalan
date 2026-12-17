@@ -68,6 +68,7 @@ import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName,
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
+import { validPrBase } from '../src/publication-binding.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -206,8 +207,12 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
 const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--publication','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
+const SUBMIT_VALUES=['--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
 const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
+// One line naming where a job's patch would be published (M-509): the branch selected at submit, or none. A branch or draft job with
+// none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
+const targetBranchLine=(target,publication)=>typeof target==='string'?`Target branch: ${target}`:
+  `Target branch: none${publication==='branch'||publication==='draft'?' named; the owner\'s pr_base for this repository applies':' (the patch is not published)'}`;
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
@@ -948,6 +953,16 @@ async function main() {
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
+      // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
+      if(args.includes('--base')) {
+        const target=option('--base');
+        if(!target||target.startsWith('--')||!validPrBase(target)) throw jobFix('--base needs one branch name, such as main', `${cli} submit --file job.json --base main`);
+        const pinned=Array.isArray(body.inputs)?body.inputs.filter(input=>input?.github_repo!==undefined):[];
+        if(pinned.length!==1) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', 'give the job exactly one inputs entry with github_repo, then run the same command again');
+        if(pinned[0].base_ref!==undefined&&pinned[0].base_ref!==target) throw jobFix(`--base ${target} differs from the job's base_ref ${JSON.stringify(pinned[0].base_ref)}`, 'keep one of them, then run the same command again');
+        pinned[0].base_ref=target;
+      }
       // A repository named by a branch, tag or short name is pinned here, before anything is sent: the bridge takes only a
       // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
       if(Array.isArray(body.inputs)) {
@@ -1188,7 +1203,8 @@ async function main() {
       else endNote=`${briefGiven&&!earlyId?`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}\n`:''}Next: ${recovery.wake==='wait_returned'?`read the result with: ${recovery.get}`:recovery.wake==='delivery_destination'?`the result is bound to ${delivery}${delivery.startsWith('resume:')?' and also waits in your inbox, whether or not a turn starts there':''}; check it any time with: ${recovery.get}`:`send your worker the job, then run: ${cli} wait ${id} (check it any time with: ${recovery.get})`}${recovery.inbox?`. List your jobs with: ${recovery.inbox}`:''}${recovery.result_waits?`. ${recovery.result_waits}`:''}${delivery==='none'&&result?.return_binding?.reason&&!activeW2?`. No session is bound to this result (${result.return_binding.reason}); it waits in your inbox`:''}`;
       // On a terminal, a person reads the output: show the human lines instead of the JSON receipt. Piped output stays
       // the JSON document, so scripts that read submit's standard output keep working; --json always prints it.
-      if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
+      // The receipt shows the target the job carries (M-509): the branch selected at submit, or that it has none.
+      if(!json&&!waitOutput&&process.stdout.isTTY) { result=`Request ID: ${id}${briefGiven?`\nSend your worker: ${workerPrompt(id)}`:''}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`; plainOutput=true; endNote=endNote.split('\n').filter(l=>!l.startsWith('Request ID: ')&&!l.startsWith('Send your worker: ')).join('\n'); }
       break;
     }
     case 'get': {
@@ -1358,7 +1374,7 @@ async function main() {
       result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
       if(partial) result={...result,partial:true,warning};
       if(!json&&process.stdout.isTTY) {
-        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
+        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,`target: ${job.target_branch??'none'}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
       break;

@@ -78,6 +78,17 @@ export function pinnedBaseRef(assignment) {
   if(!validPrBase(value)) throw refuse('invalid_base_ref','base_ref must be one branch name such as main (the branch the work was made on).');
   return value;
 }
+// M-509 (v3:577): a job that asks for a branch or a draft must carry a target someone selected: the branch the requester named
+// (base_ref, frozen as pr_base), or the owner's enrolled binding for the repository (steward.json pr_base, `ownerPrBase`). Neither
+// is refused here, at admission, never discovered at publication; nothing infers a target from the repository's default branch.
+// A job that declares patch_only, or nothing, needs no target and stays patch-only.
+export const PUBLICATION_TARGET_FIX = 'name a target branch with --base <branch>';
+export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
+  const publication=publicationIntent(assignment);
+  if(publication!=='branch'&&publication!=='draft') return;
+  if(pinnedBaseRef(assignment)!==undefined||(typeof ownerPrBase==='string'&&validPrBase(ownerPrBase))) return;
+  throw Object.assign(refuse('publication_binding_unavailable',`publication ${publication} needs a target branch, and this job names none; Dalan never targets the repository's default branch on its own, so the job was not admitted`),{fix:PUBLICATION_TARGET_FIX});
+}
 // pure: {publication?, base_ref?, base_advance}. `baseAdvance` is the owner's choice for this repository at this moment
 // (steward.json), or undefined when the owner chose nothing; then v3:595's displayed default applies.
 export function freezePublication(assignment,{baseAdvance}={}) {

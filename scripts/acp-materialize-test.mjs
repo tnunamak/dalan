@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
+import { freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
@@ -181,6 +182,21 @@ try {
   const draftBodies=fs.readFileSync(forgeTrace,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(args=>args[0]==='pr'&&args[1]==='create').map(args=>args[args.indexOf('--body')+1]);
   assert.ok(draftBodies.length>1,'expected several draft pull requests in this test');
   for (const draftBody of draftBodies) assert.match(draftBody,/Dalan verification \(bridge_verified/,'every draft pull request names the owner check it was gated on');
+  // M-509: a build started from an editor session on branch feature/x carries that branch as its explicit target. The bridge freezes it
+  // at admission (base_ref -> pr_base), and publication sends the pull request to it, never to main and never via a default branch.
+  git(work,'push',bare,'HEAD:refs/heads/feature/x'); git(work,'checkout','-q','-b','feature/x');
+  const producer=path.join(root,'producer.json'); fs.writeFileSync(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+  const prepared=await bridge.prepareAssignmentWithContext({cwd:work,requestId:'materialize_acp_session',brief:'[dot-build]\nChange a.txt',validUntil:'2099-01-01T00:00:00Z'},{},
+    {DALAN_ACP_BUILD_OWNERS:'example-owner',DALAN_ACP_REPO_CONFIG:producer});
+  git(work,'checkout','-q','main');
+  assert.equal(prepared.assignment.inputs[0].base_ref,'feature/x','the session\'s branch is sent as the target');
+  const frozen=publicFrozenRequirements(null,freezePublication(prepared.assignment));
+  assert.equal(frozen.pr_base,'feature/x'); assert.equal(frozen.publication,'branch');
+  // draft here only so the fake forge records the pull request base it was asked for.
+  const sessionRow=bindCheckReceipts({...rawRow,request_id:'materialize_acp_session',assignment:{...rawRow.assignment,inputs:prepared.assignment.inputs},
+    report:{...rawRow.report,delegated_result:{...rawRow.report.delegated_result,requirements:{...frozen,publication:'draft'}}}});
+  assert.match(await answer(sessionRow),/Draft PR:/);
+  assert.equal(JSON.parse(fs.readFileSync(pull,'utf8')).base,'feature/x','the pull request targets the session\'s branch');
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

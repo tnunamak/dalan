@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { materialize } from '../src/patch-apply.mjs';
 import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
+import { reasonsFromError } from '../src/work-order.mjs';
 import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const REPO = 'example-owner/example-repo', BASE = 'a'.repeat(40), subject = 'fixture-subject', worker = 'dot';
@@ -32,7 +33,7 @@ const finished = (store, payload) => {
 test('W3-09 the declared publication intent is frozen with the job when the repository has no owner plan', t => {
   const { store } = fixture(t); // no owner verification plan at all
   for (const publication of ['patch_only', 'branch', 'draft']) {
-    const record = finished(store, job('intent_' + publication, { publication }));
+    const record = finished(store, job('intent_' + publication, { publication }, publication === 'patch_only' ? {} : { base_ref: 'main' }));
     assert.equal(record.report.delegated_result.requirements.publication, publication, publication + ' is kept, plan or no plan');
     assert.equal(record.report.delegated_result.requirements.plan, undefined, 'there is still no plan');
   }
@@ -42,7 +43,7 @@ test('W3-09 the declared publication intent is frozen with the job when the repo
 
 test('W3-09 without a plan, materialize still refuses check_receipt_absent and writes nothing', async t => {
   const { store, dir } = fixture(t);
-  const record = finished(store, job('intent_nocheck', { publication: 'draft' }));
+  const record = finished(store, job('intent_nocheck', { publication: 'draft' }, { base_ref: 'main' }));
   const grantFile = join(dir, 'materialize.json');
   installFixturePublisher(grantFile);
   writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
@@ -59,31 +60,72 @@ test('W3-09 without a plan, materialize still refuses check_receipt_absent and w
 test('W3-37 base_advance is frozen at admission from the owner configuration then, and a later edit has no effect', t => {
   let configured = 'archive_only';
   const { store } = fixture(t, { readBaseAdvance: repo => (repo === REPO ? configured : undefined) });
-  const first = finished(store, job('advance_1', { publication: 'draft' }));
+  const first = finished(store, job('advance_1', { publication: 'draft' }, { base_ref: 'main' }));
   configured = 'refuse'; // the owner edits steward.json after admission
   assert.equal(store.get('advance_1').report.delegated_result.requirements.base_advance, 'archive_only');
-  const second = finished(store, job('advance_2', { publication: 'draft' }));
+  const second = finished(store, job('advance_2', { publication: 'draft' }, { base_ref: 'main' }));
   assert.equal(second.report.delegated_result.requirements.base_advance, 'refuse', 'a job admitted later sees the later choice');
   configured = undefined;
-  assert.equal(finished(store, job('advance_3', { publication: 'branch' })).report.delegated_result.requirements.base_advance, 'allow_same_ref', 'no choice: the displayed default (v3:595)');
+  assert.equal(finished(store, job('advance_3', { publication: 'branch' }, { base_ref: 'main' })).report.delegated_result.requirements.base_advance, 'allow_same_ref', 'no choice: the displayed default (v3:595)');
   assert.equal(first.report.delegated_result.requirements.base_advance, 'archive_only');
 });
 
 test('W3-37 an owner file that cannot be read freezes the conservative value', t => {
   const { store } = fixture(t, { readBaseAdvance: () => { throw new Error('steward.json: must be mode 0600'); } });
-  assert.equal(finished(store, job('advance_bad', { publication: 'draft' })).report.delegated_result.requirements.base_advance, 'refuse');
+  assert.equal(finished(store, job('advance_bad', { publication: 'draft' }, { base_ref: 'main' })).report.delegated_result.requirements.base_advance, 'refuse');
 });
 
 test('W3-11 the branch the requester named at submit is frozen with the job, and a bad name never is', t => {
   const { store } = fixture(t);
   const named = finished(store, job('base_named', { publication: 'draft' }, { base_ref: 'v3-all' }));
   assert.equal(named.report.delegated_result.requirements.pr_base, 'v3-all');
-  assert.equal(Object.hasOwn(finished(store, job('base_unnamed', { publication: 'draft' })).report.delegated_result.requirements, 'pr_base'), false);
+  assert.equal(Object.hasOwn(finished(store, job('base_unnamed', { publication: 'patch_only' })).report.delegated_result.requirements, 'pr_base'), false);
   for (const bad of ['../x', 'a..b', 'x.lock', '-x', 7, 'a b']) {
     assert.throws(() => submit(store, job('base_bad_' + String(bad).replace(/\W/g, ''), { publication: 'draft' }, { base_ref: bad })), error => error.code === 'invalid_base_ref', String(bad));
   }
   // The same request ID with a different branch is changed intent, never a quiet replacement.
   assert.throws(() => submit(store, job('base_named', { publication: 'draft' }, { base_ref: 'main' })));
+});
+
+// M-509 (v3:577): a branch or a draft needs a target someone selected. With none, the job is refused at admission with a one-line
+// fix and nothing is stored; it is never admitted to be refused later at publication, and no default branch fills the gap.
+test('M-509 a job that must be published and names no target branch is refused at admission, and nothing is stored', t => {
+  const { store } = fixture(t);
+  for (const publication of ['branch', 'draft']) {
+    const id = 'target_missing_' + publication;
+    assert.throws(() => submit(store, job(id, { publication })), error => {
+      assert.equal(error.code, 'publication_binding_unavailable');
+      assert.equal(error.fix, 'name a target branch with --base <branch>');
+      assert.deepEqual(reasonsFromError(error), [{ verdict: 'reject', code: 'publication_binding_unavailable', field: 'base_ref', message: error.message, fix: 'name a target branch with --base <branch>' }]);
+      return true;
+    }, publication);
+    assert.equal(store.hasAssignment(id), false, publication + ': no job was created');
+    // The preview gate is the same check, so a dry run cannot call the job admissible.
+    assert.throws(() => store.verificationRequirements(job(id, { publication }), 'host', { warn: false }), error => error.code === 'publication_binding_unavailable');
+  }
+  // Named at submit: admitted, and the target is the job's own record.
+  submit(store, job('target_named', { publication: 'draft' }, { base_ref: 'release/1' }));
+  assert.equal(store.publicationTarget('target_named'), 'release/1');
+  // A job that is not to be published keeps being admitted without a target: it stays patch-only.
+  for (const [id, extra] of [['target_none_patch', { publication: 'patch_only' }], ['target_none_silent', {}]]) {
+    submit(store, job(id, extra));
+    assert.equal(store.publicationTarget(id), null, id);
+  }
+});
+
+test('M-509 the owner\'s enrolled pr_base for the repository is a selected target; an unreadable steward file is not', t => {
+  let owner = 'main';
+  const { store } = fixture(t, { readPrBase: repo => (repo === REPO ? owner : undefined) });
+  submit(store, job('owner_bound', { publication: 'draft' }));
+  assert.equal(store.hasAssignment('owner_bound'), true, 'the steward\'s binding covers unattended publication');
+  assert.equal(store.publicationTarget('owner_bound'), null, 'the job itself named none; publication reads pr_base as before');
+  const otherRepo = { ...job('owner_other_repo', { publication: 'draft' }), inputs: [{ github_repo: 'example-owner/other', base_sha: BASE }] };
+  assert.throws(() => submit(store, otherRepo), error => error.code === 'publication_binding_unavailable', 'a binding for one repository covers no other');
+  owner = undefined;
+  assert.throws(() => submit(store, job('owner_unbound', { publication: 'branch' })), error => error.code === 'publication_binding_unavailable');
+  const broken = fixture(t, { readPrBase: () => { throw new Error('steward.json: must be mode 0600'); } }).store;
+  assert.throws(() => submit(broken, job('owner_broken', { publication: 'draft' })), error => error.code === 'publication_binding_unavailable');
+  assert.equal(broken.hasAssignment('owner_broken'), false);
 });
 
 test('W3-11 the requester tools keep the branch they resolved to a commit', async () => {

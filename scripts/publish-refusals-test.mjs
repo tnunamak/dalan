@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { gitEnv } from '../src/git-env.mjs';
-import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements, requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -38,6 +38,17 @@ import { testLedger } from './lib/test-ledger.mjs';
   for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
     for (const publication of ['patch_only', 'branch', 'draft']) assert.equal(admit(job({ publication }), config, execution), null, publication + ' without a plan is admitted, not committed');
   }
+  // M-509 (v3:577): a branch or a draft needs a selected target: the requester's base_ref or the owner's enrolled pr_base. Neither is
+  // refused at admission with a one-line fix; a job that is not to be published needs none.
+  for (const publication of ['branch', 'draft']) {
+    assert.throws(() => requirePublicationTarget(job({ publication })), error => error.code === 'publication_binding_unavailable' &&
+      error.fix === 'name a target branch with --base <branch>' && /never targets the repository's default branch/.test(error.message), publication);
+    assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: '../x' }), error => error.code === 'publication_binding_unavailable', 'an invalid owner value binds nothing');
+    assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
+    assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);
+  }
+  for (const extra of [{ publication: 'patch_only' }, {}]) assert.equal(requirePublicationTarget(job(extra)), undefined);
+  assert.throws(() => requirePublicationTarget(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication', 'an unknown intent keeps its own refusal');
   // The editor adapter declares a branch for every build it sends, and nothing for a read-only job.
   assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'branch');
   assert.equal(Object.hasOwn(buildAssignment({ requestId: 'acp_read_1', brief: 'x', inputs: [] }), 'publication'), false);
