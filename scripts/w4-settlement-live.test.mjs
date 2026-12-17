@@ -465,7 +465,8 @@ test('AlertedFaultsAreMarkedByIncident', () => {
 });
 
 // A transient refusal (a delivery still being reconciled) must not cost a lane: the row stays open and charged, the
-// round still verifies, the gate stays open, and the next attempt after the backoff ends the job.
+// gate stays open over a short backoff, and the next attempt after the backoff ends the job. The round that leaves it
+// deferred cannot prove the tenant empty of due work (M-185, v3:330), so it is not a verified round.
 test('TransientCancelRefusalIsRetriedThenSettles', () => {
   const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000 });
   submit(store, 'blip'); submit(store, 'steady');
@@ -475,9 +476,13 @@ test('TransientCancelRefusalIsRetriedThenSettles', () => {
     if (id === 'blip' && blips-- > 0) throw new Error('uncertain_delivery: reconcile first');
     return cancel(id, ...rest);
   };
-  clock.t = 11 * MIN;
+  // A running bridge drains every tick: the last verified round was shortly before the deadline.
+  clock.t = 10 * MIN - 10_000;
+  assert.equal(store.settlement.drain().status, 'verified');
+  clock.t = 10 * MIN + 30_000;
   const first = store.settlement.drain();
-  assert.equal(first.status, 'verified', JSON.stringify(first));
+  assert.deepEqual([first.status, first.deferred], ['unverified', 1], JSON.stringify(first));
+  assert.match(first.reason, /^settlement_retry_deferred/);
   assert.deepEqual(first.ended, ['steady']);
   assert.equal(envelope(store, 'blip').state, 'open', 'a transient refusal keeps the obligation open');
   assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0, 'a transient refusal is not a fault');
@@ -496,12 +501,33 @@ test('TransientRefusalIsIsolatedAfterTheRetryLimitAndAlertsByJob', () => {
   submit(store, 'stuck');
   store.cancelInTransaction = () => { throw new Error('uncertain_delivery: reconcile first'); };
   clock.t = 11 * MIN;
+  const rounds = [];
   for (const wait of [0, 5_000, 10_000]) {
     clock.t += wait;
-    assert.equal(store.settlement.drain().status, 'verified');
+    rounds.push(store.settlement.drain());
   }
+  assert.deepEqual(rounds.map(r => [r.status, r.deferred]), [['unverified', 1], ['unverified', 1], ['verified', 0]]);
   assert.deepEqual([envelope(store, 'stuck').state, envelope(store, 'stuck').outcome], ['isolated', 'settlement_fault']);
   assert.deepEqual(store.settlement.unalertedFaults().map(f => [f.request_id, f.repair_class]), [['stuck', 'disposition_refused']]);
+  store.db.close();
+});
+
+// M-185: a row waiting out a retry backoff is still due work. The round does not record the tenant empty, shows the row
+// as deferred, and the oldest-due watchdog ages it from its deadline, not from its next attempt.
+test('RowInRetryBackoffIsDueButDeferredNotHidden', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000, retryLimit: 10 });
+  submit(store, 'stuck');
+  store.cancelInTransaction = () => { throw new Error('uncertain_delivery: reconcile first'); };
+  store.settlement.drain();
+  clock.t = 10 * MIN + 5_000;
+  const first = store.settlement.drain();
+  assert.equal(first.deferred, 1, JSON.stringify(first));
+  assert.equal(store.db.prepare('SELECT empty FROM settlement_service WHERE id=1').get().empty, 0, 'a deferred due row is not an empty tenant');
+  assert.equal(envelope(store, 'stuck').state, 'open');
+  // Drain every interval until the row is overdue past maxOldestDueAgeMs (60 s) while still in backoff.
+  for (let t = 5_000; t <= 65_000; t += 5_000) { clock.t = 10 * MIN + 5_000 + t; store.settlement.drain(); }
+  assert.ok(store.db.prepare('SELECT next_ms FROM settlement_retries').get().next_ms > store.nowMs(), 'still in backoff');
+  assert.equal(store.settlement.gate().reason, 'due-overdue', 'the watchdog sees the overdue row');
   store.db.close();
 });
 
