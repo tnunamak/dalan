@@ -186,12 +186,21 @@ const boundedStatus=(events,fallback,future)=>future
   ? lifecycleStatus[events.findLast(event=>Object.hasOwn(lifecycleStatus,event.type))?.type] : fallback;
 
 // Claim intervals of one request timeline: claimed .. the next claimed, completed, abandoned or cancelled (or now while open).
+// A claim held without stop proof (revoke_grant stop_unproved:...) keeps its lane when its job is cancelled, so a
+// cancelled event while held does not close the span; it closes when the hold resolves (stop proved, retirement,
+// a late completed/abandoned, or the next claimed) or stays open to now.
 function claimSpans(events,nowMs) {
   const spans=[];
   events.forEach((claim,i)=>{
     if(claim.type!=='claimed') return;
-    let end=events.length;
-    for(let j=i+1;j<events.length;j++) if(events[j].type==='claimed'||closes.has(events[j].type)) { end=j; break; }
+    let end=events.length, held=false;
+    for(let j=i+1;j<events.length;j++) {
+      const e=events[j];
+      if(e.type==='revoke_grant'&&/^stop_unproved:/.test(e.reason??'')) { held=true; continue; }
+      if(e.type==='cancelled'&&held) continue;
+      if(held&&e.type==='revoke_grant'&&/^(?:stop_proved|retired_risk_accepted):/.test(e.reason??'')) { end=j; break; }
+      if(e.type==='claimed'||closes.has(e.type)) { end=j; break; }
+    }
     const open=end===events.length;
     spans.push({claim,open,closedBy:open?null:events[end].type,endMs:open?nowMs:events[end].ms,inside:events.slice(i,end).filter(e=>activity.has(e.type))});
   });
@@ -279,7 +288,10 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
   return {lanes:metric(laneCapacity,'count'),...summarize(deltas,work,pickups,laneCapacity),by_worker:byWorker};
 }
 
-const leaseExpiryEvent=e=>e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^(?:lease_expired|silent)\b/.test(e.reason??''));
+// A held expiry writes revoke_grant stop_unproved:<expiry reason> instead of abandoned; count it as the same expiry.
+// Owner-abandon and cancelled holds carry other reasons after the prefix and are not lease expiries.
+const leaseExpiryEvent=e=>(e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^(?:lease_expired|silent)\b/.test(e.reason??'')))
+  ||(e.type==='revoke_grant'&&/^stop_unproved: (?:handoff_start_expired\b|(?:lease_expired|silent)\b)/.test(e.reason??''));
 
 export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.laneCapacity??6}={}) {
   const db=store.db, nowMs=store.nowMs();
