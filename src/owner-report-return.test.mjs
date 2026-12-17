@@ -50,7 +50,7 @@ test('archive exemption binds owner-generated artifact to the authoritative requ
   assert.equal(isExactOwnerArtifact(row,report,Buffer.alloc(bytes.length)),false);
 });
 
-import {createRequesterWorkRoute} from './mcp-stdio.mjs';
+import {createRequesterWorkRoute,TOOLS} from './mcp-stdio.mjs';
 import {Store} from './store.mjs';
 test('owner MCP recovery keeps the stored receipt and exact inert text in both scopes',async()=>{
   const owner='paired-test-owner',handle='sg_'+'P'.repeat(26);
@@ -168,13 +168,17 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 
 // v3 Amendment 12 (worker self-publication). A job gets push guidance only when the worker setting is on, the job asked, its
 // repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
-import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {setWorkerSelfPush,loadWorkers} from './workers.mjs';
-import {spawnSync} from 'node:child_process';
+import {spawnSync,execFile,spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {withConsumer} from './test-support/fixture-consumer.mjs';
+import {resolveRequesterRoute} from './requester-route.mjs';
+import {readOrCreateSecret} from './owner-capability.mjs';
+import http from 'node:http';
+import readline from 'node:readline';
 
 test('A12-1 worker push setting: off by default, boolean only, written by the owner beside the allowlist',()=>{
   const make=push=>parseWorkers({workers:{helper:{repos:['owner/example'],...(push===undefined?{}:{worker_push:push})}}},{builtin:true});
@@ -220,12 +224,14 @@ test('A12-1 the ask for worker push is refused at submit unless the job\'s own a
 });
 
 // A job in each state the rule names. Store-level, so the guidance is the one a claim would carry.
-function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'],repo='owner/example',allow=['owner/example'],id='a12_push_job_0001'}={}) {
+// grant: the relationship's worker-push grant; publishGrant: its separate W3 publication grant (M-144).
+function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'],publishGrant=null,repo='owner/example',allow=['owner/example'],id='a12_push_job_0001'}={}) {
   const workers=parseWorkers({workers:{helper:{repos:allow,...(setting===null?{}:{worker_push:setting})}}},{builtin:true});
   const store=new Store(':memory:',{workers});
   t.after(()=>store.db.close());
   store.db.prepare("INSERT OR IGNORE INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_a12','[\"requester\"]','helper','outbound_only','unknown','none',?)").run(store.stamp());
-  if(grant) store.setPublishGrant('rel_a12',grant);
+  if(grant) store.setWorkerPushGrant('rel_a12',grant);
+  if(publishGrant) store.setPublishGrant('rel_a12',publishGrant);
   const assignment={schema_version:1,request_id:id,brief:'Change it.',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],expected_output:'patch',execution_scope:'implementation'};
   // The repository allowlist is checked at submit by the server; the Store fixture submits the job directly.
   store.submit(assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper');
@@ -310,7 +316,7 @@ test('A12-2 every job that is not eligible is told to return the sealed patch an
   const eligible=pushFixture(t,{});
   assert.equal(pushes(eligible.guidance()),true,'a requester ask with the owner grant is given the guidance');
   // The withdrawn grant is read at each claim, so it stops guidance for the next claim.
-  eligible.store.setPublishGrant('rel_a12',null);
+  eligible.store.setWorkerPushGrant('rel_a12',null);
   assert.equal(pushes(eligible.guidance()),false);
   const restricted=pushFixture(t,{ask:'owner',grant:null});
   restricted.store.publicationAuthority=()=>({publish_restriction:'attachment_lineage_unverified'});
@@ -365,6 +371,94 @@ test('A12-3 what a worker reports it pushed is recorded as worker_published, nev
   const roClaim=readOnly.claim('a12_readonly_01','dot','local-principal',2,null,'dot','acq-ro');
   readOnly.finish('a12_readonly_01',roClaim.claim_id,'completed','Notes.',`PR: ${url}\nNotes.`,'local-principal',null,'dot');
   assert.deepEqual(readOnly.get('a12_readonly_01').worker_published,[]);
+});
+
+// A fake bridge on the admin socket of a temporary bridge home: it records what `dalan submit` and `dalan mcp` send, and
+// answers a submit as admitted. The home secret file lets the CLI sign its entry header, as on the owner's machine.
+async function fakeBridge(t) {
+  fs.mkdirSync(path.join(os.homedir(),'.tmp'),{recursive:true});
+  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','a12-bridge-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  fs.mkdirSync(path.join(dir,'.local/share/dalan'),{recursive:true,mode:0o700});
+  const secretFile=path.join(dir,'acp-secret'), secret=readOrCreateSecret(secretFile), seen=[];
+  fs.mkdirSync(path.join(dir,'.config/dalan'),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(dir,'.config/dalan/operator.key'),'a12-operator-key-fixture\n',{mode:0o600});
+  const server=http.createServer((req,res)=>{let text='';req.on('data',d=>text+=d);req.on('end',()=>{
+    const body=text?JSON.parse(text):null;
+    seen.push({path:req.url,headers:req.headers,body});
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify(req.url==='/submit'?{request_id:body.assignment.request_id,verdict:'admissible',stored:true}:req.url.startsWith('/relationships/')?{relationship:{relationship_id:body.relationship_id}}:{}));
+  });});
+  await new Promise(resolve=>server.listen(path.join(dir,'.local/share/dalan/admin.sock'),resolve));
+  t.after(()=>server.close());
+  const env={PATH:process.env.PATH,HOME:dir,DALAN_HOME:dir,XDG_CONFIG_HOME:path.join(dir,'.config'),DOT_ACP_SECRET_FILE:secretFile};
+  const dalan=args=>new Promise(resolve=>execFile(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),...args],{env,encoding:'utf8'},
+    (error,stdout,stderr)=>resolve({status:error?error.code:0,stdout,stderr})));
+  return {dir,env,secret,seen,dalan,submits:()=>seen.filter(s=>s.path==='/submit')};
+}
+
+test('M-090 A12-3a the owner asks for worker push from dalan submit and dalan_submit, and the home-owner proof makes it an owner job',async t=>{
+  const bridge=await fakeBridge(t);
+  let run=await bridge.dalan(['submit','--brief','Change it.','--worker-push','--consumer','owner-digest','--json']);
+  assert.equal(run.status,0,run.stderr);
+  const [asked]=bridge.submits();
+  assert.equal(asked.body.worker_push,true,'--worker-push sends the per-job field');
+  assert.equal(Object.hasOwn(asked.body.assignment,'worker_push'),false,'the field is not part of the assignment text');
+  // The bridge reads the owner from the proof the CLI already sends: a header signed with this home's secret.
+  assert.equal(resolveRequesterRoute({headers:asked.headers,body:asked.body,secret:bridge.secret}),'cli');
+  assert.equal(workerPushAsker(false,true),'owner','a submit with the home-owner proof and no operator key is the owner asking');
+  assert.equal(workerPushAsker(false,false),'requester');
+  assert.equal(workerPushAsker(true,false),'owner');
+  run=await bridge.dalan(['submit','--brief','Change it.','--consumer','owner-digest','--json']);
+  assert.equal(run.status,0,run.stderr);
+  assert.equal(Object.hasOwn(bridge.submits()[1].body,'worker_push'),false,'without the flag the job does not ask');
+  // The MCP tool takes the same field and passes it to dalan submit.
+  const schema=TOOLS.find(tool=>tool.name==='dalan_submit').inputSchema.properties.worker_push;
+  assert.equal(schema?.type,'boolean');
+  const mcp=spawn(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'mcp'],{env:bridge.env,stdio:['pipe','pipe','pipe']});
+  t.after(()=>mcp.kill());
+  const replies=new Map();
+  readline.createInterface({input:mcp.stdout}).on('line',line=>{const frame=JSON.parse(line);replies.get(frame.id)?.(frame);});
+  let next=1;
+  const rpc=(method,params)=>new Promise(resolve=>{const id=next++;replies.set(id,resolve);mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});
+  await rpc('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'test',version:'0'}});
+  mcp.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+  const reply=await rpc('tools/call',{name:'dalan_submit',arguments:{brief:'Change it.',worker_push:true,consumer:'owner-digest'}});
+  assert.notEqual(reply.result?.isError,true,JSON.stringify(reply));
+  const viaMcp=bridge.submits()[2];
+  assert.equal(viaMcp.body.worker_push,true,'dalan_submit worker_push reaches the bridge');
+  assert.equal(resolveRequesterRoute({headers:viaMcp.headers,body:viaMcp.body,secret:bridge.secret}),'mcp_stdio');
+  // The bridge classifies the asker with that proof, not only the operator key.
+  const server=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  assert.match(server,/workerPushAsker\(operatorPresented,homeOwnerPresented\)/);
+  assert.match(server,/const homeOwnerPresented=resolveRequesterRoute\(\{headers:req\.headers,body,secret:readOwnerSecret\(store\.ownerSecretFile\)\}\)!==ROUTE_UNLABELLED\|\|store\.homeOwnerPresented\(/);
+});
+
+test('M-144 A12-2 a requester job gets push guidance only from the relationship worker-push grant, not the W3 publish grant',async t=>{
+  const publishOnly=pushFixture(t,{grant:null,publishGrant:['repo:owner/example']});
+  assert.equal(pushes(publishOnly.guidance()),false,'a W3 publish grant does not let a requester\'s job tell the worker to push');
+  assert.equal(publishOnly.mark()?.guided_at??null,null);
+  const both=pushFixture(t,{grant:['org:owner'],publishGrant:null,id:'a12_push_job_0002'});
+  assert.equal(pushes(both.guidance()),true,'the worker-push grant covers the repository');
+  assert.equal(both.store.db.prepare("SELECT publish_grant FROM relationships WHERE relationship_id='rel_a12'").get().publish_grant,null,'the two grants are separate');
+  assert.throws(()=>both.store.setWorkerPushGrant('rel_missing',['org:owner']),/relationship/);
+  // The owner sets and withdraws it from the CLI, as with the publish grant.
+  const bridge=await fakeBridge(t);
+  let run=await bridge.dalan(['relationships','worker-push','rel_a12','--grant','repo:owner/example','--json']);
+  assert.equal(run.status,0,run.stderr);
+  run=await bridge.dalan(['relationships','worker-push','rel_a12','--revoke','--json']);
+  assert.equal(run.status,0,run.stderr);
+  const granted=bridge.seen.filter(s=>s.path==='/relationships/worker-push');
+  assert.ok(granted.every(s=>s.headers['x-operator-key']==='a12-operator-key-fixture'),'an operator command');
+  assert.deepEqual(granted.map(s=>s.body),
+    [{relationship_id:'rel_a12',grant:['repo:owner/example']},{relationship_id:'rel_a12',grant:null}]);
+});
+
+test('M-145 A12 falsifier: a reported ref in Dalan\'s own branch namespace is refused whatever its case, including legacy dalan/<id> names',()=>{
+  for(const ref of ['dalan/V1/abc','Dalan/v1/abc','refs/heads/DALAN/v1/abc','refs/heads/dalan/V1','dalan/req_12345678','refs/heads/dalan/req_12345678','DALAN/REQ_12345678','dalan/v1/'+'a'.repeat(40)])
+    assert.throws(()=>parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
+  for(const ref of ['worker/helper/req_12345678','dalan-fix','fix/dalan/req_12345678','dalan/short'])
+    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),[{kind:'branch',ref,url:null}],ref);
 });
 
 function reportFinishFixture(t,id) {

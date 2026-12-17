@@ -1775,6 +1775,9 @@ export class Store {
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name='kind'").get())
           this.db.exec("ALTER TABLE worker_runs ADD COLUMN kind TEXT CHECK(kind IN ('check','source_validation'))");
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='publish_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN publish_grant TEXT');
+        // v3 Amendment 12 item 2: the owner's grant that lets a requester's jobs ask a worker to push under its own access.
+        // Separate from publish_grant, which governs owner-mediated W3 publication.
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('relationships') WHERE name='worker_push_grant'").get()) this.db.exec('ALTER TABLE relationships ADD COLUMN worker_push_grant TEXT');
       }
       // The owner's declared and the evidenced wake mode per worker. Additive: older readers ignore it.
       ensureWorkerModeTable(this.db);
@@ -4749,6 +4752,21 @@ export class Store {
     if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
     return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
   }
+  // v3 Amendment 12 item 2: whether a requester's jobs may ask a worker to push under its own access. Same entry form as the
+  // publish grant, kept apart from it.
+  setWorkerPushGrant(relationshipId,grant) {
+    const changed=this.db.prepare('UPDATE relationships SET worker_push_grant=? WHERE relationship_id=?').run(grant===null?null:JSON.stringify(grant),relationshipId);
+    if(!changed.changes) throw new Error(refusalText('relationship_not_found'));
+    return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
+  }
+  // The job's relationship as worker push reads it, fresh at each claim: the publication restriction, if any, and the
+  // relationship's worker-push grant in place of its publish grant. null when the job has no relationship.
+  workerPushAuthority(id) {
+    const authority=this.publicationAuthority(id);
+    if(!authority?.relationship_id) return authority;
+    const grant=this.db.prepare('SELECT worker_push_grant FROM relationships WHERE relationship_id=?').get(authority.relationship_id)?.worker_push_grant??null;
+    return {relationship_id:authority.relationship_id,ended:authority.ended,worker_push_grant:grant===null?null:JSON.parse(grant)};
+  }
   recordScopedInputChunk(id, {epoch,worker,sha256,metadata,chunk,chunkCount}) {
     // At most 29 chunks fit the scoped source limit. An OR makes repeat and out-of-order reads idempotent.
     this.db.prepare(`INSERT INTO scoped_input_receipts(request_id,epoch,sha256,worker,metadata,served_chunks,all_chunks)
@@ -5363,7 +5381,7 @@ export class Store {
       // below and means patch only, never push guidance on a stale setting.
       const profile=typeof this.destinationProfile==='function'?this.destinationProfile():this.workers;
       const decision=workerPushDecision({worker,assignment,setting:profile?.workers?.get(worker)?.workerSelfPush,ask,
-        allowed:typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true,authority:this.publicationAuthority(id)});
+        allowed:typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true,authority:this.workerPushAuthority(id)});
       if(!decision) return {};
       this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
       return {workerPush:{branch:decision.branch}};
