@@ -156,7 +156,8 @@ function proposalHandler(store) {
 
 function effectHandler(store) {
   return e => {
-    const notice = /^notice:([^:]+):(\d+)$/.exec(e.obligation_id);
+    // The attempt count is the final segment; a notice id may itself contain ':'.
+    const notice = /^notice:(.+):(\d+)$/.exec(e.obligation_id);
     if (notice) {
       const n = store.db.prepare('SELECT id,kind,request_id,state,attempts FROM notifications WHERE id=?').get(notice[1]);
       if (!n || String(n.attempts) !== notice[2]) throw new Error(`disposition refused: notice ${e.obligation_id} changed or missing`);

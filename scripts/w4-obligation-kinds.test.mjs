@@ -262,3 +262,18 @@ test('DrainBoundIsUnmeasuredBeforeTwoRounds', () => {
   assert.equal(view.B.source, 'configured');
   store.db.close();
 });
+
+test('UnknownDeliveryWithColonInNoticeIdEndsUncertainTerminal', () => {
+  const { store, clock } = open();
+  submit(store, 'd-colon');
+  const id = 'evt:d-colon:extra';
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,attempt_id,attempt_started_at) VALUES(?,'t3',?,?,'sending',1,?,?)")
+    .run(id, 'd-colon', store.stamp(), 'attempt_d-colon', new Date(store.nowMs()).toISOString());
+  store.finishAttempt(id, 'attempt_d-colon', 'uncertain', 'no acknowledgement');
+  assert.equal(envelope(store, 'effect_reconcile', `notice:${id}:1`).state, 'open');
+  clock.t = UNCERTAIN_DELIVERY_MAX_AGE_MS + NOTICE_RECONCILE_GRACE_MS + MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state, 'uncertain_terminal');
+  assert.deepEqual(ended(store, 'effect_reconcile', `notice:${id}:1`), { state: 'settled', outcome: 'effect_uncertain_terminal' });
+  store.db.close();
+});
