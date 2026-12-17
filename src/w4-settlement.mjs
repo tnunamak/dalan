@@ -680,9 +680,16 @@ export function createSettlement(store, options = {}) {
       const g = gate();
       // v3 W4.1: a cap cut never discards or moves an obligation; intake stays closed until occupancy is below the cap.
       // M-092: blocked transitions are counted when they open, not reserved at admission, so occupancy can exceed the capacity.
+      // M-247 (v3:334): intake is derived from the same checks a submit runs, in the same order
+      // (held service gate, version pause, recovery backlog, capacity), so status never shows
+      // intake open while every submit is being refused.
+      const intake = g.status === 'held' ? 'settlement_service_unverified'
+        : clock.versionPaused() ? 'settlement_version_unverified'
+        : recovery.held(store.nowMs()) ? RECOVERY_REASON
+        : own.n >= cfg.capacity ? 'closed_until_capacity' : 'open';
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
         ...(own.n > cfg.capacity ? { over_capacity: own.n - cfg.capacity } : {}),
-        intake: own.n >= cfg.capacity ? 'closed_until_capacity' : clock.versionPaused() ? 'settlement_version_unverified' : 'open', ...clock.status(),
+        intake, ...clock.status(),
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),
         ...(recovery.status(store.nowMs()) ? { recovery: recovery.status(store.nowMs()) } : {}),

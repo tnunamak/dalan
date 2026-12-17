@@ -98,3 +98,45 @@ test('status shows occupancy above capacity when a blocked transition opens on a
     assert.equal(status.over_capacity, 1);
   } finally { store.db.close(); }
 });
+
+// M-247 (v3:334): status must not show intake open while the recovery backlog refuses every submit;
+// intake names the same reason the submit refusal carries, and reopens once the backlog is settled.
+test('status intake names the recovery backlog while it refuses submits, and reopens after catch-up', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dalan-w4-intake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'bridge.db');
+  const settlement = { intervalMs: 0, horizonMs: 10 * MIN, budget: 2 };
+  const first = new Store(file, { elapsedNow: () => 0, settlement });
+  for (const id of ['due-1', 'due-2', 'due-3']) admitJob(first, id);
+  first.db.close();
+  const later = Date.now() + 20 * MIN;
+  const store = new Store(file, { elapsedNow: () => 0, now: () => later, settlement });
+  try {
+    store.settlement.drain();
+    assert.equal(refusal(() => admitJob(store, 'fresh'))?.reason, 'recovery-backlog');
+    assert.equal(store.settlement.status().intake, 'recovery-backlog');
+    store.settlement.drain();
+    assert.equal(store.settlement.status().intake, 'open');
+    admitJob(store, 'fresh');
+  } finally { store.db.close(); }
+});
+
+// M-247 (v3:334): the same for a held service gate: while gate() is held and submits are refused
+// settlement_service_unverified, status intake says so instead of 'open'.
+test('status intake names a held service gate while it refuses submits', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dalan-w4-intake-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const c = { mono: 1_000_000, wall: Date.now() };
+  const store = new Store(join(dir, 'bridge.db'), { elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: 'boot-a',
+    settlement: { intervalMs: 0, horizonMs: 10 * MIN, maxDrainAgeMs: MIN, maxOldestDueAgeMs: MIN, clockUncertaintyMs: 2000 } });
+  try {
+    admitJob(store, 'stall');
+    assert.equal(store.settlement.drain().status, 'verified');
+    store.db.prepare("UPDATE settlement_envelopes SET due_ms=due_ms-1 WHERE request_id='stall'").run();
+    c.mono += 11 * MIN; c.wall += 11 * MIN;
+    assert.equal(store.settlement.drain().status, 'unverified');
+    assert.equal(store.settlement.gate().status, 'held');
+    assert.equal(refusal(() => admitJob(store, 'fresh'))?.code, 'settlement_service_unverified');
+    assert.equal(store.settlement.status().intake, 'settlement_service_unverified');
+  } finally { store.db.close(); }
+});
