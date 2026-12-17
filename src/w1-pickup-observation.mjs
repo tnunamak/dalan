@@ -26,7 +26,11 @@ export function createW1PickupObservationFixture({enabled=false,threshold=180_00
     (r.transport===null||['ack','lost'].includes(r.transport))&&
     (r.capacity===null||!!r.capacity&&typeof r.capacity==='object'&&int(r.capacity.available)&&int(r.capacity.until)&&
       typeof r.capacity.held==='boolean')&&
-    Array.isArray(r.intents)&&r.intents.every(n=>!!n&&typeof n==='object'&&int(n.episode)&&(n.stage===1||n.stage===2));
+    Array.isArray(r.intents)&&r.intents.every(n=>!!n&&typeof n==='object'&&!Array.isArray(n)&&
+      Object.keys(n).length===6&&int(n.episode)&&n.episode>=1&&n.episode<=r.episode&&(n.stage===1||n.stage===2)&&
+      n.audience===r.audience&&n.kind==='fixture-eligible-wait'&&n.transportUse==='unverified'&&
+      n.id===JSON.stringify([r.tenant,r.id,r.epoch,r.audience,'pickup',n.episode,n.stage]))&&
+    new Set(r.intents.map(n=>`${n.episode}:${n.stage}`)).size===r.intents.length;
   const scoped=x=>rows.find(r=>!!r&&typeof r==='object'&&scopes(r,x));
   const find=x=>{const r=scoped(x);return sound(r)?r:null;};
   function advance(r,at) {
