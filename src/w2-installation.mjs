@@ -178,25 +178,34 @@ function rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now}) {
   return {ok:true,kid:key.kid};
 }
 
-export function rotateReceiptKey(db,{installationId,incarnation,credential,receiptPublicKeyPem,now}) {
-  const checked=verifyInstallation(db,{installationId,incarnation,credential,now});
-  if(!checked.ok) return checked;
+export const receiptKeyId=pem=>receiptKey(pem)?.kid??null;
+/** Exact bytes the current key signs to authorise rotating to one named new key (M-043): a credential alone never rotates. */
+export const rotateMessage=({nonce,installationId,incarnation,kid,newKid})=>
+  Buffer.from(`dalan-w2-rotate-key\n${nonce}\n${installationId}\n${incarnation}\n${kid}\n${newKid}`,'utf8');
+/** The separate `wake rotate-key` command: only the holder of the current (non-retired) key, proving it over a fresh
+ *  single-use nonce bound to the new kid, gets the overlap window. A copied/restored runner holding only a credential,
+ *  or an old key already in its overlap window, cannot rotate. */
+export function rotateReceiptKey(db,{installationId,incarnation,kid,nonce,signature,receiptPublicKeyPem,now}) {
+  requireTransaction(db);
+  if(typeof nonce!=='string'||!/^[A-Za-z0-9_-]{32,128}$/.test(nonce)) return {ok:false,reason:'auth_nonce_invalid'};
+  const newKid=receiptKeyId(receiptPublicKeyPem);
+  if(!newKid) return {ok:false,reason:'receipt_key_invalid'};
+  const current=db.prepare('SELECT retired_at_ms FROM w2_installation_keys WHERE installation_id=? AND kid=?').get(installationId,kid);
+  if(current&&current.retired_at_ms!==null) return {ok:false,reason:'receipt_key_retired'};
+  const proof=verifyReceiptSignature(db,{installationId,incarnation,kid,
+    payload:rotateMessage({nonce,installationId,incarnation,kid,newKid}),signature,now});
+  if(!proof.ok) return proof;
+  if(db.prepare('INSERT OR IGNORE INTO w2_installation_auth_nonces VALUES(?,?,?)').run(sha(nonce),installationId,now).changes!==1)
+    return {ok:false,reason:'auth_nonce_reused'};
   return rotateKey(db,{installationId,incarnation,receiptPublicKeyPem,now});
 }
 
-/** The owner's `wake pair` (v3:374, audit ruling W2a-50). Pairing an installation that is already paired in the same isolation
- *  rotates its receipt key under the one declared overlap window (KEY_OVERLAP_MS): the old kid still verifies until then and the
- *  incarnation holds. Everything else is a new pairing with no overlap: a first pair, a change of isolation, or a restore
- *  (pairInstallation fences the predecessor at once). De-pair and a lost machine never get an overlap. */
+/** The owner's `wake pair` (v3:374,482,490; M-043). Pairing is always a new incarnation, same isolation included:
+ *  the bridge cannot tell a restored/copied runner from a routine re-pair, so pairInstallation fences the predecessor's
+ *  credentials, keys and permits at once and no overlap is granted here. The overlap window exists only through the
+ *  separate current-key-authenticated rotateReceiptKey above. De-pair and a lost machine never get an overlap. */
 export function repairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid=null,now,fence=noFence}) {
-  requireTransaction(db);
-  const prior=typeof owner==='string'&&typeof harness==='string'?activeRow(db,owner,harness):null;
-  if(!prior||prior.isolation!==isolation||!NAT(now)||(osUid!==null&&!NAT(osUid)))
-    return pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid,now,fence});
-  const rotated=rotateKey(db,{installationId:prior.installation_id,incarnation:prior.incarnation,receiptPublicKeyPem,now});
-  if(!rotated.ok) return rotated;
-  db.prepare('UPDATE w2_installations SET os_uid=? WHERE installation_id=?').run(osUid,prior.installation_id);
-  return {ok:true,installationId:prior.installation_id,incarnation:prior.incarnation,kid:rotated.kid,isolation,rotated:true};
+  return pairInstallation(db,{owner,harness,receiptPublicKeyPem,isolation,osUid,now,fence});
 }
 
 /** Verify a receipt signed by the installation's current-incarnation key over the exact payload bytes. */
