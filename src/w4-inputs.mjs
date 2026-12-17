@@ -228,7 +228,7 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     if (deferred.length > 1) fail('input_unverified', 'A send has one local attachment; bind it to one alias.');
     writeManifest(id, ownerHash, at);
     if (deferred.length) {
-      if (typeof store.beforeCommit !== 'function') fail('input_ref_required', `Input "${deferred[0].alias}" cannot be bound outside a send.`);
+      if (typeof store.beforeCommit !== 'function' || !Array.isArray(store.beforeCommitQueue)) fail('input_ref_required', `Input "${deferred[0].alias}" cannot be bound outside a send.`);
       store.beforeCommit(() => bindLocalAttachment(id, ownerHash, deferred[0], at));
     }
     return { entries: declared.length };
