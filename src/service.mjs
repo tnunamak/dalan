@@ -164,7 +164,10 @@ function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'servi
     let value;
     try { value = JSON.parse(fs.readFileSync(fd, 'utf8')); }
     catch { fail(`service receipt is missing or invalid: ${file}`); }
-    if (!value || value.schema_version !== 1 || value.home !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+    // The caller's home is real (assertRealDirectoryPath above); a receipt may name that same home through a link.
+    let recordedHome = value?.home;
+    if (typeof recordedHome === 'string' && recordedHome !== home) { try { recordedHome = fs.realpathSync(recordedHome); } catch { /* a missing path is not this home */ } }
+    if (!value || value.schema_version !== 1 || recordedHome !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
     return value;
   } finally { fs.closeSync(fd); }
 }

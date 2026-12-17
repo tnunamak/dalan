@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { updateService, recoverService } from '../src/service-update.mjs';
+import { updateService, recoverService, serviceStatus } from '../src/service-update.mjs';
 import { isServiceHomeEntry } from '../src/service.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-rollback-rows-'));
@@ -77,6 +77,17 @@ function assertForwardRepair(f) {
   assert.ok(fs.existsSync(path.join(f.home, kept, 'update-backup', 'snapshot', '.snapshot-complete.json')));
 }
 const outcomeOf = home => JSON.parse(fs.readFileSync(path.join(home, 'update-result.json'), 'utf8')).outcome;
+// update-result.json is the only record of an unattended run: it keeps the refusal's own words and where the saved copy is.
+function assertRefusalRecorded(f) {
+  const recorded = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
+  assert.match(recorded.message ?? '', /the update could not be undone[\s\S]*--archive/);
+  const [kept] = fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-'));
+  assert.equal(recorded.kept, path.join(f.home, kept));
+  const status = serviceStatus({ home: f.home }).last_result;
+  assert.equal(status.outcome, 'rollback_past_new_commit');
+  assert.equal(status.kept, recorded.kept);
+  assert.equal(status.message, recorded.message);
+}
 
 test('a failed update with nothing committed since the snapshot rolls back as before', async () => {
   const f = fixture();
@@ -95,7 +106,8 @@ for (const [name, change, expectRows] of [
   test(`a rollback does not replace data that holds ${name} made after the snapshot`, async () => {
     const f = fixture(file => { const db = openDb(file); try { change(db); } finally { db.close(); } });
     await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
-    assert.equal(outcomeOf(f.home), 'rollback_failed');
+    assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+    assertRefusalRecorded(f);
     assert.deepEqual(rows(f.dbFile), expectRows, 'the current database is untouched');
     assertForwardRepair(f);
   });
@@ -144,7 +156,8 @@ test('the home layout a refused rollback leaves is one a reinstall accepts, and 
 test('a claim taken while the service drains is seen: the rollback restarts the candidate instead of stranding both releases', async () => {
   const f = fixture(undefined, { onRollbackStop: file => { const db = openDb(file); try { db.exec("INSERT INTO claims VALUES('claim-drain','job-1')"); } finally { db.close(); } } });
   await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
-  assert.equal(outcomeOf(f.home), 'rollback_failed');
+  assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+  assertRefusalRecorded(f);
   // The update's own stop, reload and failed restart; then the rollback's stop, and a restart of the candidate that undoes it. No reload or fence rewrite for the old release.
   assert.deepEqual(f.actions, ['stop', 'daemon-reload', 'restart', 'stop', 'restart']);
   const [kept] = fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-'));

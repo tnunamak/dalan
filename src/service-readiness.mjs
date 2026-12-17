@@ -7,6 +7,7 @@ import { defaultPath } from './paths.mjs';
 import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
 import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
+import { pendingUpdate, keptUpdates } from './service-update-gate.mjs';
 
 const maxReceiptBytes = 64 * 1024;
 const report = (installation, reason) => ({
@@ -15,10 +16,26 @@ const report = (installation, reason) => ({
 const unknown = reason => report('unknown', reason);
 const owned = stat => typeof process.getuid !== 'function' || stat.uid === process.getuid();
 const stat = entry => fs.lstatSync(entry, { throwIfNoEntry: false });
+// The home here is real (privateDirectory); a receipt may name that same home through a link.
+const recordsHome = (recorded, home) => {
+  if (recorded === home) return true;
+  try { return typeof recorded === 'string' && fs.realpathSync(recorded) === home; } catch { return false; }
+};
 const privateDirectory = (entry, info) => info.isDirectory() && owned(info) &&
   (info.mode & 0o022) === 0 && fs.realpathSync(entry) === entry;
 
+// An update journal left on disk and the copies a refused rollback kept are reported next to the install record, read-only: the
+// journal's phase and age (no lock is taken, so whether an updater still runs is not checked here) and the kept folder names.
+// Fields appear only when there is something to report.
 export function readServiceReadiness(home) {
+  const result = readInstallRecord(home);
+  if (!home) return result;
+  const pending = pendingUpdate(home), kept = keptUpdates(home);
+  return { ...result,
+    ...(pending ? { pending_update: { ...pending, remedy: pending.phase === 'committed' ? 'The update committed; the next update run or service start removes its record.' : 'If no update is running (dalan service status shows it), restart the service: its start runs dalan service recover first, which finishes or undoes the update.' } } : {}),
+    ...(kept.length ? { kept_updates: kept.map(entry => ({ path: entry, remedy: 'A refused rollback kept the copy saved before an update. Fix forward with dalan service update once a corrected release is out, or read the copy with dalan restore --archive.' })) } : {}) };
+}
+function readInstallRecord(home) {
   if (!home) return unknown('no-bridge-home');
   const missing = () => unknown('installer-record-missing');
   const unusable = () => unknown('installer-record-unusable');
@@ -48,7 +65,7 @@ export function readServiceReadiness(home) {
     }
     if (size > maxReceiptBytes) return unusable();
     const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size)));
-    if (receipt?.schema_version !== 1 || receipt.home !== home || typeof receipt.unit !== 'string' ||
+    if (receipt?.schema_version !== 1 || !recordsHome(receipt.home, home) || typeof receipt.unit !== 'string' ||
         !receipt.unit || (receipt.enrollment_pending !== undefined && typeof receipt.enrollment_pending !== 'boolean') ||
         (receipt.install_phase !== undefined && !['prepared', 'completed'].includes(receipt.install_phase))) return unusable();
     if (Object.hasOwn(receipt, 'install_home_sha256') &&
@@ -94,5 +111,8 @@ export function formatServiceReadiness(result) {
     'home-storage-not-observed': 'Whether this bridge home is on local, unsynced storage could not be observed. Check by hand that it is.',
     'installer-record-present': 'A legacy service install record is present without a completion milestone.',
   };
-  return `${detail[result.reason]} Running state was not checked. Managed readiness is unqualified.`;
+  const pending = result.pending_update && result.pending_update.phase !== 'committed'
+    ? ` A pending update record (phase ${result.pending_update.phase}, written ${result.pending_update.age_s ?? 'an unknown number of'} s ago) is in this home; if no update is running, the update stopped part way: ${result.pending_update.remedy}` : '';
+  const kept = result.kept_updates?.length ? ` ${result.kept_updates.length} kept update ${result.kept_updates.length === 1 ? 'copy is' : 'copies are'} in this home (${result.kept_updates.map(entry => entry.path).join(', ')}): ${result.kept_updates[0].remedy}` : '';
+  return `${detail[result.reason]} Running state was not checked. Managed readiness is unqualified.${pending}${kept}`;
 }

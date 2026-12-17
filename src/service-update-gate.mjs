@@ -2,21 +2,96 @@ import { writeProblem } from './http-problems.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { acquireUpdateLock } from './service-update-lock.mjs';
+
+const JOURNAL = 'update-transaction.json';
+const PHASES = new Set(['prepared', 'switched', 'committed']);
+// What a refused rollback leaves (src/service-update.mjs `keepForward`); the same names src/service.mjs `isServiceHomeEntry` accepts.
+const KEPT = /^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
+const real = dir => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
 
 // An update window is open from the moment the updater records phase 'switched' (service stopped, snapshot complete) until it
 // records 'committed' or finishes a rollback and removes the journal. Rollback restores the snapshot, so any mutation the
 // candidate acknowledged inside the window would be lost. The server therefore refuses every mutating entry while it is open.
 // A journal of unknown shape or phase can also mean interrupted work. Only the updater's two known nonblocking phases
 // release the gate; unreadable or invalid evidence keeps mutations on hold.
-export function updateWindowOpen(home = os.homedir()) {
+//
+// The updater holds the update lock from before it writes the journal until after it removes it. A 'prepared' or 'switched'
+// journal whose lock is free therefore means the updater died part way (the timer limit, an out-of-memory kill). Nothing else
+// would reconcile it before the next daily run: a candidate refuses every call, or an old bridge stays sealed after its drain.
+// v3 (docs/design/target-architecture-v3.md:790): a crash at any point restarts held and reconciles that exact transaction. So the
+// server hands itself to recovery: by default it exits with an error, its service manager (systemd Restart=on-failure, launchd
+// KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only a journal recovery can act on
+// is handed on; any other journal stays held as before, so a damaged journal never turns into a restart loop.
+export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRecovery, now = Date.now } = {}) {
   let text;
-  try { text = fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8'); }
+  try { text = fs.readFileSync(path.join(home, JOURNAL), 'utf8'); }
   catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? false : true; }
+  let journal;
+  try { journal = JSON.parse(text); } catch { return true; }
+  if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
+  const open = journal.phase !== 'prepared' && journal.phase !== 'committed';
+  if ((journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
+  return open;
+}
+
+// The checks `dalan service recover` makes before it acts (src/service-update.mjs readJournal), so a hand-on never meets a refusal.
+function recoverable(home, journal) {
   try {
-    const journal = JSON.parse(text);
-    if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
-    return journal.phase !== 'prepared' && journal.phase !== 'committed';
-  } catch { return true; }
+    const info = fs.lstatSync(path.join(home, JOURNAL));
+    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return false;
+  } catch { return false; }
+  const own = real(home);
+  return typeof journal.home === 'string' && real(journal.home) === own &&
+    typeof journal.oldRepo === 'string' && typeof journal.oldVersion === 'string' &&
+    !!journal.oldReceipt && typeof journal.oldReceipt === 'object' && journal.oldReceipt.schema_version === 1 && !!journal.oldReceipt.unit &&
+    !!journal.oldCatalogs && typeof journal.oldCatalogs === 'object' &&
+    typeof journal.snapshot === 'string' && path.join(real(path.dirname(journal.snapshot)), path.basename(journal.snapshot)) === path.join(own, 'update-backup', 'snapshot') &&
+    // Undoing a switch needs the complete saved copy; without it recovery refuses, and a restart would only repeat the refusal.
+    (journal.phase !== 'switched' || fs.existsSync(path.join(journal.snapshot, '.snapshot-complete.json')));
+}
+
+// Probing the lock opens a small SQLite file, so a home is probed at most this often.
+const ABANDON_CHECK_MS = 10_000;
+const lastCheck = new Map();
+function handOnIfAbandoned(home, onAbandoned, now) {
+  const at = now(), last = lastCheck.get(home);
+  if (last !== undefined && at - last < ABANDON_CHECK_MS) return;
+  lastCheck.set(home, at);
+  let release;
+  try { release = acquireUpdateLock(home); } catch { return; } // a running updater, or a lock that cannot be judged: leave it
+  // Holding the lock: no updater can start, and one that finished just now has removed or settled its journal.
+  try {
+    let phase;
+    try { phase = JSON.parse(fs.readFileSync(path.join(home, JOURNAL), 'utf8'))?.phase; } catch { return; }
+    if (phase === 'prepared' || phase === 'switched') onAbandoned(home, phase);
+  } finally { release(); }
+}
+function exitForRecovery(home, phase) {
+  console.error(`dalan: an update stopped part way (phase ${phase}) and no updater is running. Exiting so the service manager starts this bridge again; the start runs \`dalan service recover --home ${home}\` first, which finishes or undoes that update.`);
+  process.exit(75);
+}
+
+// What the updater's journal says, for status and readiness: its phase and when it was last written; null when there is none.
+// Reads the journal's phase only.
+export function pendingUpdate(home, now = Date.now()) {
+  let info;
+  try { info = fs.lstatSync(path.join(home, JOURNAL)); }
+  catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? null : { phase: 'unreadable', since: null, age_s: null }; }
+  let phase = 'unreadable';
+  if (info.isFile()) { try { const value = JSON.parse(fs.readFileSync(path.join(home, JOURNAL), 'utf8'))?.phase; if (PHASES.has(value)) phase = value; } catch { /* reported as unreadable */ } }
+  return { phase, since: info.mtime.toISOString(), age_s: Math.max(0, Math.round((now - info.mtimeMs) / 1000)) };
+}
+// Folders a refused rollback kept (the journal and the saved copy), oldest first.
+export function keptUpdates(home) {
+  try { return fs.readdirSync(home).filter(name => KEPT.test(name)).sort().map(name => path.join(home, name)); } catch { return []; }
+}
+// Whether an updater holds the update lock now: true, false, or null when it cannot be told.
+export function updaterRunning(home) {
+  let release;
+  try { release = acquireUpdateLock(home); } catch (error) { return /already running/.test(error.message) ? true : null; }
+  release();
+  return false;
 }
 
 export const UPDATE_RETRY_SECONDS = 15;
