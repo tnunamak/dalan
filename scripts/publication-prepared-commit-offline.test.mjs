@@ -69,6 +69,8 @@ test('OnlyExactVerificationCanPrepare', () => {
     [f=>{f.receipt.checks[0].status='failed'},'mandatory_check_missing'],
     [f=>{f.receipt.checks=[]},'mandatory_check_missing'],
     [f=>{f.receipt.status='blocked'},'blocked_result_not_approved'],
+    [f=>{f.expected.destination_id='bad destination'},'preparation_binding_missing'],
+    [f=>{f.expected.destination_id='another-fork'},'approval_not_current'],
     [f=>{f.object.tree_oid=oid('d')},'commit_not_exact'],
     [f=>{f.object.message+='altered signature inputs'},'commit_not_exact'],
   ]) { const f=structuredClone(fixture);change(f);stop(f,reason); }
@@ -78,7 +80,7 @@ test('ExposeOnlyExactApprovedBytes', () => {
   const noop=harness();noop.expected.base_tree_oid=noop.object.tree_oid;
   const rebound=preparationBinding(noop.expected);
   for(const record of [noop.approval,noop.receipt,noop.approval.scan,noop.receipt.checks[0]])record.binding_sha256=rebound;
-  stop(noop,'commit_not_exact');
+  stop(noop,'no_change');
   for (const [change,reason] of [
     [f=>{f.content.closure_complete=false},'content_closure_unverified'],
     [f=>{f.content.destination_ancestry='missing'},'content_closure_unverified'],
@@ -102,6 +104,28 @@ test('ExposeOnlyExactApprovedBytes', () => {
     f.approval.scan.status='blocked';
     assert.doesNotMatch(JSON.stringify(stop(f,'content_approval_not_exact')),/FAKE_FIXTURE_SCAN_MARKER/);
   }
+});
+test('BlockedResultNeedsExactOwnerRuleCoveringCause', () => {
+  const rule=f=>{f.receipt.status='blocked';f.receipt.cause='tests_not_runnable';
+    f.approval.blocked_rule={rule_id:'fixture-rule',owner_id:f.expected.owner_id,cause:'tests_not_runnable',
+      policy_revision:f.expected.policy_revision,binding_sha256:f.approval.binding_sha256,current:true,expires_ms:95};};
+  const booleanOnly=harness();booleanOnly.receipt.status='blocked';booleanOnly.receipt.cause='tests_not_runnable';
+  booleanOnly.approval.allow_blocked=true;stop(booleanOnly,'blocked_result_not_approved');
+  const sanctioned=harness();rule(sanctioned);
+  const prepared=preparePublication(sanctioned);
+  assert.equal(prepared.state,'prepared');assert.equal(prepared.verification_status,'blocked');
+  assert.equal(prepared.authorized_to_publish,false);
+  for(const change of [
+    f=>{f.approval.blocked_rule.cause='other_cause'},
+    f=>{f.receipt.cause='other';f.approval.blocked_rule.cause='other'},
+    f=>{f.receipt.cause='safety_refusal';f.approval.blocked_rule.cause='safety_refusal'},
+    f=>{f.approval.blocked_rule.owner_id='another-owner'},
+    f=>{f.approval.blocked_rule.binding_sha256=hash('b')},
+    f=>{f.approval.blocked_rule.policy_revision='another-policy'},
+    f=>{f.approval.blocked_rule.current=false},
+    f=>{f.approval.blocked_rule.expires_ms=20},
+    f=>{delete f.receipt.cause},
+  ]){const f=harness();rule(f);change(f);stop(f,'blocked_result_not_approved');}
 });
 test('CommitSurvivesReplayExactly', () => {
   const fixture=harness(), p=preparePublication(fixture);
