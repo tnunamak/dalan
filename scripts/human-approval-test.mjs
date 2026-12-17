@@ -13,7 +13,7 @@ import { createAs } from '../src/as.mjs';
 import { AsStore, newPairingCode, showCode } from '../src/as-store.mjs';
 import { spawnSync } from 'node:child_process';
 import { connectCommand } from '../src/connect-cli.mjs';
-import { humanSeam } from '../src/human-confirmation.mjs';
+import { humanSeam, markTestHuman, runWithHumanHandoff, TEST_HUMAN_FLAG } from '../src/human-confirmation.mjs';
 
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'human-approval-'));
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
@@ -136,10 +136,23 @@ await check('H6', 'v3 W6.2 fallback: the browser page and the requester\'s own r
   assert.ok(isPending(flow), 'the page changed the pairing');
 });
 
-await check('H7', 'v3 W6.2 fallback: the seam is the only terminal check, and a spawned CLI without the launcher\'s handoff has no terminal', async () => {
-  const probe = value => spawnSync(process.execPath, ['--input-type=module', '-e', "import {humanSeam} from './src/human-confirmation.mjs';process.stdout.write(String(humanSeam.interactive()))"],
-    { cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'), encoding: 'utf8', env: { PATH: process.env.PATH, ...(value ? { DALAN_HUMAN_SEAM: value } : {}) } }).stdout;
-  assert.equal(probe(null), 'false', 'a piped process reads as a person'); assert.equal(probe('parent'), 'true'); assert.equal(probe('1'), 'false');
+await check('H7', 'v3 W6.2 fallback: no environment variable turns the confirmation off; only a terminal, a one-use parent handoff, or a test flag file in the home counts', async () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const probeHome = fs.mkdtempSync(path.join(root, 'probe-'));
+  const probe = (extra = {}) => spawnSync(process.execPath, ['--input-type=module', '-e', "import {humanSeam} from './src/human-confirmation.mjs';process.stdout.write(String(humanSeam.interactive()))"],
+    { cwd: repoRoot, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: probeHome, ...extra } }).stdout;
+  assert.equal(probe(), 'false', 'a piped process reads as a person');
+  assert.equal(probe({ DALAN_HUMAN_SEAM: 'parent' }), 'false', 'DALAN_HUMAN_SEAM=parent still turns the confirmation off');
+  assert.equal(probe({ DALAN_HUMAN_SEAM: '1' }), 'false');
+  // A test stands in only by a flag file inside the fixture home.
+  markTestHuman(probeHome); assert.equal(probe(), 'true', 'the test flag file in the home does not stand in');
+  fs.rmSync(path.join(probeHome, TEST_HUMAN_FLAG)); assert.equal(probe(), 'false');
+  // dalan try hands its approve child a one-use nonce over fd 3; the same child shape without the nonce, or a
+  // replay after the handoff was consumed, has no terminal.
+  const child = ['--input-type=module', '-e', "import {humanSeam} from './src/human-confirmation.mjs';const ok=humanSeam.interactive();process.stdout.write(String(ok)+'/'+(ok?await humanSeam.typed('x','abc123'):'none'))"];
+  const handed = await runWithHumanHandoff({ home: probeHome, command: process.execPath, args: child, cwd: repoRoot, env: { PATH: process.env.PATH, HOME: probeHome, DALAN_HUMAN_SEAM: 'parent' } });
+  assert.equal(handed, 'true/abc123', 'the one-use parent handoff does not stand in');
+  assert.equal(probe(), 'false', 'the handoff can be replayed after it was consumed');
   assert.equal(typeof humanSeam.interactive, 'function');
 });
 

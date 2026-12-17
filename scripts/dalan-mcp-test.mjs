@@ -24,6 +24,7 @@ import { completeRequest } from '../src/requester-defaults.mjs';
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 process.env.DALAN_TEST_NO_GITHUB = '1';
 
 
@@ -411,8 +412,8 @@ let port = null;
 const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo,
   // The scrubbed bridge env carries the W1 go-live switch (src/w1-chooser.mjs w1Live) from this run, so a W1-on suite run tests W1 here too.
   ...(process.env.DALAN_W1_LIVE === undefined ? {} : { DALAN_W1_LIVE: process.env.DALAN_W1_LIVE }) };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
-  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
+const dalan = args => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout))); };
 const log = path.join(home, 'server.log');
 let server, mcp;
 const stdoutLines = [];
@@ -686,7 +687,7 @@ try {
   assert.deepEqual(textOf(badForecast).reasons, textOf(dryRun).reasons);
 
   // The CLI verbs: `dalan forecast` is a dry-run submit and queues nothing; `dalan correct` refuses a flag in the request id slot.
-  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
+  const cli = (args, input) => { markTestHuman(home); return new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); }); };
   const cliId = `req_${randomUUID()}`;
   const cliForecast = await cli(['forecast', '--stdin', '--execution', 'none', '--json'], JSON.stringify({ ...assignment, request_id: cliId }));
   assert.equal(cliForecast.code, 0, cliForecast.stderr);

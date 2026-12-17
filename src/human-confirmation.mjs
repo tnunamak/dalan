@@ -1,4 +1,8 @@
 import readline from 'node:readline';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { refusalText } from './requester-advice.mjs';
 
 // v3 W6.2 fallback: an owner approval is recorded only after a person at a terminal types back the first six characters of the
@@ -6,18 +10,86 @@ import { refusalText } from './requester-advice.mjs';
 // reads the digest from the screen text still cannot answer a prompt it does not control. Same-user shell access stays the
 // declared same_uid_operator_trusted caveat and is not defended here.
 //
-// This object is the one seam. Production reads the real terminal; a test replaces `interactive` and `typed`, either in
-// process (pass `human` to the command) or for a spawned CLI with the variable below.
+// This object is the one seam. Production reads the real terminal; a test replaces `interactive` and `typed` in process
+// (pass `human` to the command). A spawned CLI is never trusted from its environment: no variable turns the confirmation
+// off. The two non-terminal ways in are both files inside the home the command runs with, so an inherited or sourced
+// environment alone grants nothing:
+//  - `dalan try` already asked the person on its own terminal, so it hands its approve child a one-use nonce over an
+//    inherited pipe (fd 3) and leaves only the nonce's hash in the trial home; the child consumes the hash file on first
+//    use, so the handoff cannot be replayed by a later process.
+//  - a test stands in for the person by creating the test flag file inside its fixture home (markTestHuman); sourcing a
+//    fixture environment into a real shell creates no flag in the real home.
 export const TYPED_DIGEST_LENGTH = 6;
-// A spawned CLI trusts DALAN_HUMAN_SEAM=parent only because its launcher already showed the plan to a person and got their
-// answer (dalan try asks y/N on its own terminal before it approves), or because a test stands in for that person.
-const SEAM_ENV = 'DALAN_HUMAN_SEAM', PARENT = 'parent';
+export const TEST_HUMAN_FLAG = '.dalan-test-human';
+const HANDOFF_FILE = '.dalan-human-handoff';
+const hashOf = nonce => createHash('sha256').update(nonce).digest('hex');
+
+export function markTestHuman(home) {
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, TEST_HUMAN_FLAG), 'test\n', { mode: 0o600 });
+}
+
+// Parent side of the one-use handoff: run `command` with the nonce on fd 3. Resolves with stdout; rejects with an
+// Error whose message is the child's stderr (or stdout, or the spawn error), like the execFile callers it replaces.
+export function runWithHumanHandoff({ home, command, args, env, cwd, timeout, signal }) {
+  const nonce = randomBytes(32).toString('hex');
+  fs.mkdirSync(home, { recursive: true });
+  const file = path.join(home, HANDOFF_FILE);
+  fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, hashOf(nonce), { mode: 0o600, flag: 'wx' });
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', settled = false;
+    const timer = timeout ? setTimeout(() => child.kill('SIGTERM'), timeout) : null;
+    const onAbort = () => child.kill('SIGTERM');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.stdout.setEncoding('utf8').on('data', d => { stdout += d; });
+    child.stderr.setEncoding('utf8').on('data', d => { stderr += d; });
+    child.stdio[3].on('error', () => {}); child.stdio[3].end(nonce);
+    const done = (error) => {
+      if (settled) return; settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fs.rmSync(file, { force: true });
+      if (error) reject(error); else resolve(stdout);
+    };
+    child.on('error', error => done(new Error((stderr || stdout || error.message).trim())));
+    child.on('close', code => done(code === 0 ? null : new Error((stderr || stdout || `exit ${code}`).trim())));
+  });
+}
+
+// Child side, checked once and cached: interactive() runs before typed(), and consuming the handoff is one-use.
+let handoff = null;
+function parentHandoff(env) {
+  if (handoff !== null) return handoff;
+  handoff = false;
+  try {
+    // Only a home with a pending handoff file can be handed off to; checking it first means a stray fd 3 in an
+    // ordinary invocation is never read (and never blocks the command).
+    if (!env.HOME || !fs.existsSync(path.join(env.HOME, HANDOFF_FILE))) return handoff;
+    const stat = fs.fstatSync(3);
+    // The parent's pipe arrives as a socketpair on some platforms, a FIFO on others; a terminal or device is neither.
+    if (!stat.isFIFO() && !stat.isFile() && !stat.isSocket()) return handoff;
+    const chunks = []; const buffer = Buffer.alloc(256);
+    for (let n = fs.readSync(3, buffer); n > 0; n = fs.readSync(3, buffer)) chunks.push(Buffer.from(buffer.subarray(0, n)));
+    const nonce = Buffer.concat(chunks).toString('utf8').trim();
+    if (!nonce) return handoff;
+    const file = path.join(env.HOME, HANDOFF_FILE);
+    const expected = fs.readFileSync(file, 'utf8').trim();
+    fs.rmSync(file, { force: true });
+    const got = Buffer.from(hashOf(nonce)), want = Buffer.from(expected);
+    handoff = got.length === want.length && timingSafeEqual(got, want);
+  } catch { /* no fd 3, no handoff file: not a parent handoff */ }
+  return handoff;
+}
+const testHuman = env => Boolean(env.HOME) && fs.existsSync(path.join(env.HOME, TEST_HUMAN_FLAG));
+const stoodInFor = env => parentHandoff(env) || testHuman(env);
 
 export const humanSeam = {
-  interactive: (env = process.env) => env[SEAM_ENV] === PARENT || Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  interactive: (env = process.env) => Boolean(process.stdin.isTTY && process.stdout.isTTY) || stoodInFor(env),
   show: text => { process.stderr.write(text + '\n'); },
   async typed(prompt, expected, env = process.env) {
-    if (env[SEAM_ENV] === PARENT) return expected;
+    if (stoodInFor(env)) return expected;
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
     try { return await new Promise(resolve => rl.question(prompt, resolve)); } finally { rl.close(); }
   },

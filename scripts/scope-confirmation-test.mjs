@@ -13,6 +13,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { markTestHuman, TEST_HUMAN_FLAG } from '../src/human-confirmation.mjs';
 
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
@@ -181,15 +182,16 @@ try {
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
-  const wrongRev=cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64),{DALAN_HUMAN_SEAM:'parent'});
+  const wrongRev=cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64));
   assert.notEqual(wrongRev.status,0,'a wrong revision is refused');assert.match(wrongRev.stderr+wrongRev.stdout,/confirmation_stale/,'a revision the bridge does not hold is refused before any prompt');
   // v3 W6.2 fallback: the confirmation is recorded only by a person at a terminal. A pipe (no terminal) is refused with the typed
-  // refusal and the hold stays pending; the same command with a person's typed digest (the seam) commits.
-  const piped=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);
+  // refusal and the hold stays pending; the same command with a person stood in by the test flag file in the fixture home commits.
+  // No environment variable can stand in: DALAN_HUMAN_SEAM=parent on the piped call below changes nothing.
+  const piped=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision,{DALAN_HUMAN_SEAM:'parent'});
   assert.notEqual(piped.status,0,'a confirmation without a terminal is refused');
   assert.match(piped.stderr+piped.stdout,/human_confirmation_required/);assert.deepEqual(states(viaCli.request_id),['pending'],'nothing was confirmed');
   assert.equal((await submit(viaCli)).status,409,'the held job is still held');
-  const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision,{DALAN_HUMAN_SEAM:'parent'});
+  markTestHuman(home);const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);fs.rmSync(path.join(home,TEST_HUMAN_FLAG),{force:true});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
   // The person saw every fact the revision binds, not only the revision and worker.
   for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);

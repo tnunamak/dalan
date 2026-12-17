@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
 import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'as-exposure-'));
@@ -18,7 +19,7 @@ let port = await reservedPort(), pub = `http://127.0.0.1:${port}`;
 const env = { ...process.env, HOME: root, DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_TEST_OAUTH: '1', NODE_ENV: 'test' };
 fs.mkdirSync(config, { recursive: true });
 fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { lark: {} } }), { mode: 0o600 });
-const cli = (...args) => spawnSync(process.execPath, ['bin/dot-worker.mjs', 'connect', ...args, '--json'], { cwd: repo, env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8' });
+const cli = (...args) => { markTestHuman(env.HOME); return spawnSync(process.execPath, ['bin/dot-worker.mjs', 'connect', ...args, '--json'], { cwd: repo, env, encoding: 'utf8' }); };
 const owner = (...args) => { const r = cli(...args); assert.equal(r.status, 0, 'owner command failed'); return JSON.parse(r.stdout); };
 assert.equal(spawnSync(process.execPath, ['bin/dot-worker.mjs', 'as-init', '--public-url', pub], { cwd: repo, env, stdio: 'ignore' }).status, 0);
 let child;

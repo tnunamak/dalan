@@ -13,6 +13,7 @@ import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { cliCommand } from './cli-name.mjs';
+import { runWithHumanHandoff } from './human-confirmation.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { workerPrompt } from './worker-prompt.mjs';
 import { createLineMasker, safeDiagnostic } from './diagnostic.mjs';
@@ -402,9 +403,17 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   let demoRepo = { reason: 'not prepared' };
   let port = null;
   const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
-  const runDalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-    { env: { ...baseEnv, DALAN_PORT: String(port), ...(args[0] === 'connect' && args[1] === 'approve' ? { DALAN_HUMAN_SEAM: 'parent' } : {}) }, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
-      error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic((stderr || stdout || error.message).trim(), 4000)}`)) : resolve(stdout)));
+  // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
+  // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
+  const runDalan = args => {
+    const env = { ...baseEnv, DALAN_PORT: String(port) };
+    const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
+    if (args[0] === 'connect' && args[1] === 'approve')
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
+    return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
+      { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
+        error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
+  };
 
   // The trial owns `demo/` and the `req_*.json` request files in its home. Its one authority change is the demo grant.
   // Cleanup runs from the same place on every exit, and again at the next start for a run that was killed. It uses no abort

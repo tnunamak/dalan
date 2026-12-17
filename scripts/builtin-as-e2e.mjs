@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fetchFresh as fetch } from '../src/test-support/fetch.mjs';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -164,8 +165,8 @@ class Bridge {
     return true;
   }
   async stop() { if (this.child && this.child.exitCode === null && this.child.signalCode === null) { this.child.kill('SIGTERM'); await new Promise(resolve => this.child.once('exit', resolve)); } }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
-  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('exit', code => resolve({ code, stdout, stderr })); }); }
+  cli(args, input) { markTestHuman(this.home); const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
+  cliAsync(args) { markTestHuman(this.home); return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('exit', code => resolve({ code, stdout, stderr })); }); }
   tokenId(model, token) {
     return createHmac('sha256', fs.readFileSync(path.join(this.config, 'as-storage.key'))).update(`id:${model}`).update('\0').update(token).digest('base64url');
   }
