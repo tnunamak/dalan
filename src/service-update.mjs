@@ -148,10 +148,44 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
   }
   if(moved) fs.rmSync(aside,{recursive:true,force:true});
 }
+const SNAPSHOT_ROOTS = ['.config', '.local'];
+function snapshotInventory(root, roots) {
+  const entries = [], buffer = Buffer.alloc(128 * 1024);
+  const visit = rel => {
+    const file = path.join(root, rel), stat = fs.lstatSync(file), mode = stat.mode & 0o777;
+    if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
+    if (stat.isDirectory()) {
+      entries.push({ path: rel, type: 'directory', mode });
+      for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name));
+      return;
+    }
+    if (!stat.isFile()) fail('transaction snapshot contains a non-regular entry');
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd), hash = createHash('sha256');
+      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) fail('transaction snapshot entry changed before verification');
+      let bytes = 0;
+      while (bytes < opened.size) {
+        const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, opened.size - bytes), null);
+        if (!n) fail('transaction snapshot file ended before its recorded size');
+        hash.update(buffer.subarray(0, n)); bytes += n;
+      }
+      const checked = fs.fstatSync(fd);
+      if (checked.size !== bytes || checked.mtimeMs !== opened.mtimeMs || checked.ctimeMs !== opened.ctimeMs) fail('transaction snapshot entry changed during verification');
+      entries.push({ path: rel, type: 'file', mode, bytes, sha256: hash.digest('hex') });
+    } finally { fs.closeSync(fd); }
+  };
+  for (const item of SNAPSHOT_ROOTS) {
+    const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
+    if (!!info !== roots[item] || (info && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
+    if (info) visit(item);
+  }
+  return entries;
+}
 function snapshot(home, txn) {
   const target = path.join(txn, 'snapshot.pending'); fs.rmSync(target, { recursive: true, force: true }); privateDir(target);
   const roots = {};
-  for (const item of ['.config', '.local']) {
+  for (const item of SNAPSHOT_ROOTS) {
     const src = path.join(home, item);
     if (fs.existsSync(src)) {
       const st = fs.lstatSync(src);
@@ -159,7 +193,8 @@ function snapshot(home, txn) {
       roots[item] = true; copyTree(src, path.join(target, item));
     } else roots[item] = false;
   }
-  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots }));
+  const entries = snapshotInventory(target, roots);
+  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots, entries }));
   const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready); return ready;
 }
 function validateSnapshot(tx) {
@@ -168,14 +203,14 @@ function validateSnapshot(tx) {
   try {
     const st = fs.lstatSync(root);
     if (!st.isDirectory() || st.isSymbolicLink()) fail('transaction snapshot is not a real directory');
-    marker = JSON.parse(fs.readFileSync(path.join(root, '.snapshot-complete.json'), 'utf8'));
+    const file = path.join(root, '.snapshot-complete.json');
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || info.size > 64 * 1024 ** 2) fail('invalid transaction snapshot marker file');
+    marker = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { fail('transaction snapshot is missing or incomplete; refusing to restore service state'); }
-  if (marker.complete !== true || !marker.roots || typeof marker.roots['.config'] !== 'boolean' || typeof marker.roots['.local'] !== 'boolean') fail('transaction snapshot completion marker is invalid');
-  for (const item of ['.config', '.local']) {
-    const file = path.join(root, item), exists = fs.existsSync(file);
-    if (exists !== marker.roots[item]) fail(`transaction snapshot is incomplete for ${item}; refusing to restore service state`);
-    if (exists) { const st = fs.lstatSync(file); if (!st.isDirectory() || st.isSymbolicLink()) fail(`transaction snapshot is invalid for ${item}`); }
-  }
+  if (marker?.complete !== true || marker.version !== 1 || !marker.roots || !Array.isArray(marker.entries) ||
+      SNAPSHOT_ROOTS.some(item => typeof marker.roots[item] !== 'boolean')) fail('transaction snapshot integrity manifest is missing or invalid; refusing to restore service state');
+  if (canonical(snapshotInventory(root, marker.roots)) !== canonical(marker.entries)) fail('transaction snapshot integrity check failed; refusing to restore service state');
 }
 function unitPath(receipt, home) {
   if (!/^[A-Za-z0-9_.@-]+$/.test(String(receipt.unit ?? ''))) fail('invalid service unit name in receipt');
