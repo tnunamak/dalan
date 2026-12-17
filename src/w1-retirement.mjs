@@ -88,7 +88,9 @@ const retiredStillPossiblyRunning=(store,pool)=>store.db.prepare("SELECT count(*
 // M-106 (v3:228): the latest new relevant observation of the held run after its hold, or null: a call of that claim the bridge
 // refused (fenced_call_refusals, tool calls included), late evidence or a late report of that claim, and an issued credential
 // of its worker that an owner revoked or that expired (tool grants). Reading it never moves the decision cutoff.
-// R-056 (v3:228 "issued bounded mediated credentials"): only a credential issued to this run before its hold counts. A grant
+// R-056 (v3:228 "issued bounded mediated credentials"): only a credential issued to this run before its hold counts: for the
+// expiry arm, issued no earlier than the held claim was claimed (either worker form), and scoped to this request where the
+// scope names one. A grant
 // made after the hold (the old epoch is already fenced) or an assignment grant scoped to another job is not one, so
 // unrelated grant churn cannot push the cooling floor past the cutoff. A revoke is logged under the public worker name for both
 // the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job or grant identity, so a revoke
@@ -106,9 +108,13 @@ function lastObservation(store,review) {
         AND g.worker=r.worker AND g.id<r.id),1)
     UNION ALL SELECT 'grant_expired',max(${grantExpiry}) FROM tool_grants g
       WHERE (g.worker=? OR (g.worker=? AND CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id')=? END))
+        AND (CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id') END IS NULL
+          OR CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id') END=?)
+        AND julianday(g.granted_at)>=julianday((SELECT claimed_at FROM claims WHERE request_id=? AND claim_id=? AND epoch=?))
         AND julianday(g.granted_at)<=julianday(?) AND ${grantExpiry} IS NOT NULL AND ${grantExpiry}<=?`)
     .all(review.request_id,review.claim_id,review.request_id,review.claim_id,review.request_id,review.claim_id,
-      review.pool,review.held_at,review.pool,`@${review.pool}`,review.request_id,review.held_at,now);
+      review.pool,review.held_at,review.pool,`@${review.pool}`,review.request_id,review.request_id,
+      review.request_id,review.claim_id,review.epoch,review.held_at,now);
   let latest=null;
   for(const row of rows) if(row.at&&ms(row.at)>ms(review.held_at)&&(!latest||ms(row.at)>ms(latest.at))) latest={kind:row.kind,at:row.at};
   return latest;
