@@ -36,10 +36,9 @@ import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-rec
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
-import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -239,8 +238,6 @@ const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
   description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
 patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
-// Default for a v3-silent point: dalan_work_follow appends the predecessor's report to a literal brief. Set false to send briefs as written.
-const FOLLOW_CARRIES_PRIOR_RESULT = true;
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
@@ -867,7 +864,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
   }
   return async (name,rawArgs) => {
     let mutationSent=false;
-    let pendingOffer=null;
+    let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
@@ -994,17 +991,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         const priorHistory=await history(handle,token,0,prior===undefined);
-        // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
-        // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
-        if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
-          let before=null;
-          try { before=await sendOwner(prior,'/get?id='+esc(prior)+'&peek=1&receive=recover&subagent_id='+esc(handle),token,'GET',undefined,{token}); } catch { /* an unreadable predecessor leaves the brief as written */ }
-          if(before?.report&&typeof before.report.result==='string') {
-            const carried=withPriorResult(a,prior,{summary:before.report.summary??'',result:before.report.result},before.report.outcome??before.status);
-            // A brief already near its limit (for example with attached text) is sent as written rather than refused.
-            if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
-          }
-        }
+        // The bridge adds the predecessor's result to a follow-up at admission (v3 Amendment 10), once for every route, and
+        // says whether it did; the brief is sent as written so a retry is the same offer.
         // A retry keeps the disposition sealed at admission instead of deciding again: the session's class (or its
         // record) may have changed since, and the same request must not flip between inbox, native-followed and wake.
         const sealed=priorHistory?.work?.find(w=>w.request_id===a.request_id);
@@ -1036,7 +1024,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel()}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1098,6 +1086,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        pendingWithdraw={subagent_id:handle,request_id:work,command_key:args.command_key};
         mutationSent=true;
         const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
@@ -1106,9 +1095,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
-      const recoveryFor=fields=>pendingOffer&&fields.request_certainty==='unconfirmed'
-        ?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
-          recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
+      // A lost reply names the exact safe retry: recover the offer, or withdraw again with the same command_key.
+      const recoveryFor=fields=>fields.request_certainty!=='unconfirmed'?{}
+        :pendingOffer?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
+          recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}
+        :pendingWithdraw?{subagent_id:pendingWithdraw.subagent_id,request_id:pendingWithdraw.request_id,
+          recovery:{tool:'dalan_work_withdraw',arguments:pendingWithdraw}}:{};
       if(e?.kind==='work_error'){
         const fields={code:e.code,error:e.message,...(e.detail??{}),request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};

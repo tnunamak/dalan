@@ -86,12 +86,15 @@ test('a job held with --after is invisible to workers and starts, with the prior
     assert.ok((await b.pending()).includes('req_after_next'), 'a released job is offered like any other');
     assert.equal(b.ok(b.submit('req_after_next', ['--after', 'req_after_prior', '--pass-result'])).status, 'queued', 'a repeat after release is a duplicate, not a second job');
 
-    // A prior that already ended releases at once, with no pass-result text when not asked for.
+    // A prior that already ended releases at once. It is a linked follow-up, so it carries the prior result even
+    // without --pass-result (v3 Amendment 10, FOLLOW_CARRIES_PRIOR_RESULT), and only once with it.
     const direct = b.ok(b.submit('req_after_direct', ['--after', 'req_after_prior']));
     assert.equal(direct.status, 'queued');
     const read = b.get('req_after_direct');
     assert.equal(read.follows.request_id, 'req_after_prior');
-    assert.equal(read.assignment.brief, brief);
+    assert.ok(read.assignment.brief.startsWith(brief));
+    assert.match(read.assignment.brief, /RESULT-TEXT-123/);
+    assert.equal(released.assignment.brief.split('prior-result.md').length - 1, 1, 'a --pass-result release is not carried twice');
   } finally { await b.stop(); b.cleanup(); }
 });
 

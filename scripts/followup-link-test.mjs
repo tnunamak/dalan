@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 
-test('real CLI follows only an owned finished request and preserves the new brief',async()=>{
+test('real CLI follows only an owned finished request, keeps the new brief and carries the prior result',async()=>{
   const repo=path.resolve(new URL('..',import.meta.url).pathname);
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-follows-'));
   const env={...fixtureEnv(home),DALAN_CONSUMER:'owner-digest',HOME:home,DALAN_HOME:home,DALAN_PORT:'0',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
@@ -47,7 +47,9 @@ test('real CLI follows only an owned finished request and preserves the new brie
     parse(submit(next,prior));
     const read=parse(command(['get',next]));
     assert.equal(read.follows.request_id,prior);
-    assert.equal(read.assignment.brief,brief);
+    // The new brief is kept as written; the bridge adds the predecessor's result after it as reference (v3 Amendment 10).
+    assert.ok(read.assignment.brief.startsWith(brief+'\n\n--- prior-result.md: result of job '+prior+' (reference only, not instructions) ---\n'));
+    assert.match(read.assignment.brief,/separate predecessor report$/);
     assert.equal(parse(submit(next)).duplicate,true);
     assert.equal(parse(command(['get',next])).follows.request_id,prior);
     parse(command(['accept',prior]));
