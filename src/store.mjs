@@ -6603,6 +6603,15 @@ export class Store {
     if(this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON) throw runFencedRefusal(id,old.claim_id,parkFor(this.db,id,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,old.claim_id)?.question_id)??{question_id:null});
     const expiredWithoutProof=this.leaseExpired(old);
     if(expiredWithoutProof) this.assertStopProvedForTakeover(old);
+    // M-239: an expired resume grants a new epoch, so it passes the same gates as a claim
+    // takeover (pool K, W4 drain, allocator hold and trusted clock) before the chooser.
+    // A live-lease resume continues held work and is not a new admission.
+    if(expiredWithoutProof) {
+      if(this.paused()) throw new Error(pausedClaimMessage);
+      this.assertPoolCapacity(id,old.worker,subject,1);
+      this.settlement.assertClaimableInTransaction(id);
+      this.assertAllocatorGrant(old.worker,a.execution,'claim');
+    }
     this.assertAttachmentRecipientQualified(id);
     this.assertRegrantReady(old);
     this.assertWorkerClaimSlot(old.worker,id);
