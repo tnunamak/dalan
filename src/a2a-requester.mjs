@@ -69,18 +69,52 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
     }
     if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
     if(!row.submitted)db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(row.task_id);
+    const events=Array.isArray(got.lifecycle_events)?got.lifecycle_events:[];
+    const sandbox=got.sandbox_stop&&typeof got.sandbox_stop==='object'?got.sandbox_stop:null;
+    // /get's compute_stopped is always false, so derive it: a cancelled task with no host
+    // sandboxes left, none unverified, and either a sandbox-stop reason other than
+    // 'not_cancelled' or no active claim has no compute running.
+    const computeStopped=got.compute_stopped===true||(got.status==='cancelled'&&sandbox?.host_sandboxes===0&&
+      (!Array.isArray(sandbox.unverified)||sandbox.unverified.length===0)&&
+      (sandbox.reason!=='not_cancelled'||!got.claim||got.claim.state!=='active'));
     if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{
-      compute_stopped:got.compute_stopped===true,cancellation_reason:got.cancelled_reason==='expired'?'expired':'cancelled'});
+      compute_stopped:computeStopped,cancellation_reason:got.cancelled_reason==='expired'?'expired':'cancelled'});
     if(got.status==='finished'){
       const rep=got.report;
       if(!rep||rep.late||typeof rep.result!=='string'||typeof rep.receipt_id!=='string')return view(row,TaskState.TASK_STATE_FAILED);
       return view(row,rep.outcome==='completed'?TaskState.TASK_STATE_COMPLETED:TaskState.TASK_STATE_FAILED,rep);
     }
-    // /get returns the raw assignment status; 'blocker' and 'worker_break' are /wait statuses only. An open worker question is the
-    // latest lifecycle event: a 'waiting' event whose reason is question:ask:<id>. An answer or its consumption is a later event.
-    const lastEvent=Array.isArray(got.lifecycle_events)?got.lifecycle_events.at(-1):null;
-    if(got.status==='claimed'&&lastEvent?.type==='waiting'&&typeof lastEvent.reason==='string'&&lastEvent.reason.startsWith('question:ask:'))
+    // /get returns the raw assignment status; 'blocker' and 'worker_break' are /wait statuses
+    // only. Scan all lifecycle events for the newest 'waiting' question:ask:<id> with no later
+    // answer/consumption event for that id; later unrelated events do not answer it, so it need
+    // not be the last event.
+    let question=false;
+    for(let i=events.length-1;i>=0&&!question;i--){
+      const e=events[i],reason=typeof e?.reason==='string'?e.reason:'';
+      if(e?.type!=='waiting'||!reason.startsWith('question:ask:')||reason.length<='question:ask:'.length)continue;
+      const id=reason.slice('question:ask:'.length);
+      question=!events.slice(i+1).some(later=>{
+        const r=typeof later?.reason==='string'?later.reason:'',t=typeof later?.type==='string'?later.type:'';
+        return (r.includes(id)||r.startsWith('question:answer')||r.startsWith('question:consum'))&&
+          /answer|consum|resolv/.test(r+' '+t);
+      });
+      break;
+    }
+    if(got.status==='claimed'&&question)
       return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,{reason:'worker_question'});
+    // A worker break surfaces from worker_break_notices, or a worker_break lifecycle event with
+    // no later claim; a notice predating the current active claim is historical, not current.
+    const notices=Array.isArray(got.worker_break_notices)?got.worker_break_notices:[];
+    const noticeAt=notices.length?Date.parse(notices.at(-1)?.at??notices.at(-1)?.created_at??''):NaN;
+    const claimAt=Date.parse(got.claim?.claimed_at??'');
+    const lastIndexOf=pred=>{for(let i=events.length-1;i>=0;i--)if(pred(events[i]))return i;return -1;};
+    const breakEvent=lastIndexOf(e=>/worker_break/.test(`${e?.type??''} ${e?.reason??''}`));
+    const claimedEvent=lastIndexOf(e=>e?.type==='claimed');
+    const onBreak=(notices.length>0&&(got.status!=='claimed'||!got.claim||got.claim.state!=='active'||
+        !Number.isFinite(noticeAt)||!Number.isFinite(claimAt)||noticeAt>=claimAt))||
+      (breakEvent>=0&&breakEvent>claimedEvent);
+    if(onBreak)return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,
+      {reason:'worker_break',...(computeStopped?{compute_stopped:true}:{})});
     return view(row,got.status==='claimed'?TaskState.TASK_STATE_WORKING:TaskState.TASK_STATE_SUBMITTED);
   }
   async function inspectFor(ctx,row){
