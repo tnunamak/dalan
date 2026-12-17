@@ -110,6 +110,27 @@ test('UnknownDeliveryIsReservedAndReadbackEndsItNormally', () => {
   store.db.close();
 });
 
+test('NoticeRetentionGuardBindsToTheExactNoticeNotAnIdPrefix', () => {
+  // R-069: a held obligation of a longer notice id that shares a prefix must not block removing a settled notice.
+  const { store } = open();
+  submit(store, 'g-1'); submit(store, 'g-2');
+  const insert = (id, requestId, attempt) => {
+    store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,attempt_id,attempt_started_at) VALUES(?,'t3',?,?,'sending',1,?,?)")
+      .run(id, requestId, store.stamp(), attempt, new Date(store.nowMs()).toISOString());
+    store.finishAttempt(id, attempt, 'uncertain', 'no acknowledgement');
+  };
+  insert('evt_x', 'g-1', 'attempt_x'); insert('evt_x:y', 'g-2', 'attempt_xy');
+  store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='evt_x'").run();
+  assert.deepEqual(ended(store, 'effect_reconcile', 'notice:evt_x:1'), { state: 'settled', outcome: 'completed' });
+  assert.equal(envelope(store, 'effect_reconcile', 'notice:evt_x:y:1').state, 'open');
+  store.db.prepare("DELETE FROM notifications WHERE id='evt_x'").run();
+  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE id='evt_x'").get().n, 0, 'the settled notice is removed');
+  assert.match(refusal(() => store.db.prepare("DELETE FROM notifications WHERE id='evt_x:y'").run())?.message ?? '', /notice_reconciliation_pending/,
+    'its own held obligation still blocks removal');
+  assert.equal(envelope(store, 'effect_reconcile', 'notice:evt_x:y:1').state, 'open');
+  store.db.close();
+});
+
 test('UnknownDeliveryEndsUncertainTerminalAndKeepsTheFence', () => {
   const { store, clock } = open();
   submit(store, 'd-2');

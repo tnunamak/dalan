@@ -16,7 +16,7 @@
 //   requester reads the typed state (blocked_binding_changed, eligibility_unverified) on the owner read of the job.
 // - A poll whose principal has no stable identity is refused as principal_unverified.
 import { performance } from 'node:perf_hooks';
-import { LOCAL_TENANT } from './w4-settlement.mjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { refusalText } from './requester-advice.mjs';
 
 // v3 W4.2 illustrative values (R=16, K=4, P=2s), unmeasured: "to be measured with drain reservation".
@@ -35,14 +35,26 @@ CREATE TRIGGER IF NOT EXISTS returning_poll_findings_job_deleted AFTER DELETE ON
   DELETE FROM returning_poll_findings WHERE request_id=OLD.request_id;
 END;`;
 
-// Additive and idempotent; an older binary ignores the table.
-export function migrateReturningPoll(db) { db.exec(schema); }
+// Additive and idempotent; an older binary ignores the table and the column.
+export function migrateReturningPoll(db) {
+  db.exec(schema);
+  // The credential generation an external (non-built-in) grant was admitted under, so the returning poll and the
+  // claim path name one generation. NULL for a built-in connection (claims.connection_id says it) and older grants.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='credential_generation'").get())
+    db.exec('ALTER TABLE claims ADD COLUMN credential_generation TEXT');
+}
+
+// The credential generation of the request being dispatched (pollGeneration of its principal). Claim writes read it,
+// the way they read the transport session, so no claim path has to be passed a credential it did not verify itself.
+export const grantCredential = new AsyncLocalStorage();
+export const currentCredentialGeneration = () => grantCredential.getStore() ?? null;
 
 const typed = (code, detail) => Object.assign(new Error(refusalText(code, detail)), { code });
-const generationOf = (connectionId, subject) =>
+const generationOf = (connectionId, subject, credentialGeneration = null) =>
   connectionId === '' ? null
     : typeof connectionId === 'string' ? `connection:${connectionId}`
-      : typeof subject === 'string' && subject ? `subject:${subject}` : null;
+      : typeof credentialGeneration === 'string' && credentialGeneration ? credentialGeneration
+        : typeof subject === 'string' && subject ? `subject:${subject}` : null;
 
 // The credential generation of a poll. A built-in principal is identified by its connection only.
 export function pollGeneration(principal) {
@@ -59,9 +71,12 @@ export function pollGeneration(principal) {
 // offered no held claim (false) rather than refused after its call already committed.
 export const hintGeneration = principal => pollGeneration(principal) ?? false;
 // The generation a claim was granted under, from the claim row.
-export const claimGeneration = claim => generationOf(claim.connection_id || null, claim.subject);
+export const claimGeneration = claim => generationOf(claim.connection_id || null, claim.subject, claim.credential_generation);
 // The generation of a claim call: Store claim paths take (subject, connectionId), connectionId null when not built-in.
-export const commitGeneration = (subject, connectionId) => generationOf(connectionId ?? null, subject);
+// An external principal's generation is the one admitted for this request (the same normalizer as the poll).
+export const commitGeneration = (subject, connectionId) => generationOf(connectionId ?? null, subject, connectionId == null ? currentCredentialGeneration() : null);
+// What a new claim row records: only an external grant carries a credential generation.
+export const grantedCredentialGeneration = connectionId => connectionId == null ? currentCredentialGeneration() : null;
 
 export function createReturningPoll(store, options = {}) {
   const cfg = { ...RETURNING_POLL_LIMITS, ...options };
@@ -83,6 +98,18 @@ export function createReturningPoll(store, options = {}) {
   };
   const record = db.prepare(`INSERT INTO returning_poll_findings(request_id,claim_id,code,reason,at) VALUES(?,?,?,?,?)
     ON CONFLICT(request_id,claim_id,code) DO UPDATE SET reason=excluded.reason,at=excluded.at WHERE reason<>excluded.reason`);
+  // The bounded selection: the first R members (deadline order) of each of the first K tuples, among the given claims.
+  // A tuple is (relationship, class); its place is the deadline order of its earliest member. At most K*R rows.
+  const boundedRows = own => db.prepare(`WITH own AS (
+      SELECT a.request_id, a.execution, e.seq, e.relationship, e.due_ms,
+        ROW_NUMBER() OVER (PARTITION BY e.relationship, a.execution ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq) AS member
+      FROM json_each(?) j JOIN assignments a ON a.request_id=j.value
+      LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=a.request_id AND e.state='open'),
+    tuples AS (SELECT relationship, execution, ROW_NUMBER() OVER (ORDER BY due_ms IS NOT NULL, due_ms, seq) AS place FROM own WHERE member=1)
+    SELECT o.request_id, o.execution, o.seq, o.relationship, o.due_ms FROM own o
+      JOIN tuples t ON t.relationship IS o.relationship AND t.execution IS o.execution
+      WHERE t.place<=? AND o.member<=? ORDER BY o.due_ms IS NOT NULL, o.due_ms, o.seq`)
+    .all(JSON.stringify(own.map(c => c.request_id)), cfg.tuplesPerPoll, cfg.membersPerTuple);
   const byDeadline = (a, b) => (a.e?.due_ms ?? -Infinity) - (b.e?.due_ms ?? -Infinity) || (a.e?.seq ?? 0) - (b.e?.seq ?? 0);
 
   return {
@@ -90,57 +117,53 @@ export function createReturningPoll(store, options = {}) {
     // The scan of one poll. heldClaims are the worker's held claims (Store.idleClaims). generation undefined means an
     // internal caller that is not answering a poll: the input is returned unchanged. false (hintGeneration) offers none.
     scan(heldClaims, { worker, generation }) {
-      if (generation === undefined) return { offered: heldClaims, findings: [] };
-      if (generation === false) return { offered: [], findings: [] };
+      if (generation === undefined) return { offered: heldClaims, findings: [], excess: 0 };
+      if (generation === false) return { offered: [], findings: [], excess: 0 };
       if (generation === null) throw typed('principal_unverified', 'This poll does not name one verified worker credential, so the bridge cannot scope work to it.');
       const started = elapsed();
       const lead = store.settlement.config.clockUncertaintyMs + cfg.scanBudgetMs;
       const now = store.nowMs();
       // Only this credential's own tuples are scanned. Another credential's held claim is not part of this poll.
-      // M-462: bound the scan. Own-tuple claims are filtered in memory, their envelopes/classes are read in
-      // ONE deadline-ordered query, and per-claim relationship lookups happen only inside the K*R bound;
-      // claims past the bound get scan_bound from their ids alone, with no per-claim database touch.
+      // R-067: the work is bounded by K*R, not by how many claims the worker holds. One windowed query returns only
+      // the first R members of each of the first K tuples in deadline order, so the claims past the bound are neither
+      // read nor written: they are reported as one count (`excess`). Only the claims evaluated here get a finding.
       const own = heldClaims.filter(c => c.worker === worker && claimGeneration(c) === generation);
-      const offered = [], findings = [];
+      const offered = [], findings = [], evaluated = [];
       const hold = (c, code, reason) => findings.push({ request_id: c.request_id, claim_id: c.claim_id, code, reason });
       if (own.length) {
         const byId = new Map(own.map(c => [c.request_id, c]));
-        const rows = db.prepare(`SELECT a.request_id, a.execution, e.seq, e.relationship, e.due_ms
-          FROM assignments a LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=a.request_id AND e.state='open'
-          WHERE a.request_id IN (${own.map(() => '?').join(',')})
-          ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq`).all(...byId.keys());
-        const tupleIndex = new Map(), memberCount = new Map(), seen = new Set();
-        for (const row of rows) {
-          const c = byId.get(row.request_id); if (!c || seen.has(c.request_id)) continue; seen.add(c.request_id);
+        for (const row of boundedRows(own)) {
+          const c = byId.get(row.request_id); if (!c || evaluated.includes(c)) continue; evaluated.push(c);
           const e = row.due_ms === null && row.seq === null ? null : row;
-          const key = JSON.stringify([LOCAL_TENANT, e?.relationship ?? null, row.execution ?? null]);
-          if (!tupleIndex.has(key)) tupleIndex.set(key, tupleIndex.size);
-          const t = tupleIndex.get(key), i = memberCount.get(key) ?? 0; memberCount.set(key, i + 1);
-          if (t >= cfg.tuplesPerPoll || i >= cfg.membersPerTuple) hold(c, 'eligibility_unverified', 'scan_bound');
-          else if (relationshipChanged(e, worker)) hold(c, 'blocked_binding_changed', 'relationship_changed');
+          if (relationshipChanged(e, worker)) hold(c, 'blocked_binding_changed', 'relationship_changed');
           else if (!e) hold(c, 'eligibility_unverified', 'deadline_unknown');
           else if (e.due_ms - now <= lead) hold(c, 'eligibility_unverified', 'insufficient_lead_time');
           else offered.push(c);
         }
-        for (const c of own) if (!seen.has(c.request_id)) hold(c, 'eligibility_unverified', 'deadline_unknown');
       }
+      const excess = own.length - evaluated.length;
       // A scan that ran past its budget cannot show its offers are still timely: offer nothing this poll.
       if (offered.length && elapsed() - started > cfg.scanBudgetMs) {
         for (const c of offered.splice(0)) hold(c, 'eligibility_unverified', 'scan_over_budget');
       }
       const at = store.stamp();
-      // M-462: clear stale findings for every claim this scan touched (offered or held) before recording the
-      // current ones, so the owner read never shows a superseded code. Foreign tuples are untouched.
-      // A poll with nothing stale to clear writes nothing (the W1-off returning poll stays read-only).
-      const stale = db.prepare('SELECT 1 FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
-      const toClear = [...offered, ...findings].filter(c => stale.get(c.request_id, c.claim_id));
-      if (toClear.length) {
-        const clear = db.prepare('DELETE FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
-        for (const c of toClear) clear.run(c.request_id, c.claim_id);
+      // Reconcile the findings of exactly the claims evaluated, in at most two statements however many there are: a
+      // stored finding that this scan no longer makes is removed so the owner read never shows a superseded code.
+      // Foreign tuples and claims past the bound are untouched. A poll with nothing stale to clear writes nothing
+      // (the W1-off returning poll stays read-only).
+      if (evaluated.length) {
+        const current = new Set(findings.map(f => `${f.request_id}\u0000${f.claim_id}\u0000${f.code}\u0000${f.reason}`));
+        const stale = db.prepare(`SELECT request_id,claim_id,code,reason FROM returning_poll_findings
+          WHERE (request_id,claim_id) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`)
+          .all(JSON.stringify(evaluated.map(c => [c.request_id, c.claim_id])))
+          .filter(r => !current.has(`${r.request_id}\u0000${r.claim_id}\u0000${r.code}\u0000${r.reason}`));
+        if (stale.length) db.prepare(`DELETE FROM returning_poll_findings WHERE (request_id,claim_id,code) IN
+          (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?))`)
+          .run(JSON.stringify(stale.map(r => [r.request_id, r.claim_id, r.code])));
       }
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
       const keep = new Set(offered.map(c => c.request_id));
-      return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings };
+      return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings, excess };
     },
     // Called in the claim transaction before a held claim is resumed (a new epoch of the same run). Only the tuple's
     // own credential continues it; any other credential is not a resume, so it learns nothing from this check.
@@ -161,6 +184,13 @@ export function createReturningPoll(store, options = {}) {
         finding = { code: 'blocked_binding_changed', reason: 'relationship_changed', at: null };
       } else {
         finding = db.prepare("SELECT code,reason,at FROM returning_poll_findings WHERE request_id=? AND claim_id=? ORDER BY code='blocked_binding_changed' DESC LIMIT 1").get(requestId, c.claim_id) ?? null;
+      }
+      // A claim past the K*R bound has no stored finding (a poll writes none for it); say why it is not offered.
+      if (!finding && typeof store.idleClaims === 'function') {
+        const generation = claimGeneration(c);
+        const own = store.idleClaims(c.worker).filter(x => claimGeneration(x) === generation);
+        if (own.some(x => x.request_id === requestId) && !boundedRows(own).some(r => r.request_id === requestId))
+          finding = { code: 'eligibility_unverified', reason: 'scan_bound', at: null };
       }
       if (!finding) return {};
       return { returning_worker: { code: finding.code, reason: finding.reason, ...(finding.at ? { observed_at: finding.at } : {}),

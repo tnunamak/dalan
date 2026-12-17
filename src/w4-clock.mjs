@@ -13,7 +13,8 @@
 // requalifiable only when that clock explains it (a suspend). Wall time ahead of the suspend-inclusive clock is a step
 // (wall_stepped_ahead): it stays clock_unverified until the clock is set right or an operator attests (M-500, v3:338).
 // Without that clock (other platforms) a step is indistinguishable from a suspend and requalifies as before; status()
-// reports this as clock.step_witness 'unavailable_fallback'. While frozen, L stays at the
+// reports this as clock.step_witness 'unavailable_fallback' (also while the current anchor has no suspend-inclusive reading,
+// for example one written before that column existed; clock.step_witness_platform says whether the provider exists). While frozen, L stays at the
 // high-water: the elapsed clock detects invalid authority evidence but never supplies a replacement L or U, so nothing
 // is ended early and the debt is kept for the drain that follows requalification.
 //
@@ -345,7 +346,13 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
           high_water: row ? new Date(row.high_water_ms).toISOString() : null,
           monitor: elapsedWitness ? 'verified' : 'clock_monitor_unverified',
-          step_witness: suspendNow ? 'suspend_inclusive' : 'unavailable_fallback',
+          // R-068: what protects the CURRENT anchor, not only whether the platform has the clock. The platform field says
+          // the provider exists; step_witness is suspend_inclusive only when the anchor and this sample both carry a
+          // reading. An anchor written before the column, or without a reading, steps down to the fallback; an
+          // unreadable sample fails closed (suspend_clock_unreadable).
+          step_witness_platform: suspendNow ? 'supported' : 'unavailable',
+          step_witness: !suspendNow || (row && !Number.isFinite(row.anchor_susp_ms)) ? 'unavailable_fallback'
+            : row && !Number.isFinite(s.susp) ? 'suspend_clock_unreadable' : 'suspend_inclusive',
           early_refusals: early.count, ...(early.last ? { last_early_refusal: early.last } : {}) },
         version: p.version_state, incidents,
       };

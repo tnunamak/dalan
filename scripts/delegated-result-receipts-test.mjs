@@ -11,7 +11,7 @@ import { Workspace } from '../src/workspace.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
-import { FINISH_MATERIALIZATION, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from '../src/delegated-materialized-candidate.mjs';
+import { FINISH_MATERIALIZATION, SEALED_PATCH_MAX_BYTES, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from '../src/delegated-materialized-candidate.mjs';
 import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
 import { freezeRequirements, isCheckStillPermitted, readFrozenRequirements, recordFrozenRequirements, verificationLaunchRefusal } from '../src/delegated-frozen-requirements.mjs';
 import { normalizeCheck } from '../src/projects.mjs';
@@ -354,6 +354,21 @@ test('an invalid patch leaves no materialized directory and provides a bounded r
   assert.deepEqual(materializeDelegatedCandidate({...request,patch,patch_sha256}),
     {candidate:null,reason:'patch_does_not_apply'});
   assert.deepEqual(readdirSync(root),[]);
+});
+
+test('materialization accepts a sealed patch above the old 16 MiB limit and refuses one above the seal cap',t=>{
+  const {root,request,git}=materializationFixture(t);
+  const lines=n=>'x'.repeat(63)+'\n';
+  writeFileSync(join(request.mirror,'example.txt'),lines().repeat(17*2**14)); // about 17 MiB
+  git(request.mirror,'add','--','example.txt');
+  const patch=execFileSync('git',['diff','--cached','--binary'],{cwd:request.mirror,env:gitEnv(),maxBuffer:64*2**20});
+  assert.ok(patch.length>16*2**20&&patch.length<=SEALED_PATCH_MAX_BYTES,'fixture sits between the old and the shared cap');
+  const result=materializeDelegatedCandidate({...request,patch,patch_sha256:createHash('sha256').update(patch).digest('hex')});
+  assert.equal(result.reason,null);
+  assert.equal(removeDelegatedCandidate(root,result.candidate),true);
+  const oversized=Buffer.alloc(SEALED_PATCH_MAX_BYTES+1,97);
+  assert.deepEqual(materializeDelegatedCandidate({...request,patch:oversized,patch_sha256:createHash('sha256').update(oversized).digest('hex')}),
+    {candidate:null,reason:'sealed_patch_invalid'});
 });
 
 for(const scenario of ['exact','unappliable','changed','planned-pass','planned-withdrawn','planned-mutated']) {

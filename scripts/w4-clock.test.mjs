@@ -185,6 +185,27 @@ test('M-500: a wall clock stepped a day ahead within one boot never requalifies 
   store.db.close();
 });
 
+test('R-068: step_witness names the protection the current anchor has, not only the platform capability', () => {
+  const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 2_000_000 };
+  const { store } = open({ horizonMs: 60 * MIN }, { c });
+  store.settlement.drain();
+  submit(store, 'w');
+  let clock = store.settlement.status().clock;
+  assert.deepEqual([clock.step_witness_platform, clock.step_witness], ['supported', 'suspend_inclusive']);
+  // A store upgraded with an existing anchor has the column but no reading in it: the fallback applies, and says so.
+  store.db.prepare('UPDATE settlement_clock SET anchor_susp_ms=NULL WHERE id=1').run();
+  clock = store.settlement.status().clock;
+  assert.deepEqual([clock.step_witness_platform, clock.step_witness], ['supported', 'unavailable_fallback']);
+  c.wall += 24 * 60 * MIN;
+  store.settlement.drain();
+  assert.equal(clockRow(store).reason, 'wall_ahead_elapsed', 'the fallback reason the status named is the one applied');
+  // With a reading in the anchor but an unreadable sample now, detection fails closed and the status says so.
+  store.db.prepare('UPDATE settlement_clock SET anchor_susp_ms=?,anchor_wall_ms=?,anchor_mono_ms=?,state=?,reason=NULL WHERE id=1').run(c.susp, c.wall, c.mono, 'verified');
+  c.susp = NaN;
+  assert.equal(store.settlement.status().clock.step_witness, 'suspend_clock_unreadable');
+  store.db.close();
+});
+
 test('M-500: an operator can attest a stepped wall clock; it then drains the overdue work before reopening', () => {
   const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a', susp: 2_000_000 };
   const { store } = open({ horizonMs: 60 * MIN }, { c });
