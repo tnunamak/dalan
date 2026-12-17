@@ -969,3 +969,24 @@ test('a W2 report larger than one chunk is read in 256 KiB chunks, each rechecke
   assert.deepEqual(offsets,['0',String(W2_REPORT_CHUNK_BYTES),String(2*W2_REPORT_CHUNK_BYTES)]);
   assert.equal(storeReads,3,'every chunk rechecks the exact receipt in the Store');
 });
+
+test('expiry-notice sweep is not starved by expired short-horizon rows (M-169)',t=>{
+  const f=setup(t);
+  f.db.exec(`ALTER TABLE assignments ADD COLUMN consumer TEXT;
+    CREATE TABLE IF NOT EXISTS job_deletions(request_id TEXT);
+    CREATE TABLE IF NOT EXISTS consumption_receipts(request_id TEXT,consumer TEXT);
+    CREATE TABLE IF NOT EXISTS continuing_events(request_id TEXT,claim_id TEXT,epoch INTEGER,kind TEXT,at TEXT,source TEXT,reason TEXT,
+      UNIQUE(request_id,kind,reason));`);
+  const add=(id,occurredMs,seconds)=>f.tx(()=>{
+    f.db.prepare('INSERT INTO assignments(request_id,status,consumer) VALUES(?,?,?)').run(id,'finished','fixture-consumer');
+    f.db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES(?,?,?)').run(id,seconds,seconds);
+    f.db.prepare('INSERT INTO w2_return_terminal(request_id,receipt_id,outcome,occurred_ms) VALUES(?,?,?,?)')
+      .run(id,id+'-receipt','completed',occurredMs);
+  });
+  add('expired-short',now-25*DAY_MS,86400);
+  add('normal-due',now-24*DAY_MS,30*86400);
+  const appended=f.tx(()=>journal.appendW2ExpiryNotices(f.db,now,{limit:1}));
+  assert.equal(appended,1,'the unexpired result reaching its 7-day point gets its notice');
+  assert.deepEqual(f.db.prepare("SELECT request_id,reason FROM continuing_events WHERE kind='result_expiring'").all()
+    .map(r=>({request_id:r.request_id,reason:r.reason})),[{request_id:'normal-due',reason:'7d'}]);
+});
