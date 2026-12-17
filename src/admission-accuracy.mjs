@@ -1,22 +1,33 @@
 import { collectWorkTiming, WORK_TIMING_TYPES } from './work-timing.mjs';
 
 const FIVE_MINUTES_MS = 5 * 60_000;
-const median = times => times.length ? [...times].sort((a,b) => a-b)[Math.ceil(times.length/2)-1] : null;
+const median = times => { if (!times.length) return null; const sorted=[...times].sort((a,b) => a-b), mid=sorted.length>>1;
+  return sorted.length%2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2; };
 const atMs = value => Date.parse(value ?? '');
-const elapsed = (from, to) => Number.isFinite(to) && to >= from ? to - from : null;
+const elapsed = (from, to) => Number.isFinite(to) ? Math.max(0, to - from) : null;
 
-export function setupAdmissionAccuracy(db) {
-  db.exec(`CREATE TABLE IF NOT EXISTS submit_admission_evidence(
-    request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
-    at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+// No foreign key and no CHECK on start: a table-rebuild migration's DROP TABLE assignments must not
+// cascade-delete forecast evidence, and a start value this build does not know must not fail a submit.
+const EVIDENCE_TABLE = name => `CREATE TABLE ${name}(
+    request_id TEXT PRIMARY KEY,
+    at TEXT NOT NULL, start TEXT NOT NULL,
     queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0)
-  )`);
+  )`;
+export function setupAdmissionAccuracy(db) {
+  const existing = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
+  if (!existing) { db.exec(EVIDENCE_TABLE('submit_admission_evidence')); return; }
+  if (!/REFERENCES|CHECK\s*\(\s*start/i.test(existing.sql ?? '')) return;
+  // Migrate a pre-fix table in place, keeping every recorded forecast.
+  db.exec(`${EVIDENCE_TABLE('submit_admission_evidence_next')};
+    INSERT INTO submit_admission_evidence_next SELECT request_id,at,start,queued_start_p50_ms FROM submit_admission_evidence;
+    DROP TABLE submit_admission_evidence;
+    ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence;`);
 }
 
 export function recordSubmitAdmission(db, requestId, forecast) {
   const p50 = forecast.latency?.started?.p50_ms;
   db.prepare('INSERT INTO submit_admission_evidence VALUES(?,?,?,?)')
-    .run(requestId,forecast.at,forecast.start,
+    .run(requestId,forecast.at,typeof forecast.start==='string'&&forecast.start?forecast.start:'unknown',
       forecast.start==='queued' && forecast.latency?.started?.insufficient_history===false &&
       Number.isSafeInteger(p50) && p50>=0 ? p50 : null);
 }
@@ -44,7 +55,7 @@ export function readAdmissionAccuracy(db, {worker=null, since, now=Date.now()}) 
   let missing = 0;
   for (const row of rows) {
     const from = atMs(row.at);
-    if (!row.start || !Number.isFinite(from) || from > now) { missing++; continue; }
+    if ((row.start!=='now'&&row.start!=='queued') || !Number.isFinite(from) || from > now) { missing++; continue; }
     const started = Math.min(...(timing.byJob.get(row.request_id)??[]).map(a=>a.started));
     const actualMs = elapsed(from,started);
     const cancellation = elapsed(from,atMs(row.cancelled_at));

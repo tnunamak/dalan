@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { Store } from './store.mjs';
 import { defaultPath } from './paths.mjs';
 import { readPage } from './read-api.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { setupAdmissionAccuracy, recordSubmitAdmission, readAdmissionAccuracy } from './admission-accuracy.mjs';
 
 test('operator sees exact first admission versus attempt-fenced starts, not replay forecasts or heartbeat', () => {
   const home=mkdtempSync(join(tmpdir(),'dalan-admission-'));
@@ -101,4 +103,42 @@ test('operator sees exact first admission versus attempt-fenced starts, not repl
     assert.equal(project().missing_forecast,9);
     assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence'").get().n,0);
   } finally { store.db.close(); rmSync(home,{recursive:true,force:true}); }
+});
+
+test('forecast evidence survives an assignments rebuild, unknown start values cannot fail recording, median is centred, skewed starts count',()=>{
+  const db=new DatabaseSync(':memory:');
+  const base=Date.UTC(2026,0,1), iso=ms=>new Date(base+ms).toISOString();
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,created_at TEXT,status TEXT,cancelled_at TEXT,target_worker TEXT);
+    CREATE TABLE lifecycle_events(request_id TEXT,claim_id TEXT,epoch INTEGER,worker TEXT,type TEXT,at TEXT,outcome TEXT,source TEXT);
+    CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+      at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));`);
+  const job=(id,startedMs)=>{
+    db.prepare('INSERT INTO assignments VALUES(?,?,?,?,?)').run(id,iso(0),'claimed',null,'dot');
+    db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','claimed',iso(0),null,'live');
+    if(startedMs!==null) db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','work_started',iso(startedMs),null,'live');
+  };
+  job('q1',200); job('q2',600); job('skew',5000); job('odd',100);
+  db.prepare('INSERT INTO submit_admission_evidence VALUES(?,?,?,?)').run('q1',iso(0),'queued',100);
+  // Upgrading an existing home must migrate the old CASCADE/CHECK table in place, keeping its rows.
+  setupAdmissionAccuracy(db);
+  const forecast=(start,p50,at=0)=>({at:iso(at),start,latency:{started:{p50_ms:p50,insufficient_history:p50===null}}});
+  recordSubmitAdmission(db,'q2',forecast('queued',300));
+  recordSubmitAdmission(db,'skew',forecast('now',null,10_000));
+  // A start value this build does not know is evidence to record, not a reason to fail the submit.
+  recordSubmitAdmission(db,'odd',forecast('later',null));
+  const r=readAdmissionAccuracy(db,{since:null,now:base+3_600_000});
+  assert.equal(r.missing_forecast,1);
+  assert.equal(r.start_now.jobs,1);
+  assert.equal(r.start_now.within_five_minutes,1); // started before the forecast stamp (skew): counted, clamped to 0
+  assert.equal(r.queued.paired_n,2);
+  assert.equal(r.queued.median_predicted_start_p50_ms,200);
+  assert.equal(r.queued.median_observed_start_ms,400);
+  assert.equal(r.queued.median_signed_error_ms,200);
+  // A table-rebuild migration drops assignments; forecast evidence must not cascade away with it.
+  db.exec('DROP TABLE assignments');
+  assert.equal(db.prepare('SELECT count(*) n FROM submit_admission_evidence').get().n,4);
+  db.close();
 });
