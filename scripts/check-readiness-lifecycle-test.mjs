@@ -52,8 +52,10 @@ syncBuiltinESMExports();\n`);
   assert.deepEqual(a,{repository:'fixture/readiness',base_sha:'a'.repeat(40),scope:'repository_wide',
     execution:'host',test_result:'not_run',checks:[{check_id:'default',status:'prerequisites_observed'}],omitted_checks:0});
   assert.equal(observe(registered(['fixture-absent-binary'])).checks[0].status,'prerequisite_absent');
-  assert.equal(observe(registered(['fixture-readiness-symlink'])).checks[0].status,'not_observed');
-  console.log('PASS exact static host prerequisites distinguish a regular executable, absence and a symlink');
+  assert.equal(observe(registered(['fixture-readiness-symlink'])).checks[0].status,'prerequisites_observed','a symlink to an executable (merged /usr) is present');
+  fs.symlinkSync('fixture-missing-target',path.join(root,'fixture-broken-symlink'));
+  assert.equal(observe(registered(['fixture-broken-symlink'])).checks[0].status,'prerequisite_absent','a broken symlink is absent');
+  console.log('PASS exact static host prerequisites distinguish a regular executable, absence and resolved symlinks');
 
   for (const execution of ['worker','none']) {
     const seen=observe(registered([executable]),{execution,refuse:noInspection,readPinned:noInspection});
@@ -70,8 +72,9 @@ syncBuiltinESMExports();\n`);
     [{check_id:'default',status:'not_observed',reason:'host_policy_not_observed'}]);
   console.log('PASS host mode, scope, policy and prepared metadata never imply a check result');
 
-  for (const command of ['readiness_argv','install_argv']) {
-    const spec={...registered([executable]).default,[command]:['fixture-command-not-to-run']};
+  for (const [command,value] of [['readiness_argv',['fixture-command-not-to-run']],['install_argv',['fixture-command-not-to-run']],
+    ['setup',{argv:['fixture-command-not-to-run']}],['companion',{argv:['fixture-command-not-to-run']}]]) {
+    const spec={...registered([executable]).default,[command]:value};
     assert.deepEqual(observe({default:spec},{readPinned:noInspection}).checks,
       [{check_id:'default',status:'not_observed',reason:'setup_not_observed'}]);
   }

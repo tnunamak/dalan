@@ -150,6 +150,7 @@ try {
   assert.equal((await submit(task(good,{...ask,scope_paths:['src/a.js','tests/a.test.js']}))).code,200);
   assert.equal((await submit(task(good,{...ask,scope_paths:['src/a.js','tests']}))).code,200);
   assert.equal((await submit(task(good,{expected_output:'A patch; do not add a regression test'}))).code,200);
+  await blocked(task(good,{expected_output:'Do not break X; add a regression test'}),/regression_test_scope/);
   assert.equal((await submit(task(good,{...ask,execution_scope:'read-only'}))).code,200,'rule is for implementation scope');
 
   // Colocated tests: a Go repo whose tests sit beside the code, and a JS repo with src/*.test.js. The default check is an override
