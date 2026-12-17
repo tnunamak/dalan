@@ -265,6 +265,24 @@ for (const on of [false, true]) {
   });
 }
 
+// M-399 (v3 Amendment 6 item 2 and falsifier, unconditional): even on a pre-cutover release a held legacy claim is
+// never freed by the epoch_fenced_no_outside_effect basis; it leaves only by stop proof or retirement.
+test('a held legacy claim is not freed by fencing on a pre-cutover release', t => {
+  const { open, tick } = fixture(t, { resumeIdleMs: 1 });
+  const store = open({ release: BEFORE_CUTOVER });
+  assert.equal(w1LegacyAdmissionClosed(store.w1Release), false, 'pre-cutover release');
+  submitLegacy(store, 'H1'); tick();
+  const held = claim(store, 'H1', 'acq-legacy-pre-cutover');
+  assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
+  tick(limits.leaseMs + 60000);
+  const swept = store.sweepStaleLeases();
+  assert.deepEqual(swept, [], 'the fencing basis does not free a held legacy claim pre-cutover');
+  assert.deepEqual([...swept.held], ['H1']);
+  assert.equal(row(store, 'H1').status, 'claimed');
+  assert.equal(store.stopUnprovedHold('H1', held.claim_id).fence_refused, 'legacy_held_claim');
+  assert.deepEqual(store.sweepStaleLeases(), [], 'a later sweep does not free it either');
+});
+
 // v3 W1.1 with the switch off there is no chooser: the returning poll (list_pending and the wake check) only reads.
 test('with the W1 switch off, the returning poll writes nothing for an idle claim', t => {
   withW1(t, false);

@@ -4080,9 +4080,9 @@ export class Store {
   // The worker record must also declare unmediated_effects: an undeclared worker's expired jobs stay held.
   fenceRefusal(c) {
     if(this.isProtocolJob(c.request_id)) return 'native_protocol_job';
-    // Amendment 6 W1-19 (v3 line 69): after the contract-v1 cutover a held legacy claim is not freed by this basis; it leaves
+    // Amendment 6 W1-19 (v3 line 69): a held legacy claim is never freed by this basis, on any release; it leaves
     // only by stop proof or retirement, since once requeued it is a queued legacy job that gets no fresh grant.
-    if(w1LegacyAdmissionClosed(this.w1Release)&&w1IsLegacyRow(this.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(c.request_id)??{}))
+    if(w1IsLegacyRow(this.db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(c.request_id)??{}))
       return 'legacy_held_claim';
     const tools=this.outsideEffectTools(c);
     if(tools.length) return `outside_effect_tools: ${tools.join(',')}`;
