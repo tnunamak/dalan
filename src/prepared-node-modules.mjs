@@ -94,7 +94,10 @@ function inputs(source) {
   const files = new Map(), workspaces = workspaceKeys(data).sort();
   for (const name of localInputFiles(lock)) {
     const dir = path.dirname(path.join(root, name));
-    if (fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
+    // A missing workspace directory is an invalid input like a missing manifest, not an untyped crash.
+    let real;
+    try { real = fs.realpathSync(dir); } catch { throw failure('dependencies_invalid', 'cannot resolve the directory of workspace or tarball input: ' + name); }
+    if (real !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
     files.set(name, readRegular(path.join(root, name)));
   }
   if (workspaces.length) identity.workspaces = Object.fromEntries(workspaces.map(name => [name, hash(files.get(`${name}/package.json`))]));

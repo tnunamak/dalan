@@ -1,0 +1,164 @@
+// Dalan's T3 command (src/t3-cli.mjs) against a fake T3 server that, like T3, replays a dispatch whose command id it has seen.
+//   1. A notice sent twice (a retry after an unconfirmed send) uses the same command and message ids, so T3 posts it once.
+//   2. Another notice, or the same marker with other text, gets other ids.
+//   3. A caller's --idempotency-key decides the ids; a send with neither key nor marker draws fresh ids.
+//   4. threads wait refuses a timeout that is not a positive whole number instead of polling forever.
+import assert from 'node:assert/strict';
+import { test, after } from 'node:test';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const cli = new URL('./t3-cli.mjs', import.meta.url).pathname;
+const version = 'fixture-ids-1.0.0', token = 'fixture-ids-token', ticket = 'fixture-ids-ticket';
+const idle = '00000000-0000-4000-8000-0000000000b1', busy = '00000000-0000-4000-8000-0000000000b2';
+const root = mkdtempSync(join(tmpdir(), 't3-cli-ids-'));
+const commands = [], posted = new Map(), sockets = new Set();
+let wsConnections = 0, httpReads = 0;
+
+const projection = id => ({ projection: {
+  thread: { id, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: null },
+  runs: [{ id: `run:${id}:1`, ordinal: 1, status: id === busy ? 'running' : 'completed' }], messages: [] } });
+const frame = value => {
+  const body = Buffer.from(JSON.stringify(value));
+  return Buffer.concat([body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]), body]);
+};
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const json = (code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+  if (url.pathname === '/.well-known/t3/environment') return json(200, { orchestrationProtocolVersion: 2, serverVersion: version, environmentId: 'fixture-env' });
+  if (req.headers.authorization !== `Bearer ${token}`) return json(401, {});
+  httpReads++;
+  for (const id of [idle, busy]) if (url.pathname === `/api/orchestration/threads/${id}/bounded`) return json(200, projection(id));
+  if (url.pathname === '/api/auth/websocket-ticket' && req.method === 'POST') return json(200, { ticket });
+  json(404, {});
+});
+server.on('upgrade', (req, socket) => {
+  wsConnections++;
+  sockets.add(socket); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => {});
+  if (new URL(req.url, 'http://127.0.0.1').searchParams.get('wsTicket') !== ticket) return socket.destroy();
+  const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  let buffer = Buffer.alloc(0);
+  socket.on('data', chunk => {
+    buffer = Buffer.concat([buffer, chunk]);
+    if (buffer.length < 2) return;
+    const len = buffer[1] & 0x7f, head = 2 + (len === 126 ? 2 : len === 127 ? 8 : 0);
+    if (buffer.length < head + 4) return;
+    const size = len < 126 ? len : len === 126 ? buffer.readUInt16BE(2) : Number(buffer.readBigUInt64BE(2));
+    if (buffer.length < head + 4 + size) return;
+    socket.removeAllListeners('data');
+    const mask = buffer.subarray(head, head + 4), payload = Buffer.from(buffer.subarray(head + 4, head + 4 + size));
+    for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+    const rpc = JSON.parse(payload.toString('utf8'));
+    commands.push(rpc.payload);
+    // T3's own rule (docs/t3-wake-fence-r4.md finding 3): a seen command id returns the first receipt and posts nothing.
+    if (!posted.has(rpc.payload.commandId)) posted.set(rpc.payload.commandId, { sequence: posted.size + 1, text: rpc.payload.text });
+    socket.write(frame({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: posted.get(rpc.payload.commandId).sequence } } }));
+  });
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+
+const t3Home = join(root, 't3home'), authCommand = join(root, 't3');
+mkdirSync(join(t3Home, 'userdata'), { recursive: true });
+writeFileSync(authCommand, `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === '--version') { process.stdout.write('t3 v${version}\\n'); process.exit(0); }
+if (a[0] === 'auth' && a[1] === 'session' && a[2] === 'issue') { process.stdout.write(JSON.stringify({ sessionId: 's1', token: ${JSON.stringify(token)} })); process.exit(0); }
+if (a[0] === 'auth' && a[1] === 'session' && a[2] === 'revoke') process.exit(0);
+process.exit(2);
+`, { mode: 0o755 });
+chmodSync(authCommand, 0o755);
+writeFileSync(join(t3Home, 'userdata', 'server-runtime.json'), JSON.stringify({ version: 1, origin: `http://127.0.0.1:${server.address().port}`, serverVersion: version }));
+
+const env = { ...process.env, T3CODE_HOME: t3Home, DALAN_T3_COMMAND: authCommand };
+for (const name of ['DOT_BRIDGE_T3_COMMAND', 'DALAN_T3CODE_BIN', 'DOT_BRIDGE_T3CODE_BIN']) delete env[name];
+
+// One run of the command. A child still running after limitMs is killed by its own PID and reported as killed.
+function t3cli(args, input = '', limitMs = 15000) {
+  return new Promise(done => {
+    const child = spawn(process.execPath, [cli, '--json', ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', killed = false;
+    const timer = setTimeout(() => { killed = true; child.kill('SIGKILL'); }, limitMs);
+    child.stdout.on('data', b => stdout += b); child.stderr.on('data', b => stderr += b);
+    child.on('close', code => {
+      clearTimeout(timer);
+      let body = null; try { body = JSON.parse(stdout); } catch {}
+      done({ code, body, stderr, killed });
+    });
+    child.stdin.end(input);
+  });
+}
+const send = async (thread, text, extra = []) => {
+  const before = commands.length;
+  const result = await t3cli(['threads', 'send', '--thread', thread, '--stdin', '--if-busy', 'steer', ...extra], text);
+  assert.equal(result.code, 0, `send failed: ${JSON.stringify(result.body)} ${result.stderr}`);
+  assert.equal(commands.length, before + 1, 'one dispatch per send');
+  const command = commands.at(-1);
+  assert.equal(result.body.data.message.messageId, command.messageId, 'the reported message id is the dispatched one');
+  return command;
+};
+
+after(async () => {
+  for (const socket of sockets) socket.destroy();
+  await new Promise(resolve => server.close(resolve));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('a notice sent again uses the same command and message ids, so T3 posts it once', async () => {
+  const notice = '[dot-bridge event event_aaa111] Attention: request req_1 remains running. Inspect with dalan get req_1 --json.';
+  const first = await send(idle, notice);
+  const retry = await send(idle, notice);
+  assert.equal(retry.commandId, first.commandId);
+  assert.equal(retry.messageId, first.messageId);
+  assert.match(first.commandId, /^dalan:[0-9a-f]{64}$/);
+  assert.equal([...posted.values()].filter(entry => entry.text === notice).length, 1, 'the retry posted nothing new');
+});
+
+test('another notice, the same marker with other text, or another thread gets other ids', async () => {
+  const one = await send(idle, '[dot-bridge event event_bbb222] Break notice one');
+  const other = await send(idle, '[dot-bridge event event_ccc333] Break notice one');
+  const copied = await send(idle, '[dot-bridge event event_bbb222] A different text under a copied marker');
+  const elsewhere = await send(busy, '[dot-bridge event event_bbb222] Break notice one');
+  assert.equal(new Set([one, other, copied, elsewhere].map(command => command.commandId)).size, 4);
+  assert.equal(new Set([one, other, copied, elsewhere].map(command => command.messageId)).size, 4);
+});
+
+test('a caller key decides the ids; with neither key nor marker each send draws fresh ids', async () => {
+  const keyed = await send(idle, 'first text', ['--idempotency-key', 'caller-key-1']);
+  const keyedAgain = await send(idle, 'first text', ['--idempotency-key', 'caller-key-1']);
+  const otherKey = await send(idle, 'first text', ['--idempotency-key', 'caller-key-2']);
+  assert.equal(keyedAgain.commandId, keyed.commandId);
+  assert.equal(keyedAgain.messageId, keyed.messageId);
+  assert.notEqual(otherKey.commandId, keyed.commandId);
+  const plainA = await send(idle, 'plain message');
+  const plainB = await send(idle, 'plain message');
+  assert.notEqual(plainA.commandId, plainB.commandId);
+  const empty = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--idempotency-key'], 'text');
+  assert.equal(empty.code, 1);
+  assert.equal(empty.body?.error?.code, 'T3_USAGE');
+});
+
+test('threads wait refuses a timeout that is not a positive whole number', async () => {
+  for (const value of ['abc', '0', '-5', '1.5', '']) {
+    const reads = httpReads, connections = wsConnections;
+    const result = await t3cli(['threads', 'wait', '--thread', busy, '--timeout', value], '', 5000);
+    assert.equal(result.killed, false, `--timeout ${JSON.stringify(value)} kept polling until killed`);
+    assert.equal(result.code, 1, `--timeout ${JSON.stringify(value)}: ${JSON.stringify(result.body)}`);
+    assert.equal(result.body?.error?.code, 'T3_USAGE', `--timeout ${JSON.stringify(value)}: ${JSON.stringify(result.body)}`);
+    assert.equal(httpReads, reads, 'a refused timeout reads nothing from T3');
+    assert.equal(wsConnections, connections);
+  }
+  const bare = await t3cli(['threads', 'wait', '--thread', busy, '--timeout'], '', 5000);
+  assert.equal(bare.killed, false);
+  assert.equal(bare.body?.error?.code, 'T3_USAGE');
+  // A valid timeout still bounds the wait on a busy thread.
+  const bounded = await t3cli(['threads', 'wait', '--thread', busy, '--timeout', '1'], '', 10000);
+  assert.equal(bounded.body?.error?.code, 'THREAD_WAIT_TIMEOUT');
+});

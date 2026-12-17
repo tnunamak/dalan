@@ -56,6 +56,13 @@ test('workspaces and local tarballs are supported; links, link: specs and escapi
   assert.match(unsupportedDependencies(JSON.stringify({ name: 'r', workspaces: ['packages/*'] }), JSON.stringify({ lockfileVersion: 3, packages: { '': {} } })), /workspaces/);
 });
 
+test('a workspace directory missing from the checkout is a typed dependencies_invalid, not a raw ENOENT', () => {
+  const dir = path.join(root, 'missing-workspace'); fs.mkdirSync(dir);
+  for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(source, file), path.join(dir, file));
+  assert.throws(() => resolvePreparedNodeModules(dir, { cacheDir: path.join(root, 'missing-workspace-store') }),
+    { code: 'dependencies_invalid', message: /cannot resolve the directory of workspace or tarball input: packages\/a\/package\.json/ });
+});
+
 test('prepare publishes the root tree and each workspace tree, frozen, and any manifest change makes it unprepared', { skip: !linux }, () => {
   const cacheDir = path.join(root, 'store');
   assert.throws(() => resolvePreparedNodeModules(source, { cacheDir }), { code: 'dependencies_unprepared' });
