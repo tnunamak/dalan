@@ -41,7 +41,10 @@ export const productionRouteFingerprint=servingReleaseId=>inst=>({release:servin
  *  the job it continues has a grant that carries an outside effect, as Amendment 6 (v3:69) classifies a grant: push guidance
  *  given to the job, or a write tool granted for it (Store.workerPushGuided, Store.outsideEffectTools). A same-UID
  *  installation is refused at host accept for such a wake (src/w2-host-receipt.mjs hostAccept). A Store that cannot answer
- *  counts as protected (fail closed). */
+ *  counts as protected (fail closed), so a same-UID installation is refused for a protected or unclassifiable wake; every other
+ *  wake still passes only through the remaining gates (wake on, quiet hours, presence, caps, auto-continuation). v3:490 also
+ *  names "a publisher login": a job never holds it (publication is owner-mediated and lent runs cover the publisher folder),
+ *  so it adds no case here; the two tests below are the whole classification. */
 export function jobGrantCarriesOutsideEffect(store,requestId) {
   try {
     if(typeof store?.workerPushGuided!=='function'||typeof store?.outsideEffectTools!=='function') return true;

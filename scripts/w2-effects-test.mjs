@@ -54,6 +54,35 @@ test('M-153: rebuilding a pre-retired w2_effects leaves child foreign keys point
 });
 
 
+test('R-188: a pre-retired w2_effects with populated w2_attempts rebuilds inside the migration transaction and commits', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE w2_bindings(binding_id TEXT PRIMARY KEY);
+    INSERT INTO w2_bindings VALUES('b1');
+    CREATE TABLE w2_effects(
+      effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      event_id TEXT NOT NULL, action_kind TEXT NOT NULL, binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id),
+      generation INTEGER NOT NULL, body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL,
+      installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT, cost INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','used')), reason TEXT, ready_ms INTEGER NOT NULL,
+      expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expiry_noted_ms INTEGER,
+      UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    INSERT INTO w2_effects VALUES('eff1','o','job-1',0,'ev-1','continue','b1',1,'d','job-1','receiver',NULL,NULL,NULL,NULL,1,'reserved',NULL,0,1,0,0,NULL);
+    CREATE TABLE w2_attempts(effect_key TEXT NOT NULL REFERENCES w2_effects(effect_key), n INTEGER NOT NULL CHECK(n>=1), binding_id TEXT NOT NULL,
+      started_ms INTEGER NOT NULL, PRIMARY KEY(effect_key,n));
+    INSERT INTO w2_attempts VALUES('eff1',1,'b1',0);`);
+  // Store.migrate runs every step inside one transaction with foreign keys on; the deferred child-key debt of the rebuild must be paid by COMMIT.
+  db.exec('BEGIN IMMEDIATE');
+  migrateW2Effects(db);
+  db.exec('COMMIT');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts').get().n,1,'child row preserved');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,1,'parent row preserved');
+  assert.deepEqual(db.prepare('SELECT "table" target FROM pragma_foreign_key_list(\'w2_attempts\')').all().map(r=>r.target),['w2_effects']);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('w2_effects_hold','w2_effects_new')").get(),undefined,'no scratch table left');
+  assert.throws(()=>db.prepare("INSERT INTO w2_attempts VALUES('missing',1,'b1',0)").run(),/FOREIGN KEY/);
+});
+
 test('no binding is no write; a disabled binding is the same (default zero)', t => {
   const {db,effects,tx}=ledger(t);
   const r=tx(()=>effects.reserve({owner:'o',requestId:'job-x',eventId:'ev-x',kind:'continue',route:'resume:claude:none',caller:'receiver',bodyDigest:digest('b'),cost:1}));

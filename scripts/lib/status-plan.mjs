@@ -59,6 +59,12 @@ const UNSEEN = unseen.UNSEEN_SQL ? [
     reason: 'held items in the owner unseen counts: active owner-inbox scope only, through the w2_inbox_dispositions_open index; bounded by the 60 s status cache' },
   { table: 'w2_effects', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),
     reason: 'parked effects in the owner unseen held count: owner_ref and parked states only, through the w2_effects_window index; bounded by the 60 s status cache' },
+  { table: 'held_followups', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),
+    reason: 'follow-ups held for a result in the owner unseen held count: the held_followups_state index, 7 rows live 2026-12-15; bounded by the 60 s status cache' },
+] : [];
+// The per-installation scope read exists only in builds that export ACTIVE_INBOX_SCOPES_SQL; an older build that exports
+// UNSEEN_SQL alone has no such read, so it gets no entry (and normalize() is never handed undefined).
+const UNSEEN_SCOPES = unseen.ACTIVE_INBOX_SCOPES_SQL ? [
   { table: 'w2_installations', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.ACTIVE_INBOX_SCOPES_SQL),
     reason: 'active owner installations naming the held count inbox scope: one row per paired installation; bounded by the 60 s status cache' },
 ] : [];
@@ -98,6 +104,7 @@ export const ALLOWED = [
   ...(chooser.w1Live?.() ? [{ table: 'stop_unproved_holds', sql: 'SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL',
     cache: null, reason: 'open stop-unproved holds per pool (W1-46): the partial index stop_unproved_holds_open holds only unresolved holds; each keeps one seat charged, so a worker has at most its pool cap K of them' }] : []),
   ...UNSEEN,
+  ...UNSEEN_SCOPES,
   ...KNOWN_READS,
 ];
 
