@@ -6089,13 +6089,49 @@ export class Store {
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+    // M-492: with W1 live, offer only what the chooser grants when claimed in listing order (w1OfferRefused).
+    const offer=handoff=>{ const refused=this.w1OfferRefused(displayed,worker,{handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
-      return [...eligible,...displayed].slice(0,50);
+      return [...eligible,...offer(true)].slice(0,50);
     }
-    return [...resumes,...messages,...displayed].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+    return [...resumes,...messages,...offer(false)].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
+  }
+  // M-492 (v3 line 210, Amendment 6 item 2): the request_ids of listed queued assignments that a claim on this route, made in
+  // listing order, would have refused with a W1 chooser refusal (allocation_order, ...). The claim's own gate decides each row
+  // after the grants of the rows listed before it, inside a savepoint that is always rolled back: the gate may write a
+  // discovery slice, and each simulated grant moves the pointer and takes its row out of the queue. With W1 off nothing is
+  // opened (w1RequeuedChoice). A row whose claim would answer scan in progress stays listed (its claim continues the pass); the
+  // later rows of its domain wait for the pass to end, so they are refused here. The gate judges every row against the
+  // listing's own destination snapshot and one visibility memo, so a listing still reads the destination profile once.
+  w1OfferRefused(items,worker,route={},blocked=this.destinationBlockRecheck()) {
+    const refused=new Set();
+    if(!w1Live())return refused;
+    const queued=this.db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'"), scanning=new Set();
+    const own=Object.hasOwn(this,'destinationBlockRecheck'), recheck=this.destinationBlockRecheck;
+    route={...route,memo:new Map()};
+    this.destinationBlockRecheck=()=>blocked;
+    this.db.exec('SAVEPOINT w1_offer');
+    try {
+      for(const item of items) {
+        const a=item.kind==='assignment'&&!item.blocked&&!item.resume?queued.get(item.request_id):null;
+        if(!a)continue;
+        const domain=this.w1Chooses(a)?this.w1DomainOf(a).key:null;
+        if(scanning.has(domain)) { refused.add(a.request_id); continue; }
+        let choice;
+        try { choice=this.w1GateInTransaction(a,worker,route); }
+        catch(error) { if(!W1_ROTATION_REFUSALS.has(error?.code))throw error; refused.add(a.request_id); continue; }
+        if(choice?.w1_scan) { scanning.add(domain); continue; }
+        this.w1CommitInTransaction(choice,a.request_id);
+        this.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(a.request_id);
+      }
+    } finally {
+      this.db.exec('ROLLBACK TO w1_offer; RELEASE w1_offer');
+      if(own)this.destinationBlockRecheck=recheck; else delete this.destinationBlockRecheck;
+    }
+    return refused;
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that
   // is still there SKIP_AFTER_ELIGIBLE_MS after it first was, with no claim, is marked skipped_by_worker (and goes behind its

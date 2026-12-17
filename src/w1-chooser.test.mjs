@@ -386,3 +386,43 @@ for (const targetClass of ['H', 'L']) for (const b of [0, 1, 2, 3]) {
     assert.ok(grants <= 4 * (b + 1), `selected after ${grants} grants, bound ${4 * (b + 1)}`);
   });
 }
+
+// M-492 (v3 line 210, Amendment 6 item 2): the offer is the claim's own chooser decision. On 12-17 a worker was offered
+// orders the chooser then refused with allocation_order, and claimed nothing for 20 minutes with W1 live.
+const offered = store => store.listPending(worker).filter(item => item.kind === 'assignment' && !item.blocked).map(item => item.request_id);
+const scanning = error => JSON.parse(error.message).error === 'scan_in_progress';
+const grant = (store, id) => { for (;;) { try { return claim(store, id); } catch (error) { if (!scanning(error)) throw error; } } };
+const scans = store => store.db.prepare('SELECT domain,high_water,cursor,best_h,best_l FROM w1_scan ORDER BY domain').all().map(row => ({ ...row }));
+test('M-492: with W1 live every listed order is granted when claimed in listing order; one the chooser would refuse is not listed', t => {
+  const { open, tick } = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  const store = open();
+  store.destinationBlockRecheck = () => id => id === 'B1' || id === 'B2';
+  for (const id of ['H1', 'H2', 'H3']) { submit(store, id); tick(); }
+  for (const id of offered(store)) assert.equal(claim(store, id).request_id, id);
+  // The pointer is at the L position. Two blocked rows make the L-first pass persist with X as its high-water.
+  for (const id of ['B1', 'B2', 'X']) { submit(store, id); tick(); }
+  assert.throws(() => claim(store, 'X'), scanning);
+  submit(store, 'L1', 'background'); tick(); // queues beyond the pass's high-water, so this pass cannot choose it
+  const before = { pointers: pointers(store), scans: scans(store) };
+  assert.deepEqual(offered(store), ['X'], 'L1 would be refused with allocation_order, so it is not offered');
+  assert.deepEqual({ pointers: pointers(store), scans: scans(store) }, before, 'the offer writes no pointer and no discovery slice');
+  const served = [];
+  for (let ids = offered(store); ids.length; ids = offered(store)) for (const id of ids) {
+    assert.equal(grant(store, id).request_id, id, `listed ${id} is granted`);
+    served.push(id);
+  }
+  assert.deepEqual(served, ['X', 'L1'], 'every order is still served, in the chooser order');
+});
+
+test('M-492: during a discovery pass the offer lists the row whose claim continues it, not the rows it would then refuse', t => {
+  const { open, tick } = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  const store = open();
+  store.destinationBlockRecheck = () => id => id === 'B1' || id === 'B2';
+  for (const id of ['B1', 'B2', 'T', 'U']) { submit(store, id); tick(); }
+  assert.deepEqual(offered(store), ['T'], 'a claim of U would be refused with allocation_order once the pass ends');
+  assert.deepEqual(scans(store), [], 'listing persists no discovery slice');
+  assert.throws(() => claim(store, 'T'), scanning);
+  assert.throws(() => claim(store, 'U'), error => error.code === 'allocation_order');
+  assert.equal(claim(store, 'T').request_id, 'T');
+  assert.deepEqual(offered(store), ['U']);
+});
