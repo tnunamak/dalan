@@ -248,3 +248,16 @@ withFixture('W3-11 a base the requester named stays the publication base when th
   assert.equal(f.pushes(), pushed, 'no second push'); assert.equal(f.creates(), made, 'no second pull request');
   assert.equal(f.remoteBranches(), first.branch_ref);
 });
+
+test('R-204: a malformed observation or reference does not pass publication reply validation',()=>{
+  const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
+  assert.ok(shape,'find the actual CLI shape guard');
+  const valid=Function(shape+'\nreturn publicationOpShape')();
+  const op={op_id:'fixture',branch_ref:'refs/heads/dalan/v1/fixture',commit_oid:'a'.repeat(40),observations:[{revision:1,kind:'branch_head'}]};
+  assert.equal(valid({...op,observations:[null]}),false);
+  assert.equal(valid({...op,observations:[[]]}),false);
+  assert.equal(valid({...op,branch_ref:null}),false);
+  assert.equal(valid({...op,commit_oid:0}),false);
+  assert.equal(valid(op),true);
+});

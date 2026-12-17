@@ -213,7 +213,9 @@ const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
 const targetBranchLine=(target,publication)=>typeof target==='string'?`Target branch: ${target}`:
   `Target branch: none${publication==='branch'||publication==='draft'?' named; the owner\'s pr_base for this repository applies':' (the patch is not published)'}`;
-const publicationOpShape=op=>!!op&&typeof op==='object'&&typeof op.op_id==='string'&&Array.isArray(op.observations);
+const publicationOpShape=op=>!!op&&typeof op==='object'&&!Array.isArray(op)&&typeof op.op_id==='string'
+  &&typeof op.branch_ref==='string'&&typeof op.commit_oid==='string'&&Array.isArray(op.observations)
+  &&op.observations.every(o=>o!==null&&typeof o==='object'&&!Array.isArray(o));
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
