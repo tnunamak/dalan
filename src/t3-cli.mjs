@@ -9,6 +9,8 @@
 // desktop install is the T3 app itself, and it never opens T3's databases.
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
+import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -180,12 +182,77 @@ function sendIds(threadId, text, key, selection) {
   const event = key === undefined ? eventMarker.exec(text)?.[1] : undefined;
   if (key === undefined && event === undefined) return { commandId: `dalan:${randomUUID()}`, messageId: `dalan-message:${randomUUID()}`, keyPrefix: null };
   if (key !== undefined) {
-    const keyPart = sha256(JSON.stringify(['key', threadId, key])).slice(0, 32);
+    const keyDigest = sha256(JSON.stringify(['key', threadId, key]));
+    const keyPart = keyDigest.slice(0, 32);
     const params = sha256(JSON.stringify(['params', text, selection ?? null]));
-    return { commandId: `dalan:${sha256(JSON.stringify(['key', threadId, key, params]))}`, messageId: `dalan-message:${keyPart}:${params.slice(0, 32)}`, keyPrefix: `dalan-message:${keyPart}:` };
+    return { commandId: `dalan:${sha256(JSON.stringify(['key', threadId, key, params]))}`, messageId: `dalan-message:${keyPart}:${params.slice(0, 32)}`, keyPrefix: `dalan-message:${keyPart}:`, keyDigest, payloadDigest: params };
   }
   const digest = sha256(JSON.stringify(['event', threadId, event, sha256(text)]));
   return { commandId: `dalan:${digest}`, messageId: `dalan-message:${digest}`, keyPrefix: null };
+}
+
+// The projection check above is a snapshot, not a transaction: two racing keyed sends can both read a thread with no
+// message for the key and both dispatch, so conflicting payloads would each start a turn. The record below is the
+// transaction. One file per (thread, key) digest under the T3 base dir, holding the canonical payload digest, created
+// by writing a temp file, fsyncing it and hard-linking it into place: link fails with EEXIST when the key is already
+// recorded, so exactly one racer records first and every other racer reads that record before dispatching. A different
+// payload digest is refused; the same digest waits for the winner to mark the record accepted and is then answered as
+// a replay. A pending record older than the bounded dispatch (ticket 10 s, dispatch 15 s) whose owner died is taken
+// over by atomic rename, but only by the same payload: its deterministic ids make the redispatch a T3 replay, while a
+// conflicting payload must never take over, since the first dispatch may have been accepted unconfirmed.
+const sendKeyFile = (baseDir, keyDigest) => path.join(baseDir, 'dalan-send-keys', `${keyDigest}.json`);
+const conflict = () => new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
+
+export async function readSendKey(baseDir, keyDigest) {
+  try { return JSON.parse(await readFile(sendKeyFile(baseDir, keyDigest), 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function writeRecord(file, record) {
+  const temp = `${file}.${record.token}.tmp`;
+  const handle = await open(temp, 'w', 0o600);
+  try { await handle.writeFile(JSON.stringify(record)); await handle.sync(); } finally { await handle.close(); }
+  return temp;
+}
+
+export async function claimSendKey(baseDir, { threadId, keyDigest, payloadDigest, messageId, commandId }, { waitMs = 30000, staleMs = 60000 } = {}) {
+  const file = sendKeyFile(baseDir, keyDigest);
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const record = { threadId, keyDigest, payloadDigest, messageId, commandId, state: 'pending', token: randomUUID(), createdAt: Date.now() };
+    const temp = await writeRecord(file, record);
+    try {
+      await link(temp, file);
+      await unlink(temp).catch(() => {});
+      return { state: 'claimed', file, record };
+    } catch (error) {
+      await unlink(temp).catch(() => {});
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const earlier = await readSendKey(baseDir, keyDigest);
+    if (!earlier) continue;
+    if (earlier.payloadDigest !== payloadDigest) throw conflict();
+    if (earlier.state === 'accepted') return { state: 'replayed', file, record: earlier };
+    if (Date.now() - earlier.createdAt > staleMs) {
+      const stale = `${file}.stale-${randomUUID()}`;
+      try { await rename(file, stale); await unlink(stale).catch(() => {}); continue; }
+      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    }
+    if (Date.now() >= deadline) throw new T3CliError('T3_IDEMPOTENCY_IN_PROGRESS', 'threads send: this --idempotency-key is already being sent with the same message; retry to collect its receipt');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+// Mark a claimed record accepted once T3 has taken the dispatch, or drop it when the failure is known to precede
+// dispatch. An uncertain dispatch failure keeps the pending record: the same payload may take it over once stale and
+// redispatch under the same ids, and a conflicting payload stays refused.
+export async function settleSendKey(claim, accepted) {
+  const current = await readSendKey(path.dirname(path.dirname(claim.file)), claim.record.keyDigest).catch(() => null);
+  if (current?.token !== claim.record.token) return;
+  if (!accepted) { await unlink(claim.file).catch(() => {}); return; }
+  const temp = await writeRecord(claim.file, { ...claim.record, state: 'accepted', acceptedAt: Date.now() });
+  await rename(temp, claim.file);
 }
 
 // A positive whole number of seconds within the documented bound, or null. A longer digit string would convert to Infinity or lose
@@ -218,20 +285,38 @@ export async function run(argv, stdin = readStdin) {
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
       if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
-      const { commandId, messageId, keyPrefix } = sendIds(flags.thread, text, idempotencyKey, selection);
+      const { commandId, messageId, keyPrefix, keyDigest, payloadDigest } = sendIds(flags.thread, text, idempotencyKey, selection);
       // An accepted exact request is looked up before any state gate (R-076): its answer is the past acceptance, whatever the thread
       // has become since (settled, archived), and wake authorization applies only to work that is about to be dispatched. The same
       // key on other parameters is refused, never answered with the old message's receipt (R-077).
       const earlier = (projection.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
       if (earlier.includes(messageId)) return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
-      if (keyPrefix && earlier.some(id => id.startsWith(keyPrefix))) throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
+      if (keyPrefix && earlier.some(id => id.startsWith(keyPrefix))) throw conflict();
+      // A recorded key answers before any state gate too (R-076/R-077), including when the bounded projection no
+      // longer shows the accepted message. This read is only the fast path; claimSendKey below is the transaction.
+      if (keyDigest) {
+        const recorded = await readSendKey(s.baseDir, keyDigest);
+        if (recorded && recorded.payloadDigest !== payloadDigest) throw conflict();
+        if (recorded?.state === 'accepted') return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
+      }
       const state = lifecycle(projection.thread);
       if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
       if (state === 'settled' && !flags['wake-settled']) throw new T3CliError('THREAD_SETTLED', 'thread is settled; pass --wake-settled to wake it');
-      const receipt = await dispatch(s, {
-        type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
-        dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
-      });
+      // Record the key atomically before dispatching, so a racing keyed send is refused or replayed from the record
+      // instead of starting its own turn from the same stale snapshot.
+      const claim = keyDigest ? await claimSendKey(s.baseDir, { threadId: flags.thread, keyDigest, payloadDigest, messageId, commandId }) : null;
+      if (claim?.state === 'replayed') return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
+      let receipt;
+      try {
+        receipt = await dispatch(s, {
+          type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
+          dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
+        });
+      } catch (error) {
+        if (claim && String(error.code ?? '').startsWith('T3_PRE_DISPATCH')) await settleSendKey(claim, false).catch(() => {});
+        throw error;
+      }
+      if (claim) await settleSendKey(claim, true).catch(() => {});
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
     });
   }
