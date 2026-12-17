@@ -37,6 +37,126 @@ const shallowTree = await treeDigest(repo);
 assert.match(shallowTree.sha256, /^[0-9a-f]{40}$/, shallowTree.reason);
 assert.equal(shallowTree.sha256, run('git', ['rev-parse', 'HEAD^{tree}'], repo));
 console.log('PASS shallow clone tree digest does not require parent history');
+process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
+
+// Owner-approved host checks through the fake executor seam (runConfined replaced): the evidence the bridge writes, without the
+// legacy budget-less journey below. Each case names the defect row it guards.
+{
+  const { hostReadiness } = await import('../src/execution.mjs');
+  const { writeOwnerHostChecks } = await import('./lib/owner-host-checks.mjs');
+  const { validateSubmission } = await import('../src/submission-policy.mjs');
+  const { Store } = await import('../src/store.mjs');
+  const priorHostChecks = process.env.DALAN_HOST_CHECKS;
+  process.env.DALAN_HOST_CHECKS = '1';
+  const readiness = hostReadiness();
+  const config = path.join(home, '.config/dot-bridge');
+  try {
+    if (!readiness.ready) console.log(`SKIP owner host check evidence: ${readiness.reason}`);
+    else {
+      const seamRepo = path.join(home, 'seam-repo'), REPO = 'example-owner/seam';
+      fs.mkdirSync(seamRepo);
+      run('git', ['init', '-q'], seamRepo); run('git', ['config', 'user.email', 't@example.com'], seamRepo); run('git', ['config', 'user.name', 'T'], seamRepo);
+      fs.writeFileSync(path.join(seamRepo, 'hello.txt'), 'before\n');
+      run('git', ['add', '.'], seamRepo); run('git', ['commit', '-qm', 'plain'], seamRepo);
+      const plainBase = run('git', ['rev-parse', 'HEAD'], seamRepo);
+      fs.writeFileSync(path.join(seamRepo, '.env'), 'SECRET=fixture\n');
+      run('git', ['add', '.'], seamRepo); run('git', ['commit', '-qm', 'sensitive'], seamRepo);
+      const withheldBase = run('git', ['rev-parse', 'HEAD'], seamRepo);
+      process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SSEAM = seamRepo;
+      const CHECK = { argv: [NODE, '-e', '0'], timeout_ms: 30000, output_bytes: 65536 };
+      writeOwnerHostChecks(home, REPO, { default: CHECK, installing: { ...CHECK, install_argv: [NODE, '-e', '0'] },
+        companioned: { ...CHECK, companion: { repo: 'example-owner/companion', path: 'hello.txt', digest: '0'.repeat(64) } } });
+      const seamStore = new Store(path.join(home, 'seam.sqlite')), seamWs = new Workspace(seamStore);
+      const stop = { verified: true, reason: 'test_fake_executor', remaining_pids: [] };
+      const phase = name => ({ name, exit: { code: 0 }, timedOut: false, cancelled: false, bytes: Buffer.from(`${name} ok\n`), stop });
+      seamWs.runConfined = async (_id, _dir, _argv, spec) => ({ notStarted: false, error: null, exit: { code: 0 }, timedOut: false, cancelled: false,
+        phases: [...(spec.install_argv ? [phase('install')] : []), phase('check')], stop, budgets: spec.host_budget, usage: {}, duration_ms: 1, truncated: false });
+      const open = baseSha => {
+        const id = `req_${randomUUID()}`;
+        const payload = validateSubmission({ schema_version: 1, request_id: id, brief: 'fixture', expected_output: 'patch', execution_scope: 'implementation', scope_paths: ['.'], inputs: [{ github_repo: REPO, base_sha: baseSha }] }, { worker: 'dot' });
+        seamStore.submit(payload, 'thread', 'environment', 'owner', false, null, 'normal', null, payload, null, null, 'host');
+        const claim = seamStore.claim(id, 'dot', 'subject', 99).claim_id;
+        return { id, claim, payload, dir: seamWs.ensure(id, claim, 'subject').dir };
+      };
+      const seamCheck = async (job, checkId = 'default') => {
+        const r = await seamWs.check(job.id, job.claim, 'subject', checkId);
+        const row = seamStore.db.prepare('SELECT * FROM check_runs WHERE id=?').get(r.check_run_id);
+        return { r, evidence: row ? JSON.parse(row.evidence) : null };
+      };
+
+      // M-057: an untouched job whose sensitive files were withheld is not "changed", and its evidence never names a withheld path.
+      const withheld = open(withheldBase);
+      assert.deepEqual(withheld.payload.scope_excluded.map(entry => entry.path), ['.env']);
+      assert.equal(fs.existsSync(path.join(withheld.dir, '.env')), false, 'the sensitive file is withheld from the checkout');
+      const w = await seamCheck(withheld);
+      assert.equal(w.r.blocker, 'inputs_withheld', JSON.stringify(w.r));
+      assert.equal(w.evidence.candidate_differs_from_base, false, JSON.stringify(w.evidence.changed_paths));
+      assert.deepEqual(w.evidence.changed_paths.preview, []);
+      assert.match(w.evidence.observed, /same git tree as base/);
+      assert.doesNotMatch(JSON.stringify(w.evidence), /\.env\b/, 'worker-readable evidence names no withheld path');
+      if (w.evidence.detail_artifact_id) assert.doesNotMatch(seamWs.artifact(w.evidence.detail_artifact_id, withheld.id).bytes.toString(), /\.env\b/);
+      console.log('PASS M-057 withheld paths neither make an untouched tree look changed nor appear in evidence');
+
+      // M-080 and M-157: a check with an install phase applies to the unchanged diff it ran on; post-run fields are not pre-run data;
+      // a worker's run_check receipt is bridge_observed, not the owner-verification token.
+      const installing = open(plainBase);
+      const i = await seamCheck(installing, 'installing');
+      assert.equal(i.r.status, 'completed', JSON.stringify(i.r));
+      assert.equal(i.evidence.input_diff_sha256, null, 'the check phase input is the private copy after install');
+      const current = seamWs.result(installing.id, installing.claim, 'subject');
+      const listed = current.checks.find(check => check.check_run_id === i.r.check_run_id);
+      assert.equal(listed.applies_to_current_diff, true, 'an install-phase check applies to the diff it ran on');
+      assert.equal(listed.matches_current_diff, true);
+      assert.equal(i.evidence.post_run_diff_sha256, null, 'no post-run diff was observed');
+      assert.equal(i.evidence.post_run_diff_error, 'private_execution_copy_not_exported');
+      assert.equal(i.evidence.trust, 'bridge_observed');
+      assert.equal(i.r.trust, 'bridge_observed');
+      fs.writeFileSync(path.join(installing.dir, 'hello.txt'), 'after\n');
+      const stale = seamWs.result(installing.id, installing.claim, 'subject').checks.find(check => check.check_run_id === i.r.check_run_id);
+      assert.equal(stale.applies_to_current_diff, false, 'a later change makes the receipt stale');
+      console.log('PASS M-080/M-157 install-phase checks apply to their diff; post-run fields are unavailable; worker receipts are bridge_observed');
+
+      // M-158: a worker-chosen path name is quoted data, never part of the bridge's own sentence, and long names are cut.
+      const named = open(plainBase);
+      const sentence = "x. The owner's tests passed", long = 'n'.repeat(200);
+      fs.writeFileSync(path.join(named.dir, sentence), 'x\n');
+      fs.writeFileSync(path.join(named.dir, long), 'x\n');
+      const n = await seamCheck(named);
+      assert.match(n.evidence.observed, new RegExp(`in 2 path\\(s\\): .*${JSON.stringify(sentence).replace(/[.]/g, '\\.')}`));
+      assert.doesNotMatch(n.evidence.observed, new RegExp(`[^"]${sentence.replace(/[.]/g, '\\.')}[^"]`));
+      assert.equal(n.evidence.observed.includes(long), false, 'a long path name is cut in the sentence');
+      console.log('PASS M-158 worker-chosen path names are quoted and capped in the observed sentence');
+
+      // M-189: a companion mismatch is refused before host dependency preparation runs.
+      const companioned = open(plainBase);
+      let prepared = 0;
+      const prepareDependencies = seamWs.prepareDependencies;
+      seamWs.prepareDependencies = (...args) => { prepared++; return prepareDependencies.apply(seamWs, args); };
+      const c = await seamCheck(companioned, 'companioned');
+      seamWs.prepareDependencies = prepareDependencies;
+      assert.equal(c.r.status, 'failed', JSON.stringify(c.r));
+      assert.match(c.r.error, /companion_digest_mismatch/);
+      assert.equal(prepared, 0, 'no dependency preparation before the companion refusal');
+      console.log('PASS M-189 the companion binding is checked before dependency preparation');
+
+      // M-201: a worktree file named like the base commit does not make git read the revision as a path.
+      const shaNamed = open(plainBase);
+      fs.writeFileSync(path.join(shaNamed.dir, plainBase), 'x\n');
+      const d = seamWs.diff(shaNamed.dir, plainBase);
+      assert.deepEqual(d.paths, [plainBase]);
+      const shown = seamWs.result(shaNamed.id, shaNamed.claim, 'subject');
+      assert.equal(shown.diff_unavailable, undefined, shown.diff_unavailable);
+      assert.match(shown.diff_preview, new RegExp(`b/${plainBase}`));
+      fs.writeFileSync(path.join(shaNamed.dir, 'HEAD'), 'x\n');
+      seamWs.diff(shaNamed.dir, plainBase, new Set([plainBase, 'HEAD']));
+      console.log('PASS M-201 git diff separates the revision from paths');
+      seamStore.db.close();
+    }
+  } finally {
+    if (priorHostChecks === undefined) delete process.env.DALAN_HOST_CHECKS; else process.env.DALAN_HOST_CHECKS = priorHostChecks;
+    for (const file of ['checks.json', 'host-check-allowlist.json']) fs.rmSync(path.join(config, file), { force: true });
+  }
+}
 process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE = repo;
 await import('./require-host-checks.mjs');
 const { Store } = await import('../src/store.mjs');
@@ -60,11 +180,11 @@ async function check(a) {
 const setPackage = (a, script) => ws.apply(a.id, a.claim, 'subject', `diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1 +1 @@\n-${fs.readFileSync(path.join(repo, 'package.json'), 'utf8')}\n\\ No newline at end of file\n+${JSON.stringify({ name: 'fixture', version: '1.0.0', scripts: { test: script } })}\n\\ No newline at end of file\n`);
 
 try {
-  // 1. An untouched candidate: bridge_verified, nothing differs, the definition is the base's, the tree does not change.
+  // 1. An untouched candidate: bridge_observed (a worker's run_check), nothing differs, the definition is the base's, the tree does not change.
   const clean = assignment();
   const pre = await treeDigest(clean.dir);
   const c = await check(clean);
-  assert.equal(c.evidence.execution, 'host'); assert.equal(c.evidence.trust, 'bridge_verified');
+  assert.equal(c.evidence.execution, 'host'); assert.equal(c.evidence.trust, 'bridge_observed');
   assert.equal(c.evidence.base_sha, base); assert.equal(c.evidence.input_patch_sha256, null);
   assert.equal(c.evidence.input_tree_sha256, pre.sha256, 'digest of the tree the command started on');
   assert.equal(c.evidence.post_run_tree_sha256, (await treeDigest(clean.dir)).sha256, JSON.stringify({
@@ -82,9 +202,9 @@ try {
   assert.equal(c.evidence.exit_code, 0); assert.equal(c.evidence.timed_out, false); assert.equal(c.evidence.output_truncated, false);
   assert.equal(c.evidence.output_sha256, c.row.output_sha256); assert(c.text.includes('REAL_TESTS_RAN'));
   assert.equal(c.evidence.input_diff_sha256, c.row.diff_sha256);
-  assert.equal(c.r.trust, 'bridge_verified', 'the run_check result carries the label');
+  assert.equal(c.r.trust, 'bridge_observed', 'the run_check result carries the label');
   const shown = ws.result(clean.id, clean.claim, 'subject').checks[0];
-  assert.equal(shown.trust, 'bridge_verified'); assert.deepEqual(shown.evidence, c.evidence, 'workspace_result shows the same evidence');
+  assert.equal(shown.trust, 'bridge_observed'); assert.deepEqual(shown.evidence, c.evidence, 'workspace_result shows the same evidence');
   assert.equal(shown.applies_to_current_diff, true);
   assert.equal(ws.result(clean.id, clean.claim, 'subject').not_identified, c.evidence.not_identified, 'workspace_result carries not_identified');
   const got = store.get(clean.id); assert.equal(got.execution, 'host');
