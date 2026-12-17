@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {W2_COST_CEILINGS,W2_LIMITS,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
+import {W2_COST_CEILINGS,W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
+import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 
 const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -78,4 +79,20 @@ test('W2b-56: a reserved effect past the window cannot start; markSending retire
   state.now=T0+W2_LIMITS.continue.windowMs+1;
   assert.equal(effects.markSending(a.effectKey),false);
   assert.deepEqual([effects.get(a.effectKey).state,effects.get(a.effectKey).reason],['retired','inbox_only:window_expired']);
+});
+
+test('R-074 ruled not a defect: the owner sealing larger count caps sets the budget pools, so the default cost ceilings follow them (v3:476)', t => {
+  const {db,reserve,tx}=ledger(t,{root:()=>'root'});
+  migrateW2OwnerPolicy(db);
+  assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:3},now:T0})).ok,true);
+  assert.equal(continuationCaps(db,'o').chain,3);
+  // Three unit-cost effects fit the owner's pool; the fourth is refused by the count cap, not by a stale cost ceiling of 2.
+  assert.deepEqual([reserve({cost:1}).state,reserve({cost:1}).state,reserve({cost:1}).state],['reserved','reserved','reserved']);
+  const fourth=reserve({cost:1});
+  assert.deepEqual([fourth.state,fourth.reason],['suppressed','inbox_only:budget_exhausted:chain']);
+  // A cost above the unit cost still bites against the same pool: the summed worst case, not the count, is what a cost-2 effect hits.
+  const {reserve:fresh,db:db2,tx:tx2}=ledger(t,{root:()=>'root2'});
+  migrateW2OwnerPolicy(db2);
+  assert.equal(tx2(()=>sealOwnerPolicy(db2,{owner:'o',timeZone:'UTC',caps:{chain:3},now:T0})).ok,true);
+  assert.equal(fresh({cost:2}).state,'reserved'); assert.equal(fresh({cost:2}).reason,'inbox_only:budget_exhausted:cost_chain');
 });

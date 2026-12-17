@@ -197,6 +197,40 @@ test('a runner that dies before logging in returns pending with backoff once per
   assert.equal(out.state,'pending'); assert.equal(out.reason,'inbox_only:host_installation_mismatch'); assert.ok(out.retryInMs>0);
 });
 
+// A reserved row nobody has started, as a scheduled retry leaves it: reserved through a ledger with open gates (the runner gates are not under test).
+const reserveRow=(w,bodyDigest)=>{
+  const open=createW2Effects({db:w.db,clock:()=>w.clock.now,wallClock:w.wall,rootOf:id=>id.split('.')[0],readyOf:()=>T0-60_000,gates:{check:()=>null}});
+  return w.tx(()=>open.reserve({owner:'owner',requestId:'req1',eventId:'evt1',kind:'continue',route:ROUTE,caller:'receiver',bodyDigest,cost:1}));
+};
+
+test('R-073: with a reserved ledger row, the last failed attempt is durable and settles the row; a later call starts nothing', async t => {
+  const w=world(t), runner=fakeRunner(w,{dieAt:'hello'});
+  const bodyDigest=sha('Dalan result for request req1.');
+  const reserved=reserveRow(w,bodyDigest);
+  assert.equal(reserved.state,'reserved'); assert.equal(reserved.effectKey,w.keyFor('req1'));
+  const attempts=()=>w.db.prepare('SELECT count(*) n FROM w2_attempts').get().n;
+  assert.equal((await deliver(w,runner)).state,'pending'); assert.equal((await deliver(w,runner)).state,'pending');
+  assert.equal(attempts(),2);
+  const last=await deliver(w,runner);
+  assert.equal(last.state,'held'); assert.equal(runner.calls.talks,DELIVERY_ATTEMPTS);
+  assert.equal(attempts(),DELIVERY_ATTEMPTS,'the last failed attempt was written before the call returned');
+  assert.deepEqual([w.row(w.keyFor('req1')).state,w.row(w.keyFor('req1')).reason],['held','inbox_only:host_runner_died_before_reserve'],'the exhausted state is persisted');
+  const later=await deliver(w,runner);
+  assert.equal(later.state,'held'); assert.equal(runner.calls.talks,DELIVERY_ATTEMPTS,'a later authorized call reads no attempt remaining and never reaches the runner');
+});
+
+test('R-073: attempts made before the row existed count against the same occurrence once the row is there', async t => {
+  const w=world(t), runner=fakeRunner(w,{dieAt:'hello'});
+  assert.equal((await deliver(w,runner)).state,'pending'); assert.equal((await deliver(w,runner)).state,'pending'); // no row yet: w2_host_attempts
+  assert.equal(w.row(w.keyFor('req1')),undefined);
+  const bodyDigest=sha('Dalan result for request req1.');
+  assert.equal(reserveRow(w,bodyDigest).state,'reserved');
+  const third=await deliver(w,runner);
+  assert.equal(third.state,'held'); assert.equal(runner.calls.talks,DELIVERY_ATTEMPTS,'two earlier attempts plus this one are all three');
+  assert.equal(w.row(w.keyFor('req1')).state,'held');
+  assert.equal((await deliver(w,runner)).state,'held'); assert.equal(runner.calls.talks,DELIVERY_ATTEMPTS);
+});
+
 test('the chain cap holds the third continuation without reaching the runner owner turn', async t => {
   const w=world(t), runner=fakeRunner(w);
   assert.equal((await deliver(w,runner,{requestId:'root.a'})).state,'delivered');

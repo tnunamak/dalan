@@ -389,6 +389,9 @@ test('a route starts at most ROUTE_RETRIES_PER_WINDOW retries in the window, eve
   const fences=keys.map((key,i)=>reserve({job:i+1,fenced:true}).fence);
   for(let i=0;i<3;i++) assert.equal(effects.markSending(keys[i],{fence:fences[i]}),true);
   assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'the fourth retry start in the window is refused');
-  assert.deepEqual([effects.get(keys[3]).state,effects.get(keys[3]).reason],['reserved','retry_route_limit']);
+  // R-075: the refused start is a typed held disposition, not a row left reserved and still counted against the budgets.
+  assert.deepEqual([effects.get(keys[3]).state,effects.get(keys[3]).reason],['held','inbox_only:retry_route_limit']);
+  assert.equal(effects.get(keys[3]).next_attempt_ms,null);
+  assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'a held row never starts');
   assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts WHERE n>=2').get().n,3);
 });

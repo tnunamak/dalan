@@ -65,6 +65,8 @@ export const MAX_DELIVERY_ATTEMPTS=3;
 export const RETRY_BACKOFF_BASE_MS=Object.freeze({continue:5*1000,attention:0});
 export const RETRY_BACKOFF_MAX_MS=2*60*1000;
 export const ROUTE_RETRIES_PER_WINDOW=3;
+/** The typed disposition of a scheduled retry that the route's fair share refused at start time (v3:476, Amendment 5 item 2). */
+export const RETRY_ROUTE_LIMIT_HELD='inbox_only:retry_route_limit';
 /** Attention has no backoff of its own: a repeated alert is already spaced by the event that raises it. Its attempt cap and no-retry-after-unknown rules still apply. */
 export const retryBackoffMs=(attemptsMade,kind='continue')=>Math.min(RETRY_BACKOFF_MAX_MS,RETRY_BACKOFF_BASE_MS[kind]*2**Math.max(0,attemptsMade-1));
 
@@ -443,7 +445,9 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       const since=now-(current.action_kind==='continue'?W2_LIMITS.continue.windowMs:ATTENTION_WINDOW_MS);
       const routeRetries=db.prepare('SELECT count(*) n FROM w2_attempts WHERE binding_id=? AND n>=2 AND started_ms>?').get(current.binding_id,since).n;
       if(routeRetries>=ROUTE_RETRIES_PER_WINDOW) {
-        db.prepare("UPDATE w2_effects SET reason='retry_route_limit',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
+        // R-075: this start is definitely refused before any host call. Record that as the authoritative typed disposition: the row
+        // leaves `reserved`, so it stops counting against the turn and cost budgets and no longer shows as a pending send.
+        db.prepare("UPDATE w2_effects SET state='held',reason=?,next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(RETRY_ROUTE_LIMIT_HELD,now,effectKey);
         return false;
       }
     }

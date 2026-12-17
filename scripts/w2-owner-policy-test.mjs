@@ -120,3 +120,16 @@ test('the cap fields are added once to an older policy table, whose sealed rows 
   assert.equal(currentOwnerPolicy(db,'o').generation,2,'a refused seal writes nothing');
   assert.throws(()=>db.prepare("INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,cap_chain) VALUES('o',9,'UTC','[]',0,1,0)").run(),/CHECK/);
 });
+
+test('R-039: resealing without a cap the last seal named says that cap went back to its default',t=>{
+  const {db,tx}=store(t);
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:1,owner24h:20},now:1})),{ok:true,generation:1});
+  const again=tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'22:00',end:'07:00'}],now:2}));
+  assert.deepEqual([again.ok,again.generation,again.reset_caps],[true,2,{chain:1,owner24h:20}]);
+  assert.match(again.note,/back at its v3 default/);
+  assert.equal(currentOwnerPolicy(db,'o').caps.chain,null,'the semantics are unchanged: the unnamed cap reads its default');
+  // Naming it again keeps it, and nothing is reported as reset.
+  const kept=tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:1,owner24h:20},now:3}));
+  assert.deepEqual(kept,{ok:true,generation:3});
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:2,owner24h:20},now:4})),{ok:true,generation:4});
+});
