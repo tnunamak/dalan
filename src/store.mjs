@@ -48,6 +48,7 @@ import {migrateLocalAttachmentRoute} from './local-attachment-route.mjs';
 import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,LOCAL_ATTACHMENT_ENVELOPE} from './local-attachment-result-route.mjs';
 import {migrateJobRetention} from './job-retention.mjs';
 import {DALAN_VERSION} from './contract-versions.mjs';
+import {suspendInclusiveClock} from './suspend-clock.mjs';
 import {w1DiscoveryQualification,w1Live,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
@@ -632,6 +633,9 @@ export class Store {
     const wallNow=options.now??Date.now;
     this.monotonicNow=options.elapsedNow??monotonicMs;
     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
+    // M-500: the suspend-inclusive elapsed clock (Linux CLOCK_BOOTTIME) that tells a suspend from a forward wall step.
+    // A test that injects any clock has no real one unless it passes suspendNow; null means the platform falls back.
+    this.suspendNow=options.suspendNow!==undefined?options.suspendNow:(options.now||options.elapsedNow||options.wallNow?null:suspendInclusiveClock());
     // The raw wall clock for the trusted-time high-water. Injected clocks stay deterministic in tests.
     this.wallClockNow=options.wallNow??(options.now?options.now:options.elapsedNow?()=>this.nowMs():Date.now);
     if(options.elapsedNow) {
