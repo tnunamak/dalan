@@ -45,11 +45,11 @@ export function resolveRequesterRoute({ headers = {}, body = {}, secret }) {
 // Jobs created in the window by requester route x serving worker x delivery adapter. The serving worker is the claim's
 // worker; a job nobody claimed yet shows its target worker with served=false. Not stored: derived from claims at read time.
 export function routeShareReport(db, since, until) {
-  // One row per job: a reclaimed job joins only its latest claim, so it is counted once, under that claim's worker.
+  // claims holds one row per job (updated in place on each epoch), so a job joins at most one claim. Only an active claim serves it:
+  // a requeued job's abandoned claim leaves it shown under its target worker with served=false.
   const rows = db.prepare(`SELECT COALESCE(a.requester_route,'${ROUTE_UNRECORDED}') requester_route,
-      COALESCE(c.worker,a.target_worker) worker, c.worker IS NOT NULL served, COALESCE(a.delivery_adapter,'unknown') delivery_adapter, count(DISTINCT a.request_id) n
-    FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id
-      AND c.epoch=(SELECT MAX(c2.epoch) FROM claims c2 WHERE c2.request_id=a.request_id)
+      COALESCE(c.worker,a.target_worker) worker, c.worker IS NOT NULL served, COALESCE(a.delivery_adapter,'unknown') delivery_adapter, count(*) n
+    FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id AND c.state='active'
     WHERE a.created_at BETWEEN ? AND ? AND a.target_worker<>'unknown'
     GROUP BY 1,2,3,4 ORDER BY 1,2,3,4`).all(since, until);
   const by = key => { const out = {}; for (const r of rows) out[r[key]] = (out[r[key]] ?? 0) + r.n; return out; };

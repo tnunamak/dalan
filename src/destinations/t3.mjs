@@ -52,9 +52,10 @@ const lifecycleOutcome=(target,attempt,max)=>target.state==='environment_unavail
   {state:'pending',reason:`T3 environment unavailable before send (attempt ${attempt}/${max}), will retry`}:
   {state:target.state==='uncertain_lifecycle'?'uncertain':'suppressed',reason:`thread ${target.state}`};
 
-// A result or a worker question starts a turn in the requester's thread: an automatic continuation (v3:61, 64). Watch and
-// usage-break notices are attention, not continuation, and do not take this gate.
-const STARTS_TURN=['t3','blocker'];
+// Every message this destination sends goes through `threads send`, a user-role message that starts or steers a turn in the
+// requester's thread: a result, a worker question, a watch notice and a usage-break notice are all automatic continuations
+// (v3:61, 64) and take the W2 gate.
+const STARTS_TURN=['t3','blocker','watch','break'];
 // No W2 wake service: nothing can check the owner's switch, quiet hours or caps, so nothing starts a turn (fail closed).
 const noContinuation={claimThread:()=>({state:'refused',reason:'inbox_only:continuation_unavailable'}),settleThread:()=>({ok:false})};
 // Every dependency is injectable so the transition table can be driven without T3 or process state.
@@ -162,7 +163,8 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                   else { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
                 }
                 else if(STARTS_TURN.includes(item.kind)&&(claimed=w2Wake.claimThread({requestId:final.request_id,eventId:item.id,threadId:final.thread_id,
-                  kind:item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
+                  // A human-only question (purpose set) is attention for the human, not a model clarification, so the clarification switch does not gate it.
+                  kind:item.kind==='blocker'&&body?.purpose?'attention':item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
                   bodyDigest:createHash('sha256').update(finalMessage).digest('hex'),submittedAt:final.created_at})).state!=='sending') {
                   state=claimed.state==='uncertain'?'uncertain':claimed.state==='pending'?'pending':'suppressed';
                   reason=claimed.state==='uncertain'?'T3 send unconfirmed':claimed.reason;
@@ -173,7 +175,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
                 try {
                     // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
-                    const resultDelivery=STARTS_TURN.includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
+                    const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
                     if(ack) ackLedger.record(ack);

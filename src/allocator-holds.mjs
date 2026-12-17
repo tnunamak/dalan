@@ -67,6 +67,9 @@ export const allocatorHoldMethods={
     // grant path and would sit unenforced; refuse it here instead of recording a hold that does nothing.
     if(this.workers?.workers&&!this.workers.workers.has(realm))
       throw typed('hold_realm_unknown',{message:`Realm "${realm}" names no configured worker, so this hold would never be enforced; record it under a configured worker's name or configure that worker first.`,pool,realm,capability});
+    // The pool is the worker too (allocatorKey), so a pool that differs from the realm never matches a grant either.
+    if(pool!==realm)
+      throw typed('hold_pool_unknown',{message:`Pool "${pool}" differs from realm "${realm}", and a worker's pool is its own name, so this hold would never be enforced; record it with the pool equal to the worker's name.`,pool,realm,capability});
     if(!HOLD_PROVENANCE.has(provenance)) throw Object.assign(new Error('invalid provenance'),{code:'invalid_hold'});
     const untilMs=Date.parse(until);
     if(!Number.isFinite(untilMs)) throw Object.assign(new Error('until must be an RFC 3339 time'),{code:'invalid_hold'});
@@ -127,8 +130,8 @@ export const allocatorHoldMethods={
     const {pool,realm,capability}=this.allocatorKey(worker,execution);
     this.assertNoAllocatorHold(pool,realm,capability,path);
   },
-  // A hold whose realm differs from its pool never matches allocatorKey (realm is the worker's own name), so no grant
-  // path refuses on it. Status shows it as 'unenforced', not 'active'.
+  // recordAllocatorHold now refuses a pool that differs from the realm. A row recorded by an earlier release can still
+  // differ; it never matches allocatorKey, so status keeps showing it as 'unenforced', not 'active'.
   allocatorStatus() {
     const clock=this.assessClock();
     const holds=this.openAllocatorHolds().map(h=>({id:h.id,pool:h.pool,realm:h.realm,capability:h.capability,issuer:h.issuer,authority:h.authority,

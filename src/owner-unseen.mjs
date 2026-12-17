@@ -1,7 +1,7 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
-import {createHash} from 'node:crypto';
 import { progressType } from './lifecycle.mjs';
+import { defaultInboxScope, streamRef } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
 export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','refused_notes']);
@@ -48,15 +48,13 @@ const missingTable=error=>/no such table/i.test(String(error?.message));
 
 /** The active owner installations whose inbox scope counts as held (src/w2-owner-inbox-stream.mjs scope rules). */
 export const ACTIVE_INBOX_SCOPES_SQL="SELECT installation_id,incarnation FROM w2_installations WHERE owner_ref='owner' AND state='active'";
-const inboxStreamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${generation}`).digest('hex').slice(0,40);
-// JSON list of "installation\0stream_ref" for the active scopes; with none paired (or no installations table yet) the
-// constant bridge-local generation-1 scope is the active one.
+// JSON list of "installation\0stream_ref" for the one scope the inbox page reads with no installation named (defaultInboxScope:
+// the single active installation, else the constant bridge-local generation-1 scope), so status and the inbox agree.
 function activeInboxScopes(db) {
-  try {
-    const rows=db.prepare(ACTIVE_INBOX_SCOPES_SQL).all();
-    if(rows.length) return JSON.stringify(rows.map(row=>`${row.installation_id}\0${inboxStreamRef(row.incarnation)}`));
-  } catch(error) { if(!missingTable(error)) throw error; }
-  return JSON.stringify([`bridge-local\0${inboxStreamRef(1)}`]);
+  let rows=[];
+  try { rows=db.prepare(ACTIVE_INBOX_SCOPES_SQL).all(); } catch(error) { if(!missingTable(error)) throw error; }
+  const scope=defaultInboxScope(rows);
+  return JSON.stringify([`${scope.installation}\0${streamRef(scope.generation)}`]);
 }
 
 // One {n, oldest} row per job with a blocked note: the job counts once, at its newest blocked note.

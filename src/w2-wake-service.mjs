@@ -185,7 +185,13 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   function depair() {
     const inst=installation();
     if(!inst) return {ok:true,already:true};
-    return tx(()=>depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})}));
+    return tx(()=>{
+      const result=depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})});
+      // The owner's switches and every thread binding go off with the pairing, so no start (a T3 one too) outlives it.
+      for(const row of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND enabled=1").all(W2_OWNER))
+        effects.bind({owner:W2_OWNER,kind:'continue',route:row.route,enabled:false,maxUnitCost:1});
+      return result;
+    });
   }
 
   /** `caps` (chain, binding24h, owner24h) are the owner's continuation budget pools (v3:476); one not named reads the v3 default. */
@@ -334,6 +340,15 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return tx(()=>{
       if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
       if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
+      // v3:64: the same live parts as a resume wake, read in this transaction: policy, presence, the master route's host receipt and
+      // W2.4 receipt, and a held installation. (A paired installation always exists while the switch is on: depair turns it off.)
+      const inst=installation();
+      if(inst) {
+        const l=live();
+        if(!l.ok) return {state:'refused',reason:typed(l.reason)};
+        const hold=installationHold(db,inst.installationId);
+        if(hold) return {state:'refused',reason:typed(hold.reason)};
+      }
       if(binding(route)?.enabled!==1) {
         const submitted=Date.parse(submittedAt??'');
         if(!(Number.isFinite(submitted)&&submitted>binding(MASTER_ROUTE).updated_ms)) return {state:'refused',reason:'inbox_only:binding_disabled'};
@@ -347,8 +362,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       const out=effects.reserve({owner:W2_OWNER,requestId,revision,eventId,kind:'continue',route,caller:'receiver',bodyDigest,cost:1,fenced:true});
       if(out.replayed&&STARTED_STATES.includes(out.state)) return {state:'uncertain'};
       if(out.state!=='reserved') return {state:'refused',reason:typed(out.reason)};
-      if(!effects.markSending(out.effectKey,{fence:out.fence}))
-        return {state:'refused',reason:typed(effects.sendRefusal(out.effectKey,undefined,{fence:out.fence})??'window_expired')};
+      const started=effects.startSending(out.effectKey,{fence:out.fence});
+      if(!started.ok) return {state:'refused',reason:typed(started.reason)};
       return {state:'sending',effectKey:out.effectKey};
     });
   }

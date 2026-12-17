@@ -892,3 +892,51 @@ test('the per-binding gate names the first part that is not live for the route, 
   wake.depair();
   assert.equal(continuationPartsLive(route,wake.parts).ok,false,'no paired installation: not live');
 });
+
+// R-156 (v3:61, 64): the T3 start gate takes the same live parts as a resume wake, and depair takes the owner's switches off with it.
+test('R-156 a T3 start is refused after depair, with a held installation, and with a route that drifted', async t => {
+  const {wake,db,w,finished}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  w.clock.now+=1000;
+  const claim=(n)=>{ finished(`req-t3-${n}`,`n-t3-${n}`);
+    return wake.claimThread({requestId:`req-t3-${n}`,eventId:`n-t3-${n}`,threadId:'thread-0001',kind:'t3',bodyDigest:createHash('sha256').update(`d${n}`).digest('hex'),submittedAt:new Date(w.clock.now).toISOString()}); };
+  assert.equal(claim(1).state,'sending','live: the start is claimed');
+  // The installation's host release drifted since wake on: not live for the route, so no turn starts.
+  w.hostOverride={release:'host-receipt:successor'};
+  const drifted=claim(2);
+  assert.deepEqual([drifted.state,drifted.reason],['refused','inbox_only:route_unqualified']);
+  w.hostOverride={};
+  // A held installation refuses.
+  db.prepare('INSERT INTO w2_installation_holds VALUES((SELECT installation_id FROM w2_installations),?,?,?)').run('fixture_hold','fixture-effect',w.clock.now);
+  const held=claim(3);
+  assert.deepEqual([held.state,held.reason],['refused','inbox_only:fixture_hold']);
+  db.prepare('DELETE FROM w2_installation_holds').run();
+  assert.equal(claim(4).state,'sending','cleared hold: live again');
+  // De-pair: the master switch and the thread's own binding go off with the pairing.
+  assert.equal(wake.depair().ok,true);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  const gone=claim(5);
+  assert.deepEqual([gone.state,gone.reason],['refused','inbox_only:wake_off']);
+});
+
+// R-160: markSending's refusal carries its own cause, so a retired window reads window_expired and not not_reserved.
+test('R-160 startSending names why a start was refused: window_expired is not reported as not_reserved', async t => {
+  const {wake,w,finished,store}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  w.clock.now+=1000;
+  finished('req-sw','n-sw');
+  const effects=store.w2Effects, route='t3:thread-0001';
+  const r=store.inTransaction(()=>{
+    effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1});
+    return effects.reserve({owner:'owner',requestId:'req-sw',revision:0,eventId:'n-sw',kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update('x').digest('hex'),cost:1,fenced:true});
+  });
+  assert.equal(r.state,'reserved',JSON.stringify(r));
+  w.clock.now+=60*60*1000;
+  assert.deepEqual(effects.startSending(r.effectKey,{fence:r.fence}),{ok:false,reason:'window_expired'});
+  assert.equal(effects.markSending(r.effectKey,{fence:r.fence}),false);
+  assert.deepEqual(effects.startSending(r.effectKey,{fence:r.fence}),{ok:false,reason:'not_reserved'},'the row was retired by the first refusal');
+});

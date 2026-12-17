@@ -438,12 +438,14 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** reserved -> sending, durable before the first invocation, with the attempt recorded first (a crash between the two over-counts,
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
-  function markSending(effectKey,{fence}={}) {
+  function markSending(effectKey,options) { return startSending(effectKey,options).ok; }
+  /** markSending with its cause: {ok:true}, or {ok:false,reason} where reason is the typed refusal (window_expired, retry_route_limit, ...). */
+  function startSending(effectKey,{fence}={}) {
     const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
     }
-    if(refusal) return false;
+    if(refusal) return {ok:false,reason:refusal};
     const current=row(effectKey), n=attemptsOf(current)+1;
     // M-083: scheduling checked the route share before any of these retries had started, so recheck started
     // retries (n>=2) at start time; otherwise four retries scheduled together all start inside the window.
@@ -454,13 +456,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         // R-075: this start is definitely refused before any host call. Record that as the authoritative typed disposition: the row
         // leaves `reserved`, so it stops counting against the turn and cost budgets and no longer shows as a pending send.
         db.prepare("UPDATE w2_effects SET state='held',reason=?,next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(RETRY_ROUTE_LIMIT_HELD,now,effectKey);
-        return false;
+        return {ok:false,reason:'retry_route_limit'};
       }
     }
     db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
     const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
     if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);
-    return moved;
+    return moved?{ok:true}:{ok:false,reason:'not_reserved'};
   }
 
   /** v3:468: try an effect again after a definite pre-accept refusal (rejected_before_accept), never after unknown acceptance. The
@@ -557,5 +559,5 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return out;
   }
 
-  return {bind,reserve,markSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
+  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
 }

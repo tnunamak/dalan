@@ -209,7 +209,7 @@ test('without the effect ledger no wake starts',async()=>{
 test('a markSending refusal reports its exact reason, not window_expired',async()=>{
   for(const reason of ['retry_backoff','retry_attempts_exhausted','window_expired','fence_mismatch']) {
     const effects=effectLedger();
-    const stubbed={...effects,w2Effects:{...effects.w2Effects,markSending:()=>false,sendRefusal:()=>reason}};
+    const stubbed={...effects,w2Effects:{...effects.w2Effects,startSending:()=>({ok:false,reason})}};
     const f=fixture({effects:stubbed}), dest=await f.current();
     const out=await dest.send(f.item,{started});
     assert.deepEqual([out.state,out.reason],['suppressed',`inbox_only:${reason}`]);

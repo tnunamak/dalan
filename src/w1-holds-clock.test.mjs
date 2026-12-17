@@ -63,6 +63,14 @@ test('a hold whose realm names no configured worker is refused at record time',t
   assert.equal(hold(store).realm,worker,'a hold on a known realm still records');
 });
 
+test('a hold whose pool differs from its realm is refused at record time',t=>{
+  const {store}=fixture(t,['p1']);
+  const r=refusal(()=>hold(store,{pool:'x'}));
+  assert.equal(r?.error,'hold_pool_unknown',JSON.stringify(r));
+  assert.match(r.message,/Pool "x"/);
+  assert.equal(store.openAllocatorHolds().length,0,'the refused hold is not recorded');
+});
+
 test('only the issuer under the same authority clears a hold; maintenance never expires it early',t=>{
   const {store,claim,capability,advance}=fixture(t,['c1']);
   const h=hold(store,{capability:capability('c1')});
