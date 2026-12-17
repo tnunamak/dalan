@@ -177,3 +177,24 @@ test('a test file the requester names runs under the owner-approved companion of
   // A default entry without a companion yields a named check without one.
   assert.equal('companion' in assignmentNamedCheck(assignment, 'named/1', normalizeOwnerCheck({ argv: ['npm', 'test'] }, 'default')), false);
 });
+
+test('prepareCompanionFile keeps an intact directory a concurrent freeze installed while it staged (M-188)', () => {
+  const bytes = Buffer.from('concurrent\n'), digest = companionDigest(bytes), cacheDir = path.join(home, 'concurrent-freeze');
+  const dir = path.join(cacheDir, `${digest}.suite.env`), file = path.join(dir, 'suite.env');
+  const originalMkdtemp = fs.mkdtempSync;
+  let concurrentIno;
+  fs.mkdtempSync = (...args) => {
+    const stage = originalMkdtemp(...args);
+    // A concurrent freeze wins the race after our first intact() check: it installs a valid directory.
+    fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, bytes, { mode: 0o400 }); fs.chmodSync(dir, 0o500);
+    concurrentIno = fs.statSync(file).ino;
+    fs.mkdtempSync = originalMkdtemp;
+    return stage;
+  };
+  try {
+    const mount = prepareCompanionFile({ bytes, digest, name: DECL, cacheDir });
+    assert.equal(mount.hostPath, file);
+    assert.equal(fs.statSync(file).ino, concurrentIno, 'the intact concurrent directory must not be removed or replaced');
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  } finally { fs.mkdtempSync = originalMkdtemp; }
+});
