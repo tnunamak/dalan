@@ -6,6 +6,7 @@ import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { ownerToken } from './owner-capability.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
+import { readDefaultHome } from './default-home.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { liveClaimQuestions } from './live-claim-questions.mjs';
@@ -17,7 +18,8 @@ const handlePattern = /^(\w[-\w]{7,127})\.([a-f0-9]{32})$/;
 
 // Domain separation keeps the handle distinct from the receipt's owner token.
 function taskSignature(requestId) {
-  const home = path.resolve(process.env.DALAN_HOME || os.homedir());
+  // Match the regular CLI's explicit home, recorded home, then legacy fallback.
+  const home = path.resolve(process.env.DALAN_HOME || readDefaultHome() || os.homedir());
   const file = ownerReceiptFile(defaultPath(home, '.local/share/dot-bridge/receipts'), requestId);
   const text = fs.readFileSync(file, 'utf8');
   let receipt;
@@ -68,11 +70,13 @@ function describeJob(row, taskId, dates = []) {
     row.report?.created_at, lastEvent?.at, progress?.created_at, ...dates].filter(Boolean)
     .map(value => Date.parse(value)).filter(Number.isFinite);
   const status = { finished: 'completed', cancelled: 'cancelled' }[row.status] ?? 'working';
+  // A terminal envelope still carries a result when the worker was blocked or failed.
+  const visibleOutcome = status === 'completed' && ['blocked', 'failed'].includes(row.report?.outcome) ? row.report.outcome : row.status;
   const detail = status === 'cancelled' ? row.cancelled_reason
     : status === 'completed' ? row.report?.summary
     : progress?.note ?? row.claim_denied?.message ?? row.target_worker;
   return {
-    taskId, status, statusMessage: safeDiagnostic(`Work ${row.request_id}: ${row.status}${detail ? ` (${detail})` : ''}`, 500),
+    taskId, status, statusMessage: safeDiagnostic(`Work ${row.request_id}: ${visibleOutcome}${detail ? ` (${detail})` : ''}`, 500),
     createdAt: row.created_at, lastUpdatedAt: new Date(Math.max(...lastUpdated)).toISOString(),
     ttlMs: null, pollIntervalMs: POLL_INTERVAL_MS,
   };
