@@ -6,6 +6,11 @@ import { createHash } from 'node:crypto';
 // A branch name the pull request can target: one name, no path tricks, no trailing slash or .lock.
 export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
 
+// A branch a person can name as a target: validPrBase plus what git refuses or reads differently (HEAD, a refs/ path, an empty
+// part, a part that starts with a period, a trailing period). namedBranch in requester-defaults excludes HEAD and refs/ too.
+export const plainBranchName = name => validPrBase(name) && name !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
+  name.split('/').every(part => part !== '' && !part.startsWith('.'));
+
 // What the owner may choose per repository for a base that moved (v3:479, v3:595). Frozen with the job at admission.
 export const BASE_ADVANCE = Object.freeze(['allow_same_ref', 'archive_only', 'refuse']);
 // The value v3:595 offers as the default for a new job when the owner chose nothing. A job admitted before the value was frozen has
