@@ -801,11 +801,16 @@ function omitWorkerCapabilityKeys(value) {
 // recovery is an explicit independently valid scope." Without an active grant on the job, a worker read keeps its own
 // report (receipt, outcome, its text) and loses the owner's evidence: the check and landing result, the owner's decision,
 // use and delivery records.
-const OWNER_EVIDENCE_FIELDS=['decision','consumption','action','use_states','result_delivery','delivery'];
+const OWNER_EVIDENCE_FIELDS=['decision','consumption','action','use_states','result_delivery','delivery','report.delegated_result','check_evidence_scope'];
 function withoutOwnerEvidence(response) {
-  const {delegated_result,check_evidence_scope,...report}=response.report??{};
-  const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!OWNER_EVIDENCE_FIELDS.includes(key)));
-  return {...kept,...(response.report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
+  const kept={...response};
+  const report=response.report?{...response.report}:null;
+  for(const field of OWNER_EVIDENCE_FIELDS) {
+    const [head,...rest]=field.split('.');
+    if(rest.length) { if(head==='report'&&report) delete report[rest.join('.')]; }
+    else { delete kept[head]; if(report) delete report[head]; }
+  }
+  return {...kept,...(report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
 }
 // What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
 // output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
