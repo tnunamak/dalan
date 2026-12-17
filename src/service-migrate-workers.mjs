@@ -91,14 +91,19 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
   const grants = new Map();
   const deniedRepositories = [];
   let limits = null;
+  const droppedLimitKeys = new Set();
   for (const source of sources) {
     const file = path.resolve(source);
     if (!fs.existsSync(file) && !fs.existsSync(workerRepoMigrationFile(file))) throw new Error(`no worker policy at ${file}`);
     const sourceLimits = path.join(path.dirname(file), 'limits.json');
     if (fs.existsSync(sourceLimits)) {
       const capacity = loadCapacity(sourceLimits);
-      if (limits && limits.max_claimed_outer_assignments !== capacity) throw new Error('conflicting capacity limits in sources');
-      limits = { max_claimed_outer_assignments: capacity };
+      const rawLimits = JSON.parse(fs.readFileSync(sourceLimits, 'utf8'));
+      const carried = { max_claimed_outer_assignments: capacity };
+      for (const key of ['main_thread_ids', 't3_read_tools']) if (Object.hasOwn(rawLimits, key)) carried[key] = rawLimits[key];
+      for (const key of Object.keys(rawLimits)) if (!Object.hasOwn(carried, key)) droppedLimitKeys.add(key);
+      if (limits && JSON.stringify(limits) !== JSON.stringify(carried)) throw new Error('conflicting capacity limits in sources');
+      limits = carried;
     }
     const profile = loadEffectiveOwnerWorkers(file);
     deniedRepositories.push(...profile.deniedRepoGrants.map(item => ({ source: file, ...item })));
@@ -107,6 +112,18 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
       workers[name] = {
         repos: [],
         workspaceAllowed: worker.workspaceAllowed === true || workspaceWorkers.includes(name),
+        ...(worker.workerSelfPush ? { worker_push: true } : {}),
+        ...(worker.maxConcurrent !== undefined ? { max_concurrent: worker.maxConcurrent } : {}),
+        ...(worker.publish !== undefined ? { publish: worker.publish } : {}),
+        ...(worker.unmediatedEffects !== undefined ? { unmediated_effects: worker.unmediatedEffects } : {}),
+        ...(worker.autoImplementation ? { auto_implementation: true } : {}),
+        ...(worker.adapter !== undefined ? { adapter: worker.adapter } : {}),
+        ...(worker.finishHandoff ? { finish_handoff: {
+          wait_ms: worker.finishHandoff.waitMs, max_jobs: worker.finishHandoff.maxJobs,
+          ...(worker.finishHandoff.lease ? { lease: worker.finishHandoff.lease } : { idle_lease_ms: worker.finishHandoff.idleLeaseMs }),
+          ...(worker.finishHandoff.onlyWhenEmpty ? { only_when_empty: true } : {}),
+          ...(worker.finishHandoff.onPoll ? { on_poll: true } : {}),
+        } } : {}),
         ...(worker.capabilities.size ? { capabilities: [...worker.capabilities] } : {}),
         ...(worker.guidance ? { guidance: worker.guidance } : {}),
         ...(worker.destination ? { destination: worker.destination } : {}),
@@ -124,6 +141,7 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
       'Pair and approve every connector in the new home; old connections and tokens are not valid here.',
       'Each connector must call events/subscribe again with its callback and a fresh signing key; callback paths and credentials were omitted.',
       'Review the new destination disclosure and approve its current destination_revision when submitting each new job; old approvals bind old jobs and connections.',
+      ...(droppedLimitKeys.size ? [`Limits settings not carried over: ${[...droppedLimitKeys].sort().join(', ')}; re-apply them in the new home limits.json if still wanted.`] : []),
     ],
   };
   // mkdir without recursive fails for any existing destination, including symlinks and empty homes.
@@ -145,7 +163,7 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
   }
   return { home, workers_file: workersFile, migration_manifest: manifestFile, limits, limits_file: limitsFile,
     workers: [...grants].map(([worker, repos]) => ({ worker, repos, workspaceAllowed: workers[worker].workspaceAllowed })),
-    default_execution: 'none', reenrollment_required: true, denied_repositories: deniedRepositories };
+    default_execution: 'none', reenrollment_required: true, denied_repositories: deniedRepositories, dropped_settings: [...droppedLimitKeys].sort() };
 }
 
 export function migrationMain(args = process.argv.slice(4)) {
