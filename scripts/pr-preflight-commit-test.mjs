@@ -10,7 +10,7 @@ const store=new Store(path.join(home,'bridge.db'),{now:()=>now});
 const assignment=request_id=>({schema_version:1,request_id,brief:'Inspect README.md',expected_output:'findings',execution_scope:'read-only',inputs:[{github_repo:'fixture/repo',base_sha:'b'.repeat(40),head_sha:'a'.repeat(40),pr_number:1}],prepared_at:new Date(now).toISOString(),valid_until:new Date(now+30000).toISOString()});
 try {
   const a=assignment('req_pr_commit_fixture');
-  const evidence=await preflightPR(a,{now:()=>now,read:async()=>({state:'open',draft:false,head:{sha:'a'.repeat(40)}})});
+  const evidence=await preflightPR(a,{now:()=>now,read:async()=>({state:'open',draft:false,head:{sha:'a'.repeat(40),repo:{full_name:'fixture/repo'}},base:{sha:'b'.repeat(40),repo:{full_name:'fixture/repo'}}})});
   for(const bad of [null,{...evidence,head_sha:'c'.repeat(40)},{...evidence,checked_at:new Date(now-16000).toISOString()}]) {
     assert.throws(()=>store.submit(a,{mode:'none'},null,'owner',false,bad),/preflight/);
     assert.equal(store.hasAssignment(a.request_id),false,'refused submit leaked its transactional insert');
@@ -27,7 +27,7 @@ try {
   assert.deepEqual(store.get(a.request_id).pr_preflights.map(row=>row.phase),['submit']);
 
   const stale=assignment('req_pr_stale_uncertain_fixture');
-  const stalePreflight=await preflightPR(stale,{now:()=>now,read:async()=>({state:'open',draft:false,head:{sha:'a'.repeat(40)}})});
+  const stalePreflight=await preflightPR(stale,{now:()=>now,read:async()=>({state:'open',draft:false,head:{sha:'a'.repeat(40),repo:{full_name:'fixture/repo'}},base:{sha:'b'.repeat(40),repo:{full_name:'fixture/repo'}}})});
   store.submit(stale,{mode:'none'},null,'owner',false,stalePreflight);
   store.db.prepare("INSERT INTO notifications(id,kind,request_id,body,state,created_at) VALUES('fixture-pr-uncertain','result',?,'{}','uncertain',?)")
     .run(stale.request_id,new Date(now).toISOString());

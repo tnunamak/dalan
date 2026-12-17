@@ -32,10 +32,10 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   if (!input) return null;
   let remote;
   try { remote=await read(input); }
-  catch(error) { error.code='DOT_BRIDGE_INFRASTRUCTURE'; throw error; }
+  catch(error) { if (error && (typeof error === 'object' || typeof error === 'function')) { try { error.code='DOT_BRIDGE_INFRASTRUCTURE'; } catch { /* rethrow the original error below */ } } throw error; }
   // Check time again after I/O: a response cannot refresh an expired preparation.
   prInput(assignment, now());
-  if (!remote || !['open', 'closed'].includes(remote.state) || typeof remote.draft !== 'boolean' || !fullSha.test(remote.head?.sha ?? '')) throw Object.assign(new Error('pr_head_unknown: incomplete GitHub observation'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+  if (!remote || !['open', 'closed'].includes(remote.state) || typeof remote.draft !== 'boolean' || !fullSha.test(remote.head?.sha ?? '') || !fullSha.test(remote.base?.sha ?? '') || typeof remote.base?.repo?.full_name !== 'string' || typeof remote.head?.repo?.full_name !== 'string') throw Object.assign(new Error('pr_head_unknown: incomplete GitHub observation'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
   // A merged or closed PR withdraws the queued job, like a moved head: no worker should be offered it again.
   if (remote.state !== 'open' || remote.merged === true) throw Object.assign(new Error('PR is no longer open'), {
     prHeadMismatch: { pinned: input.head_sha, observed: remote.merged === true ? 'merged' : 'closed' },
@@ -43,7 +43,15 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   if (remote.head.sha !== input.head_sha) throw Object.assign(new Error('pr_head_mismatch: pinned revision moved'), {
     prHeadMismatch: { pinned: input.head_sha, observed: remote.head.sha },
   });
-  return { github_repo: input.github_repo, pr_number: input.pr_number, head_sha: remote.head.sha, draft: remote.draft, checked_at: new Date(now()).toISOString() };
+  if (remote.base.sha !== input.base_sha) throw Object.assign(new Error('pr_base_mismatch: pinned base revision moved'), {
+    prHeadMismatch: { pinned: input.base_sha, observed: remote.base.sha },
+  });
+  for (const [side, repo] of [['base', remote.base.repo.full_name], ['head', remote.head.repo.full_name]]) {
+    if (repo.toLowerCase() !== input.github_repo.toLowerCase()) throw Object.assign(new Error(`pr_${side}_repo_mismatch: pinned repository moved`), {
+      prHeadMismatch: { pinned: input.github_repo, observed: repo },
+    });
+  }
+  return { github_repo: input.github_repo, pr_number: input.pr_number, head_sha: remote.head.sha, base_sha: remote.base.sha, base_repo: remote.base.repo.full_name, head_repo: remote.head.repo.full_name, draft: remote.draft, checked_at: new Date(now()).toISOString() };
 }
 
 // Called again inside the mutation transaction. Network I/O stays outside it;
@@ -52,5 +60,5 @@ export function assertPreflight(assignment, evidence, now) {
   const input = prInput(assignment, now);
   if (!input) return;
   const checked = Date.parse(evidence?.checked_at);
-  if (!evidence || evidence.github_repo !== input.github_repo || evidence.pr_number !== input.pr_number || evidence.head_sha !== input.head_sha || typeof evidence.draft !== 'boolean' || !Number.isFinite(checked) || checked > now || now - checked > 15000) throw Object.assign(new Error('pr_head_unknown: fresh direct preflight required'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+  if (!evidence || evidence.github_repo !== input.github_repo || evidence.pr_number !== input.pr_number || evidence.head_sha !== input.head_sha || evidence.base_sha !== input.base_sha || evidence.base_repo?.toLowerCase() !== input.github_repo.toLowerCase() || evidence.head_repo?.toLowerCase() !== input.github_repo.toLowerCase() || typeof evidence.draft !== 'boolean' || !Number.isFinite(checked) || checked > now || now - checked > 15000) throw Object.assign(new Error('pr_head_unknown: fresh direct preflight required'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 }

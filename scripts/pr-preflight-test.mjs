@@ -8,14 +8,18 @@ const assignment = {
   prepared_at: new Date(now).toISOString(), valid_until: new Date(now + 7200000).toISOString(),
 };
 const options = read => ({ now: () => now, read });
-const remote = { state: 'open', draft: false, merged: false, head: { sha } };
+const remote = { state: 'open', draft: false, merged: false, head: { sha, repo: { full_name: 'fixture/repo' } }, base: { sha: 'b'.repeat(40), repo: { full_name: 'fixture/repo' } } };
 assert.equal(await preflightPR({ inputs: [] }), null);
 assert.equal((await preflightPR(assignment, options(async () => remote))).head_sha, sha);
 assert.equal((await preflightPR(assignment, options(async () => ({ ...remote, draft: true })))).draft, true);
-for (const observation of [{}, { ...remote, state: 'closed' }, { ...remote, head: { sha: 'c'.repeat(40) } }]) {
+for (const observation of [{}, { ...remote, state: 'closed' }, { ...remote, head: { ...remote.head, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, repo: { full_name: 'other/repo' } } }, { ...remote, head: { ...remote.head, repo: { full_name: 'other/repo' } } }, { ...remote, base: undefined }, { ...remote, head: { sha } }]) {
   await assert.rejects(preflightPR(assignment, options(async () => observation)), /unknown|open|mismatch/);
 }
 await assert.rejects(preflightPR(assignment, options(async () => { throw new Error('fixture auth failure'); })), /auth failure/);
+for (const primitive of ['primitive failure', 42, null, undefined]) {
+  let caught; try { await preflightPR(assignment, options(async () => { throw primitive; })); } catch (error) { caught = error; }
+  assert.equal(caught, primitive, 'primitive reader error must be rethrown unchanged');
+}
 await assert.rejects(preflightPR({ ...assignment, valid_until: new Date(now + 7200001).toISOString() }, options(async () => remote)), /validity/);
 await assert.rejects(preflightPR({ ...assignment, objective_resolved: true }, options(async () => remote)), /resolved/);
 for (const value of ['true', 1, 'yes', null]) await assert.rejects(preflightPR({ ...assignment, objective_resolved: value }, options(async () => remote)), /boolean/);
