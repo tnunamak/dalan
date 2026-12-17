@@ -1,5 +1,7 @@
 // W1 finish exchange (v3 W1.1): one 120 s exchange per accepted finish, persisted on the bridge DB.
 // The ledger only records the exchange and its typed disposition. Every grant still goes through Store.claim().
+import { w1Domain } from './w1-chooser.mjs';
+
 export const W1_EXCHANGE_MS=120_000;
 export const W1_RETRY_DELAY_MIN_MS=30_000;
 export const W1_DISPOSITIONS=Object.freeze(['granted','no_matching_work','expired','held','stopped','departed']);
@@ -62,6 +64,14 @@ export class W1Exchanges {
   beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
   dispose(key,disposition,takenRequestId=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
+    // M-168: a grant in another domain than the released seat's profile is an ordinary poll, not this exchange.
+    if(disposition==='granted'&&takenRequestId) {
+      const row=this.get(key);
+      if(row?.profile) {
+        const a=this.db.prepare('SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id=?').get(takenRequestId);
+        if(!a||w1Domain(a).key!==row.profile) { disposition='no_matching_work'; takenRequestId=null; }
+      }
+    }
     const at=this.nowMs();
     return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
       .run(disposition,takenRequestId,iso(at),key).changes===1;

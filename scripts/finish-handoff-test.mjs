@@ -142,6 +142,20 @@ const pass = message => console.log(`PASS ${message}`);
   }
   pass('an opted-in batch worker receives eight compact working-lease grants and exact replay');
 }
+
+// M-086: with W1 live and no route-width record, one finish grants one seat even when max_jobs is 8.
+{
+  const b = await startBridge('w1-width-cap', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
+    {DALAN_W1_LIVE: '1'});
+  try {
+    const held = await b.claimNew('req_w1_width_initial');
+    for (let i=0;i<4;i++) await b.submit(`req_w1_width_queue_${i}`);
+    const result = await b.finish(held);
+    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 1, JSON.stringify(result).slice(0,500));
+  } finally { await b.stop(); }
+  pass('M-086 unqualified route: max_jobs 8 finish grants one seat');
+}
 if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
 {

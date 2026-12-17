@@ -1702,7 +1702,7 @@ async function handOffOnPoll(principal,connectionId,freeSlots,signal) {
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
 // A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
 // the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,onlyWhenEmpty=false,recoverOnly=false,signal}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,onlyWhenEmpty=false,recoverOnly=false,signal,exchangeProfile=null}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
@@ -1726,12 +1726,17 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
     const priors=store.db.prepare(`SELECT c.*,a.status,a.cancelled_at FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.acquisition_id IN (${ids.map(()=>'?').join(',')}) ORDER BY +c.claimed_at,c.rowid`).all(worker,subject,...ids);
     if(priors.length) return {replays:priors.map(replay).filter(Boolean)};
     if(recoverOnly) return {};
+    if(maxNewJobs<=0) return {}; // M-086: route width 0 grants no fresh seat from a finish
     const started=Date.now(),tried=new Set();
     let sawQueued=false;
     // only_when_empty: work queued at the finish is the worker's to claim; no handoff, and the finish is not held.
     if(onlyWhenEmpty&&store.hasQueuedFor([worker])) return {};
     // Rows whose last handoff lapsed untouched are left for the worker's own list_pending: the same rows were handed ten times and never started.
-    const pick=free=>(store.nextQueued(free,null,worker,{applyHint:false,handoffExclusions:tried,generation:hintGeneration(principal)}).next_queued??[]);
+    // M-168: under a finish exchange only the released seat's domain is offered.
+    const pick=free=>{const rows=store.nextQueued(exchangeProfile?Math.max(free,50):free,null,worker,{applyHint:false,handoffExclusions:tried,generation:hintGeneration(principal)}).next_queued??[];
+      if(!exchangeProfile) return rows;
+      return rows.filter(row=>{const a=store.db.prepare('SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id=?').get(row.request_id);
+        return a&&store.w1DomainOf(a).key===exchangeProfile;});};
     const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes,
       store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
@@ -1771,10 +1776,12 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
 // W1 v3-silent: "safely resolved job-local failure" is a finish with outcome 'failed'; its exchange opens 30 s later.
 function openFinishExchange({principal,requestId,claimId,outcome,signal}) {
   try {
-    const held=store.db.prepare('SELECT epoch,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+    const held=store.db.prepare(`SELECT c.epoch,c.connection_id,a.target_worker,a.execution,a.required_capabilities FROM claims c LEFT JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=?`).get(requestId,claimId);
     if(!held) return null;
     const connectionId=principal.builtin?(principal.connection_id??''):null;
-    const row=store.w1Exchanges.open({requestId,claimId,epoch:held.epoch,worker:principal.worker,subject:principal.subject,connectionId,
+    // M-168: bind the exchange to the finished job's domain (exact released seat profile).
+    const profile=held.target_worker!==undefined&&held.target_worker!==null||held.execution?store.w1DomainOf(held).key:'';
+    const row=store.w1Exchanges.open({requestId,claimId,epoch:held.epoch,worker:principal.worker,subject:principal.subject,connectionId,profile,
       jobLocalFailure:outcome==='failed'});
     if(row.disposition===null&&(signal?.aborted||(connectionId&&!store.connectionIsLive?.(connectionId))))
       store.w1Exchanges.dispose(row.finish_key,'departed');
@@ -1810,8 +1817,9 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     const exchangeOpen=!!exchange&&store.w1Exchanges.mayGrant(exchange);
     const recoverOnly=reply.duplicate===true||!!exchange&&!exchangeOpen||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
-    const maxNewJobs=setting.onPoll?1:setting.maxJobs;
-    const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal}),job=jobs?.[0];
+    // M-086: a finish grants no more fresh seats than the route's reservation width (1 unqualified).
+    const maxNewJobs=setting.onPoll?1:Math.min(setting.maxJobs,store.reservationWidth(principal.worker));
+    const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal,exchangeProfile:exchange?.profile||null}),job=jobs?.[0];
     if(exchangeOpen) disposeFinishExchange(exchange,{job:job??replays?.[0],empty,principal,signal});
     reply={...reply,...exchangeField(exchange)};
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});

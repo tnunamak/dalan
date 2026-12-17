@@ -88,3 +88,27 @@ test('ExchangeCannotReallocateHeldWork', () => {
   assert.equal(x.allocate.observe().domains[0].commits,2);
   x.store.close();
 });
+
+// M-168: an exchange bound to the released seat's profile does not count a grant in another domain.
+test('ExchangeProfileBindsGrantDomain', async () => {
+  const {DatabaseSync}=await import('node:sqlite');
+  const {W1Exchanges,migrateW1Exchanges,finishKey}=await import('../src/w1-exchange-ledger.mjs');
+  const {w1Domain}=await import('../src/w1-chooser.mjs');
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,target_worker TEXT,execution TEXT,required_capabilities TEXT);
+    INSERT INTO assignments VALUES('host-job','dot','host',NULL),('container-job','dot','container',NULL);`);
+  migrateW1Exchanges(db);
+  const ledger=new W1Exchanges(db,()=>1_000_000);
+  const hostProfile=w1Domain({target_worker:'dot',execution:'host',required_capabilities:null}).key;
+  const row=ledger.open({requestId:'finished-host',claimId:'c1',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
+  assert.equal(row.profile,hostProfile);
+  assert.equal(ledger.dispose(finishKey('finished-host','c1',1),'granted','container-job'),true);
+  const after=ledger.get(row.finish_key);
+  assert.equal(after.disposition,'no_matching_work');
+  assert.equal(after.taken_request_id,null);
+  const row2=ledger.open({requestId:'finished-host-2',claimId:'c2',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
+  assert.equal(ledger.dispose(row2.finish_key,'granted','host-job'),true);
+  assert.equal(ledger.get(row2.finish_key).disposition,'granted');
+  assert.equal(ledger.get(row2.finish_key).taken_request_id,'host-job');
+  db.close();
+});
