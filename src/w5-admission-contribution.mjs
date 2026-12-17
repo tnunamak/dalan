@@ -32,7 +32,9 @@ export function migrateW5Admission(db) {
 }
 export function recordW5AdmissionInTransaction(db, requestId, value) {
   if (!db.isTransaction) throw new Error('w5 admission requires the admission transaction');
-  db.prepare('INSERT INTO w5_admission(request_id,contribution) VALUES(?,?)').run(requestId, JSON.stringify(value));
+  // Upsert: purging a job leaves this row behind, so re-admitting a reused request_id
+  // must overwrite the stale contribution instead of failing the admission on UNIQUE.
+  db.prepare('INSERT INTO w5_admission(request_id,contribution) VALUES(?,?) ON CONFLICT(request_id) DO UPDATE SET contribution=excluded.contribution').run(requestId, JSON.stringify(value));
 }
 // A job admitted before this table existed has no record: its readiness is unknown, never invented.
 export function readW5Admission(db, requestId) {
