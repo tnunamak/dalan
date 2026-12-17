@@ -366,8 +366,8 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   let checkedSetup = null, checkedBuild = null;
   try {
     if (setup !== undefined && install_argv != null) return null;
-    if (setup) checkedSetup = normalizeSetup(setup, id);
-    if (first_party_build) checkedBuild = normalizeFirstPartyBuild(first_party_build);
+    if (setup !== undefined) checkedSetup = normalizeSetup(setup, id);
+    if (first_party_build !== undefined) checkedBuild = normalizeFirstPartyBuild(first_party_build);
   } catch { return null; }
   const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
@@ -519,7 +519,7 @@ function normalizeSetup(setup,id) {
   if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
       !setupInputsOk(setup.inputs))
     throw new Error(`invalid setup ${id}`);
-  return {argv:setup.argv,inputs:[...setup.inputs]};
+  return {argv:[...setup.argv],inputs:[...setup.inputs]};
 }
 
 export function normalizeOwnerCheck(check, id) {

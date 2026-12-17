@@ -215,6 +215,15 @@ try {
   assert.equal(named.timeout_ms, namedDefault.timeout_ms);
   assert.equal(assignmentNamedCheck(namedInput, 'named/2', namedDefault), null);
   assert.equal(assignmentNamedCheck(namedInput, 'named/1', null), null);
+  // R-025: a present-but-null setup/first_party_build is invalid, not silently dropped.
+  assert.equal(assignmentNamedCheck(namedInput, 'named/1', { timeout_ms: 12345, output_bytes: 4096, setup: null }), null);
+  assert.equal(assignmentNamedCheck(namedInput, 'named/1', { ...namedDefault, first_party_build: null }), null);
+  const setupArgv = ['npm', 'ci'];
+  const withSetup = assignmentNamedCheck(namedInput, 'named/1',
+    { timeout_ms: 12345, output_bytes: 4096, setup: { argv: setupArgv, inputs: ['package-lock.json'] } });
+  assert.notEqual(withSetup.setup.argv, setupArgv);
+  withSetup.setup.argv.push('--ignore-scripts');
+  assert.deepEqual(setupArgv, ['npm', 'ci']);
 
   const { submissionNamedCheckPaths, validateNamedCheckTargets } = await import('../src/submission-policy.mjs');
   const { hostCheckAuthorization } = await import('../src/host-execution-policy.mjs');
