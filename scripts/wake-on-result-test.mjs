@@ -717,6 +717,9 @@ test('(M-134) the wake switch is read only from the bridge Store: wake on writes
   assert.equal(wake.createWakeGate({wakeOn:()=>{ throw new Error('store closed'); },parts:ALL_LIVE}).check({delivery_mode:route}).ok,false,'an unreadable switch is off');
   assert.equal(wake.returnRouteIsQuiet({wakeOn:()=>false,dataDir,harness:'claude',sessionId:uid(20)}),true,'off in the Store: the route is the inbox');
   assert.equal(wake.returnRouteIsQuiet({wakeOn:h=>h==='claude',dataDir,harness:'claude',sessionId:uid(20)}),false,'on in the Store, session not recorded');
+  // R-065: a switch that cannot be read is unknown, not confirmed off. The wake gate declines it and the submit-side check does not call the route quiet.
+  assert.equal(wake.returnRouteIsQuiet({wakeOn:()=>{ throw new Error('store closed'); },dataDir,harness:'claude',sessionId:uid(20)}),false,'unreadable switch: not quiet');
+  assert.equal(wake.returnRouteIsQuiet({dataDir,harness:'claude',sessionId:uid(20)}),false,'no authority given: not quiet');
 });
 
 // M-211: a claude that exits 0 without writing the marker will never write it. The run is uncertain at once, and the process

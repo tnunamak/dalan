@@ -367,6 +367,19 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     });
   }
 
+  /** R-070: T3 accepted a start, but the W2 write that records it failed (settleThread returned not ok). The destination keeps its
+   *  durable acceptance acknowledgment and, on its exact replay, calls this to repair only that occurrence: the newest continue
+   *  effect of (request, event) whose body digest is this message's and that is still `sending` becomes `host_accepted`. It sends
+   *  nothing. Any other state (already settled, a different digest, no effect row) changes nothing and is ok. */
+  function settleAcknowledgedThread({requestId,eventId,bodyDigest}) {
+    return tx(()=>{
+      const last=db.prepare("SELECT effect_key,state,body_digest FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' ORDER BY revision DESC LIMIT 1")
+        .get(W2_OWNER,requestId,eventId);
+      if(!last||last.state!=='sending'||last.body_digest!==bodyDigest) return {ok:true,repaired:false};
+      return {ok:effects.transition(last.effect_key,'sending','host_accepted','host_accepted:t3_ack_replay'),repaired:true};
+    });
+  }
+
   /** At bridge start: release starts no runner can still accept, then read back accepted starts that have no receipt. */
   async function reconcile() {
     const pending=tx(()=>reconcileAfterRestart(db,effects));
@@ -380,5 +393,5 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   const used=requestId=>tx(()=>markContinuationUsed(db,effects,{requestId}));
-  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,claimThread,settleThread,reconcile,used,effects};
+  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,claimThread,settleThread,settleAcknowledgedThread,reconcile,used,effects};
 }

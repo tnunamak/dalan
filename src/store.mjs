@@ -55,7 +55,7 @@ import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
-import {verificationOpen,bindW2Return,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
+import {verificationOpen,bindW2Return,w2ReturnLegacyIntent,defaultW2Horizon,migrateW2ReturnJournal,readW2Admission,readW2Archive,readW2Return,recordW2Lifecycle,appendW2ExpiryNotices,w2ReturnIntent,w2ReturnRecord,W2_DEFAULT_RETURN_MODE,W2_RETURN_MODES} from './w2-return-journal.mjs';
 import {createW2InboxPositions,migrateW2InboxPositions} from './w2-inbox-question.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
@@ -269,7 +269,7 @@ function validateSubmitKey(key) {
 // Admission controls (queue caps, preflights) may change; the accepted job's intent cannot.
 // Intent digests are persisted, so they hash the stored spelling of the source, objective key and task kind: a retry hashes the same before and after the rename.
 const storedMeta=(meta,legacy)=>({...meta,objective_key:storedObjectiveKey(meta.objective_key,legacy),task_kind:storedTaskKind(meta.task_kind,legacy),source:toStoredSource(meta.source,legacy)});
-function submitIntentDigest(identity,delivery,environmentId,review,priority,meta,targetWorker,execution,requiredCapabilities,destinationRevision=null,legacyFixNames=true) {
+export function submitIntentDigest(identity,delivery,environmentId,review,priority,meta,targetWorker,execution,requiredCapabilities,destinationRevision=null,legacyFixNames=true) {
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
@@ -2465,6 +2465,9 @@ export class Store {
     if(unsettled.length) throw new Error(`replacement_prior_effects_unknown: ${priorId} has unsettled effects (${unsettled.join('; ')}). Reconcile first, then send the correction again.`);
   }
   checkRetry(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, priority='normal', meta=null, identity=payload, targetWorker=undefined, execution=null, requiredCapabilities=null, commandKey=null, supersedes=null, destinationRevision=null, revises=null, follows=null, callerWaiting=undefined,w2Horizon=null,returnRequest=null) {
+    // R-071: a request admitted before the identity carried server defaults hashed `{assignment,w2_return:horizon}`. An exact retry of
+    // it is still the same request, so the legacy encoding is also accepted against the stored hash; the receipt stays the original.
+    let legacyIdentity=w2Horizon?w2ReturnLegacyIntent(identity,w2Horizon):null;
     identity=w2ReturnIntent(identity,w2Horizon);
     const wantMode=this.returnModeOf(returnRequest,w2Horizon);
     validateSubmitKey(commandKey);
@@ -2537,8 +2540,11 @@ export class Store {
       this.owner(payload.request_id,ownerToken);
       this.assertProtocolAvailable(payload.request_id);
       identity={...identity,protocol:validateProtocol(payload.protocol)};
+      if(legacyIdentity) legacyIdentity={...legacyIdentity,protocol:identity.protocol};
     }
     const payloadHash=hash(JSON.stringify(canonical(identity))),ownerHash=hash(ownerToken);
+    const legacyPayloadHash=legacyIdentity?hash(JSON.stringify(canonical(legacyIdentity))):null;
+    const sameHash=stored=>stored===payloadHash||(legacyPayloadHash!==null&&stored===legacyPayloadHash);
     const approval=this.destinationApproval(payload.request_id);
     // Authenticate before revealing or comparing the approval binding.
     if(approval)this.owner(payload.request_id,ownerToken);
@@ -2549,14 +2555,15 @@ export class Store {
     if(commandKey!==null||command) this.owner(payload.request_id,ownerToken);
     if(commandKey!==null) {
       if(!command||command.key_digest!==hash(commandKey)) throw new Error('EXISTS: assignment already submitted under another command');
-      const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??old.target_worker,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
+      const intentOf=id=>submitIntentDigest(id,deliveryValue,environmentId,review,priority,m,targetWorker??old.target_worker,execution??old.execution,requiredCapabilities,destinationRevision,this.legacyFixNames);
+      const intent=intentOf(identity), sameIntent=stored=>stored===intent||(legacyIdentity!==null&&stored===intentOf(legacyIdentity));
       const receipt=JSON.parse(command.receipt);
       delete receipt.offer_fingerprint; // Private recovery evidence, not part of the submit reply.
-      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||command.intent_digest!==intent) throw new Error('KEY_CONFLICT: command intent changed');
+      if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||!sameIntent(command.intent_digest)) throw new Error('KEY_CONFLICT: command intent changed');
       return {...receipt,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
     }
     if(command) throw new Error('EXISTS: command_key required to retry this assignment');
-    if ((previous?.target_id??null)!==targetId || (previousRevision?.prior_id??null)!==priorId || (previousFollow?.prior_id??null)!==followsId || (targetWorker!==undefined&&old.target_worker!==targetWorker) || (execution!==null&&old.execution!==execution) || (requiredCapabilities!==null&&old.required_capabilities!==JSON.stringify(requiredCapabilities)) || old.payload_hash!==payloadHash || old.delivery!==deliveryValue || old.environment_id!==(environmentId??'') || old.owner_hash!==ownerHash || !!old.review!==!!review || old.priority!==priority || metaFields.some(k=>old[k]!=null&&m[k]!=null&&canonicalMetaValue(k,old[k])!==canonicalMetaValue(k,m[k]))) throw new Error('request_id conflict');
+    if ((previous?.target_id??null)!==targetId || (previousRevision?.prior_id??null)!==priorId || (previousFollow?.prior_id??null)!==followsId || (targetWorker!==undefined&&old.target_worker!==targetWorker) || (execution!==null&&old.execution!==execution) || (requiredCapabilities!==null&&old.required_capabilities!==JSON.stringify(requiredCapabilities)) || !sameHash(old.payload_hash) || old.delivery!==deliveryValue || old.environment_id!==(environmentId??'') || old.owner_hash!==ownerHash || !!old.review!==!!review || old.priority!==priority || metaFields.some(k=>old[k]!=null&&m[k]!=null&&canonicalMetaValue(k,old[k])!==canonicalMetaValue(k,m[k]))) throw new Error('request_id conflict');
     return {request_id:payload.request_id,status:old.status,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
   }
   // v3 W2.1: the return record is sealed in the admission transaction. A request names a mode only to refuse a different one:
@@ -2864,8 +2871,10 @@ export class Store {
     // consumer is written in the INSERT above (explicit legacy stamp pre-cutover), so the column default never applies.
     // Every admitted job gets a return record in this same transaction: inbox_only unless the MCP Tasks route marked it native.
     // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.
-    if(w2Horizon)bindW2Return(this.db,id,w2Horizon);
-    else if(!protocol)bindW2Return(this.db,id,defaultW2Horizon(),{mode:this.returnModeOf(returnRequest)??W2_DEFAULT_RETURN_MODE,explicit:false});
+    // The request relationship validated above is sealed into the record in this same transaction (R-072).
+    const returnRelationship=relationship?.relationship_id??null;
+    if(w2Horizon)bindW2Return(this.db,id,w2Horizon,{relationship:returnRelationship});
+    else if(!protocol)bindW2Return(this.db,id,defaultW2Horizon(),{mode:this.returnModeOf(returnRequest)??W2_DEFAULT_RETURN_MODE,explicit:false,relationship:returnRelationship});
     if(action) this.db.prepare('UPDATE assignments SET action=? WHERE request_id=?').run(action,id);
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);

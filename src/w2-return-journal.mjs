@@ -103,13 +103,18 @@ function witnessedCutoff(row) {
   return bound!==null&&row.expires_ms===bound?bound:null;
 }
 
-/** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). */
-export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true}={}) {
+/** The `relationship` value of a record whose job was admitted under no worker relationship (v3:62 "the original request relationship"). */
+export const W2_UNBOUND_RELATIONSHIP='owner_inbox';
+/** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). `relationship` is
+ *  the validated relationship id the request was admitted under, sealed once with the rest of the record (R-072); null seals the
+ *  unbound value. The inbox route is a separate fact (`inbox` in w2ReturnRecord), not this field. */
+export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true,relationship=null}={}) {
   if(!horizon)return;
   assertTransaction(db);
   if(!W2_RETURN_MODES.includes(mode))throw new Error('w2_return_mode_unsupported');
-  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit) VALUES(?,?,?,?,?)')
-    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0);
+  if(relationship!==null&&(typeof relationship!=='string'||relationship===''))throw new Error('w2_return_relationship_invalid');
+  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit,relationship) VALUES(?,?,?,?,?,?)')
+    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0,relationship??W2_UNBOUND_RELATIONSHIP);
 }
 
 /** One plain sentence for a submit receipt: nobody is woken, and the result still waits. */
@@ -128,13 +133,16 @@ export function w2ReturnRecord(db,id) {
     FROM w2_return_binding b LEFT JOIN assignments a ON a.request_id=b.request_id WHERE b.request_id=?`).get(id);
   return b?{mode:b.mode,retention_seconds:b.seconds,byte_retention_seconds:b.seconds,
     metadata_retention_seconds:Math.max(W2_DEFAULT_RETENTION_SECONDS,b.metadata_seconds??W2_DEFAULT_RETENTION_SECONDS),
-    owner_hash:b.owner_hash??b.assignment_owner_hash??null,relationship:b.relationship??'owner_inbox',
+    owner_hash:b.owner_hash??b.assignment_owner_hash??null,relationship:b.relationship??W2_UNBOUND_RELATIONSHIP,
     retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
 }
 
 export function w2ReturnIntent(identity,horizon) {
   return horizon?{assignment:identity,w2_return:{metadata_seconds:W2_DEFAULT_RETENTION_SECONDS,relationship:'owner_inbox',...horizon}}:identity;
 }
+/** The identity encoding before the server defaults were added to it (R-071). Used only to recognise an exact retry of a request
+ *  admitted under it; nothing new is ever hashed this way. */
+export const w2ReturnLegacyIntent=(identity,horizon)=>horizon?{assignment:identity,w2_return:horizon}:identity;
 
 // The report's own pointer, for a promised archive whose bytes cannot be verified now.
 const referencedArtifact=ref=>ref&&typeof ref.artifact_id==='string'&&Number.isSafeInteger(ref.size)&&ref.size>0&&

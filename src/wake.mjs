@@ -322,13 +322,19 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   return createdAt===null?{state:'unknown',sessionClass,nativeFollower}:{state:'active',sessionClass,nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
 }
 
-// The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the
-// route is the inbox. With wake on, only a session recorded here is quiet. Wake itself is still gated at reserve time.
+// The submit-side test for treating a resume route as quiet. With wake confirmed off for the harness nothing can start a turn there,
+// so the route is the inbox. With wake on, only a session recorded here is quiet. Wake itself is still gated at reserve time.
 // `wakeOn(harness)` is the owner's switch as the bridge Store holds it (v3:463: one Store owns current authorization); no file copy.
-const switchOn=(wakeOn,harness)=>{ try { return typeof wakeOn==='function'&&wakeOn(harness)===true; } catch { return false; } };
+// The read has three answers: true (on), false (confirmed off) and null (could not be read, or no authority was given). The wake gate
+// starts only on true; the quiet test calls a route quiet on confirmed off, never on null (R-065).
+const readSwitch=(wakeOn,harness)=>{ try { if(typeof wakeOn!=='function') return null; const on=wakeOn(harness); return on===true?true:on===false?false:null; } catch { return null; } };
+const switchOn=(wakeOn,harness)=>readSwitch(wakeOn,harness)===true;
 export const resumeIsQuiet=({wakeOn,dataDir,harness,sessionId})=>switchOn(wakeOn,harness)&&
   readRecords(dataDir).some(r=>r.harness===harness&&r.session_id===sessionId);
-export const returnRouteIsQuiet=({wakeOn,dataDir,harness,sessionId})=>!switchOn(wakeOn,harness)||resumeIsQuiet({wakeOn,dataDir,harness,sessionId});
+export const returnRouteIsQuiet=({wakeOn,dataDir,harness,sessionId})=>{
+  const on=readSwitch(wakeOn,harness);
+  return on===null?false:on===false||resumeIsQuiet({wakeOn:()=>true,dataDir,harness,sessionId});
+};
 
 /** The wake gate the resume destination calls: the owner's switch in the Store, then the per-binding gate for the row's route.
  *  Permits, caps, the window and every typed refusal are the Store ledger's (store.w2Effects.reserve), called by the destination. */

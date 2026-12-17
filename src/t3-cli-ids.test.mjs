@@ -21,10 +21,13 @@ const idle = '00000000-0000-4000-8000-0000000000b1', busy = '00000000-0000-4000-
 const root = mkdtempSync(join(tmpdir(), 't3-cli-ids-'));
 const commands = [], posted = new Map(), sockets = new Set();
 let wsConnections = 0, httpReads = 0;
+// The thread view lists the messages T3 has accepted only when a test turns this on; `settled` marks threads as settled.
+const view = { exposeMessages: false, settled: new Set() };
 
 const projection = id => ({ projection: {
-  thread: { id, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: null },
-  runs: [{ id: `run:${id}:1`, ordinal: 1, status: id === busy ? 'running' : 'completed' }], messages: [] } });
+  thread: { id, projectId: 'p1', title: 'T', archivedAt: null, deletedAt: null, settledAt: view.settled.has(id) ? '2026-01-01T00:00:00.000Z' : null },
+  runs: [{ id: `run:${id}:1`, ordinal: 1, status: id === busy ? 'running' : 'completed' }],
+  messages: view.exposeMessages ? [...posted.values()].filter(entry => entry.threadId === id).map(entry => ({ id: entry.messageId, role: 'user', runId: null, text: entry.text })) : [] } });
 const frame = value => {
   const body = Buffer.from(JSON.stringify(value));
   return Buffer.concat([body.length < 126 ? Buffer.from([0x82, body.length]) : Buffer.from([0x82, 126, body.length >> 8, body.length & 0xff]), body]);
@@ -60,7 +63,7 @@ server.on('upgrade', (req, socket) => {
     const rpc = JSON.parse(payload.toString('utf8'));
     commands.push(rpc.payload);
     // T3's own rule (docs/t3-wake-fence-r4.md finding 3): a seen command id returns the first receipt and posts nothing.
-    if (!posted.has(rpc.payload.commandId)) posted.set(rpc.payload.commandId, { sequence: posted.size + 1, text: rpc.payload.text });
+    if (!posted.has(rpc.payload.commandId)) posted.set(rpc.payload.commandId, { sequence: posted.size + 1, text: rpc.payload.text, threadId: rpc.payload.threadId, messageId: rpc.payload.messageId });
     socket.write(frame({ _tag: 'Exit', requestId: rpc.id, exit: { _tag: 'Success', value: { sequence: posted.get(rpc.payload.commandId).sequence } } }));
   });
 });
@@ -181,4 +184,50 @@ test('worker-tool idempotency_key: same scoped key gives same ids, different key
   assert.notEqual(otherKey.commandId, first.commandId);
   assert.notEqual(otherWorker.commandId, first.commandId);
   assert.equal(threadSendArgs({ thread: idle }).includes('--idempotency-key'), false, 'no key keeps prior behaviour');
+});
+
+test('R-076: a keyed send accepted before the thread settled is answered from the thread, not refused as settled', async () => {
+  const first = await send(idle, 'settle me', ['--idempotency-key', 'settle-key-1']);
+  view.exposeMessages = true; view.settled.add(idle);
+  try {
+    const before = commands.length;
+    const retry = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--if-busy', 'steer', '--idempotency-key', 'settle-key-1'], 'settle me');
+    assert.equal(retry.code, 0, JSON.stringify(retry.body));
+    assert.equal(retry.body.data.message.messageId, first.messageId, 'the accepted message is reported');
+    assert.equal(retry.body.data.receipt.replayed, true);
+    assert.equal(commands.length, before, 'nothing was dispatched, so no wake authorization was needed');
+    // New work on the settled thread is still gated.
+    const fresh = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--idempotency-key', 'settle-key-2'], 'something new');
+    assert.equal(fresh.body?.error?.code, 'THREAD_SETTLED');
+    assert.equal(commands.length, before);
+  } finally { view.exposeMessages = false; view.settled.clear(); }
+});
+
+test('R-077: the same key with another message or model selection is refused; the exact request still replays', async () => {
+  const first = await send(idle, 'original body', ['--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1']);
+  view.exposeMessages = true;
+  try {
+    const before = commands.length;
+    const changedText = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1'], 'a different body');
+    assert.equal(changedText.body?.error?.code, 'T3_IDEMPOTENCY_CONFLICT', JSON.stringify(changedText.body));
+    const changedModel = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm2'], 'original body');
+    assert.equal(changedModel.body?.error?.code, 'T3_IDEMPOTENCY_CONFLICT', JSON.stringify(changedModel.body));
+    assert.equal(commands.length, before, 'a refused reuse dispatches nothing');
+    const exact = await t3cli(['threads', 'send', '--thread', idle, '--stdin', '--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1'], 'original body');
+    assert.equal(exact.code, 0); assert.equal(exact.body.data.message.messageId, first.messageId);
+    assert.equal(commands.length, before);
+  } finally { view.exposeMessages = false; }
+  // The parameters are part of the ids, so another body under the same key never borrows the old command id.
+  const other = await send(idle, 'different body, key seen only by T3', ['--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1']);
+  assert.notEqual(other.commandId, first.commandId);
+});
+
+test('R-078: a --timeout beyond the documented bound, or too long to be a safe integer, is refused', async () => {
+  for (const value of ['9'.repeat(400), '99999999999999999999', String(24 * 60 * 60 + 1)]) {
+    const reads = httpReads;
+    const result = await t3cli(['threads', 'wait', '--thread', busy, '--timeout', value], '', 5000);
+    assert.equal(result.killed, false, `--timeout ${value.slice(0, 12)}… kept polling until killed`);
+    assert.equal(result.body?.error?.code, 'T3_USAGE');
+    assert.equal(httpReads, reads);
+  }
 });

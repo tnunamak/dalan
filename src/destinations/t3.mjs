@@ -151,7 +151,16 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 // The W2 gate (v3:61, 64): the owner's switches, quiet hours, presence and the ledger's caps, and `sending` made
                 // durable before T3 is called. A refusal ends this delivery with its typed reason; the result stays in the inbox.
                 let claimed=null;
-                if(ack&&ackLedger.has(ack)) { state='delivered'; reason='recovered from durable T3 acceptance acknowledgment'; }
+                if(ack&&ackLedger.has(ack)) {
+                  // R-070: T3 took this exact message earlier. Repair only that occurrence's W2 receipt if it was left `sending`; send nothing.
+                  let repaired={ok:true};
+                  if(STARTS_TURN.includes(item.kind)&&w2Wake?.settleAcknowledgedThread) {
+                    try { repaired=w2Wake.settleAcknowledgedThread({requestId:final.request_id,eventId:item.id,bodyDigest:createHash('sha256').update(finalMessage).digest('hex')}); }
+                    catch { repaired={ok:false}; }
+                  }
+                  if(repaired.ok) { state='delivered'; reason='recovered from durable T3 acceptance acknowledgment'; }
+                  else { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
+                }
                 else if(STARTS_TURN.includes(item.kind)&&(claimed=w2Wake.claimThread({requestId:final.request_id,eventId:item.id,threadId:final.thread_id,
                   kind:item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
                   bodyDigest:createHash('sha256').update(finalMessage).digest('hex'),submittedAt:final.created_at})).state!=='sending') {
@@ -166,8 +175,12 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                     // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
                     const resultDelivery=STARTS_TURN.includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
-                    settle('accepted');
-                    if(ack) ackLedger.record(ack); state='delivered';
+                    // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
+                    if(ack) ackLedger.record(ack);
+                    const settled=settle('accepted');
+                    if(settled.ok) state='delivered';
+                    else if(ack) { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
+                    else { state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 catch(error) {
                   const attempt=started.attempts+1;

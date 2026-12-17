@@ -172,13 +172,30 @@ const eventMarker = /^\[dot-bridge event ([^\]\s]+)\]/;
 // derived from the caller's --idempotency-key, else from the notice's event id and exact text, make a retry after an unconfirmed
 // send one message, not two (v3 T14: zero resends). The text is part of a notice's basis so another sender that copies the marker
 // cannot claim that notice's ids. A send with neither key nor marker has nothing stable to derive from and draws fresh ids.
-function sendIds(threadId, text, key) {
+// A keyed send binds a digest of its parameters (the text and the model selection) into its ids (R-077): the message id is
+// `dalan-message:<key part>:<parameter part>`, so the same key with other parameters is another id that shares the key part, and
+// the thread's own messages show that the key was already used for something else.
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+function sendIds(threadId, text, key, selection) {
   const event = key === undefined ? eventMarker.exec(text)?.[1] : undefined;
-  if (key === undefined && event === undefined) return { commandId: `dalan:${randomUUID()}`, messageId: `dalan-message:${randomUUID()}` };
-  const basis = key !== undefined ? ['key', threadId, key] : ['event', threadId, event, createHash('sha256').update(text).digest('hex')];
-  const digest = createHash('sha256').update(JSON.stringify(basis)).digest('hex');
-  return { commandId: `dalan:${digest}`, messageId: `dalan-message:${digest}` };
+  if (key === undefined && event === undefined) return { commandId: `dalan:${randomUUID()}`, messageId: `dalan-message:${randomUUID()}`, keyPrefix: null };
+  if (key !== undefined) {
+    const keyPart = sha256(JSON.stringify(['key', threadId, key])).slice(0, 32);
+    const params = sha256(JSON.stringify(['params', text, selection ?? null]));
+    return { commandId: `dalan:${sha256(JSON.stringify(['key', threadId, key, params]))}`, messageId: `dalan-message:${keyPart}:${params.slice(0, 32)}`, keyPrefix: `dalan-message:${keyPart}:` };
+  }
+  const digest = sha256(JSON.stringify(['event', threadId, event, sha256(text)]));
+  return { commandId: `dalan:${digest}`, messageId: `dalan-message:${digest}`, keyPrefix: null };
 }
+
+// A positive whole number of seconds within the documented bound, or null. A longer digit string would convert to Infinity or lose
+// precision, and an unbounded deadline is never reached.
+export const MAX_WAIT_SECONDS = 24 * 60 * 60;
+const waitSeconds = value => {
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
+  const seconds = Number(value);
+  return Number.isSafeInteger(seconds) && seconds <= MAX_WAIT_SECONDS ? seconds : null;
+};
 
 export async function run(argv, stdin = readStdin) {
   const { positional: [group, verb], flags } = parse(argv.filter(arg => arg !== '--json'));
@@ -201,10 +218,16 @@ export async function run(argv, stdin = readStdin) {
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
       if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+      const { commandId, messageId, keyPrefix } = sendIds(flags.thread, text, idempotencyKey, selection);
+      // An accepted exact request is looked up before any state gate (R-076): its answer is the past acceptance, whatever the thread
+      // has become since (settled, archived), and wake authorization applies only to work that is about to be dispatched. The same
+      // key on other parameters is refused, never answered with the old message's receipt (R-077).
+      const earlier = (projection.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
+      if (earlier.includes(messageId)) return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
+      if (keyPrefix && earlier.some(id => id.startsWith(keyPrefix))) throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
       const state = lifecycle(projection.thread);
       if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
       if (state === 'settled' && !flags['wake-settled']) throw new T3CliError('THREAD_SETTLED', 'thread is settled; pass --wake-settled to wake it');
-      const { commandId, messageId } = sendIds(flags.thread, text, idempotencyKey);
       const receipt = await dispatch(s, {
         type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
@@ -237,9 +260,10 @@ export async function run(argv, stdin = readStdin) {
     });
   }
   if (key === 'threads wait') {
-    // A non-numeric timeout would make the deadline NaN, and a NaN deadline is never reached.
-    if (flags.timeout !== undefined && (typeof flags.timeout !== 'string' || !/^[1-9][0-9]*$/.test(flags.timeout))) throw new T3CliError('T3_USAGE', 'threads wait: --timeout must be a positive whole number of seconds');
-    const timeoutMs = (count(flags.timeout) ?? 600) * 1000;
+    // A non-numeric or out-of-range timeout would make the deadline NaN or Infinity, and such a deadline is never reached.
+    const timeoutSeconds = flags.timeout === undefined ? 600 : waitSeconds(flags.timeout);
+    if (timeoutSeconds === null) throw new T3CliError('T3_USAGE', `threads wait: --timeout must be a whole number of seconds from 1 to ${MAX_WAIT_SECONDS}`);
+    const timeoutMs = timeoutSeconds * 1000;
     return withSession(async s => {
       const deadline = Date.now() + timeoutMs;
       for (;;) {

@@ -81,18 +81,26 @@ export async function revokeSession(command, baseDir, sessionId) {
 }
 
 export async function authenticatedRequest(origin, token, pathname, method = 'GET') {
-  const response = await fetch(new URL(pathname, origin), {
-    method,
-    headers: { authorization: `Bearer ${token}`, 'x-t3-orchestration-protocol': String(protocolVersion) },
-    signal: AbortSignal.timeout(10000),
-  });
+  // The thread read and the ticket request both come before dispatch, so a timeout or disconnect here, with no response at all or
+  // with a body that never arrives, sent nothing and is typed as such (R-083). Loss after dispatch starts is rpcRequest's, and stays uncertain.
+  let response;
+  try {
+    response = await fetch(new URL(pathname, origin), {
+      method,
+      headers: { authorization: `Bearer ${token}`, 'x-t3-orchestration-protocol': String(protocolVersion) },
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (error) {
+    throw new T3PreDispatchError(`T3 request failed before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'connection failed'})`, { cause: error });
+  }
   if(response.status===401) throw new T3PreDispatchAuthError('T3 rejected authentication before message dispatch');
   if (!response.ok) {
     let reason = null;
     try { reason = (await response.json())?.reason ?? null; } catch {}
     throw new T3PreDispatchError(`T3 read failed with HTTP ${response.status}${reason ? ` (${reason})` : ''}`, { status: response.status, reason });
   }
-  return response.json();
+  try { return await response.json(); }
+  catch (error) { throw new T3PreDispatchError(`T3 response did not arrive intact before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'unreadable'})`, { cause: error }); }
 }
 
 export function dispatchMode(projection) {

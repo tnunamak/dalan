@@ -94,7 +94,11 @@ export function scopedIdempotencyKey(key, context = {}) {
   return JSON.stringify(['t3_thread_send', context.worker ?? '', context.subject ?? '', context.claimId ?? context.claim_id ?? '', String(key)]);
 }
 
-export async function runT3Tool(name, a, context = {}) {
+// A wait's partial read needs at least this much of the budget left to be worth starting.
+const PARTIAL_READ_MIN_MS=1000, PARTIAL_READ_MAX_MS=20000;
+
+// `deps` lets a test stand in for the T3 call and the monotonic clock.
+export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monotonicMs=()=>performance.now()}={}) {
   switch(name) {
     case 't3_thread_list':
       return withIds(compactThreadList(await callT3(listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}))));
@@ -106,6 +110,9 @@ export async function runT3Tool(name, a, context = {}) {
       return withIds(await callT3(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
     case 't3_thread_wait': {
       const timeout=seconds(a.timeoutMs);
+      // One end-to-end deadline from here (R-082): session setup, the wait, its cleanup and the partial read all draw on it, and the
+      // partial read gets only what is left, never a fresh budget.
+      const startedMs=monotonicMs(), remainingMs=()=>Math.max(0,timeout*1000-(monotonicMs()-startedMs));
       // Reserve part of the caller's budget for CLI session setup before the
       // inner wait starts and for the partial read after it times out, so the
       // outer kill cannot fire before THREAD_WAIT_TIMEOUT and the fallback
@@ -113,12 +120,14 @@ export async function runT3Tool(name, a, context = {}) {
       // and session setup alone can exceed the old 5 s).
       const inner=timeout>30?timeout-25:Math.max(1,Math.ceil(timeout/2));
       try {
-        return withIds(await callT3(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
+        return withIds(await call(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
       } catch(error) {
         if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !(error.message??'').startsWith('T3 command timeout after ')) throw error;
         let partial=null, partialError=null;
-        try {
-          partial=await callT3(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:20000});
+        const left=remainingMs();
+        if(left<PARTIAL_READ_MIN_MS) partialError='no time was left in the wait budget for a partial read';
+        else try {
+          partial=await call(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:Math.min(PARTIAL_READ_MAX_MS,left)});
         } catch(readError) { partialError=readError.message??String(readError); }
         return withIds({still_running:true,timeout_seconds:timeout,partial,...(partialError?{partial_error:partialError}:{}),error:error.message});
       }

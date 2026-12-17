@@ -36,10 +36,13 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   });
   w.now+=1000;
   const sends=[], quieted=[];
-  const t3={fail:null};
+  const t3={fail:null,failSettle:0};
+  const acks=new Set(), ackLedger={key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),record:k=>acks.add(k)};
+  // `failSettle` makes the next N W2 settle writes throw, as a transient Store failure after T3 took the command.
+  const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
   const destStore={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,
     quietDelivery:(id,reason)=>quieted.push([id,reason]),holdDelivery:()=>assert.fail('not held')};
-  const destination=createT3Destination({store:destStore,...(withWake?{w2Wake:wake}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
+  const destination=createT3Destination({store:destStore,ackLedger,...(withWake?{w2Wake:gate}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
     inspectThread:async()=>({state:'active',generation}),
     callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
   let n=0;
@@ -229,4 +232,20 @@ test('a cap that is not a positive whole number is refused, by the bridge and by
   // dalan wake status shows the caps in force, from the bridge's policy.
   assert.deepEqual(wakeStatus({live:true,on:true,policy:{caps:{per_chain:3,per_binding_24h:5,per_owner_24h:12,source:{chain:'policy',binding24h:'policy',owner24h:'policy'}}}}).caps,
     {per_chain:3,per_session_24h:5,per_owner_24h:12,event_window_minutes:15,source:{chain:'policy',binding24h:'policy',owner24h:'policy'}});
+});
+
+test('R-070: T3 took the turn but the W2 write failed: the exact retry repairs that one occurrence and sends nothing', async t => {
+  const f=fixture(t);
+  const item=f.job();
+  f.t3.failSettle=1;
+  const first=await f.send(item,0);
+  assert.deepEqual([first.state,first.reason],['pending','T3 accepted; W2 receipt repair pending']);
+  assert.equal(f.sends.length,1); assert.equal(f.effect(item).state,'sending','the W2 occurrence is still sending');
+  const again=await f.send(item,1);
+  assert.equal(again.state,'delivered',JSON.stringify(again));
+  assert.equal(f.sends.length,1,'repair sends no second turn');
+  assert.equal(f.effect(item).state,'host_accepted');
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,1,'one occurrence, no new one');
+  // A second replay of a settled occurrence changes nothing.
+  assert.equal((await f.send(item,2)).state,'delivered'); assert.equal(f.sends.length,1);
 });

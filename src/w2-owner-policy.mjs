@@ -76,7 +76,9 @@ export function currentOwnerPolicy(db,owner) {
 }
 
 /** `caps` names any of chain, binding24h, owner24h (see POLICY_CAP_FIELDS). Each seal states the whole policy: a cap it does not
- *  name is not carried from the previous generation, as quiet intervals are not, and so reads the v3:476 default. */
+ *  name is not carried from the previous generation, as quiet intervals are not, and so reads the v3:476 default. So the reset is
+ *  never silent (R-039): when a cap the previous generation named returns to its default, the result says so in `reset_caps`
+ *  (cap -> the value it had), and the owner can seal again naming it. */
 export function sealOwnerPolicy(db,{owner,timeZone,quiet=DEFAULT_QUIET_INTERVALS,presenceRequired=DEFAULT_PRESENCE_REQUIRED,caps={},now}) {
   requireTransaction(db);
   if(typeof owner!=='string'||!OWNER.test(owner)||!NAT(now)) throw new Error('w2_owner_policy_invalid_input');
@@ -88,13 +90,15 @@ export function sealOwnerPolicy(db,{owner,timeZone,quiet=DEFAULT_QUIET_INTERVALS
     if(!Object.hasOwn(POLICY_CAP_FIELDS,cap)) return {ok:false,reason:'invalid_cap',cap};
     if(value!==undefined&&value!==null&&!POSITIVE(value)) return {ok:false,reason:'invalid_cap',cap};
   }
-  const generation=(currentOwnerPolicy(db,owner)?.generation??0)+1;
+  const previous=currentOwnerPolicy(db,owner);
+  const generation=(previous?.generation??0)+1;
+  const reset=Object.fromEntries(Object.keys(POLICY_CAP_FIELDS).filter(name=>POSITIVE(previous?.caps?.[name])&&!POSITIVE(caps[name])).map(name=>[name,previous.caps[name]]));
   const stored=quiet.map(({start,end})=>({start,end}));
   const cap=name=>POSITIVE(caps[name])?caps[name]:null;
   db.prepare(`INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,${Object.values(POLICY_CAP_FIELDS).join(',')})
     VALUES(?,?,?,?,?,?,?,?,?)`).run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now,
     ...Object.keys(POLICY_CAP_FIELDS).map(cap));
-  return {ok:true,generation};
+  return {ok:true,generation,...(Object.keys(reset).length?{reset_caps:reset,note:'A cap this seal did not name is back at its v3 default. Name every cap you want to keep: dalan wake policy --zone ... --max-per-chain N'}:{})};
 }
 
 /** Local minute-of-day of an actual instant under the zone's tzdata. Both folds of a repeated hour map to the same wall time,

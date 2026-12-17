@@ -228,22 +228,34 @@ export function markContinuationUsed(db,effects,{requestId}) {
     .filter(r=>markUsed(effects,r)).length;
 }
 
-/** Count one delivery attempt; false when this effect already had 3 in the last 15 minutes. */
+/** Count one delivery attempt; 0 when this occurrence already had 3 (in the last 15 minutes for the pre-reservation counter).
+ *  One occurrence, one count (R-073): attempts made before the effect had a ledger row sit in w2_host_attempts and attempts after it
+ *  in w2_attempts (which also carries the binding for the route share), so a row's count is the larger of the two. The caller writes
+ *  the ledger attempt for a failed start (deliverContinuation), including the last one, before it returns. */
 export function takeDeliveryAttempt(db,{effectKey,now}) {
   requireTransaction(db);
-  // Count in the binding-scoped ledger when an effect row exists (w2_attempts carries binding_id, so the route
-  // share and retry budget see pre-reserve failures too); before any reservation there is no row to bind to,
-  // so w2_host_attempts is the only durable counter. Returns the attempt number, or 0 when exhausted.
+  // Before any reservation there is no row to bind to, so w2_host_attempts is the only durable counter.
+  // Returns the attempt number, or 0 when exhausted.
+  const preRow=db.prepare('SELECT count(*) n FROM w2_host_attempts WHERE effect_key=? AND attempt_ms>?').get(effectKey,now-DELIVERY_WINDOW_MS).n;
   const row=effectRow(db,effectKey);
   if(row) {
     const made=db.prepare(`SELECT count(*) n FROM w2_attempts a JOIN w2_effects e ON e.effect_key=a.effect_key
       WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.action_kind=?`).get(row.owner_ref,row.request_id,row.event_id,row.action_kind).n;
-    return made>=DELIVERY_ATTEMPTS?0:made+1;
+    const total=Math.max(made,preRow);
+    return total>=DELIVERY_ATTEMPTS?0:total+1;
   }
-  const n=db.prepare('SELECT count(*) n FROM w2_host_attempts WHERE effect_key=? AND attempt_ms>?').get(effectKey,now-DELIVERY_WINDOW_MS).n;
-  if(n>=DELIVERY_ATTEMPTS) return 0;
+  if(preRow>=DELIVERY_ATTEMPTS) return 0;
   db.prepare('INSERT INTO w2_host_attempts VALUES(?,?)').run(effectKey,now);
-  return n+1;
+  return preRow+1;
+}
+
+/** Record that a start failed before the host accepted it, durably, under this occurrence's ledger counter. When that was the last
+ *  allowed attempt, also settle the reserved row as held: nothing more may start, and a later authorized call finds it so. */
+function recordFailedAttempt(db,effects,{effectKey,row,attempt,at,reason}) {
+  // Fill every attempt number up to this one: attempts made before the row existed are folded into the ledger counter here, so the
+  // ledger count is never behind the driver's and a call after the last attempt reads none remaining.
+  for(let n=1;n<=attempt;n++) db.prepare('INSERT OR IGNORE INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,row.binding_id,at);
+  if(attempt>=DELIVERY_ATTEMPTS) effects.transition(effectKey,'reserved','held',reason);
 }
 
 // --- the bridge-side driver: talks JSON lines to the installation runner over its stdio --------------------------------------
@@ -308,7 +320,11 @@ export async function deliverContinuation({store,effects,command,installation,ex
     const existing=effectRow(db,expectedKey);
     if(existing&&existing.state!=='reserved') return outcome(existing);
     const attempt=tx(()=>takeDeliveryAttempt(db,{effectKey:expectedKey,now:now()}));
-    if(!attempt) return {state:'held',reason:'inbox_only:delivery_attempts_exhausted'};
+    if(!attempt) {
+      // Out of attempts: a reserved row (older than the settling below) is closed now, so it stops counting as pending.
+      if(existing) tx(()=>effects.transition(expectedKey,'reserved','held','inbox_only:delivery_attempts_exhausted'));
+      return {state:'held',reason:'inbox_only:delivery_attempts_exhausted'};
+    }
     let nonce=null, credential=null, reserved=false, accepted=false;
     const {final}=await talk(command,['start','--effect-key',expectedKey,'--generation',String(generation),'--body-digest',bodyDigest,
       '--session',sessionId,'--stop-generation',stopGeneration,'--prompt',prompt,'--owner-exec',command.ownerExec],message=>{
@@ -361,12 +377,12 @@ export async function deliverContinuation({store,effects,command,installation,ex
       if(final?.stage==='not_observed'||final===null) {
         const why=String(final?.reason??final?.error??(final===null?'runner_died_before_reserve':'not_observed')).slice(0,120);
         const reason=/^(inbox_only|suppressed):/.test(why)?why:`inbox_only:host_${why}`;
+        // The attempt is durable before this returns, the last one included (R-073): a later call must not read an attempt remaining.
+        if(row) tx(()=>recordFailedAttempt(db,effects,{effectKey:expectedKey,row,attempt,at:now(),reason}));
         if(attempt>=DELIVERY_ATTEMPTS) return {state:'held',reason};
         const retryInMs=retryBackoffMs(attempt);
-        if(row) tx(()=>{ db.prepare('INSERT OR IGNORE INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)')
-            .run(expectedKey,attempt,row.binding_id,now());
-          db.prepare('UPDATE w2_effects SET next_attempt_ms=?,reason=? WHERE effect_key=? AND state=?')
-            .run(now()+retryInMs,reason,expectedKey,'reserved'); });
+        if(row) tx(()=>db.prepare('UPDATE w2_effects SET next_attempt_ms=?,reason=? WHERE effect_key=? AND state=?')
+          .run(now()+retryInMs,reason,expectedKey,'reserved'));
         return {state:'pending',reason,retryInMs};
       }
       if(!row) {
