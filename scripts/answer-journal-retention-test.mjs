@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {Store} from '../src/store.mjs';
 import {prepare,journalPath} from '../src/answer-journal.mjs';
-import {assertJournalAllowed,pruneExpiredAnswerJournals} from '../src/answer-journal-retention.mjs';
+import {assertJournalAllowed,pruneExpiredAnswerJournals,sweepAnswerJournalRetention} from '../src/answer-journal-retention.mjs';
 
 const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-'));
 const receiptsDir=path.join(root,'receipts');fs.mkdirSync(receiptsDir,{mode:0o700});
@@ -75,6 +75,26 @@ try {
   const alias=path.join(root,'receipts-alias');fs.symlinkSync(receiptsDir,alias,'dir');
   assert.ok(pruneExpiredAnswerJournals({store,receiptsDir:alias}).skipped.every(row=>row.reason==='unsafe_receipts_directory'));
   assert.equal(fs.existsSync(journalPath(receiptsDir,live,'Q')),true);
+
+  // M-170 (v3:495): the bridge sweep tombstones a protocol job whose retention passed while nothing read it, then
+  // prunes its journal. A job still inside its retention keeps its journal.
+  const unread='unread-expired-001',retained='unread-live-001';
+  submit(unread,now+100);submit(retained,now+100000);await save(unread);await save(retained);
+  now+=100;
+  assert.equal(store.db.prepare('SELECT 1 FROM job_retention_tombstones WHERE job=?').get(unread),undefined,'nothing read the job');
+  const swept=sweepAnswerJournalRetention({store,receiptsDir});
+  assert.deepEqual(swept.expired,[unread]);
+  assert.deepEqual(swept.failed,[]);
+  assert.ok(swept.pruned.includes(unread));
+  assert.equal(fs.existsSync(path.join(receiptsDir,unread+'.answers')),false);
+  assert.equal(fs.existsSync(journalPath(receiptsDir,retained,'Q')),true);
+  assert.throws(()=>assertJournalAllowed(store,unread),{code:'TOMBSTONE'});
+  assert.deepEqual(sweepAnswerJournalRetention({store,receiptsDir}).expired,[],'a second sweep tombstones nothing new');
+  // The bridge maintenance tick runs the sweep on its own receipts folder (read from the tick's source).
+  const server=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const fn=name=>{const at=server.indexOf(`function ${name}() {`);assert.ok(at>0,name);return server.slice(at,server.indexOf('\n}\n',at));};
+  assert.match(fn('maintain'),/sweepRetention\(\)/);
+  assert.match(fn('sweepRetention'),/sweepAnswerJournalRetention\(\{store,receiptsDir:path\.join\(dataDir,'receipts'\)\}\)/);
 
   // Run the actual command, replacing only HTTP transport in an isolated child.
   // No listening socket or live bridge: every unexpected route fails closed.

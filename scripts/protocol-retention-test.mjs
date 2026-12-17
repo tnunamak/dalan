@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
 import {defineProtocolRetentionInTransaction as define,assertProtocolAvailable as guard,
-  expireProtocolRetentionInTransaction as expire} from '../src/protocol-retention.mjs';
+  expireProtocolRetentionInTransaction as expire,expireDueProtocolRetention as sweep} from '../src/protocol-retention.mjs';
 import {createJobRetention} from '../src/job-retention.mjs';
 const dir=mkdtempSync(join(tmpdir(),'protocol-retention-')),file=join(dir,'isolated.sqlite');
 let now=1800000000000,store;
@@ -91,5 +91,18 @@ try {
   assert.equal(store.transaction(()=>define(store,'legacy')),null);
   assert.deepEqual(store.transaction(()=>expire(store,'legacy')),{deleted:false});
   assert.equal(tomb('legacy'),undefined);
+  // M-170 (v3:495): maintenance tombstones an expired protocol job that nothing reads again, through the same transition
+  // as a lazy read; a job inside its retention and a job whose policy conflicts are left as they are.
+  const idle='idle-expired',young='idle-young';submit(payload(idle,now+100));submit(payload(young,now+100000));
+  const idleAudit=audit(idle);now+=2000;
+  assert.equal(tomb(idle),undefined,'nothing read the job');
+  const swept=sweep(store);
+  assert.deepEqual(swept.expired,[idle]);
+  assert.deepEqual(swept.failed,[{job:wrong,reason:'retention_conflict'}],'a conflicting policy is reported, not tombstoned');
+  assert.equal(tomb(idle).native_status,'queued');assert.equal(tomb(idle).purge_pending,1);
+  assert.equal(tomb(young),undefined);
+  assert.equal(audit(idle),idleAudit,'the sweep invents no lifecycle fact');
+  assert.throws(()=>guard(store,idle),/TOMBSTONE/);
+  assert.deepEqual(sweep(store).expired,[]);
   console.log('PASS: native logical retention; native lookup/claim/submit guards and persistent policy');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

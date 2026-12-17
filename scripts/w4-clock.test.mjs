@@ -559,3 +559,79 @@ test('M-500: a clock table written before the suspend-inclusive anchor gains the
   assert.equal(clockRow(third).state, 'verified');
   third.db.close();
 });
+
+// v3:334 and v3:357 (DrainLoopSilentDeath): a stalled drain is a monitored service failure, not only a log line.
+const serviceIncidents = s => s.db.prepare("SELECT * FROM settlement_incidents WHERE kind='service' ORDER BY opened_at").all();
+test('M-066: a drain that stops verifying opens one service incident with its reason; a verified round closes it', () => {
+  const { store, c } = open({ maxDrainAgeMs: MIN, maxOldestDueAgeMs: MIN });
+  submit(store, 'stall');
+  const ok = store.settlement.drain();
+  assert.equal(ok.status, 'verified');
+  assert.equal(store.settlement.noteService(ok), null, 'a healthy drain opens nothing');
+  assert.deepEqual(serviceIncidents(store), []);
+  // Every round now aborts: an envelope fails its integrity check, so the whole transaction rolls back.
+  store.db.prepare("UPDATE settlement_envelopes SET due_ms=due_ms-1 WHERE request_id='stall'").run();
+  advance(c, 11 * MIN);
+  const failed = store.settlement.drain();
+  assert.equal(failed.status, 'unverified');
+  assert.equal(store.settlement.gate().status, 'held');
+  store.settlement.noteService(failed);
+  const [opened, ...extra] = serviceIncidents(store);
+  assert.deepEqual(extra, []);
+  assert.equal(opened.closed_at, null);
+  assert.match(opened.detail, /heartbeat|due/, 'the gate reason is recorded');
+  assert.match(opened.detail, /integrity/, 'the last drain error is recorded');
+  advance(c, 20 * SEC);
+  store.settlement.noteService(store.settlement.drain());
+  assert.equal(serviceIncidents(store).length, 1, 'a held gate keeps its one incident open');
+  // The incident follows the same notice, acknowledgement and escalation path as the other incidents.
+  const notice = store.settlement.pendingIncidentNotices().find(r => r.incident_id === opened.incident_id);
+  assert.equal(notice?.stage, 'notice');
+  assert.match(notice.message, /settlement_service_unverified/);
+  assert.doesNotMatch(notice.message, /held for repair/);
+  assert.equal(store.settlement.status().incidents.find(r => r.incident_id === opened.incident_id)?.kind, 'service');
+  // Repair: the round verifies and the gate qualifies again, so the interval is closed.
+  store.db.prepare("UPDATE settlement_envelopes SET due_ms=due_ms+1 WHERE request_id='stall'").run();
+  advance(c, 20 * SEC);
+  const repaired = store.settlement.drain();
+  assert.equal(repaired.status, 'verified');
+  store.settlement.noteService(repaired);
+  const [closed] = serviceIncidents(store);
+  assert.ok(closed.closed_at, 'the verified round closes the interval');
+  assert.ok(Date.parse(closed.closed_at) >= Date.parse(closed.opened_at));
+  store.db.close();
+});
+
+test('M-066: an incident table from before the service kind is rebuilt in place with its rows kept', () => {
+  const { store, file } = open();
+  store.settlement.drain();
+  store.db.exec(`DROP TABLE settlement_incidents; CREATE TABLE settlement_incidents(
+    incident_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('fault','clock','version')), detail TEXT,
+    opened_at TEXT NOT NULL, opened_boot TEXT, opened_mono_ms REAL,
+    noticed_at TEXT, reminded_at TEXT, escalated_at TEXT, escalation TEXT,
+    acked_at TEXT, acked_by TEXT, closed_at TEXT)`);
+  store.db.prepare("INSERT INTO settlement_incidents(incident_id,kind,detail,opened_at) VALUES('inc_old','clock','kept',?)").run(new Date().toISOString());
+  store.db.close();
+  const again = open({}, { file }).store;
+  assert.equal(again.db.prepare("SELECT detail FROM settlement_incidents WHERE incident_id='inc_old'").get().detail, 'kept');
+  again.db.prepare("INSERT INTO settlement_incidents(incident_id,kind,detail,opened_at) VALUES('inc_new','service','new',?)").run(new Date().toISOString());
+  assert.throws(() => again.db.prepare("INSERT INTO settlement_incidents(incident_id,kind,opened_at) VALUES('inc_bad','other',?)").run(new Date().toISOString()), /CHECK/);
+  again.db.close();
+  const third = open({}, { file }).store; // the rebuild is idempotent
+  assert.equal(third.db.prepare('SELECT count(*) n FROM settlement_incidents').get().n, 2);
+  third.db.close();
+});
+
+// The bridge maintenance tick (src/server.mjs maintain) runs the drain and reports its health. Read the tick's source:
+// starting the bridge is not needed to see the order.
+test('M-186 M-066: the maintenance tick drains before the sealing stop and reports drain health after each round', async () => {
+  const { readFileSync } = await import('node:fs');
+  const server = readFileSync(new URL('../src/server.mjs', import.meta.url), 'utf8');
+  const body = name => { const at = server.indexOf(`function ${name}() {`); return server.slice(at, server.indexOf('\n}\n', at)); };
+  const maintain = body('maintain');
+  const drain = maintain.indexOf('settleDeadlines()'), stop = maintain.indexOf('if(sealing())return;');
+  assert.ok(drain > 0 && stop > 0 && drain < stop, 'the deadline drain runs while the bridge is sealing');
+  assert.match(maintain.slice(0, drain), /restartPhase!=='sealed'/, 'but not once the sealed snapshot made the database read-only');
+  const settle = body('settleDeadlines');
+  assert.ok(settle.indexOf('store.settlement.noteService(round)') > settle.indexOf('store.settlement.drain()'));
+});

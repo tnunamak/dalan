@@ -50,3 +50,16 @@ export function assertProtocolAvailable(store,id) {
   // Outside a caller transaction expiry is committed before this throws.
   return component(store,b).assertAvailable(b);
 }
+// Bridge maintenance (v3:495, M-170): tombstone every protocol job whose retention passed, even one nothing reads again.
+// The same transition assertProtocolAvailable makes lazily; one job that cannot expire is reported and skipped.
+export function expireDueProtocolRetention(store) {
+  const due=store.db.prepare(`SELECT p.request_id job FROM protocol_jobs p JOIN job_retention_policy r ON r.job=p.request_id
+    WHERE r.retain_until<=? AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=p.request_id)
+    ORDER BY r.retain_until,p.request_id`).all(store.nowMs());
+  const expired=[],failed=[];
+  for(const {job} of due) {
+    try { if(store.transaction(()=>expireProtocolRetentionInTransaction(store,job)).deleted)expired.push(job); }
+    catch(error) { failed.push({job,reason:error?.code??String(error?.message).slice(0,200)}); }
+  }
+  return {expired,failed};
+}

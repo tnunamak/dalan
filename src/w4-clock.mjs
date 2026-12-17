@@ -44,6 +44,14 @@ export const W4_VERSION_SKEW_BURST = 4;
 // elapsed evidence proves. A wall clock behind its elapsed anchor is provably wrong and needs correction or attestation.
 const REQUALIFIABLE = new Set(['boot_changed', 'wall_ahead_elapsed']);
 
+// Incident kinds: a settlement fault, the authority clock, version skew, and the drain service itself (v3:334, v3:357
+// DrainLoopSilentDeath: a drain that stops verifying is a monitored failure, not only a log line).
+const incidentTable = name => `CREATE TABLE IF NOT EXISTS ${name}(
+  incident_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('fault','clock','version','service')), detail TEXT,
+  opened_at TEXT NOT NULL, opened_boot TEXT, opened_mono_ms REAL,
+  noticed_at TEXT, reminded_at TEXT, escalated_at TEXT, escalation TEXT,
+  acked_at TEXT, acked_by TEXT, closed_at TEXT
+)`;
 const schema = `
 CREATE TABLE IF NOT EXISTS settlement_clock(
   id INTEGER PRIMARY KEY CHECK(id=1),
@@ -58,17 +66,24 @@ CREATE TABLE IF NOT EXISTS settlement_profile(
   version_state TEXT NOT NULL CHECK(version_state IN ('verified','version_unverified')), since TEXT,
   skew_base_seq INTEGER NOT NULL DEFAULT 0, incident_id TEXT
 );
-CREATE TABLE IF NOT EXISTS settlement_incidents(
-  incident_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('fault','clock','version')), detail TEXT,
-  opened_at TEXT NOT NULL, opened_boot TEXT, opened_mono_ms REAL,
-  noticed_at TEXT, reminded_at TEXT, escalated_at TEXT, escalation TEXT,
-  acked_at TEXT, acked_by TEXT, closed_at TEXT
-);`;
+${incidentTable('settlement_incidents')};`;
 
 export function migrateSettlementClock(db) {
   db.exec(schema);
   // M-500: the suspend-inclusive anchor reading. NULL on rows written before it, or without the clock: the fallback rule.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('settlement_clock') WHERE name='anchor_susp_ms'").get()) db.exec('ALTER TABLE settlement_clock ADD COLUMN anchor_susp_ms REAL');
+  // M-066: a table written before the service kind keeps its rows; SQLite cannot widen a CHECK in place.
+  const incidents = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='settlement_incidents'").get().sql;
+  if (!incidents.includes("'service'")) {
+    db.exec('SAVEPOINT settlement_incident_kinds');
+    try {
+      db.exec(`${incidentTable('settlement_incidents_next')};
+        INSERT INTO settlement_incidents_next SELECT incident_id,kind,detail,opened_at,opened_boot,opened_mono_ms,noticed_at,reminded_at,
+          escalated_at,escalation,acked_at,acked_by,closed_at FROM settlement_incidents;
+        DROP TABLE settlement_incidents; ALTER TABLE settlement_incidents_next RENAME TO settlement_incidents;
+        RELEASE settlement_incident_kinds`);
+    } catch (error) { db.exec('ROLLBACK TO settlement_incident_kinds; RELEASE settlement_incident_kinds'); throw error; }
+  }
   db.prepare("INSERT OR IGNORE INTO settlement_profile(id,version_state,skew_base_seq) VALUES(1,'verified',0)").run();
 }
 
@@ -213,6 +228,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   function noticeText(r) {
     const what = r.kind === 'clock' ? `clock_unverified (${r.detail}): the bridge grants no new right until its clock is verified again`
       : r.kind === 'version' ? `settlement_version_unverified (${r.detail}): new intake and the deadline drain are paused`
+        : r.kind === 'service' ? `settlement_service_unverified (${r.detail}): the bridge cannot show it is settling job deadlines, so it admits no new job or claim until a drain round is verified`
         : `settlement_fault (${r.detail}): one obligation is held for repair; its reservation and fences stay held`;
     const ack = `Acknowledge with \`dalan settlement ack ${r.incident_id}\`.`;
     if (r.stage === 'notice') return { title: 'Dalan attention', message: `${what}. Incident ${r.incident_id}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:notice` };
@@ -270,6 +286,15 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
         db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?),closed_at=? WHERE incident_id=?').run(store.stamp(), by, store.stamp(), p.incident_id);
         return { status: 'verified' };
       });
+    },
+    // ---- drain service (v3:334: record the interval; the operator acknowledges, repairs or escalates) ----
+    // Called after each drain attempt. Opens one service incident when the gate is held and none is open; a verified
+    // round with the gate qualified again closes it. Writes only on a change, so a steady state costs one read.
+    noteService({ held, restored, detail }) {
+      const open = () => db.prepare("SELECT incident_id FROM settlement_incidents WHERE kind='service' AND closed_at IS NULL ORDER BY opened_at LIMIT 1").get();
+      if (held && !open()) return store.transaction(() => open()?.incident_id ?? openIncidentInTransaction('service', detail));
+      if (restored && open()) store.transaction(() => { let row; while ((row = open())) closeIncident(row.incident_id); });
+      return held ? open()?.incident_id ?? null : null;
     },
     // ---- incident service ----
     acknowledge(incidentId, by = 'operator') {
