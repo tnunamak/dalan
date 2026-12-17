@@ -242,7 +242,8 @@ export function readDelegatedResult(db,receipt) {
   // What a reader sees is the settled leg over the intake record, so a passed check reads as passed and
   // publication finds the per-check receipts (v3:48).
   const leg=obligations.find(({kind,operation_id,state,receipt:body})=>kind==='verification'&&operation_id===receipt+':verification'&&
-    state!=='open'&&body?.verification&&typeof body.verification==='object');
+    state!=='open'&&body?.verification&&typeof body.verification==='object'&&!Array.isArray(body.verification)&&
+    ['passed','failed','not_run'].includes(body.verification.state));
   if(leg) {
     fields.verification=withCheckEvidence(leg.receipt.verification);
     if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
