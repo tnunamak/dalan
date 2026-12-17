@@ -249,6 +249,28 @@ withFixture('W3-11 a base the requester named stays the publication base when th
   assert.equal(f.remoteBranches(), first.branch_ref);
 });
 
+test('CLI relationships refuses malformed and duplicate grants before the bridge call', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf("    case 'relationships': {");
+  const end = source.indexOf("\n    case '", start + 1);
+  assert.ok(start >= 0 && end > start);
+  const AsyncFunction = (async () => {}).constructor;
+  const invoke = new AsyncFunction('args', 'operator', 'request', 'cli', 'json',
+    'let result, plainOutput; switch (' + JSON.stringify('relationships') + ') { ' + source.slice(start, end) + ' } return result;');
+  const calls = [];
+  const run = (action, ...flags) => invoke([action, 'rel-fixture', ...flags], () => 'fixture',
+    async (...call) => { calls.push(call); return {}; }, 'dalan', false);
+  for (const grant of ['repo:owner/.', 'repo:owner/..', 'repo:owner/app.GIT', 'org:foo-', 'org:foo--bar', 'repo:foo--bar/app']) {
+    await assert.rejects(run('publish', '--grant', grant), /is not a grant/);
+  }
+  await assert.rejects(run('worker-push', '--grant', 'repo:Owner/App', '--grant', 'repo:owner/app'), /more than once/);
+  assert.deepEqual(calls, []);
+  await run('publish', '--grant', 'org:foo-bar', '--grant', 'repo:Owner/.config');
+  assert.deepEqual(calls[0][2].grant, ['org:foo-bar', 'repo:Owner/.config']);
+  await run('worker-push', '--revoke');
+  assert.equal(calls[1][2].grant, null);
+});
+
 test('publication show refuses an empty reply before the renderer can crash',async()=>{
   const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
   const start=src.indexOf("if(sub==='show') {",src.indexOf("case 'publication':"));

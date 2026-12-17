@@ -818,9 +818,15 @@ async function main() {
       else if((action==='publish'||action==='worker-push')&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant'))) {
         // A grant names an organization or one repository; a typo is refused here, before it reaches the bridge (R-223).
         const grants=extra[0]==='--revoke'?[]:extra.filter((_,i)=>i%2);
-        const badGrant=grants.find(g=>!/^(?:org:[A-Za-z0-9][A-Za-z0-9-]{0,38}|repo:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})$/.test(g));
+        const validOwner=name=>name.length<=39&&/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$(?![\s\S])/.test(name);
+        const badGrant=grants.find(g=>{
+          if(g.startsWith('org:')) return !validOwner(g.slice(4));
+          const m=/^repo:([^/]+)\/([A-Za-z0-9._-]{1,100})$(?![\s\S])/.exec(g);
+          return !m||!validOwner(m[1])||m[2]==='.'||m[2]==='..'||/\.git$/i.test(m[2]);
+        });
         if(badGrant!==undefined) throw Object.assign(new Error(`${JSON.stringify(badGrant)} is not a grant: a grant is org:NAME or repo:OWNER/NAME`),{fix:[`${cli} relationships ${action} ${relationshipId} --grant org:NAME`,`or ${cli} relationships ${action} ${relationshipId} --grant repo:OWNER/NAME`]});
-        const repeated=grants.find((g,i)=>grants.indexOf(g)!==i);
+        const normalized=grants.map(g=>g.toLowerCase());
+        const repeated=grants.find((g,i)=>normalized.indexOf(normalized[i])!==i);
         if(repeated!==undefined) throw Object.assign(new Error(`the grant ${repeated} is given more than once`),{fix:['name each grant once, then run the command again']});
         result=await request(`/relationships/${action}`,'POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:grants},headers);
       } else if(action==='end'&&relationshipId&&!extra.length) { result=await request('/relationships/end','POST',{relationship_id:relationshipId},headers); if(!json) { result=`ended ${relationshipId}: ${result.cancelled} queued job(s) cancelled, ${result.fenced} claimed job(s) fenced`+(result.held?.length?`; ${result.held.length} job(s) could not be stopped yet and stay pending:\n${result.held.map(h=>`  ${h.request_id} (${h.reason})`).join('\n')}\nThe owner was alerted. Settle them, then run dalan relationships end ${relationshipId} again.`:''); plainOutput=true; } }
