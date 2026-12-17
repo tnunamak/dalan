@@ -925,14 +925,14 @@ async function relayProgress(s, ctl, say, row) {
 let elicitationUnsupported = false;
 async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false } = {}) {
   const rid = ctl.pending.rid, receiptsDir = path.join(P.stateDir,'answers');
-  const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid)).questions ?? [];
+  const listQuestions = async () => (await call(`/questions?id=${encodeURIComponent(rid)}`, rid));
   // Read the question again before each step: the parent may take minutes, and meanwhile the job can finish, be claimed
   // again, or get the answer elsewhere. Only an open question of an open job under the current claim is live.
   const live = async questionId => {
-    const questions = await listQuestions(), row = await readRowOrThrow(rid);
-    return liveClaimQuestions(row, questions).find(question => question.question_id === questionId) ?? null;
+    const listed = await listQuestions(), row = await readRowOrThrow(rid);
+    return liveClaimQuestions(row, listed.questions ?? [], listed.bridge_time).find(question => question.question_id === questionId) ?? null;
   };
-  const questions = await listQuestions();
+  const questions = (await listQuestions()).questions ?? [];
   if (ctl.cancelled) return;
   for (const listed of questions) {
     const q = await live(listed.question_id);

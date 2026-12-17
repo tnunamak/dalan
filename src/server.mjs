@@ -3752,7 +3752,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(typeof body.enabled!=='boolean') throw new Error('enabled must be true or false');
       return json(res,200,{model_may_answer_clarifications:store.setModelClarificationOptIn(body.enabled).enabled});
     }
-    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,questions:store.ownerQuestions(requestId),...(store.advertisedQuestionLimit(requestId)?{question_limit:store.advertisedQuestionLimit(requestId)}:{}),...store.continuingAttribution(requestId)}); }
+    if(url.pathname==='/questions'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));adminOwner(req,requestId);return json(res,200,{request_id:requestId,bridge_time:store.stamp(),questions:store.ownerQuestions(requestId),...(store.advertisedQuestionLimit(requestId)?{question_limit:store.advertisedQuestionLimit(requestId)}:{}),...store.continuingAttribution(requestId)}); }
     if(url.pathname==='/tell'&&req.method==='POST') {
       const text=str(body.text,'text',4096);
       if(body.request_id!==undefined) {
