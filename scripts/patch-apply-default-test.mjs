@@ -955,3 +955,26 @@ test('native disposable Git produces the exact unsigned commit layout used for v
     }});
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
+
+test('classic branch protection alone protects the publication namespace (M-142)', () => {
+  const ghFor = classic => (args) => {
+    const route = args[1];
+    if (route === 'repos/fixture/repo') return 'public 1001 2002';
+    if (route === 'repos/fixture/repo/rules/branches/dalan/fixture') return '0';
+    if (route === 'repos/fixture/repo/branches/dalan/fixture/protection') {
+      if (classic === 'none') throw new Error('gh: Branch not protected (HTTP 404)');
+      if (classic === 'down') throw new Error('gh: HTTP 503');
+      return classic;
+    }
+    if (route === 'user') return 'fixture';
+    throw new Error('unexpected route ' + route);
+  };
+  const target = { repo: 'fixture/repo', branch: 'dalan/fixture' };
+  const protectedRead = readPublicationTarget(ghFor('7'), target);
+  assert.equal(protectedRead.classic_protection, true);
+  assert.equal(judgeTarget(protectedRead, { principal: 'fixture' }).code, 'protected_namespace');
+  const openRead = readPublicationTarget(ghFor('none'), target);
+  assert.equal(openRead.classic_protection, false);
+  assert.equal(judgeTarget(openRead, { principal: 'fixture' }), null);
+  assert.throws(() => readPublicationTarget(ghFor('down'), target), /503/);
+});

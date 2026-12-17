@@ -14,12 +14,22 @@ export function readPublicationTarget(gh, { repo, branch }) {
   const [visibility, repoId, ownerId, ...extra] = identity.split(/\s+/);
   // The rules that would apply to this exact branch name, from every ruleset that reaches it. The branch need not exist yet.
   const rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
+  // Classic branch protection is separate from rulesets and the rules read above cannot see it (v3:561).
+  // A protected reply is an object, so its length counts its keys; GitHub answers 404 when there is none.
+  let classic;
+  try {
+    classic = api(`repos/${repo}/branches/${branch}/protection`, 'length', 'read classic branch protection for the publication namespace');
+  } catch (error) {
+    if (!/\b404\b|branch not protected/i.test(String(error?.message ?? error))) throw error;
+    classic = '0';
+  }
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
   if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
+  if (!/^\d{1,6}$/.test(classic)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the classic branch protection for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
-  return { visibility, rules: Number(rules), login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  return { visibility, rules: Number(rules), classic_protection: Number(classic) > 0, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
@@ -29,6 +39,7 @@ export function judgeTarget(read, { baseline = null, principal }) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
   }
   if (read.rules > 0) return { code: 'protected_namespace', detail: read.rules + ' branch rule' + (read.rules === 1 ? '' : 's') + ' apply to the dalan/ branch namespace' };
+  if (read.classic_protection) return { code: 'protected_namespace', detail: 'classic branch protection applies to the dalan/ branch namespace' };
   // The repository is the one first read, by the forge's own IDs: a rename keeps them, a repository deleted and created again does not.
   if (baseline && (read.repo_id !== baseline.repo_id || read.owner_id !== baseline.owner_id)) {
     return { code: 'repository_identity_changed', detail: 'the repository or its owner is not the one first read (GitHub ID ' + baseline.repo_id + ' under owner ' + baseline.owner_id + ' became ' + read.repo_id + ' under ' + read.owner_id + ')' };
