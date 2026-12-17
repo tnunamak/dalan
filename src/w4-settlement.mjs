@@ -154,11 +154,10 @@ export function createSettlement(store, options = {}) {
     enabled: true, tenant: LOCAL_TENANT, budget: cfg.budget, maxHeartbeatAge: cfg.maxDrainAgeMs,
     maxDrainAge: cfg.maxDrainAgeMs, maxOldestDueAge: cfg.maxOldestDueAgeMs, elapsedGeneration: ELAPSED,
   });
-  // The gate arms at the first drain attempt. The bridge starts its drain at boot (server maintain), so a running bridge
-  // is always gated; a Store used as a library with no drain has no settlement service to check.
+  // The recovery gate arms at construction (M-465), so intake is held from open until the overdue backlog drains.
   let armed = false, lastAttemptTick = null, lastError = null, lastDrainTick = null;
   const meter = createDrainMeter(() => store.nowMs());
-  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: store.nowMs(), budget: cfg.budget, intervalMs: cfg.intervalMs });
+  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: store.nowMs(), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
   // The authority clock, incident service and version-skew pause (src/w4-clock.mjs).
   const clock = createSettlementClock(store, { uncertaintyMs: cfg.clockUncertaintyMs, elapsedWitness: cfg.elapsedWitness !== false });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
