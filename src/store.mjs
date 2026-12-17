@@ -4659,11 +4659,11 @@ export class Store {
       meaning:'The owner abandoned this run and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). Its grant has ended and it cannot take the job back. The job and its lane stay held and are not offered to another run.',
       remedy:(this.isProtocolJob(claim.request_id)
         ?'The job is requeued and its lane freed when a stop observer enrolled for this run reports that it stopped (observe_stop). '
-        :'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). ')+
+        :'The job is requeued and its lane freed when stop proof for the run is recorded, when the run releases the job itself, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). ')+
         'To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). Abandoning it again is the same decision.'}}
     :hold?{stop_unproved:{epoch:hold.epoch,held_at:hold.held_at,reason:hold.reason,fence_refused:hold.fence_refused,
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
-      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked; that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
+      remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). To give the job to a new run anyway, accepting that two runs may overlap, the owner retires this charge: dalan retire list (the retirement policy is off by default; see dalan retire policy show). An owner abandon is the same decision. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
   }
   get(id) {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
@@ -7507,7 +7507,7 @@ export class Store {
       if(a.status==='claimed') {
         const run=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id), why=`cancelled: ${reason??'no reason'}`;
         if(run&&this.stopUnprovedHold(id,run.claim_id)) charged=true;
-        else if(run&&this.fenceReleases(run)) this.recordFencedRecovery(run,why,actor);
+        else if(run&&this.expiredEpochReleasable(run)) this.recordFencedRecovery(run,why,actor);
         else if(run) { this.holdStopUnprovedInTransaction(run,why); charged=true; }
       }
       // Wake waiting workers only for a lane this cancel really frees.
