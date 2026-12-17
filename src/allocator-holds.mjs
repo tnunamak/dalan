@@ -136,7 +136,7 @@ export const allocatorHoldMethods={
     const clock=this.assessClock();
     const holds=this.openAllocatorHolds().map(h=>({id:h.id,pool:h.pool,realm:h.realm,capability:h.capability,issuer:h.issuer,authority:h.authority,
       since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':h.realm!==h.pool?'unenforced':'active',
-      ...(h.realm!==h.pool?{unenforced_reason:'realm_not_mapped: a worker\'s realm is its own name, so no grant path matches this realm'}:{})}));
+      ...(h.realm!==h.pool?{unenforced_reason:'pool_realm_mismatch: a worker\'s pool and realm are both its own name, so a hold whose pool differs from its realm matches no grant path'}:{})}));
     return {allocator_holds:holds,clock:{state:clock.verified?'trusted':clock.state==='draining'?'draining':'clock_unverified',
       ...(clock.verified?{}:{reason:clock.state==='draining'?'overdue_draining':clock.reason}),
       lower:clock.lower_ms===null?null:new Date(clock.lower_ms).toISOString(),source:'settlement.clock'}};
