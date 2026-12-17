@@ -65,9 +65,13 @@ test('accepted then unstarted loss is not a start; a lapsed lease does not make 
     const asker=store.claim(parked,'cli',subject,4,undefined,'dot',undefined,5);
     store.askQuestion(parked,asker.claim_id,'ask-one','Which finite fixture?',subject);
     time+=600000;
-    assert.equal(store.continuingQuestions(parked,owner)[0].state,'timed_out');
+    const parkedView=store.continuingQuestions(parked,owner)[0];
+    assert.equal(parkedView.state,'parked');
+    assert(parkedView.expires_at&&Date.parse(parkedView.expires_at)>time);
     store.releaseWorkerClaim(parked,asker.claim_id,asker.epoch,undefined,{subject});
+    assert.equal(store.continuingQuestions(parked,owner)[0].state,'parked');
     assert.equal(store.answerQuestion(parked,'ask-one','late but valid').answered,true);
+    assert.equal(store.continuingQuestions(parked,owner)[0].state,'input_ready');
     const successor=store.claim(parked,'cli-next',subject,4);
     assert.equal(store.consumeAnswer(parked,successor.claim_id,'ask-one',subject).answer,'late but valid');
   }finally{store.db.close();}
@@ -135,4 +139,30 @@ test('continuingEvents reads its page and projections in one transaction',()=>fi
     assert.equal(inTransaction,true);
     assert(feed.events.length>0);
   } finally {store.db.close();}
+}));
+
+test('the two-clarification cap counts distinct (job, question) pairs across a rooted chain',()=>fixture(file=>{
+  const store=new Store(file);
+  const root='fixture_chain_root', next='fixture_chain_next';
+  try{
+    store.submit(payload(root),none,null,owner);
+    let grant=store.claim(root,'cli',subject,4);
+    store.askQuestion(root,grant.claim_id,'q1','First?',subject);
+    store.releaseWorkerClaim(root,grant.claim_id,grant.epoch,undefined,{subject});
+    store.answerQuestion(root,'q1','one');
+    grant=store.claim(root,'cli',subject,4);
+    store.consumeAnswer(root,grant.claim_id,'q1',subject);
+    store.askQuestion(root,grant.claim_id,'q2','Second?',subject);
+    store.releaseWorkerClaim(root,grant.claim_id,grant.epoch,undefined,{subject});
+    store.answerQuestion(root,'q2','two');
+    grant=store.claim(root,'cli',subject,4);
+    store.consumeAnswer(root,grant.claim_id,'q2',subject);
+    store.finish(root,grant.claim_id,'completed','done','done',subject);
+    store.submit(payload(next),{mode:'none'},null,owner,false,null,'normal',null,payload(next),null,undefined,'none','none',
+      null,null,next,null,null,null,null,null,null,{prior_id:root,prior_token:owner});
+    assert.deepEqual(store.questionLimit(next),{limit:2,used:2,remaining:0});
+    const followGrant=store.claim(next,'cli',subject,4);
+    // Reusing q1 with new text on a later job of the chain is a third clarification, not a replay.
+    assert.throws(()=>store.askQuestion(next,followGrant.claim_id,'q1','A new question reusing the id?',subject),/two clarifications/);
+  }finally{store.db.close();}
 }));

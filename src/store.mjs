@@ -4925,9 +4925,15 @@ export class Store {
     return this.questions(id).map(q=>{
       const declined=this.db.prepare('SELECT 1 FROM continuing_question_declines WHERE request_id=? AND question_id=?').get(id,q.question_id);
       const same=claim&&claim.epoch===q.epoch&&claim.claim_id===q.claim_id;
+      // A parked question outlives its asking claim and stays answerable until its own expiry, so the park
+      // decides the state before the current claim does (which would read timed_out, then closed).
+      const park=parkFor(this.db,id,q.question_id);
+      const parkState=!park?null:park.state==='parked'&&this.nowMs()>=park.expires_ms?'expired':park.state;
       return {question_id:q.question_id,epoch:q.epoch,attempt_id:attemptRef(id,q.epoch,q.claim_id),
-        purpose:q.purpose??'clarification',state:declined?'declined':q.answered_at?'answered':job?.status!=='claimed'?'closed':!same?'superseded':
-          this.leaseExpired(claim)?'timed_out':claim.state==='active'?'open':'superseded',consumed:!!q.consumed_at};
+        purpose:q.purpose??'clarification',state:declined?'declined':parkState&&parkState!=='consumed'?parkState:q.answered_at?'answered':job?.status!=='claimed'?'closed':!same?'superseded':
+          this.leaseExpired(claim)?'timed_out':claim.state==='active'?'open':'superseded',
+        ...(park&&['parked','input_ready','expired'].includes(parkState)?{expires_at:new Date(park.expires_ms).toISOString()}:{}),
+        consumed:!!q.consumed_at};
     });
   }
   declineContinuingQuestion(id,ownerToken,questionId) { return this.inTransaction(()=>{
@@ -5172,9 +5178,10 @@ export class Store {
     for(const {question_id,claim_id,epoch} of open)
       continuingEvent(this.db,id,'question_retired',at,{claim_id,epoch},'question:retire:'+question_id);
   }
-  // The rooted chain of a job and the distinct clarification ids it has used. Each accepted correction or follow-up has one durable
-  // predecessor, so every issued clarification on that root counts, even across a sibling or regrant. The same id asked again on a
-  // later job of the chain is one clarification (v3 SOUND P3-3/P3-4: two DISTINCT clarifications per rooted chain).
+  // The rooted chain of a job and the distinct clarifications it has used, counted as (request_id, question_id)
+  // pairs. Each accepted correction or follow-up has one durable predecessor, so every issued clarification on
+  // that root counts, even across a sibling or regrant. Reusing an id on a later job of the chain is a new
+  // clarification, not a replay of the earlier one (two DISTINCT clarifications per rooted chain).
   clarificationChain(id) {
     const roots=this.db.prepare(`WITH RECURSIVE ancestors(id) AS (
         VALUES(?) UNION
@@ -5186,19 +5193,19 @@ export class Store {
         AND NOT EXISTS (SELECT 1 FROM job_follows f WHERE f.request_id=a.id)
       LIMIT 2`).all(id);
     if(roots.length!==1) throw questionError('question_chain_unavailable','the clarification chain has no unique root');
-    const ids=this.db.prepare(`WITH RECURSIVE chain(id) AS (
+    const pairs=this.db.prepare(`WITH RECURSIVE chain(id) AS (
         VALUES(?) UNION
         SELECT r.request_id FROM job_revisions r JOIN chain c ON r.prior_id=c.id UNION
         SELECT f.request_id FROM job_follows f JOIN chain c ON f.prior_id=c.id
       )
-      SELECT DISTINCT q.question_id FROM chain c JOIN job_questions q ON q.request_id=c.id
-      WHERE q.purpose='clarification' ORDER BY q.question_id`).all(roots[0].id).map(r=>r.question_id);
-    return {root:roots[0].id,ids};
+      SELECT DISTINCT q.request_id,q.question_id FROM chain c JOIN job_questions q ON q.request_id=c.id
+      WHERE q.purpose='clarification' ORDER BY q.request_id,q.question_id`).all(roots[0].id);
+    return {root:roots[0].id,ids:pairs.map(pair=>pair.question_id),pairs};
   }
   /** The one count the refusal and every advertised figure use: {limit,used,remaining} for this job's rooted chain. */
   questionLimit(id) {
-    const {ids}=this.clarificationChain(id);
-    return {limit:CLARIFICATION_LIMIT,used:ids.length,remaining:Math.max(0,CLARIFICATION_LIMIT-ids.length)};
+    const {pairs}=this.clarificationChain(id);
+    return {limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:Math.max(0,CLARIFICATION_LIMIT-pairs.length)};
   }
   /** True when a question asked by this worker on this job parks it (v3 W2.3). Pull-queue work, protocol jobs and in-claim relay workers keep the question in their claim. */
   questionParksJob(id,worker) { return !this.isProtocolJob(id)&&!this.pullQueue.row(id)&&!this.inClaimQuestionWorkers.has(worker); }
@@ -5211,11 +5218,15 @@ export class Store {
     try { this.assertOrdinaryQuestionBudget(id,`decision-probe-${id}`); } catch { return false; }
     return true;
   }
-  assertOrdinaryQuestionBudget(id,questionId) {
-    const {ids}=this.clarificationChain(id);
-    if(!ids.includes(questionId)&&ids.length>=CLARIFICATION_LIMIT)
-      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its two clarifications (limit ${CLARIFICATION_LIMIT}, used ${ids.length}, remaining 0)`),
-        {question_limit:{limit:CLARIFICATION_LIMIT,used:ids.length,remaining:0}});
+  assertOrdinaryQuestionBudget(id,questionId,text=null) {
+    const {pairs}=this.clarificationChain(id);
+    // Only the same (job, question_id) pair with the same text is a replay; the same id on another job of
+    // the chain, or with new text, is a fresh clarification and counts against the cap.
+    const replay=pairs.some(pair=>pair.request_id===id&&pair.question_id===questionId)&&
+      (text===null||this.db.prepare('SELECT text FROM job_questions WHERE request_id=? AND question_id=?').get(id,questionId)?.text===text);
+    if(!replay&&pairs.length>=CLARIFICATION_LIMIT)
+      throw Object.assign(questionError('question_limit_reached',`this job chain has already used its two clarifications (limit ${CLARIFICATION_LIMIT}, used ${pairs.length}, remaining 0)`),
+        {question_limit:{limit:CLARIFICATION_LIMIT,used:pairs.length,remaining:0}});
   }
   /** The advertised figure for an ordinary job; a protocol job has no clarification cap. */
   advertisedQuestionLimit(id) { return this.isProtocolJob(id)?null:this.questionLimit(id); }
@@ -7194,7 +7205,7 @@ export class Store {
         return {recorded:true,question_id:question.questionId,duplicate:true};
       }
       if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification')
-        this.assertOrdinaryQuestionBudget(id,question.questionId);
+        this.assertOrdinaryQuestionBudget(id,question.questionId,question.text);
       if(!this.isProtocolJob(id)&&(question.purpose??'clarification')==='clarification'&&
         this.db.prepare(`SELECT 1 FROM job_questions q
           LEFT JOIN continuing_question_declines d USING (request_id,question_id)
