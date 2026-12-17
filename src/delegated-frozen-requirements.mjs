@@ -89,7 +89,7 @@ export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
   if(publication!=='branch'&&publication!=='draft') return;
   if(pinnedBaseRef(assignment)!==undefined||(typeof ownerPrBase==='string'&&validPrBase(ownerPrBase))) return;
   // An owner binding that exists but is not one valid branch name is the owner's to fix: say so, rather than "this job names none".
-  if(ownerPrBase!==undefined&&ownerPrBase!==null&&ownerPrBase!=='')
+  if(ownerPrBase!==undefined&&ownerPrBase!==null)
     throw Object.assign(refuse('publication_binding_unavailable',`publication ${publication} needs a target branch, and the owner binding pr_base in steward.json (${JSON.stringify(String(ownerPrBase).slice(0,60))}) is not one valid branch name; Dalan never targets the repository's default branch on its own, so the job was not admitted`),{fix:OWNER_BINDING_INVALID_FIX});
   throw Object.assign(refuse('publication_binding_unavailable',`publication ${publication} needs a target branch, and this job names none; Dalan never targets the repository's default branch on its own, so the job was not admitted`),{fix:PUBLICATION_TARGET_FIX});
 }
