@@ -65,7 +65,7 @@ function cancelledComputeEvidence(db) {
   const unknown = { state: 'unverified', scope: 'bridge' };
   if (!['request_id', 'status', 'stop_verified'].every(name => checkColumns.has(name))) return () => unknown;
   const checks = db.prepare(`SELECT COUNT(*) AS total, SUM(CASE
-    WHEN status IN ('completed','failed','cancelled') AND stop_verified=1 THEN 0 ELSE 1 END) AS unverified
+    WHEN status IN ('completed','failed','cancelled','busy','interrupted','skipped') AND stop_verified=1 THEN 0 ELSE 1 END) AS unverified
     FROM check_jobs WHERE request_id=?`);
   const receiptColumns = columns('offer_withdraw_receipts'), assignmentColumns = columns('assignments');
   const withdrawal = ['request_id', 'owner_digest', 'receipt'].every(name => receiptColumns.has(name)) && assignmentColumns.has('owner_hash')
