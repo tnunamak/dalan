@@ -325,7 +325,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           // changed, is refused with a typed reason; the effect and the inbox result are left as they were.
           if(!store.w2Effects.markSending(claimed.effectKey,{fence:claimed.fence})) {
             const why=store.w2Effects.sendRefusal(claimed.effectKey,undefined,{fence:claimed.fence});
-            return {state:'refused',reason:FENCE_REFUSALS.includes(why)?`inbox_only:${why}`:'inbox_only:window_expired'};
+            return {state:'refused',reason:typedReason(why)};
           }
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
