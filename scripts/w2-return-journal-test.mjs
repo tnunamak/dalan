@@ -374,10 +374,18 @@ test('explicit W2 retention consent never weakens or resubmits the saved origina
   assert.deepEqual(opted.payload.w2_return,chosen.w2_return);
   assert.equal(opted.payload.command_key,chosen.command_key);
   assert.equal(w2SubmitEnvelope('/submit-preview',request,resumed).path,'/owner/v1/job/preview-w2');
-  assert.equal(w2SubmitEnvelope('/admission?id='+id,null,resumed).payload,null);
+  assert.throws(()=>w2SubmitEnvelope('/admission?id='+id,null,resumed),
+    error=>error.local_code==='w2_submit_receipt_conflict','W2 consent is never silently dropped on another path');
+  assert.throws(()=>w2SubmitEnvelope('/submit',{...request,caller_waiting:true},resumed),
+    /while the caller is waiting/u,'a waiting caller is told about waiting, not delivery');
   const accepted={request_id:id,w2_return:{state:'pending',
     horizon:{kind:'owner-report',seconds:Number(shorter),minimum_seconds:Number(required)}}};
   assert.doesNotThrow(()=>assertW2SubmitReceipt(chosen,accepted));
+  for(const state of ['admitted','gap','terminal'])
+    assert.doesNotThrow(()=>assertW2SubmitReceipt(chosen,
+      {...accepted,w2_return:{...accepted.w2_return,state}}),'lost-reply replay accepts later state '+state);
+  assert.throws(()=>assertW2SubmitReceipt(chosen,
+    {...accepted,w2_return:{...accepted.w2_return,state:'not_requested'}}),/exact W2 submit receipt/u);
   assert.throws(()=>assertW2SubmitReceipt(chosen,{request_id:id}),/exact W2 submit receipt/u);
   assert.throws(()=>assertW2SubmitReceipt(chosen,{...accepted,w2_return:{...accepted.w2_return,
     horizon:{...accepted.w2_return.horizon,seconds:60}}}),/exact W2 submit receipt/u);

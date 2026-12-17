@@ -217,7 +217,7 @@ function matchesOriginalAdmission(row,id,{requireDerivedKey=false}={}) {
     if(requireDerivedKey&&row.key_digest!==createHash('sha256').update(consent.command_key).digest('hex'))return false;
     const receipt=JSON.parse(row.receipt);
     if(receipt?.duplicate!==false)return false;
-    assertW2SubmitReceipt(consent,receipt);
+    assertW2SubmitReceipt(consent,receipt,{allowLaterStates:false}); // admission proof is the original pending receipt only
     return true;
   } catch {return false;}
 }

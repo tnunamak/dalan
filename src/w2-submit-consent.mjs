@@ -51,21 +51,38 @@ export function reconcileW2SubmitConsent(requestId,requested,saved) {
   return prior;
 }
 
-function ordinary(payload) {
+function ordinaryFailure(payload) {
+  if(!payload||typeof payload!=='object')
+    return 'W2 return requires an ordinary read-only submission';
+  if(payload.caller_waiting)
+    return 'W2 return cannot be used while the caller is waiting for the result; submit without waiting, or drop the W2 retention flags';
+  if(Object.hasOwn(payload,'delivery')&&payload.delivery!=='none')
+    return 'W2 return requires no delivery on an ordinary read-only submission; remove the delivery destination, or drop the W2 retention flags';
+  if(payload.assignment?.execution_scope!=='read-only')
+    return 'W2 return requires a read-only execution scope; change the scope, or drop the W2 retention flags';
+  if(payload.assignment?.paged_read_scope)
+    return 'W2 return cannot be combined with a paged read scope; remove the paged read scope, or drop the W2 retention flags';
+  if(payload.assignment&&Object.hasOwn(payload.assignment,'protocol'))
+    return 'W2 return cannot be combined with a continuing-work protocol; remove the protocol, or drop the W2 retention flags';
+  if(payload.review)
+    return 'W2 return cannot be combined with a review submission; submit without review, or drop the W2 retention flags';
   const forbidden=['routing','tools','revises','follows','supersedes','subagent_id','continuing_worker_selection'];
-  return !!payload&&(!Object.hasOwn(payload,'delivery')||payload.delivery==='none')&&
-    payload.assignment?.execution_scope==='read-only'&&!payload.assignment.paged_read_scope&&
-    !Object.hasOwn(payload.assignment,'protocol')&&!payload.caller_waiting&&!payload.review&&
-    !forbidden.some(key=>Object.hasOwn(payload,key));
+  const key=forbidden.find(name=>Object.hasOwn(payload,name));
+  if(key)return 'W2 return cannot be combined with '+key+' (continuing-work scope); remove it, or drop the W2 retention flags';
+  return null;
 }
 
+function ordinary(payload) {return ordinaryFailure(payload)===null;}
+
 export function assertW2OrdinarySubmission(payload) {
-  if(!ordinary(payload))throw new Error('W2 return requires an ordinary read-only submission with no delivery or continuing-work scope');
+  const failure=ordinaryFailure(payload);
+  if(failure)throw new Error(failure);
 }
 
 /** New and retried W2 commands use explicit versioned selectors an older daemon cannot silently downgrade. */
 export function w2SubmitEnvelope(path,payload,intent) {
-  if(!intent||(path!=='/submit'&&path!=='/submit-preview'))return {path,payload};
+  if(!intent)return {path,payload};
+  if(path!=='/submit'&&path!=='/submit-preview')throw conflict(); // Never silently drop W2 consent on another path.
   checkedIntent(payload?.assignment?.request_id,intent);
   assertW2OrdinarySubmission(payload);
   if(Object.hasOwn(payload,'w2_return')||Object.hasOwn(payload,'command_key'))throw conflict();
@@ -80,9 +97,10 @@ export function assertW2PrivateSubmission(payload) {
     command_key:payload.command_key,w2_return:payload.w2_return});
 }
 
-export function assertW2SubmitReceipt(intent,reply) {
+export function assertW2SubmitReceipt(intent,reply,{allowLaterStates=true}={}) {
   const selected=normalizeW2Horizon(intent.w2_return), returned=reply?.w2_return;
-  if(reply?.request_id!==intent.request_id||returned?.state!=='pending'||
+  const states=allowLaterStates?['pending','admitted','gap','terminal']:['pending'];
+  if(reply?.request_id!==intent.request_id||!states.includes(returned?.state)||
     !exact(returned.horizon,['kind','seconds','minimum_seconds'])||
     returned.horizon.kind!==selected.kind||returned.horizon.seconds!==selected.seconds||
     returned.horizon.minimum_seconds!==selected.minimum_seconds) {
