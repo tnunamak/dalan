@@ -22,8 +22,12 @@ export async function checkResponse(work, running, {
 }
 
 // A refused/skipped tool call is diagnostic activity, not executed work.
+// Only an executed check counts: a busy host and a failure before the check
+// started ran nothing, so they are diagnostic too.
 export function skippedCheckActivity(tool,result) {
   if (tool!=='run_check') return null;
   if (result?.status==='capability_not_available') return 'capability_not_available';
+  if (result?.status==='busy'||result?.reason==='check_busy'||result?.check_busy===true) return 'check_busy';
+  if (result?.outcome==='not_run'||result?.phase==='not_started') return 'check_not_run';
   return result?.skipped===true ? 'check_skipped' : null;
 }
