@@ -1208,9 +1208,9 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   const advertiseTasks = tasksMode === 'negotiated' ? hasTasks : offersTasks;
   const missingTasks = () => offersTasks
     ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
-    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
+    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.', { requiredCapabilities: TASKS_CAPABILITIES, reason: 'requester_profile_tasks_off' });
   try {
-    if (taskMethods.has(method) && modern) {
+    if (taskMethods.has(method)) {
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
     }
     switch (method) {

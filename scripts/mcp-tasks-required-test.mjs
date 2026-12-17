@@ -43,10 +43,21 @@ test('a profile that never offers Tasks refuses with the explicit ordinary-tool 
       const r=await call('tools/call',{...requireTasks('dalan_work_offer'),_meta:meta(caps)});
       assert.equal(r.error.code,-32021,row.id);
       assert.match(r.error.message,/dalan_submit and dalan_wait or dalan_result/);
-      assert.equal(r.error.data,undefined);
+      assert.deepEqual(r.error.data.requiredCapabilities,CAPABILITIES,row.id);
+      assert.equal(r.error.data.reason,'requester_profile_tasks_off',row.id);
     }
     assert.equal(created.length,0,row.id);
   }
+});
+
+test('legacy session: task methods get the typed -32021 refusal, not method not found',async()=>{
+  const {created,call}=route();
+  for(const method of ['tasks/get','tasks/update','tasks/cancel']){
+    const r=await call(method,{taskId:'x'});
+    assert.equal(r.error.code,-32021,method);
+    assert.deepEqual(r.error.data.requiredCapabilities,CAPABILITIES,method);
+  }
+  assert.equal(created.length,0);
 });
 
 test('negotiated Tasks: ordinary tools never silently stand in for dalan_delegate',async()=>{
