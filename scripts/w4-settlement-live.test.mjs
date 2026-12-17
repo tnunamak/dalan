@@ -304,6 +304,37 @@ test('AttestUnableReplayAfterReconcileIsNoLongerANonResolution', () => {
   store.db.close();
 });
 
+test('ReconcileClosesFaultIncidentAndAttestUnableOnlyAcknowledgesIt', () => {
+  const incident = s => s.db.prepare("SELECT i.* FROM settlement_incidents i JOIN settlement_faults f ON f.incident_id=i.incident_id WHERE f.request_id='held'").get();
+  { // attest-unable acknowledges (stops paging) but leaves the incident open; reconcile then closes it.
+    const { store, original } = repairHeldBridge();
+    assert.equal(incident(store).acked_at, null); assert.equal(incident(store).closed_at, null);
+    store.settlement.attestUnable('held', 'operator');
+    assert.ok(incident(store).acked_at, 'attest-unable acknowledges the fault incident');
+    assert.equal(incident(store).acked_by, 'operator');
+    assert.equal(incident(store).closed_at, null, 'attest-unable leaves the incident open');
+    assert.equal(store.settlement.pendingIncidentNotices().filter(n => n.incident_id === incident(store).incident_id).length, 0,
+      'an acknowledged incident no longer pages');
+    assert.ok(store.settlement.status().incidents.some(i => i.incident_id === incident(store).incident_id && i.acknowledged),
+      'the still-open incident remains visible in status');
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    store.settlement.reconcile('held', 'operator');
+    assert.ok(incident(store).closed_at, 'reconcile closes the fault incident');
+    assert.equal(store.settlement.status().incidents.some(i => i.incident_id === incident(store).incident_id), false,
+      'a repaired row no longer lists an open incident');
+    store.db.close();
+  }
+  { // reconcile without a prior ack both acknowledges and closes.
+    const { store, original } = repairHeldBridge();
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    store.settlement.reconcile('held', 'operator');
+    assert.ok(incident(store).acked_at, 'reconcile acknowledges the fault incident');
+    assert.ok(incident(store).closed_at, 'reconcile closes the fault incident');
+    assert.equal(store.settlement.pendingIncidentNotices().length, 0, 'no reminder or escalation for a repaired row');
+    store.db.close();
+  }
+});
+
 test('IsolatedRowAndAttestationSurviveRestart', () => {
   const { store, file } = repairHeldBridge();
   store.settlement.attestUnable('held', 'operator');

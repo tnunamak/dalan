@@ -603,8 +603,13 @@ export function createSettlement(store, options = {}) {
       return store.transaction(() => {
         const existing = row(requestId);
         const replay = existing ? receiptFor(existing.seq, 'reconcile') : null;
-        if (replay) return { ...replay, state: existing.state, outcome: existing.outcome };
-        const { e } = heldEnvelope(requestId);
+        if (replay) {
+          // Heal a fault reconciled before its incident was closed: the repair receipt ends the fault.
+          db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?),closed_at=coalesce(closed_at,?) WHERE incident_id=(SELECT incident_id FROM settlement_faults WHERE seq=?)')
+            .run(store.stamp(), String(by ?? 'operator'), store.stamp(), existing.seq);
+          return { ...replay, state: existing.state, outcome: existing.outcome };
+        }
+        const { e, fault } = heldEnvelope(requestId);
         const { proof } = verifyOriginal(e);
         const ended = [];
         try { settleNormally(e, ended); } catch (error) {
@@ -615,6 +620,10 @@ export function createSettlement(store, options = {}) {
         if (after?.state !== 'settled' || after.outcome == null)
           throw typed('settlement_repair_unreadable', `Job ${requestId} did not settle under its normal disposition, so it stays held for repair and keeps its charge.`);
         const recorded = recordReceipt(e.seq, 'reconcile', requestId, by, after.outcome, proof);
+        // The repair receipt is the end of this fault: acknowledge and close its incident in the same
+        // transaction, so reminders/escalation stop and status no longer lists it open.
+        db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?),closed_at=coalesce(closed_at,?) WHERE incident_id=?')
+          .run(store.stamp(), String(by ?? 'operator'), store.stamp(), fault.incident_id);
         if (recorded.replay) return { ...recorded.receipt, state: after.state, outcome: after.outcome };
         return { ...recorded.receipt, state: after.state, outcome: after.outcome, ended };
       });
@@ -626,9 +635,17 @@ export function createSettlement(store, options = {}) {
         const existing = row(requestId);
         const replay = existing ? receiptFor(existing.seq, 'attest-unable') : null;
         // A replay after a later reconcile reports the row as it is now: no longer an open non-resolution.
-        if (replay) return { ...replay, administrative_non_resolution: existing.state === 'isolated', state: existing.state, outcome: existing.outcome };
-        const { e } = heldEnvelope(requestId);
+        if (replay) {
+          db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?) WHERE incident_id=(SELECT incident_id FROM settlement_faults WHERE seq=?)')
+            .run(store.stamp(), String(by ?? 'operator'), existing.seq);
+          return { ...replay, administrative_non_resolution: existing.state === 'isolated', state: existing.state, outcome: existing.outcome };
+        }
+        const { e, fault } = heldEnvelope(requestId);
         const recorded = recordReceipt(e.seq, 'attest-unable', requestId, by, null, null);
+        // Attesting acknowledges the fault incident (stopping reminders/escalation) but leaves it open:
+        // the row is still held for repair and keeps its charge.
+        db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?) WHERE incident_id=?')
+          .run(store.stamp(), String(by ?? 'operator'), fault.incident_id);
         const after = row(requestId);
         return { ...recorded.receipt, state: after.state, outcome: after.outcome };
       });
