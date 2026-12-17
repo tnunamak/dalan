@@ -21,6 +21,12 @@ export function migrateW1RouteWidths(db) {
     CREATE TABLE IF NOT EXISTS w1_route_width_audit(
       seq INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, generation INTEGER NOT NULL, width INTEGER,
       previous_width INTEGER, evidence TEXT, actor TEXT NOT NULL, at TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_insert BEFORE INSERT ON w1_route_widths WHEN w1_pool_witness()=0
+      BEGIN SELECT RAISE(ABORT,'route width writes require the pool configuration witness'); END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_widths_witness_update BEFORE UPDATE ON w1_route_widths WHEN w1_pool_witness()=0
+      BEGIN SELECT RAISE(ABORT,'route width writes require the pool configuration witness'); END;
+    CREATE TRIGGER IF NOT EXISTS w1_route_width_audit_witness_insert BEFORE INSERT ON w1_route_width_audit WHEN w1_pool_witness()=0
+      BEGIN SELECT RAISE(ABORT,'route width audit requires the pool configuration witness'); END;
     CREATE TRIGGER IF NOT EXISTS w1_route_width_audit_no_update BEFORE UPDATE ON w1_route_width_audit
       BEGIN SELECT RAISE(ABORT,'w1_route_width_audit is append-only'); END;
     CREATE TRIGGER IF NOT EXISTS w1_route_width_audit_no_delete BEFORE DELETE ON w1_route_width_audit
@@ -86,10 +92,12 @@ export function setRouteWidth(store, worker, width, { evidence, expectedGenerati
     if (width !== null && width > limit) throw refusal('route_width_above_limit', `Width ${width} is above ${worker}'s job limit of ${limit}; a route width can never exceed the jobs the worker may hold.`,
       { worker, width, job_limit: limit });
     const at = store.stamp(), next = generation + 1, note = width === null ? null : evidence.trim();
-    if (current) store.db.prepare('UPDATE w1_route_widths SET width=?,generation=?,evidence=?,set_by=?,set_at=? WHERE worker=?').run(width, next, note, actor, at, worker);
-    else store.db.prepare('INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at) VALUES(?,?,?,?,?,?)').run(worker, width, next, note, actor, at);
-    store.db.prepare('INSERT INTO w1_route_width_audit(worker,generation,width,previous_width,evidence,actor,at,pending_start_ms,previous_pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(worker, next, width, current?.width ?? null, note, actor, at, current?.pending_start_ms ?? null, current?.pending_start_ms ?? null, current?.pending_start_evidence ?? null);
+    store.withPoolWitness(() => {
+      if (current) store.db.prepare('UPDATE w1_route_widths SET width=?,generation=?,evidence=?,set_by=?,set_at=? WHERE worker=?').run(width, next, note, actor, at, worker);
+      else store.db.prepare('INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at) VALUES(?,?,?,?,?,?)').run(worker, width, next, note, actor, at);
+      store.db.prepare('INSERT INTO w1_route_width_audit(worker,generation,width,previous_width,evidence,actor,at,pending_start_ms,previous_pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .run(worker, next, width, current?.width ?? null, note, actor, at, current?.pending_start_ms ?? null, current?.pending_start_ms ?? null, current?.pending_start_evidence ?? null);
+    });
     return routeWidth(store, worker);
   });
 }
@@ -110,10 +118,12 @@ export function setRoutePendingStart(store, worker, ms, { evidence, expectedGene
     if (generation !== expectedGeneration) throw refusal('generation_conflict', `The route record of ${worker} is at generation ${generation}, not ${expectedGeneration}; read it again with dalan pool show.`,
       { worker, generation, expected_generation: expectedGeneration });
     const at = store.stamp(), next = generation + 1, note = ms === null ? null : evidence.trim();
-    if (current) store.db.prepare('UPDATE w1_route_widths SET pending_start_ms=?,pending_start_evidence=?,generation=?,set_by=?,set_at=? WHERE worker=?').run(ms, note, next, actor, at, worker);
-    else store.db.prepare('INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at,pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?)').run(worker, null, next, null, actor, at, ms, note);
-    store.db.prepare('INSERT INTO w1_route_width_audit(worker,generation,width,previous_width,evidence,actor,at,pending_start_ms,previous_pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)')
-      .run(worker, next, current?.width ?? null, current?.width ?? null, current?.evidence ?? null, actor, at, ms, current?.pending_start_ms ?? null, note);
+    store.withPoolWitness(() => {
+      if (current) store.db.prepare('UPDATE w1_route_widths SET pending_start_ms=?,pending_start_evidence=?,generation=?,set_by=?,set_at=? WHERE worker=?').run(ms, note, next, actor, at, worker);
+      else store.db.prepare('INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at,pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?)').run(worker, null, next, null, actor, at, ms, note);
+      store.db.prepare('INSERT INTO w1_route_width_audit(worker,generation,width,previous_width,evidence,actor,at,pending_start_ms,previous_pending_start_ms,pending_start_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .run(worker, next, current?.width ?? null, current?.width ?? null, current?.evidence ?? null, actor, at, ms, current?.pending_start_ms ?? null, note);
+    });
     return routePendingStart(store, worker);
   });
 }
