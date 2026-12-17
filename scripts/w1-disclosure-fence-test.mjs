@@ -24,7 +24,12 @@ test('ExposureMarkerPrecedesEveryEffectCapableEdge', () => {
   expect(ctl.mark(exact(a),1,{beforeCommit:true}),'fixture-crash');
   ctl=store.open();
   expect(ctl.view(exact(a),2),'withheld');
-  expect(ctl.release(exact(a),{kind:'unpublished'}),'released');
+  // Amendment 1: no marker means no release, even on an 'unpublished' claim
+  // or an otherwise qualified proof; freeing requires marker + proof.
+  expect(ctl.release(exact(a),{kind:'unpublished'}),'retained');
+  expect(ctl.release(exact(a),proof(a,2)),'retained');
+  expect(ctl.mark(exact(a),2),'exposure-committed');
+  expect(ctl.release(exact(a),proof(a,3)),'released');
   expect(ctl.register(b,0),'held');
   expect(ctl.register(c,0),'held');
   expect(ctl.mark(exact(b),1),'exposure-committed');

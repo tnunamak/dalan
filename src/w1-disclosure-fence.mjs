@@ -63,9 +63,7 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
     release:(exact,proof)=>change(s=>{
       const x=find(s,exact);
       if(!x || x.accounting!=='charged') return status('retained');
-      if(x.markerAt===null && proof?.kind==='unpublished') {
-        x.accounting='unpublished-released';
-      } else if (qualifiesRelease(x,proof)) {
+      if (x.markerAt!==null && qualifiesRelease(x,proof)) {
         x.stopEvidence=proof.kind;
         x.accounting='proved-released';
       } else return status('retained');
