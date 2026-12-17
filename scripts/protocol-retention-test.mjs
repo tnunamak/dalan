@@ -103,6 +103,26 @@ try {
   assert.equal(tomb(young),undefined);
   assert.equal(audit(idle),idleAudit,'the sweep invents no lifecycle fact');
   assert.throws(()=>guard(store,idle),/TOMBSTONE/);
+  // R-023: the conflicting job is reported once, not on every pass, and is not selected again.
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
+  // A due job the sweep cannot expire (no protocol binding) is recorded once as skipped and then left alone, and one
+  // pass handles at most `limit` due jobs.
+  const unbound='idle-unbound',first='idle-first',second='idle-second';
+  submit(payload(unbound,now+100));submit(payload(first,now+200));submit(payload(second,now+300));now+=1000;
+  const real=store.isProtocolJob;
+  store.isProtocolJob=function(job){return job===unbound?false:real.apply(this,arguments);};
+  try {
+    assert.deepEqual(sweep(store,{limit:1}),{expired:[],failed:[],skipped:[unbound]});
+    assert.equal(tomb(unbound),undefined);
+    assert.deepEqual(sweep(store,{limit:1}),{expired:[first],failed:[],skipped:[]});
+    assert.deepEqual(sweep(store),{expired:[second],failed:[],skipped:[]});
+    assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
+  } finally {store.isProtocolJob=real;}
+  assert.equal(tomb(unbound),undefined,'the skipped job is not tombstoned by the sweep');
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'and is not selected again');
+  assert.throws(()=>sweep(store,{limit:0}),/invalid_limit/);
+  store.db.close();store=open();
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'the disposition survives a restart');
   assert.deepEqual(sweep(store).expired,[]);
   console.log('PASS: native logical retention; native lookup/claim/submit guards and persistent policy');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

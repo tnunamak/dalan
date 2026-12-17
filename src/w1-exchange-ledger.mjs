@@ -64,17 +64,28 @@ export class W1Exchanges {
   beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
   dispose(key,disposition,takenRequestId=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
-    // M-168: a grant in another domain than the released seat's profile is an ordinary poll, not this exchange.
-    if(disposition==='granted'&&takenRequestId) {
+    if(disposition==='granted') {
       const row=this.get(key);
-      if(row?.profile) {
-        const a=this.db.prepare('SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id=?').get(takenRequestId);
-        if(!a||w1Domain(a).key!==row.profile) { disposition='no_matching_work'; takenRequestId=null; }
-      }
+      // R-044: a grant that names no taken job, or an exchange with no recorded profile, cannot be verified as this
+      // exchange's grant, so it is recorded as the typed zero no_matching_work, never as granted.
+      if(!takenRequestId||!row?.profile) { disposition='no_matching_work'; takenRequestId=null; }
+      // M-168, R-043 (v3:214,216): a grant in another domain than the released seat's profile is an ordinary poll, not
+      // this exchange. The exchange is left open (no disposition) for a grant in its own domain until it ends.
+      else if(this.domainOf(takenRequestId)!==row.profile) return false;
     }
     const at=this.nowMs();
     return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
       .run(disposition,takenRequestId,iso(at),key).changes===1;
+  }
+  // R-042 (v3:210,214): the taken job's full W1 domain, as Store.w1DomainOf computes it, including the protocol-job mark
+  // that w1Domain hashes (a native protocol job has its own profile). null when the job is unknown.
+  domainOf(requestId) {
+    // A ledger database without native protocol jobs (no protocol_jobs table) marks no job as a protocol job.
+    const protocol=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protocol_jobs'").get();
+    const a=this.db.prepare(`SELECT target_worker,execution,required_capabilities,
+      ${protocol?'EXISTS(SELECT 1 FROM protocol_jobs p WHERE p.request_id=assignments.request_id)':'0'} protocol_job
+      FROM assignments WHERE request_id=?`).get(requestId);
+    return a?w1Domain(a).key:null;
   }
   // The undisposed exchange of this exact worker/subject/connection (a same-run pull).
   openFor(worker,subject,connectionId=null) {

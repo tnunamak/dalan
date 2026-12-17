@@ -138,3 +138,40 @@ test('TwoThresholdsAudienceStageKeyPersistedRowsAndWaitSurvivesRecovery',()=>{
   assert.equal(run(d,180000).notice.stage,1);
   assert.equal(run(d,360000).notice.stage,2);
 });
+
+test('R-058: a first check past both thresholds creates both stage intents in order',()=>{
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10});
+  expect(f.begin(profile),'tracked');
+  expect(eligibility(f,1,true),'recorded');
+  const late=run(f,25);
+  expect(late,'intent');
+  assert.equal(late.notice.stage,2);
+  assert.deepEqual(late.notices.map(n=>n.stage),[1,2]);
+  assert.deepEqual(f.read(exact,25).intents.map(n=>n.stage),[1,2]);
+  assert.deepEqual(run(f,26),late);
+  assert.equal(f.read(exact,26).intents.length,2);
+});
+
+test('R-059: an existing intent is not due once the job is no longer eligible',()=>{
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10});
+  expect(f.begin(profile),'tracked');
+  expect(eligibility(f,1,true),'recorded');
+  expect(run(f,11),'intent');
+  expect(eligibility(f,12,false),'recorded');
+  expect(run(f,13),'not-due');
+  expect(run(f,40),'not-due');
+  assert.equal(f.read(exact,40).intents.length,1);
+});
+
+test('R-062: a malformed persisted row answers unavailable instead of throwing',()=>{
+  const broken={...exact,audience:'fixture-requester',route:'poll-only',cutoff:100,lastAt:0,ready:true,armed:true,
+    firstWorkAt:null,episode:1,episodeWait:50};
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10,rows:[broken]});
+  expect(run(f,20),'unavailable');
+  expect(eligibility(f,20,true),'unavailable');
+  expect(f.read(exact,20),'unavailable');
+  expect(f.begin(profile),'unavailable');
+  const g=createW1PickupObservationFixture({enabled:true,threshold:10,rows:[null,{...broken,lastAt:'0',intents:[]}]});
+  expect(g.read(exact,5),'unavailable');
+  expect(g.begin({...profile,id:'fixture-other'}),'tracked');
+});

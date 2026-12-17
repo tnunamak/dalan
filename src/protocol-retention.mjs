@@ -52,14 +52,31 @@ export function assertProtocolAvailable(store,id) {
 }
 // Bridge maintenance (v3:495, M-170): tombstone every protocol job whose retention passed, even one nothing reads again.
 // The same transition assertProtocolAvailable makes lazily; one job that cannot expire is reported and skipped.
-export function expireDueProtocolRetention(store) {
+// R-023: a due job the sweep cannot tombstone (expire answers deleted:false, or its binding throws) gets one durable
+// disposition: it is reported once, as skipped or failed, and never selected again. Each pass handles at most `limit` jobs.
+const SWEEP_SKIPS='protocol_retention_sweep_skips';
+export function expireDueProtocolRetention(store,{limit=100}={}) {
+  if(!Number.isSafeInteger(limit)||limit<1)fail('invalid_limit');
+  store.db.exec(`CREATE TABLE IF NOT EXISTS ${SWEEP_SKIPS}(job TEXT PRIMARY KEY,reason TEXT NOT NULL,at INTEGER NOT NULL)`);
   const due=store.db.prepare(`SELECT p.request_id job FROM protocol_jobs p JOIN job_retention_policy r ON r.job=p.request_id
     WHERE r.retain_until<=? AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=p.request_id)
-    ORDER BY r.retain_until,p.request_id`).all(store.nowMs());
-  const expired=[],failed=[];
+    AND NOT EXISTS (SELECT 1 FROM ${SWEEP_SKIPS} s WHERE s.job=p.request_id)
+    ORDER BY r.retain_until,p.request_id LIMIT ?`).all(store.nowMs(),limit);
+  const skip=(job,reason)=>store.db.prepare(`INSERT OR IGNORE INTO ${SWEEP_SKIPS} VALUES(?,?,?)`).run(job,reason,store.nowMs());
+  const expired=[],failed=[],skipped=[];
   for(const {job} of due) {
-    try { if(store.transaction(()=>expireProtocolRetentionInTransaction(store,job)).deleted)expired.push(job); }
-    catch(error) { failed.push({job,reason:error?.code??String(error?.message).slice(0,200)}); }
+    try {
+      const deleted=store.transaction(()=>{
+        const result=expireProtocolRetentionInTransaction(store,job);
+        if(!result.deleted)skip(job,'not_expirable');
+        return result.deleted;
+      });
+      (deleted?expired:skipped).push(job);
+    } catch(error) {
+      const reason=error?.code??String(error?.message).slice(0,200);
+      failed.push({job,reason});
+      try { store.transaction(()=>skip(job,reason)); } catch {}
+    }
   }
-  return {expired,failed};
+  return {expired,failed,skipped};
 }

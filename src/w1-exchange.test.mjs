@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { pendingStartBound, W1_EXCHANGE_MS, W1_RETRY_DELAY_MIN_MS, W1_LEGACY_START_POLICY, W1_PENDING_START_POLICY } from './w1-exchange-ledger.mjs';
+import { createW1ExchangeFixture } from './w1-exchange.mjs';
 
 const subject='local-principal',worker='dot',start=Date.parse('2026-12-14T00:00:00Z');
 const finish={requestId:'job-a',claimId:'claim-a',epoch:1,worker,subject,connectionId:'conn-1'};
@@ -17,9 +18,20 @@ function fixture(t) {
   return {store,x:store.w1Exchanges,advance:ms=>{now+=ms;}};
 }
 
+// A queued job of this store and the W1 domain key Store.w1DomainOf gives it (an exchange's recorded profile).
+function queue(store,id,{protocol=false}={}) {
+  const p={schema_version:1,request_id:id,brief:'W1 exchange domain fixture',inputs:[],scope_paths:[],
+    execution_scope:'read-only',expected_output:'evidence',
+    ...(protocol?{protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',
+      retain_until_ms:start+86_400_000}}:{})};
+  store.submit(p,{mode:'none'},null,'owner',false,null,'normal',null,p,null,worker,'worker');
+  return store.w1DomainOf(store.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id)).key;
+}
+
 test('one finish opens one exchange and a replayed finish reads the same row',t=>{
-  const {x,advance}=fixture(t);
-  const first=x.open(finish);
+  const {store,x,advance}=fixture(t);
+  const profile=queue(store,'job-b');
+  const first=x.open({...finish,profile});
   assert.equal(Date.parse(first.ends_at)-Date.parse(first.opened_at),W1_EXCHANGE_MS);
   assert.equal(first.ready_at,first.opened_at);
   assert.ok(x.mayGrant(first));
@@ -90,4 +102,99 @@ test('pending-start is clamped to the earlier job, grant and run bound and recor
   assert.equal(fast.policy,'qualified:'+worker);
   assert.equal(pendingStartBound({...base,routePendingStartMs:45_000}).bound_ms,45_000);
   assert.equal(pendingStartBound({...base,routePendingStartMs:45_000,leaseDeadlineMs:start+10_000}).bound_ms,10_000);
+});
+
+test('R-042: a protocol job taken in its own protocol profile is granted',t=>{
+  const {store,x}=fixture(t);
+  const profile=queue(store,'job-p',{protocol:true});
+  assert.notEqual(profile,queue(store,'job-o'),'the protocol mark splits the profile');
+  const row=x.open({...finish,profile});
+  assert.equal(x.domainOf('job-p'),profile);
+  assert.equal(x.dispose(row.finish_key,'granted','job-p'),true);
+  assert.equal(x.get(row.finish_key).disposition,'granted');
+  assert.equal(x.get(row.finish_key).taken_request_id,'job-p');
+});
+
+test('R-043: a grant in another domain leaves the exchange open for its own domain',t=>{
+  const {store,x}=fixture(t);
+  const profile=queue(store,'job-p',{protocol:true});
+  queue(store,'job-o');
+  const row=x.open({...finish,profile});
+  assert.equal(x.dispose(row.finish_key,'granted','job-o'),false);
+  assert.equal(x.dispose(row.finish_key,'granted','job-missing'),false);
+  assert.equal(x.get(row.finish_key).disposition,null,'not closed as no_matching_work');
+  assert.equal(x.get(row.finish_key).taken_request_id,null);
+  assert.equal(x.mayGrant(x.get(row.finish_key)),true);
+  assert.equal(x.dispose(row.finish_key,'granted','job-p'),true);
+  assert.equal(x.get(row.finish_key).taken_request_id,'job-p');
+});
+
+test('R-044: a grant without a recorded profile or a taken job is not recorded as granted',t=>{
+  const {store,x}=fixture(t);
+  const profile=queue(store,'job-b');
+  const bare=x.open({...finish,requestId:'job-bare'});
+  assert.equal(bare.profile,'');
+  assert.equal(x.dispose(bare.finish_key,'granted','job-b'),true);
+  assert.equal(x.get(bare.finish_key).disposition,'no_matching_work');
+  assert.equal(x.get(bare.finish_key).taken_request_id,null);
+  const unnamed=x.open({...finish,requestId:'job-unnamed',profile});
+  assert.equal(x.dispose(unnamed.finish_key,'granted'),true);
+  assert.equal(x.get(unnamed.finish_key).disposition,'no_matching_work');
+  assert.equal(x.get(unnamed.finish_key).taken_request_id,null);
+});
+
+// The disabled in-process W1 exchange fixture (src/w1-exchange.mjs) over a stub allocation interface and clock.
+const w1Seat={id:'fixture-x1',epoch:1,seat:'fixture-seat',tenant:'fixture-t',profile:'fixture-p',actor:'fixture-a'};
+function exchangeFixture() {
+  const clock={now:0};
+  const allocate={
+    observe:()=>({configGeneration:1,releases:[{...w1Seat,exchanged:false}]}),
+    acquire:()=>({status:'granted',grant:'fixture-grant'}),
+    resume:()=>({status:'resumed'}),
+  };
+  const time={
+    window:(from,to)=>({status:clock.now<from?'early':clock.now<to?'within':'ended'}),
+    newWork:()=>({status:'select-again'}),
+  };
+  const f=createW1ExchangeFixture({enabled:true,allocate,time});
+  const accepted={...w1Seat,issuer:'fixture-w5',receiptId:'fixture-r1',realm:'fixture-realm',acceptedAt:0};
+  const fact={tenant:w1Seat.tenant,profile:w1Seat.profile,seat:w1Seat.seat,actor:w1Seat.actor,
+    authorized:true,qualified:true,configGeneration:1};
+  const ask=(over={})=>({receiptId:'fixture-r1',fact:{...fact,...over},fixtureExecutor:true,fixtureWaiter:true,freshIntent:true});
+  return {f,clock,accepted,ask};
+}
+
+test('R-050: a stored take is a live grant only inside the window and while continuity holds',()=>{
+  const {f,clock,accepted,ask}=exchangeFixture();
+  assert.equal(f.offer(accepted).status,'offered');
+  clock.now=10;
+  const first=f.attempt(ask());
+  assert.equal(first.status,'exchanged');
+  assert.equal(f.attempt(ask()).status,'exchanged');
+  const lost=f.attempt(ask({authorized:false}));
+  assert.equal(lost.status,'replayed');
+  assert.equal(lost.zero,'replayed');
+  assert.equal(lost.live,false);
+  assert.equal(lost.reason,'continuity-changed');
+  assert.deepEqual(lost.take,first.take);
+  clock.now=W1_EXCHANGE_MS;
+  const late=f.attempt(ask());
+  assert.equal(late.status,'replayed');
+  assert.equal(late.reason,'window-ended');
+  assert.deepEqual(late.take,first.take);
+  assert.equal(f.attempt(ask({actor:'fixture-other'})).zero,'continuity_unverified');
+});
+
+test('R-051: offer() refusals carry a typed zero like attempt() refusals',()=>{
+  const {f,accepted}=exchangeFixture();
+  const bad=f.offer({...accepted,issuer:'fixture-other'});
+  assert.equal(bad.status,'unverified');
+  assert.equal(bad.zero,'unverified');
+  const unreleased=f.offer({...accepted,id:'fixture-x2'});
+  assert.equal(unreleased.status,'unreleased');
+  assert.equal(unreleased.zero,'unreleased');
+  assert.equal(f.offer(accepted).status,'offered');
+  assert.equal(f.offer(accepted).zero,undefined);
+  assert.equal(f.offer({...accepted,acceptedAt:5}).zero,'unverified');
+  assert.equal(f.offer({...accepted,receiptId:'fixture-r2'}).zero,'unverified');
 });

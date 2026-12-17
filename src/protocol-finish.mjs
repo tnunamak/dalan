@@ -14,6 +14,22 @@ function canonical(value) {
 }
 const json=value=>JSON.stringify(canonical(value));
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
+// R-019: the artifact ids a worker selected for the accepted result, read from the immutable binding identity (artifact
+// row ids) and mapped back to the ids the worker submitted. null when the original set cannot be established.
+function boundAttachmentSet(db,job,identity) {
+  let artifacts;
+  try {artifacts=JSON.parse(identity)?.artifacts;} catch {return null;}
+  if(!Array.isArray(artifacts))return null;
+  const selected=[];
+  for(const ref of artifacts) {
+    const row=typeof ref?.id==='string'&&ref.id
+      ? db.prepare('SELECT COALESCE(client_artifact_id,id) selected FROM artifacts WHERE request_id=? AND id=?').get(job,ref.id)
+      : null;
+    if(!row||typeof row.selected!=='string'||!row.selected)return null;
+    selected.push(row.selected);
+  }
+  return canonicalFinishAttachments(selected);
+}
 function nativeArtifact(store,job,claimId,epoch,selectedId) {
   const row=store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload' AND claim_id=? AND sealed=1").get(job,selectedId,claimId);
   if(!row||row.origin_claim_id!==claimId||row.origin_epoch!==epoch||!nat(row.size)||row.size>8*1024*1024||!row.origin_claim_id||
@@ -57,17 +73,23 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     const args={outcome,summary,result,artifact_ids:ids};
     const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result FROM reports WHERE request_id=?').get(id);
     if(report) {
-      const binding=store.db.prepare('SELECT receipt FROM immutable_result_bindings WHERE job=?').get(id);
+      const binding=store.db.prepare('SELECT identity,receipt FROM immutable_result_bindings WHERE job=?').get(id);
       if(!binding||report.claim_id!==claimId||report.worker!==worker||
         JSON.parse(binding.receipt).receipt_id!==report.receipt_id)
         fail('retained_receipt_required');
       const attachmentSet=canonicalFinishAttachments(ids);
       const replay=readPrivateFinishReplay(store.db,id,report.receipt_id);
+      // R-021: a replay record that exists but cannot be read (another version, no attachment set) is not evidence of a
+      // different finish. The stored receipt cannot be recovered from it, so say that instead of already_accepted.
+      if(replay!==undefined&&(replay?.version!==1||typeof replay.attachment_set!=='string'))
+        fail('retained_receipt_required');
+      // R-019 (v3:679): a legacy report kept no submitted attachment set. Derive the original one from the artifacts
+      // bound to the accepted result, never from this call's artifact_ids; refuse the replay when it cannot be derived.
       const stored=replay===undefined
-        ? finishReplayIdentity({outcome:report.outcome,summary:report.summary,result:report.result,attachmentSet})
-        : replay?.version===1
-          ? finishReplayIdentity({outcome:replay.outcome??report.outcome,summary:report.summary,result:report.result,attachmentSet:replay.attachment_set})
-          : null;
+        ? finishReplayIdentity({outcome:report.outcome,summary:report.summary,result:report.result,
+          attachmentSet:boundAttachmentSet(store.db,id,binding.identity)})
+        : finishReplayIdentity({outcome:replay.outcome??report.outcome,summary:report.summary,result:report.result,attachmentSet:replay.attachment_set});
+      if(stored===null)fail('retained_receipt_required');
       // A legacy report kept no submitted outcome; compare its effective one.
       const effective=replay===undefined?store.finishPatchOutcome(id,claimId,outcome,summary):{outcome,summary};
       const submitted=finishReplayIdentity({...effective,result,attachmentSet});
@@ -76,9 +98,14 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
           request_id:id,receipt_id:report.receipt_id,
           receipt_hash:createHash('sha256').update(binding.receipt).digest('hex')})),{code:'already_accepted'});
-      const saved=store.db.prepare('SELECT result FROM claim_command_receipts WHERE job=?').all(id)
-        .map(row=>JSON.parse(row.result)).find(row=>row.value?.receipt_id===report.receipt_id);
-      if(!saved)fail('retained_receipt_required');
+      // R-020: read only this job's finish command receipt for this report, selected in SQL, and parse that one row.
+      // Rows of other operations, or rows that are not JSON, are never parsed or matched.
+      const savedRow=store.db.prepare(`SELECT result FROM claim_command_receipts WHERE job=?
+        AND CASE WHEN json_valid(identity) THEN json_extract(identity,'$.operation') END='finish'
+        AND CASE WHEN json_valid(result) THEN json_extract(result,'$.value.receipt_id') END=?
+        ORDER BY command_key LIMIT 1`).get(id,report.receipt_id);
+      const saved=savedRow?JSON.parse(savedRow.result):null;
+      if(!saved||saved.value?.receipt_id!==report.receipt_id)fail('retained_receipt_required');
       return {...saved.value,revision:saved.revision};
     }
     // No accepted report: a key already spent on another command still conflicts.

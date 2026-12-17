@@ -52,10 +52,15 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   assert.equal(work.take.id,'new-priority');
   assert.equal(work.take.seat,f.seat);
   assert.deepEqual(x.exchange.attempt(x.opts),work);
-  // M-413: a replay of the stored take is identified by receipt + identity,
-  // not by the mutable continuity flags, which may have changed since.
-  assert.deepEqual(x.exchange.attempt({...x.opts,fixtureExecutor:false,fixtureWaiter:false,freshIntent:false,
-    fact:{...f,authorized:false,qualified:false,configGeneration:99}}),work);
+  // M-413: a replay of the stored take is identified by receipt + identity, so a caller that lost the reply learns
+  // what was taken. R-050 (v3:214): once the continuity flags changed it is a typed-zero readback, not a live grant.
+  const replayed=x.exchange.attempt({...x.opts,fixtureExecutor:false,fixtureWaiter:false,freshIntent:false,
+    fact:{...f,authorized:false,qualified:false,configGeneration:99}});
+  expect(replayed,'replayed');
+  assert.equal(replayed.zero,'replayed');
+  assert.equal(replayed.live,false);
+  assert.equal(replayed.reason,'continuity-changed');
+  assert.deepEqual(replayed.take,work.take);
   const wrongIdentity=x.exchange.attempt({...x.opts,fact:{...f,seat:'s2'}});
   expect(wrongIdentity,'continuity-unverified');
   assert.equal(wrongIdentity.zero,'continuity_unverified');
@@ -102,10 +107,12 @@ test('ExchangeProfileBindsGrantDomain', async () => {
   const hostProfile=w1Domain({target_worker:'dot',execution:'host',required_capabilities:null}).key;
   const row=ledger.open({requestId:'finished-host',claimId:'c1',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
   assert.equal(row.profile,hostProfile);
-  assert.equal(ledger.dispose(finishKey('finished-host','c1',1),'granted','container-job'),true);
+  // R-043: a grant in another domain is an ordinary poll; the exchange stays open for a grant in its own domain.
+  assert.equal(ledger.dispose(finishKey('finished-host','c1',1),'granted','container-job'),false);
   const after=ledger.get(row.finish_key);
-  assert.equal(after.disposition,'no_matching_work');
+  assert.equal(after.disposition,null);
   assert.equal(after.taken_request_id,null);
+  assert.equal(ledger.mayGrant(after),true);
   const row2=ledger.open({requestId:'finished-host-2',claimId:'c2',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
   assert.equal(ledger.dispose(row2.finish_key,'granted','host-job'),true);
   assert.equal(ledger.get(row2.finish_key).disposition,'granted');

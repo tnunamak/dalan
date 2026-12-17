@@ -153,6 +153,43 @@ try {
   assert.deepEqual(finish(artifactJob,successor,{...artifactCtx,key:'reordered-finish',args:{artifact_ids:['art_finish_new04','art_finish_new03']}}),artifactReceipt);
   assert.equal(snapshot(artifactJob),committed);
   assert.deepEqual(JSON.parse(store.db.prepare('SELECT workspace_evidence FROM reports WHERE request_id=?').get(artifactJob).workspace_evidence),evidence);
+  {
+    const accepted=reply=>{
+      let body;try{body=JSON.parse(reply.message);}catch{return false;}
+      return body.error==='already_accepted'&&body.receipt_id===artifactReceipt.receipt_id;
+    };
+    const fields=store.db.prepare('SELECT fields FROM delegated_results WHERE request_id=?').get(artifactJob).fields;
+    const restore=()=>store.db.prepare('UPDATE delegated_results SET fields=? WHERE request_id=?').run(fields,artifactJob);
+    const record=store.db.prepare("SELECT json_extract(fields,'$._busy_finish_replay') r FROM delegated_results WHERE request_id=?").get(artifactJob).r;
+    const setRecord=value=>value===null
+      ? store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay') WHERE request_id=?").run(artifactJob)
+      : store.db.prepare("UPDATE delegated_results SET fields=json_set(fields,'$._busy_finish_replay',json(?)) WHERE request_id=?").run(value,artifactJob);
+    // R-021: an unreadable replay record answers retained_receipt_required, not already_accepted, for a byte-exact replay.
+    setRecord(JSON.stringify({...JSON.parse(record),version:2}));
+    unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/retained_receipt_required/);
+    const {attachment_set:_,...noSet}=JSON.parse(record);
+    setRecord(JSON.stringify(noSet));
+    unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/retained_receipt_required/);
+    restore();
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    // R-020: receipt recovery reads only the finish command receipt; another operation's row or a row that is not JSON
+    // is never parsed or matched.
+    const insert=store.db.prepare('INSERT INTO claim_command_receipts VALUES(?,?,?,?)');
+    insert.run(artifactJob,'0-foreign-ask',JSON.stringify({operation:'ask'}),
+      JSON.stringify({value:{receipt_id:artifactReceipt.receipt_id,forged:true},revision:999}));
+    insert.run(artifactJob,'zz-unreadable',JSON.stringify({operation:'ask'}),'not json');
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    store.db.prepare("DELETE FROM claim_command_receipts WHERE job=? AND command_key IN ('0-foreign-ask','zz-unreadable')").run(artifactJob);
+    // R-019: a legacy report (no replay record) takes its attachment set from the bound artifacts, never from the
+    // replayed artifact_ids, so a different set is already_accepted and the original set still replays the receipt.
+    setRecord(null);
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    assert.deepEqual(finish(artifactJob,successor,{...artifactCtx,key:'legacy-reordered',args:{artifact_ids:['art_finish_new04','art_finish_new03']}}),artifactReceipt);
+    unchanged(artifactJob,()=>finish(artifactJob,successor,{...artifactCtx,key:'legacy-fewer',args:{artifact_ids:['art_finish_new03']}}),accepted);
+    unchanged(artifactJob,()=>finish(artifactJob,successor,{...artifactCtx,key:'legacy-none',args:{artifact_ids:[]}}),accepted);
+    restore();
+    assert.equal(snapshot(artifactJob),committed);
+  }
   console.log('PASS native result binding, verified artifact bytes/provenance, retained receipts, rollback and cancelled audit');
 } finally {
   store?.db.close();rmSync(dir,{recursive:true,force:true});
