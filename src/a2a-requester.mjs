@@ -60,15 +60,23 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
   async function inspect(row){
     let got;
     try{got=await admin('/get?id='+encodeURIComponent(row.task_id)+'&peek=1',{token:token(row)});}
-    catch{if(!row.submitted)return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'unconfirmed'});throw new TaskNotFoundError();}
+    catch(error){
+      if(!row.submitted)return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'unconfirmed'});
+      // Preserve the admitted task ID when only its latest status is unavailable.
+      if(error?.kind==='transport')return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'confirmed',status_unavailable:true});
+      throw new TaskNotFoundError();
+    }
     if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
     if(!row.submitted)db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(row.task_id);
-    if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{compute_stopped:false});
+    if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{
+      compute_stopped:got.compute_stopped===true,cancellation_reason:got.cancelled_reason==='expired'?'expired':'cancelled'});
     if(got.status==='finished'){
       const rep=got.report;
       if(!rep||rep.late||typeof rep.result!=='string'||typeof rep.receipt_id!=='string')return view(row,TaskState.TASK_STATE_FAILED);
       return view(row,rep.outcome==='completed'?TaskState.TASK_STATE_COMPLETED:TaskState.TASK_STATE_FAILED,rep);
     }
+    if(got.status==='blocker')return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,{reason:'worker_question'});
+    if(got.status==='worker_break')return view(row,TaskState.TASK_STATE_WORKING,null,{reason:'worker_break'});
     return view(row,got.status==='claimed'?TaskState.TASK_STATE_WORKING:TaskState.TASK_STATE_SUBMITTED);
   }
   async function inspectFor(ctx,row){
