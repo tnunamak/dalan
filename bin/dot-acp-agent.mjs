@@ -1165,7 +1165,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (completed?.terminal) {
           const unsent = isContinuation(text) || recovery === completed.rid ? ''
             : '\n\nThis message was not submitted. Resend the full task if you want new work.\n';
-          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('') + unsent);
+          const shown = await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('') + unsent);
+          if (!shown) return { stopReason: 'end_turn', _meta: { dalan: { result_delivery_confirmed: false, work_id: completed.rid } } };
+          try { await takeIn(s, completed.rid, ctl.abort.signal, !!completed.decisionAttachment?.handle); }
+          catch (error) { log(`result of ${completed.rid} was shown but not taken in: ${error.message}`); }
           return { stopReason: 'end_turn' };
         }
         if ((!ctl.pending && isContinuation(text)) || ctl.pending?.cancel_requested) {
@@ -1228,7 +1231,8 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (requestId !== replay.original_prompt_request_id && !replay.later_prompt_request_ids.includes(requestId)) replay.later_prompt_request_ids.push(requestId);
         saveSession(s);
         // Replay what the first delivery sent, notes included.
-        await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+        const shown = await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+        if (!shown) return { stopReason: 'end_turn', _meta: { dalan: { result_delivery_confirmed: false, work_id: replay.rid } } };
         // A result kept after a withdrawal, or built by Recover, is consumed only now that its text is shown. Without this read the
         // bridge keeps listing the job as unread. A failed read leaves it listed; the next Recover or Continue repeats it.
         try { await takeIn(s, replay.rid, ctl.abort.signal, !!replay.decisionAttachment?.handle); }
