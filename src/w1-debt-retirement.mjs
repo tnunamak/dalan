@@ -31,10 +31,21 @@ export function reduceW1FixtureDebt(s, command) {
   }
   if (command.kind!=='decide' || !current || command.at<current.openedAt) return gate('review-unavailable');
   if (current.decision) return current.decision;
-  const used = s.retirements.filter(y=>y.tenant===x.tenant && y.pool===x.pool).length;
-  const flags = command.conditions, eligible = x.accounting==='charged' &&
-    flags?.oldEpochFenced===true && flags.mediatedEffectsReconciled===true &&
-    flags.nonoverlap===true && flags.physicalCeilingSatisfied===true;
+  // M-416: the allowance is a rolling window (24h by default, as in the
+  // real retirement policy), not a lifetime count, and eligibility is
+  // computed from the ledger itself -- caller-supplied condition flags are
+  // ignored, so they can neither create nor block eligibility.
+  const windowMs = when(retirement.windowMs) && retirement.windowMs>0 ? retirement.windowMs : 24*3600000;
+  const used = s.retirements.filter(y=>y.tenant===x.tenant && y.pool===x.pool &&
+    (!when(y.at) || y.at>command.at-windowMs)).length;
+  const others = s.charges.filter(c=>c!==x && c.accounting==='charged');
+  const ceiling = when(retirement.physicalCeiling) ? retirement.physicalCeiling : Infinity;
+  const eligible = x.accounting==='charged' &&
+    !others.some(c=>c.id===x.id || c.lineage===x.lineage) &&
+    x.markerAt!==null && x.terminal?.kind==='execution-unknown' &&
+    when(x.lastObservation+retirement.coolingMs) && command.at>=x.lastObservation+retirement.coolingMs &&
+    !others.some(c=>c.seat===x.seat) &&
+    s.charges.filter(c=>c.accounting==='charged' && c.pool===x.pool).length+used<=ceiling;
   let reason =
     x.accounting!=='charged' ? 'already-resolved' :
     used>=retirement.allowance ? 'allowance-exhausted' :
@@ -48,7 +59,7 @@ export function reduceW1FixtureDebt(s, command) {
   } else {
     current.decision=gate('accounting-retired',{id:current.id,credit:1,stopEvidence:'unknown',sameLineageBlocked:true});
     x.accounting='accounting-retired';
-    s.retirements.push({id:current.id, tenant:x.tenant,pool:x.pool, chargeId:x.id,epoch:x.epoch});
+    s.retirements.push({id:current.id, tenant:x.tenant,pool:x.pool, chargeId:x.id,epoch:x.epoch,at:command.at});
   }
   current.decidedAt=command.at;
   return current.decision;

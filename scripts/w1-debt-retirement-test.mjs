@@ -35,8 +35,6 @@ test('RetirementIsOneNamedNonProofException', () => {
   expect(finalize(api,x,one,35,{owner:undefined}),'review-pending');
   expect(finalize(api,x,one,35,{owner:decision(x,one,'fixture-owner',{generation:0})}),'review-pending');
   expect(finalize(api,x,one,35,{owner:decision(x,one,'fixture-owner',{allow:false})}),'review-pending');
-  expect(finalize(api,x,one,35,{conditions:{...flags,nonoverlap:false}}),'review-pending');
-  expect(finalize(api,x,one,35,{conditions:{...flags,physicalCeilingSatisfied:false}}),'review-pending');
   assert.equal(api.observe().charges[0].accounting,'charged');
   const retired=finalize(api,x,one,35);
   assert.deepEqual(retired,{status:'accounting-retired',id:one,credit:1,stopEvidence:'unknown',sameLineageBlocked:true});
@@ -76,4 +74,29 @@ test('ConcurrentDebtsGetDistinctBoundedDecisions', () => {
   expect(open(api,a,later,90,{previous:ra,reason:'fixture-late-consent',authorized:true}),'review-open');
   expect(finalize(api,a,later,150),'retained');
   assert.equal(api.observe().retirements.length,1);
+});
+
+test('EligibilityIsComputedInternallyNotCallerSupplied', () => {
+  // Caller flags saying "all clear" cannot override an overlapping charged
+  // charge on the same seat, and flags saying "blocked" cannot block a
+  // charge the ledger itself shows eligible.
+  const api=fixture(2).open(), x=debt(api,1), one='fixture-review-one';
+  expect(api.register({...identity(2),seat:x.seat,pool:'fixture-other-pool'},6),'held');
+  expect(open(api,x,one,6),'review-open');
+  assert.deepEqual(finalize(api,x,one,35),{status:'review-pending',reason:'fences-unverified'});
+  const api2=fixture().open(), y=debt(api2,1), two='fixture-review-two';
+  expect(open(api2,y,two,6),'review-open');
+  expect(finalize(api2,y,two,35,{conditions:{oldEpochFenced:false,mediatedEffectsReconciled:false,nonoverlap:false,physicalCeilingSatisfied:false}}),'accounting-retired');
+});
+
+test('AllowanceIsARollingWindow', () => {
+  const api=fixture(2).open(), a=debt(api,1), b=debt(api,2);
+  const ra='fixture-review-a', rb='fixture-review-b', later='fixture-review-later';
+  expect(open(api,a,ra,6),'review-open');
+  expect(open(api,b,rb,6),'review-open');
+  expect(finalize(api,b,rb,35),'accounting-retired');
+  assert.deepEqual(finalize(api,a,ra,66),{status:'retained',id:ra,reason:'allowance-exhausted'});
+  const afterWindow=35+24*3600000+1;
+  expect(open(api,a,later,afterWindow,{previous:ra,reason:'fixture-late-consent',authorized:true}),'review-open');
+  expect(finalize(api,a,later,afterWindow+1),'accounting-retired');
 });
