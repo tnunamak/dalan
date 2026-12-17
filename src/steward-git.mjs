@@ -50,7 +50,7 @@ const CONFIG_REFUSALS = {
 };
 export function publisherRefusal(code, repo) {
   const [message, fix] = CONFIG_REFUSALS[code](repo);
-  return Object.assign(new Error('steward: ' + message + '. Fix: ' + fix), { local_code: code });
+  return Object.assign(new Error('steward: ' + code + ': ' + message + '. Fix: ' + fix), { local_code: code });
 }
 
 // The bridge steward identity: the dedicated publisher login's author and committer, as on every publication commit. The clone

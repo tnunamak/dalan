@@ -33,7 +33,7 @@ export const QUERIES = Object.freeze({
   run: 'SELECT claim_id,claimed_at,worker FROM claims WHERE request_id=?',
   report: 'SELECT r.receipt_id,r.created_at,dr.fields FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id WHERE r.request_id=?',
   hostVerified: "SELECT v.verification_id,v.recorded_at FROM integration_candidates c JOIN integration_verifications v ON v.candidate_id=c.candidate_id WHERE c.request_id=? AND v.status='verified' ORDER BY v.recorded_at LIMIT 1",
-  publication: "SELECT op_id,pr_url,created_ms,terminal_ms FROM publication_operations WHERE request_id=? AND tombstone=0 AND (terminal='published' OR stage IN ('observed_branch','observed_draft')) ORDER BY generation DESC LIMIT 1",
+  publication: "SELECT op_id,pr_url,created_ms,terminal_ms,terminal_detail FROM publication_operations WHERE request_id=? AND tombstone=0 AND (terminal='published' OR stage IN ('observed_branch','observed_draft')) ORDER BY generation DESC LIMIT 1",
   landing: "SELECT o.operation_id,o.updated_at,json_extract(dr.fields,'$.landing.state') landing_state FROM reports r JOIN delegated_results dr ON dr.report_id=r.receipt_id JOIN delegated_result_obligations o ON o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' WHERE r.request_id=?",
   ownerUse: 'SELECT revision,at FROM owner_use_receipts WHERE request_id=?',
   integrated: "SELECT id,at FROM lifecycle_events WHERE request_id=? AND type='integrated' ORDER BY id LIMIT 1",
@@ -105,7 +105,8 @@ function joinJob(run, id) {
   const pub = patchJob ? run.publication.get(id) : null;
   const landing = patchJob && !pub ? run.landing.get(id) : null;
   if (!patchJob) links.push = none('no patch expected');
-  else if (pub) links.push = present('publication', pub.op_id, iso(pub.terminal_ms ?? pub.created_ms));
+  // The branch exists but the draft the job asked for was never opened (v3:575, v3:600): the leg ends published, and the readback says what is unmet.
+  else if (pub) links.push = { ...present('publication', pub.op_id, iso(pub.terminal_ms ?? pub.created_ms)), ...(['not_created', 'proved_nonapplication'].includes(parseFields(pub.terminal_detail)?.draft) ? { draft: 'unmet' } : {}) };
   else if (landing && landing.landing_state !== 'not_requested') links.push = present('landing', landing.operation_id, landing.updated_at);
   else links.push = missing();
 

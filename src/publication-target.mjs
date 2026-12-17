@@ -15,13 +15,25 @@ export function readPublicationTarget(gh, { repo, branch }) {
   // The rules that would apply to this exact branch name, from every ruleset that reaches it. The branch need not exist yet.
   const rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
   // Classic branch protection is separate from rulesets and the rules read above cannot see it (v3:561).
-  // A protected reply is an object, so its length counts its keys; GitHub answers 404 when there is none.
-  let classic;
+  // The branch's own protection: an object, so its length counts its keys; GitHub answers 404 when there is none. It needs admin read,
+  // which the publisher token (contents and pull requests only) does not have: a 403 means "cannot read", not "protected", so it is
+  // unknown and publication goes on; the push itself is then the check (an unreadable rule never refuses every publication).
+  // A pattern rule (say `dalan/**`) does not show on that read for a branch that does not exist yet, so the repository's patterns are read too.
+  let classic = '0', unreadable = false;
+  const unknown = error => /\b403\b|resource not accessible|forbidden/i.test(String(error?.message ?? error));
   try {
     classic = api(`repos/${repo}/branches/${branch}/protection`, 'length', 'read classic branch protection for the publication namespace');
   } catch (error) {
-    if (!/\b404\b|branch not protected/i.test(String(error?.message ?? error))) throw error;
-    classic = '0';
+    if (unknown(error)) unreadable = true;
+    else if (!/\b404\b|branch not protected/i.test(String(error?.message ?? error))) throw error;
+  }
+  let patterns = '';
+  try {
+    const [owner, name] = repo.split('/');
+    patterns = gh(['api', 'graphql', '-f', 'query=query($o:String!,$n:String!){repository(owner:$o,name:$n){branchProtectionRules(first:100){pageInfo{hasNextPage} nodes{pattern}}}}', '-F', 'o=' + owner, '-F', 'n=' + name,
+      '--jq', '[.data.repository.branchProtectionRules | (if .pageInfo.hasNextPage then "~" else empty end), (.nodes[].pattern)] | join(" ")'], 'read classic branch protection patterns for the repository');
+  } catch (error) {
+    if (unknown(error)) unreadable = true; else throw error;
   }
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
@@ -29,7 +41,16 @@ export function readPublicationTarget(gh, { repo, branch }) {
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
   if (!/^\d{1,6}$/.test(classic)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the classic branch protection for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
-  return { visibility, rules: Number(rules), classic_protection: Number(classic) > 0, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  const patternList = patterns.split(/\s+/).filter(Boolean);
+  if (patternList.includes('~')) return { problem: { code: 'namespace_unavailable', detail: repo + ' has more branch protection patterns than Dalan can read at once' } };
+  const byPattern = patternList.some(pattern => patternMatches(pattern, branch));
+  return { visibility, rules: Number(rules), classic_protection: Number(classic) > 0 || byPattern, classic_unreadable: unreadable, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+}
+
+// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash.
+export function patternMatches(pattern, branch) {
+  const source = String(pattern).split(/(\*\*|\*|\?)/).map(part => part === '**' ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('');
+  return new RegExp('^' + source + '$').test(branch);
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
