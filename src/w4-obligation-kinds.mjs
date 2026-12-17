@@ -56,8 +56,16 @@ BEGIN
     outcome=CASE NEW.state WHEN 'uncertain_terminal' THEN 'effect_uncertain_terminal' WHEN 'delivered' THEN 'completed' ELSE 'cancelled' END
   WHERE kind='effect_reconcile' AND obligation_id='notice:'||OLD.id||':'||OLD.attempts AND state='open';
 END;
+CREATE TRIGGER IF NOT EXISTS settlement_notice_delete_held BEFORE DELETE ON notifications
+WHEN EXISTS (SELECT 1 FROM settlement_envelopes WHERE kind='effect_reconcile'
+  AND instr(obligation_id,'notice:'||OLD.id||':')=1 AND state<>'settled')
+BEGIN
+  SELECT RAISE(ABORT,'notice_reconciliation_pending');
+END;
+DROP TRIGGER IF EXISTS settlement_notice_deleted;
 CREATE TRIGGER IF NOT EXISTS settlement_notice_deleted AFTER DELETE ON notifications BEGIN
-  DELETE FROM settlement_envelopes WHERE kind='effect_reconcile' AND obligation_id='notice:'||OLD.id||':'||OLD.attempts;
+  DELETE FROM settlement_envelopes WHERE kind='effect_reconcile'
+    AND obligation_id='notice:'||OLD.id||':'||OLD.attempts AND state='settled';
 END;
 CREATE TRIGGER IF NOT EXISTS settlement_w2_effect_reconciled AFTER UPDATE OF state ON w2_effects
 WHEN OLD.state='uncertain' AND NEW.state<>'uncertain'

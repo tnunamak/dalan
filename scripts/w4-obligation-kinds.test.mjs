@@ -103,6 +103,10 @@ test('UnknownDeliveryIsReservedAndReadbackEndsItNormally', () => {
     'the deadline is the existing 30 minute delivery window from the attempt start, plus the readback grace');
   store.db.prepare("UPDATE notifications SET state='delivered' WHERE id=?").run(id);
   assert.deepEqual(ended(store, 'effect_reconcile', `notice:${id}:1`), { state: 'settled', outcome: 'completed' });
+  assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='settlement_notice_delete_held'").get(),
+    'migration installed the notice retention guard');
+  store.db.prepare('DELETE FROM notifications WHERE id=?').run(id);
+  assert.ok(!envelope(store, 'effect_reconcile', `notice:${id}:1`), 'settled notices are still eligible for cleanup');
   store.db.close();
 });
 
