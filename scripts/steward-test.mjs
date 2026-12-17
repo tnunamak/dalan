@@ -1191,6 +1191,7 @@ test('a preview, a check and a status cannot write to the record', async () => {
 
 // ---------------------------------------------------------------- GitHub helpers on a stand-in gh
 
+const publisherOf = principal => ({ attestation: { principal } });
 function fakeGh(replies) {
   const dir = scratch('gh'), trace = path.join(dir, 'trace.log'), file = path.join(dir, 'gh');
   fs.writeFileSync(file, `#!${process.execPath}
@@ -1214,13 +1215,13 @@ test('every open pull request is listed, then the recently closed and merged one
   const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false });
   const open = Array.from({ length: 450 }, (_, i) => row(i + 1));
   const gh = fakeGh([
-    { match: ['api', 'user'], stdout: 'acme\n' },
+    { match: ['api', 'user'], stdout: 'owner-ambient\n' },
     { match: ['open'], stdout: [...open, { ...row(9999), headRefName: 'feature/not-ours' }] },
     { match: ['closed'], stdout: [row(500, 'CLOSED'), row(1, 'CLOSED')] },
     { match: ['merged'], stdout: [row(501, 'MERGED')] },
   ]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  const pulls = await gh.use(() => listDalanPulls(REPO));
+  const pulls = await gh.use(() => listDalanPulls(REPO, publisherOf('acme')));
   assert.equal(pulls.length, 452, 'older open pull requests are not dropped; a number seen twice counts once');
   assert.deepEqual(pulls.filter(item => item.number > 450).map(item => [item.number, item.state, item.merged]), [[500, 'closed', false], [501, 'merged', true]]);
   assert.equal(pulls.find(item => item.number === 1).state, 'open');
@@ -1235,9 +1236,14 @@ test('pull requests on the old name and on a content-addressed name are both fou
   // The listing keeps both shapes and drops a name that is neither.
   const row = (number, name, extra = {}) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false, ...extra });
   // A fork or another author can reuse a visible Dalan branch name: only same-repository publisher pull requests are listed.
-  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'acme\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
+  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'owner-ambient\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  assert.deepEqual((await gh.use(() => listDalanPulls(REPO))).map(item => item.number).sort(), [1, 2]);
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('acme')))).map(item => item.number).sort(), [1, 2]);
+  // R-125: the pull requests are the publisher login's, not the ambient gh login's; the login is the attestation's principal, case aside.
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('ACME')))).map(item => item.number).sort(), [1, 2]);
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, publisherOf('owner-ambient'))), [], 'the owner login opened none of them');
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, null)), [], 'no publisher credential, no Dalan pull requests');
+  assert.equal(gh.calls().filter(args => args[0] === 'api').length, 0, 'the ambient login is not even read');
 
   // A content-addressed branch belongs to the job the steward published it for.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
@@ -1769,4 +1775,19 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   const release = acquirePassLock(dataDir);
   await assert.rejects(() => stewardCommand(['adopt', `${REPO}#1`], deps, seams), /another steward pass is running/);
   release();
+});
+
+test('a kept fix that cannot be built names the real publisher problem (R-127)', async () => {
+  const dir = scratch('fix-publisher'), grantFile = path.join(dir, 'materialize.json');
+  const ops = () => createStewardOps({ home: dir, receipts: dir, request: async () => ({}), receiptFor: () => ({ token: 't' }), downloadBytes: async () => { throw new Error('the patch was fetched before the publisher was judged'); } }, { policy: { repos: {} }, grantFile });
+  const args = { clone: dir, repo: REPO, branch: `dalan/v1/${'a'.repeat(40)}`, expectedSha: sha('x'), got: { request_id: 'job-fix-pub' }, art: { artifact_id: 'a1' }, message: 'fix' };
+  // No credential at all.
+  await assert.rejects(ops().buildFix(args), /publisher_credential_missing: .*Fix: install the publisher-gh folder and publisher\.json/);
+  // A credential for another repository.
+  installFixturePublisher(grantFile, ['acme/other']);
+  await assert.rejects(ops().buildFix(args), /publisher_credential_scope: .*acme\/widget.*Fix: add the repository/);
+  // A publisher.json that no longer matches the shape: the field is named.
+  const file = path.join(dir, 'publisher.json'), good = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
+  await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
 });

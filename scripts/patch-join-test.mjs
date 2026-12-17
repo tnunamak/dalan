@@ -25,8 +25,10 @@ function fixture() {
   };
   const push = (id, at) => d.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,stage,terminal,terminal_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms)
     VALUES(?,?,1,'o/r',?,'{}',?, 'abc','observed_draft','published',?,1,1,?)`).run(`op-${id}`, id, 'a'.repeat(64), `refs/heads/${id}`, Date.parse(T(at)), Date.parse(T(at)));
+  // A row that ended at its reconcile deadline with the branch seen and the requested draft never opened (publication-operations sweep).
+  const pushNoDraft = (id, at, detail) => d.prepare('UPDATE publication_operations SET stage=?,terminal_detail=? WHERE op_id=?').run('observed_branch', JSON.stringify(detail), `op-${id}`);
   const integrated = (id, at) => d.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES(?,'integrated',?,'owner','live')").run(id, T(at));
-  return { s, d, job, artifact, claim, report, push, integrated };
+  return { s, d, job, artifact, claim, report, push, pushNoDraft, integrated };
 }
 
 test('a job with every link is a complete chain and is counted as verified then used', t => {
@@ -61,6 +63,19 @@ test('summary counts chains, verified, verified then used, and the first missing
   const byId = Object.fromEntries(out.jobs.map(x => [x.request_id, x]));
   assert.equal(byId.ro.links.verified.state, 'not_applicable'); assert.equal(byId.ro.complete, true);
   assert.equal(byId.c.first_missing, 'verified'); assert.equal(byId.d.first_missing, 'artifact');
+});
+
+test('a branch published without the draft the job asked for says the draft is unmet (R-129)', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  f.job('nodraft'); f.artifact('nodraft', 1); f.claim('nodraft', 1); f.report('nodraft', 2); f.push('nodraft', 3);
+  f.pushNoDraft('nodraft', 3, { stage: 'observed_branch', bound: 'reconcile_deadline', draft: 'not_created' });
+  f.job('drafted'); f.artifact('drafted', 1); f.claim('drafted', 1); f.report('drafted', 2); f.push('drafted', 3);
+  f.job('proved'); f.artifact('proved', 1); f.claim('proved', 1); f.report('proved', 2); f.push('proved', 3);
+  f.pushNoDraft('proved', 3, { stage: 'branch', draft: 'proved_nonapplication' });
+  const [nodraft, drafted, proved] = f.s.patchJoin({ requestIds: ['nodraft', 'drafted', 'proved'] }).jobs;
+  assert.equal(nodraft.links.push.state, 'present'); assert.equal(nodraft.links.push.draft, 'unmet');
+  assert.equal(proved.links.push.draft, 'unmet');
+  assert.equal(drafted.links.push.draft, undefined, 'a publication with its draft is not marked');
 });
 
 test('an unknown request id is a missing request, not an error', t => {

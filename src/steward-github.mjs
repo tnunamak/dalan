@@ -51,15 +51,16 @@ export function pullByNumber(repo, number) {
 
 // Every open pull request whose branch Dalan names, however many are open, and the recently closed or merged ones (for decisions,
 // which need no checks). `gh` counts a merged pull request apart from a closed one.
-export function listDalanPulls(repo) {
+export function listDalanPulls(repo, publisher = null) {
   // A branch name is visible to anyone, so the name alone proves nothing: a fork (or another author) can open a pull request
   // whose head branch is literally a published Dalan branch. Keep only same-repository pull requests opened by the publisher
-  // credential this steward publishes with (the authenticated gh user). Missing identity fields fail closed.
-  const publisher = gh(['api', 'user', '--jq', '.login']).trim().toLowerCase();
+  // credential (its attestation names the login; the owner's own gh login opened none of them). No credential, no Dalan pull requests.
+  // Missing identity fields fail closed.
+  const login = String(publisher?.attestation?.principal ?? '').trim().toLowerCase();
   const owner = String(repo).split('/')[0].toLowerCase();
-  const own = row => isDalanBranch(row.headRefName) && row.isCrossRepository === false && publisher !== '' &&
+  const own = row => isDalanBranch(row.headRefName) && row.isCrossRepository === false && login !== '' &&
     String(row.headRepositoryOwner?.login ?? '').toLowerCase() === owner &&
-    String(row.author?.login ?? '').toLowerCase() === publisher;
+    String(row.author?.login ?? '').toLowerCase() === login;
   const ask = (state, limit, fields) => json(['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', fields], { timeout: 180000 }) ?? [];
   const byNumber = new Map();
   for (const row of [...ask('open', 1000, PULL_FIELDS), ...ask('closed', 200, LIST_FIELDS), ...ask('merged', 200, LIST_FIELDS)]) {

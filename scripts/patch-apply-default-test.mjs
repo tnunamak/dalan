@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
-import { readPublicationTarget, judgeTarget } from '../src/publication-target.mjs';
+import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
@@ -429,6 +429,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   let remoteReads = 0, disclosed = [];
   const forgeCommands = [];
+  const targetReads = [];
   const gitReply = (args, input, env, encoding) => {
     if (args.includes('--show-object-format')) return row('sha1');
     commands.push(args);
@@ -524,6 +525,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       if (args[0] === 'api') {
         const jq = args[args.indexOf('--jq') + 1];
         if (args[1] === 'user') return row('fixture');
+        if (/\/(rules\/branches|branches)\//.test(args[1])) targetReads.push(args[1]);
+        if (args[1] === 'graphql') return row('');
         if (jq.startsWith('.visibility')) return row('public 1001 2002');
         if (jq === 'length') return row('0');
         if (jq === '.user.login') return row('fixture');
@@ -559,7 +562,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     },
     rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; return selectionCut(stage); },
   });
-  return { run, commands, forgeCommands, head, ref };
+  return { run, commands, forgeCommands, head, ref, targetReads };
 }
 
 test('materialize prepares only the sealed private index and pushes the captured immutable object', async () => {
@@ -571,6 +574,11 @@ test('materialize prepares only the sealed private index and pushes the captured
   assert.ok(fixture.commands.some(args => args.includes('commit') && args.includes('--no-gpg-sign')));
   assert.ok(!fixture.commands.some(args => args.includes('old-working-tree-apply') || args.includes('-A')));
   assert.ok(fixture.commands.filter(args => args.includes('push')).some(args => args.includes(fixture.head + ':' + fixture.ref)));
+  // R-123 (v3:561): the namespace is read for the branch really pushed (dalan/v1/<hash>), never for the legacy dalan/<request id> name.
+  const pushed = fixture.ref.slice('refs/heads/'.length);
+  assert.match(pushed, /^dalan\/v1\/[a-f0-9]{40}$/);
+  assert.ok(fixture.targetReads.length >= 4, 'rules and classic protection are read before and after the push');
+  assert.ok(fixture.targetReads.every(route => route.endsWith('/' + pushed + '/protection') || route.endsWith('/rules/branches/' + pushed)), fixture.targetReads.join(' '));
 });
 
 test('materialize rejects a changed prepared tree, parent or unapproved path before a remote write', async () => {
@@ -957,14 +965,21 @@ test('native disposable Git produces the exact unsigned commit layout used for v
 });
 
 test('classic branch protection alone protects the publication namespace (M-142)', () => {
-  const ghFor = classic => (args) => {
+  // `classic` is the branch's own protection read; `patterns` is the repository's protection patterns (one graphql read).
+  const ghFor = (classic, patterns = '') => (args) => {
     const route = args[1];
     if (route === 'repos/fixture/repo') return 'public 1001 2002';
     if (route === 'repos/fixture/repo/rules/branches/dalan/fixture') return '0';
     if (route === 'repos/fixture/repo/branches/dalan/fixture/protection') {
       if (classic === 'none') throw new Error('gh: Branch not protected (HTTP 404)');
       if (classic === 'down') throw new Error('gh: HTTP 503');
+      if (classic === 'denied') throw new Error('gh: Resource not accessible by personal access token (HTTP 403)');
       return classic;
+    }
+    if (route === 'graphql') {
+      if (patterns === 'down') throw new Error('gh: HTTP 502');
+      if (patterns === 'denied') throw new Error('gh: Resource not accessible by personal access token (HTTP 403)');
+      return patterns;
     }
     if (route === 'user') return 'fixture';
     throw new Error('unexpected route ' + route);
@@ -977,4 +992,30 @@ test('classic branch protection alone protects the publication namespace (M-142)
   assert.equal(openRead.classic_protection, false);
   assert.equal(judgeTarget(openRead, { principal: 'fixture' }), null);
   assert.throws(() => readPublicationTarget(ghFor('down'), target), /503/);
+
+  // R-122 (v3:561): the publisher token has no administration read, so GitHub answers 403 to both protection reads. That is "cannot read",
+  // never "protected" and never a refusal of every publication; the push is then the check.
+  const denied = readPublicationTarget(ghFor('denied', 'denied'), target);
+  assert.equal(denied.classic_protection, false);
+  assert.equal(denied.classic_unreadable, true);
+  assert.equal(judgeTarget(denied, { principal: 'fixture' }), null);
+  // A different failure is still a failure.
+  assert.throws(() => readPublicationTarget(ghFor('none', 'down'), target), /502/);
+
+  // R-124: a classic pattern covers a branch that does not exist yet, which the branch's own protection read (404) cannot see.
+  for (const pattern of ['dalan/**', 'dalan/*', 'dalan/fixture', 'main dalan/**', '**']) {
+    const read = readPublicationTarget(ghFor('none', pattern), target);
+    assert.equal(read.classic_protection, true, pattern);
+    assert.equal(judgeTarget(read, { principal: 'fixture' }).code, 'protected_namespace', pattern);
+  }
+  for (const pattern of ['main', 'release/*', 'dalan', 'dalan/other', 'dalan/fixture/deeper', 'dalan/*/x', '*']) {
+    assert.equal(readPublicationTarget(ghFor('none', pattern), target).classic_protection, false, pattern);
+  }
+  // More patterns than one read holds: not read, so the namespace is unavailable (v3:561).
+  assert.equal(judgeTarget(readPublicationTarget(ghFor('none', '~ main'), target), { principal: 'fixture' }).code, 'namespace_unavailable');
+  // The published branch is the content-addressed one, and a pattern for only that namespace protects it.
+  const v1 = 'dalan/v1/' + 'a1'.repeat(20);
+  assert.equal(patternMatches('dalan/v1/**', v1), true);
+  assert.equal(patternMatches('dalan/v1/*', v1), true);
+  assert.equal(patternMatches('dalan/*', v1), false, '`*` stops at a slash');
 });

@@ -324,6 +324,12 @@ try {
     fs.writeFileSync(path.join(dir, 'hosts.yml'), hosts, { mode: 0o600 });
     installFixturePublisher(grantFile, ['example-owner/other-repo']);
     await returned(makeRow('refuse_publisher_5', regular), regular, 'publisher_credential_scope');
+    // R-126: a publisher.json written for an older shape is invalid, not missing: the refusal says so and names the field.
+    const older = JSON.parse(kept); delete older.custody; delete older.permissions;
+    fs.writeFileSync(attestation, JSON.stringify(older), { mode: 0o600 });
+    const stale = await publish(makeRow('refuse_publisher_7', regular), regular);
+    assert.equal(stale.reason, 'publisher_attestation_invalid'); assert.equal(stale.decision.field, 'custody');
+    assert.match(publicationReasonHelp('publisher_attestation_invalid', 'refuse_publisher_7'), /custody, principal, credential_kind[^]*permissions/);
     fs.writeFileSync(attestation, kept, { mode: 0o600 });
     assert.ok(readPublisherCredential(grantFile)?.covers('Example-Owner/Example-Repo'), 'repository names compare case-insensitively');
     assert.match(publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1'), /publisher-gh folder beside materialize\.json/);

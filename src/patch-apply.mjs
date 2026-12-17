@@ -1,7 +1,7 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
-import { publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
+import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -132,6 +132,7 @@ const reasonHelp = {
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
+  publisher_attestation_invalid: ['publisher.json does not hold every field this version requires (the decision names the first field that fails), so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner corrects publisher.json: schema, service, custody, principal, credential_kind, credential_id, generation, repositories, permissions and reserved_namespace are required, commit_email is optional, and nothing else is allowed'],
   publisher_credential_scope: ['the dedicated publisher login does not cover this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; to publish here, the owner adds the repository to the publisher token and to the repositories in publisher.json'],
   route_unqualified: ['the GitHub publication route has no qualification record that allows it, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the owner to record the route in qualification/publication-routes/github-create-once.json'],
   protected_namespace: ['a branch rule protects the dalan/ branch namespace in this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the repository admin to exempt dalan/** from the rule and the publisher login from it, then publish again'],
@@ -354,7 +355,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
   // v3:571, Amendment 8: every publication write uses the one dedicated publisher login, never the shared gh login or an ssh key.
   const publisher=couldWrite?readPublisherCredential(grantFile):null;
-  if(couldWrite && !publisher) return refused(result,decision,'publisher_credential_missing');
+  if(couldWrite && !publisher) {
+    // A publisher.json that is there but fails (an older shape, a missing field) is a different fix from one that was never installed.
+    const field=publisherAttestationProblem(grantFile);
+    return field?refused(result,decision,'publisher_attestation_invalid',{field}):refused(result,decision,'publisher_credential_missing');
+  }
   if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
   // The label and the disclosure-present refusal are judged here; the destinations themselves are read live in
   // materializePatch (checkout push remotes, push URL, PR base/head repository, binding repository) and gated there

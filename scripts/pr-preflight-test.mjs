@@ -13,7 +13,14 @@ assert.equal(await preflightPR({ inputs: [] }), null);
 assert.equal((await preflightPR(assignment, options(async () => remote))).head_sha, sha);
 assert.equal((await preflightPR(assignment, options(async () => ({ ...remote, draft: true })))).draft, true);
 for (const observation of [{}, { ...remote, state: 'closed' }, { ...remote, head: { ...remote.head, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, repo: { full_name: 'other/repo' } } }, { ...remote, head: { ...remote.head, repo: { full_name: 'other/repo' } } }, { ...remote, base: undefined }, { ...remote, head: { sha } }]) {
-  await assert.rejects(preflightPR(assignment, options(async () => observation)), /unknown|open|mismatch/);
+  await assert.rejects(preflightPR(assignment, options(async () => observation)), /unknown|open|mismatch|is_fork|repo_deleted/);
+}
+// R-130: a fork pull request, and one whose fork was deleted, are their own refusals with a fix. Neither is an infrastructure outage (retryable) nor "repository moved".
+for (const [name, head, code] of [['fork', { ...remote.head, repo: { full_name: 'mallory/repo' } }, /pr_head_is_fork: .*Fix: push the branch to fixture\/repo/], ['deleted fork', { ...remote.head, repo: null }, /pr_head_repo_deleted: .*Fix: push the branch to fixture\/repo/]]) {
+  let caught; try { await preflightPR(assignment, options(async () => ({ ...remote, head }))); } catch (error) { caught = error; }
+  assert.match(caught?.message ?? '', code, name);
+  assert.notEqual(caught.code, 'DOT_BRIDGE_INFRASTRUCTURE', name + ' is not retried as an outage');
+  assert.doesNotMatch(caught.message, /repo_mismatch|pr_head_unknown/, name);
 }
 await assert.rejects(preflightPR(assignment, options(async () => { throw new Error('fixture auth failure'); })), /auth failure/);
 for (const primitive of ['primitive failure', 42, null, undefined]) {

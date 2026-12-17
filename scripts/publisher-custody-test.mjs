@@ -41,7 +41,7 @@ assert.equal(isolationFailure(expect, { env: { PATH: '/usr/bin' } }), null);
 assert.match(isolationFailure(expect, { env: { PATH: '/usr/bin', SSH_AUTH_SOCK: '/run/agent' } }), /publisher credential is still in the environment \(SSH_AUTH_SOCK\)/);
 // M-049: publisher.json must carry every Amendment 4 field, bind the reserved namespace, and never carry a secret.
 {
-  const { readPublisherCredential, publisherAttestationFile } = await import('../src/publisher-credential.mjs');
+  const { readPublisherCredential, publisherAttestationFile, publisherAttestationProblem } = await import('../src/publisher-credential.mjs');
   const { installFixturePublisher } = await import('./lib/publisher-fixture.mjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publisher-attestation-')));
   try {
@@ -54,11 +54,15 @@ assert.match(isolationFailure(expect, { env: { PATH: '/usr/bin', SSH_AUTH_SOCK: 
       const value = structuredClone(good); mutate(value);
       fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
       assert.equal(readPublisherCredential(grantFile), null, label);
+      return publisherAttestationProblem(grantFile);
     };
+    // R-126: an attestation that fails names the field (never its value), so an owner with an older publisher.json knows what to add.
+    assert.equal(publisherAttestationProblem(grantFile), null, 'a valid attestation has no failing field');
     for (const field of ['service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace'])
-      rejects('missing ' + field + ' is refused', v => { delete v[field]; });
-    rejects('wrong reserved_namespace is refused', v => { v.reserved_namespace = 'refs/heads/dalan/'; });
-    rejects('a secret field is refused', v => { v.token = 'fixture-secret'; });
+      assert.equal(rejects('missing ' + field + ' is refused', v => { delete v[field]; }), field);
+    assert.equal(rejects('wrong reserved_namespace is refused', v => { v.reserved_namespace = 'refs/heads/dalan/'; }), 'reserved_namespace');
+    const named = rejects('a secret field is refused', v => { v.token = 'fixture-secret'; });
+    assert.match(named, /unknown field "token"/); assert.doesNotMatch(named, /fixture-secret/, 'the value is never named');
     rejects('an unknown field is refused', v => { v.extra = true; });
     rejects('permissions of the wrong type is refused', v => { v.permissions = 'write'; });
     rejects('empty permissions is refused', v => { v.permissions = []; });

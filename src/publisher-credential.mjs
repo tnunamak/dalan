@@ -22,6 +22,39 @@ export const publisherAttestationFile = grantFile => path.join(path.dirname(gran
 
 const ownerOnly = (stat, mode) => typeof process.getuid === 'function' && stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
 
+// Amendment 4 item 3: every listed field, with its type, and the reserved namespace bound to the route's. Unknown keys are
+// refused, so a credential secret (token, secret, password, ...) can never ride in the attestation; commit_email is the one
+// documented optional field (publisherCommitIdentity below). Returns the name of the first field that fails (never its value), or null.
+export const PUBLISHER_ATTESTATION_FIELDS = ['schema', 'service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace', 'commit_email'];
+export function attestationProblem(attestation) {
+  if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) return 'publisher.json (not an object)';
+  const word = value => typeof value === 'string' && value.trim() !== '';
+  const unknown = Object.keys(attestation).find(key => !PUBLISHER_ATTESTATION_FIELDS.includes(key));
+  if (unknown !== undefined) return 'unknown field ' + JSON.stringify(unknown.slice(0, 40));
+  const permissions = attestation.permissions;
+  const permissionsOk = (Array.isArray(permissions) && permissions.length > 0 && permissions.every(word)) ||
+    (permissions !== null && typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length > 0 && Object.values(permissions).every(word));
+  const checks = [
+    ['schema', attestation.schema === PUBLISHER_ATTESTATION_SCHEMA], ['service', word(attestation.service)], ['custody', word(attestation.custody)],
+    ['principal', word(attestation.principal)], ['credential_kind', word(attestation.credential_kind)],
+    ['credential_id', typeof attestation.credential_id === 'string' && /^sha256:[a-f0-9]{16}$/.test(attestation.credential_id)],
+    ['generation', Number.isSafeInteger(attestation.generation) && attestation.generation >= 1],
+    ['repositories', Array.isArray(attestation.repositories) && attestation.repositories.length > 0 && attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo))],
+    ['permissions', permissionsOk], ['reserved_namespace', attestation.reserved_namespace === ROUTE_NAMESPACE]];
+  return checks.find(([, ok]) => !ok)?.[0] ?? null;
+}
+
+// For a refusal that says what is wrong: the failing field when publisher.json is there and parses but is not valid, else null (the
+// folder or file is simply not installed, which is a different refusal).
+export function publisherAttestationProblem(grantFile) {
+  try {
+    if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+    const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 16 * 1024) return null;
+    return attestationProblem(JSON.parse(fs.readFileSync(file, 'utf8')));
+  } catch { return null; }
+}
+
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
 // real owner-only directory (0700) holding an owner-only hosts.yml (0600) that itself holds the token (gh can otherwise keep it in the
 // system keyring, outside the folder that lent commands cannot read), and the attestation must be valid. Null never falls back.
@@ -35,22 +68,7 @@ export function readPublisherCredential(grantFile) {
     const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
     if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
     const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
-    // Amendment 4 item 3: every listed field, with its type, and the reserved namespace bound to the route's. Unknown keys are
-    // refused, so a credential secret (token, secret, password, ...) can never ride in the attestation; commit_email is the one
-    // documented optional field (publisherCommitIdentity below).
-    const fields = ['schema', 'service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace', 'commit_email'];
-    const word = value => typeof value === 'string' && value.trim() !== '';
-    const permissions = attestation?.permissions;
-    const permissionsOk = (Array.isArray(permissions) && permissions.length > 0 && permissions.every(word)) ||
-      (permissions !== null && typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length > 0 && Object.values(permissions).every(word));
-    if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation) ||
-        !Object.keys(attestation).every(key => fields.includes(key)) ||
-        attestation.schema !== PUBLISHER_ATTESTATION_SCHEMA || !word(attestation.service) || !word(attestation.custody) ||
-        !word(attestation.principal) || !word(attestation.credential_kind) ||
-        typeof attestation.credential_id !== 'string' || !/^sha256:[a-f0-9]{16}$/.test(attestation.credential_id) ||
-        !Number.isSafeInteger(attestation.generation) || attestation.generation < 1 ||
-        !Array.isArray(attestation.repositories) || !attestation.repositories.length || !attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo)) ||
-        !permissionsOk || attestation.reserved_namespace !== ROUTE_NAMESPACE) return null;
+    if (attestationProblem(attestation)) return null;
     const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
     return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
   } catch { return null; }
