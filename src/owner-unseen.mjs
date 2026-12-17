@@ -1,5 +1,6 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
+import {createHash} from 'node:crypto';
 import { progressType } from './lifecycle.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
@@ -31,9 +32,12 @@ export const UNSEEN_SQL=Object.freeze({
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer)`,
   open_questions:`SELECT count(*) n,min(q.asked_at) oldest FROM job_questions q JOIN assignments a USING(request_id)
     WHERE q.answer IS NULL AND a.status NOT IN ('finished','cancelled')`,
-  // Wakes held for a stopped parent, inbox events held or parked (once per event, however many readers parked it), and follow-ups held for a result.
+  // Wakes held for a stopped parent, inbox events held or parked in the active owner-inbox scope only (once per event;
+  // old-generation scopes after a re-pair and non-inbox scopes never count), effects parked in the states the inbox
+  // shows as parked, and follow-ups held for a result. The ? is the JSON active-scope list from activeInboxScopes.
   held:`SELECT count(*) n,min(created_at) oldest FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-    UNION ALL SELECT count(*),min(f) FROM (SELECT MIN(first_at) f FROM w2_inbox_dispositions WHERE disposition IN ('held','parked') GROUP BY event_id)
+    UNION ALL SELECT count(*),min(f) FROM (SELECT MIN(first_at) f FROM w2_inbox_dispositions WHERE disposition IN ('held','parked') AND owner_ref='bridge-local-admin' AND filter='*' AND scope_request='' AND (installation_ref||char(0)||stream_ref) IN (SELECT value FROM json_each(?)) GROUP BY event_id)
+    UNION ALL SELECT count(*),min(reserved_ms) FROM w2_effects WHERE owner_ref='owner' AND state IN ('held','rejected_before_accept','uncertain')
     UNION ALL SELECT count(*),min(created_at) FROM held_followups WHERE state='held'`,
   // notify_owner calls that reached no channel. The audit row is the typed disposition (result_status says why).
   refused_notes:`SELECT count(*) n,min(at) oldest FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,
@@ -41,6 +45,19 @@ export const UNSEEN_SQL=Object.freeze({
 
 const ms=value=>typeof value==='number'?value:typeof value==='string'?Date.parse(value):NaN;
 const missingTable=error=>/no such table/i.test(String(error?.message));
+
+/** The active owner installations whose inbox scope counts as held (src/w2-owner-inbox-stream.mjs scope rules). */
+export const ACTIVE_INBOX_SCOPES_SQL="SELECT installation_id,incarnation FROM w2_installations WHERE owner_ref='owner' AND state='active'";
+const inboxStreamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${generation}`).digest('hex').slice(0,40);
+// JSON list of "installation\0stream_ref" for the active scopes; with none paired (or no installations table yet) the
+// constant bridge-local generation-1 scope is the active one.
+function activeInboxScopes(db) {
+  try {
+    const rows=db.prepare(ACTIVE_INBOX_SCOPES_SQL).all();
+    if(rows.length) return JSON.stringify(rows.map(row=>`${row.installation_id}\0${inboxStreamRef(row.incarnation)}`));
+  } catch(error) { if(!missingTable(error)) throw error; }
+  return JSON.stringify([`bridge-local\0${inboxStreamRef(1)}`]);
+}
 
 // One {n, oldest} row per job with a blocked note: the job counts once, at its newest blocked note.
 function blockedNoteRows(rows) {
@@ -61,7 +78,7 @@ export function unseenCounts(db,now=Date.now()) {
   const counts={},oldest_ms={},unknown=[];
   for(const kind of OWNER_UNSEEN_KINDS) {
     let rows;
-    try { rows=db.prepare(UNSEEN_SQL[kind]).all(...(kind==='refused_notes'?[new Date(now-REFUSED_NOTE_WINDOW_MS).toISOString()]:[])); }
+    try { rows=db.prepare(UNSEEN_SQL[kind]).all(...(kind==='refused_notes'?[new Date(now-REFUSED_NOTE_WINDOW_MS).toISOString()]:kind==='held'?[activeInboxScopes(db)]:[])); }
     catch(error) {
       if(!db||missingTable(error)) rows=[];
       else { counts[kind]=null; oldest_ms[kind]=null; unknown.push(kind); continue; }

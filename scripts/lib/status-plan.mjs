@@ -55,6 +55,12 @@ const UNSEEN = unseen.UNSEEN_SQL ? [
     reason: 'blocked notes on open jobs (owner unseen counts): finds the open jobs by walking the narrow covering index assignments_worker_status (about 6 ms live), then reads progress per open job; bounded by the 60 s status cache' },
   { table: 'notifications', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),
     reason: 'held items in the owner unseen counts: the partial index notifications_held holds only held notices, a few dozen live; bounded by the 60 s status cache' },
+  { table: 'w2_inbox_dispositions', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),
+    reason: 'held items in the owner unseen counts: active owner-inbox scope only, through the w2_inbox_dispositions_open index; bounded by the 60 s status cache' },
+  { table: 'w2_effects', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.UNSEEN_SQL.held),
+    reason: 'parked effects in the owner unseen held count: owner_ref and parked states only, through the w2_effects_window index; bounded by the 60 s status cache' },
+  { table: 'w2_installations', cache: unseen.OWNER_UNSEEN_CACHE_KEY, sql: exact(unseen.ACTIVE_INBOX_SCOPES_SQL),
+    reason: 'active owner installations naming the held count inbox scope: one row per paired installation; bounded by the 60 s status cache' },
 ] : [];
 
 // Each entry: sql is the whole statement (normalized), table names the history table it reads, cache names the
