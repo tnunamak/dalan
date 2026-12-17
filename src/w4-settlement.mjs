@@ -402,6 +402,11 @@ export function createSettlement(store, options = {}) {
     // effect, so no gate and no capacity charge refuses it, and its deadline is its own state window, not clamped to its
     // job's. One already proved due settles inline through its handler, in a savepoint; if the handler fails the row stays
     // open for the next drain round, which retries or isolates it.
+    // Not built yet (M-092): v3 line 327 reserves the transition's space when its job is admitted. Here it is counted only
+    // when it opens, so on a full bridge occupancy can go above the capacity; status() shows that as `over_capacity`.
+    //
+    // New intake is decided by whether the obligation's job holds an envelope, not by whether a request id was given: a
+    // held scope confirmation names the id of a job that is not admitted yet, and is new intake (v3 W4.1 line 332).
     reserveObligationInTransaction({ kind, obligationId, requestId = null, dueMs, ownerHash = '', relationship = 'direct', transition = false, backfill = false }) {
       if (!db.isTransaction) throw new Error('transaction_required');
       if (kind === 'job' || !SETTLEMENT_KINDS.includes(kind)) throw new Error(`settlement: invalid obligation kind ${kind}`);
@@ -409,7 +414,7 @@ export function createSettlement(store, options = {}) {
       let due = dueMs;
       if (!transition) {
         assertServiceOpen('admits no new obligation until it is');
-        if (requestId == null) assertIntakeOpen(kind.replace('_', ' '));
+        if (job == null) assertIntakeOpen(kind.replace('_', ' '));
         due = Math.min(dueMs, job?.due_ms ?? Infinity);
         // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
         if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
@@ -652,7 +657,9 @@ export function createSettlement(store, options = {}) {
       const oldest = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open'").get(LOCAL_TENANT).due;
       const g = gate();
       // v3 W4.1: a cap cut never discards or moves an obligation; intake stays closed until occupancy is below the cap.
+      // M-092: blocked transitions are counted when they open, not reserved at admission, so occupancy can exceed the capacity.
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
+        ...(own.n > cfg.capacity ? { over_capacity: own.n - cfg.capacity } : {}),
         intake: own.n >= cfg.capacity ? 'closed_until_capacity' : clock.versionPaused() ? 'settlement_version_unverified' : 'open', ...clock.status(),
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),

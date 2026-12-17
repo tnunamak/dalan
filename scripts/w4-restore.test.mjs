@@ -62,6 +62,29 @@ test('RollbackPastNewCommit: a copy older than an accepted job is refused and th
   assert.ok(read(h.file, "SELECT 1 x FROM assignments WHERE request_id='job-new'"));
 });
 
+// Rv3-D (v3 line 437): catch-up is per-owner monotonically sequenced and an old database misses no event. Protocol event numbers are max+1 per
+// job, so a restore that brought back fewer events would hand the same numbers out again with other content. Events recorded after the copy
+// are covered rows (fact_digest), so that restore is refused and the live numbering stays.
+test('a copy taken before later protocol events cannot replace the Store, so no event number is issued twice', () => {
+  const h = home(), store = open(h.file), id = 'protocol-events';
+  const p = { ...payload(id), protocol: { profile: 'job-v0', source: 's', scope: 'scope', policy: 'p', destination: 'owner-inbox', retain_until_ms: store.nowMs() + 60 * MIN } };
+  store.submit(p, { mode: 'none' }, null, 'owner', false, null, 'normal', null, p, null, 'dot', 'worker');
+  for (let i = 0; i < 5; i++) store.transaction(() => store.protocolEventInTransaction(id, 'progress', { i }));
+  const copy = backup(h, 'events.bak'), atCopy = store.protocolFacts(id).length;
+  // Only protocol events are added: no job, claim, report or settlement row moves.
+  assert.deepEqual([8, 9].map(i => store.transaction(() => store.protocolEventInTransaction(id, 'progress', { i }))), [atCopy + 1, atCopy + 2]);
+  store.db.close();
+  const before = sha(h.file);
+  const error = refusal(() => restore(h, copy));
+  assert.equal(error?.code, 'restore_unverified');
+  assert.equal(error.reason, 'rollback_past_new_commit');
+  assert.match(error.message, /protocol_events/);
+  assert.equal(sha(h.file), before, 'the live database is untouched');
+  const again = open(h.file);
+  assert.equal(again.transaction(() => again.protocolEventInTransaction(id, 'progress', { i: 10 })), atCopy + 3, 'the next event follows the live high-water');
+  again.db.close();
+});
+
 test('with no readable live database nothing proves the copy is latest, so it is restore_unverified', () => {
   for (const damage of ['missing', 'unreadable']) {
     const h = home(), store = open(h.file);
