@@ -2618,10 +2618,13 @@ export class Store {
     }
     // v3 Rv3-A: new logical work after an unresolved offer needs a named choice: wait, stop, or explicit overlap.
     let overlap=false;
-    if(!known&&exists&&!links.some(Boolean)) {
+    if(!known&&exists) {
       if(options.overlap!==undefined&&typeof options.overlap!=='boolean') throw new Error('invalid overlap');
+      // Only the linked prior is exempt; another open sibling still needs the wait/stop/overlap choice.
+      const linked=links.filter(Boolean);
+      const exempt=linked.length?` AND j.request_id NOT IN (${linked.map(()=>'?').join(',')})`:'';
       const open=this.db.prepare(`SELECT j.request_id FROM continuing_subagent_jobs j JOIN assignments a ON a.request_id=j.request_id
-        WHERE j.subagent_id=? AND a.status IN ('queued','claimed') ORDER BY j.seq LIMIT 1`).get(subagentId);
+        WHERE j.subagent_id=? AND a.status IN ('queued','claimed')${exempt} ORDER BY j.seq LIMIT 1`).get(subagentId,...linked);
       if(open&&options.overlap===true) overlap=true;
       else if(open) throw Object.assign(new Error(`subagent_offer_unresolved: ${open.request_id} is still open on this handle. `+
         'Wait for it (dalan_work_recover), stop it (dalan_work_withdraw while queued, otherwise cancel), or resend with overlap:true.'),
@@ -2696,13 +2699,16 @@ export class Store {
   }
 
   continuingEvents(id,ownerToken,options) {
-    this.owner(id,ownerToken);
-    this.assertProtocolAvailable(id);
-    const page=continuingPage(this.db,id,options);
-    const w2=this.w2Projection(id);
-    const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
-    return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
-      offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events',...(w2?{w2_return:w2}:{})};
+    // One read transaction so the page, return projection, attempt and offer are a single snapshot.
+    return this.inTransaction(()=>{
+      this.owner(id,ownerToken);
+      this.assertProtocolAvailable(id);
+      const page=continuingPage(this.db,id,options);
+      const w2=this.w2Projection(id);
+      const current=this.db.prepare('SELECT claim_id,epoch FROM claims WHERE request_id=?').get(id);
+      return {...page,current_attempt_id:attemptRef(id,current?.epoch,current?.claim_id),
+        offer:this.ownerOfferView(id),history_retention:'retained_lifecycle_at_migration_and_new_events',...(w2?{w2_return:w2}:{})};
+    });
   }
   // Only authenticated owner projections may call this, after owner/job fencing.
   continuingAttribution(id) {

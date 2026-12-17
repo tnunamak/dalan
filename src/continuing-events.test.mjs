@@ -123,3 +123,16 @@ test('worker acceptance and owner result acceptance are separate events',()=>fix
     assert.deepEqual(store.continuingEvents(job,owner,{kind:'result_accepted'}).events,[decision]);
   } finally {store.db.close();}
 }));
+test('continuingEvents reads its page and projections in one transaction',()=>fixture(file=>{
+  const store=new Store(file);
+  const job='fixture_snapshot';
+  try {
+    store.submit(payload(job),none,null,owner);
+    let inTransaction=null;
+    const view=store.ownerOfferView.bind(store);
+    store.ownerOfferView=id=>{inTransaction=store.db.isTransaction;return view(id);};
+    const feed=store.continuingEvents(job,owner);
+    assert.equal(inTransaction,true);
+    assert(feed.events.length>0);
+  } finally {store.db.close();}
+}));
