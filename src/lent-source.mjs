@@ -77,22 +77,37 @@ export function createLentSource({ mirrorFor, fetchEnv = () => undefined, cloneU
 // bridge's credential helper. An existing mirror that already holds the commit is used without touching the network.
 export function createMirrorProvider({ root, candidates = () => [], env, cloneUrl = repo => `https://github.com/${repo}.git` }) {
   const has = async (dir, sha) => { try { await git(['-C', dir, 'cat-file', '-e', `${sha}^{commit}`], { env: env?.() }); return true; } catch { return false; } };
-  const inFlight = new Map();
+  // Serialize per mirror dir, not per dir@sha: two shas of a new repo must not both init the same dir,
+  // and each queued caller still fetches its own sha before returning.
+  const queues = new Map();
+  const ensureOrigin = async (dir, repo) => {
+    try { await git(['-C', dir, 'remote', 'get-url', 'origin'], { env: env?.() }); }
+    catch { await git(['-C', dir, 'remote', 'add', 'origin', cloneUrl(repo)], { env: env?.() }); }
+  };
   return async function mirrorFor(repo, sha, { worker } = {}) {
     for (const dir of candidates(repo, { worker })) if (fs.existsSync(dir) && await has(dir, sha)) return dir;
     const [owner, name] = repo.split('/');
     const dir = path.join(root, owner, `${name}.git`);
-    const key = `${dir}@${sha}`;
-    if (!inFlight.has(key)) inFlight.set(key, (async () => {
+    const run = async () => {
       if (!fs.existsSync(dir)) {
+        // Init beside the target and rename, so a failure mid-init never leaves a broken mirror at dir.
         fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
-        await git(['init', '--quiet', '--bare', dir]);
-        await git(['-C', dir, 'remote', 'add', 'origin', cloneUrl(repo)]);
+        const tmp = fs.mkdtempSync(path.join(path.dirname(dir), `.${name}.git.tmp-`));
+        try {
+          await git(['init', '--quiet', '--bare', tmp]);
+          await git(['-C', tmp, 'remote', 'add', 'origin', cloneUrl(repo)]);
+          try { fs.renameSync(tmp, dir); }
+          catch (error) { if (!fs.existsSync(dir)) throw error; fs.rmSync(tmp, { recursive: true, force: true }); }
+        } catch (error) { fs.rmSync(tmp, { recursive: true, force: true }); throw error; }
       }
+      await ensureOrigin(dir, repo); // repair a mirror an earlier failed init left without origin
       if (!await has(dir, sha)) await git(['-C', dir, 'fetch', '--quiet', '--no-tags', 'origin', sha], { env: env?.(), timeoutMs: 600_000 });
       if (!await has(dir, sha)) throw new LentError('source_unreachable', `commit ${sha.slice(0, 12)} is not available from ${repo}`);
       return dir;
-    })().finally(() => inFlight.delete(key)));
-    return inFlight.get(key);
+    };
+    const prior = queues.get(dir) ?? Promise.resolve();
+    const task = prior.catch(() => {}).then(run);
+    queues.set(dir, task);
+    try { return await task; } finally { if (queues.get(dir) === task) queues.delete(dir); }
   };
 }
