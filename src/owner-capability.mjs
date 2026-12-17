@@ -16,9 +16,22 @@ export function readOrCreateSecret(file) {
   };
   try { return read(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   // link() fails with EEXIST when another creator won: the file appears complete or not at all, and the first one is kept.
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
-  try { fs.linkSync(tmp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; } finally { fs.rmSync(tmp, { force: true }); }
+  // The temp name is random and opened 'wx', so a stale temp from a crashed process (even with a reused pid,
+  // keeping its old mode) is never reused. Fsync the temp before linking and the directory after, so a power
+  // loss cannot leave a linked-but-empty (torn) secret that read() would then reject forever.
+  let tmp, fd;
+  for (;;) {
+    tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    try { fd = fs.openSync(tmp, 'wx', 0o600); break; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  try {
+    try { fs.writeFileSync(fd, randomBytes(32).toString('hex') + '\n'); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    try { fs.linkSync(tmp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    const dirFd = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  } finally { fs.rmSync(tmp, { force: true }); }
   return read();
 }
 
