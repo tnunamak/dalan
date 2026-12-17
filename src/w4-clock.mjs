@@ -141,9 +141,11 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     if (!incident) incident = openIncidentInTransaction('clock', v.reason);
     // Requalify an ambiguous relation once wall and elapsed time agree for W4_CLOCK_REQUALIFY_MS. A wall clock below the
     // high-water or behind its anchor never requalifies by itself: it must be corrected (or attested) first (no time reset).
+    // Steady means drift only: no step allowance, or a creep under the step size would pass every window and ratchet L
+    // (ClockCreepExpiresEarly). The 2 ms covers the whole-millisecond wall sample read just before the elapsed one.
     let steady = { boot: row.steady_boot, wall: row.steady_wall_ms, mono: row.steady_mono_ms };
     const fits = steady.boot === s.boot && Number.isFinite(steady.mono) && s.mono >= steady.mono &&
-      Math.abs((s.wall - steady.wall) - (s.mono - steady.mono)) <= k.stepMs + (s.mono - steady.mono) * k.driftPpm / 1e6;
+      Math.abs((s.wall - steady.wall) - (s.mono - steady.mono)) <= 2 + (s.mono - steady.mono) * k.driftPpm / 1e6;
     if (!fits) steady = { boot: s.boot, wall: s.wall, mono: s.mono };
     if (REQUALIFIABLE.has(v.reason) && (!k.witness || fits) && s.mono - steady.mono >= W4_CLOCK_REQUALIFY_MS) {
       const L = Math.max(s.wall - uncertaintyMs, hw);

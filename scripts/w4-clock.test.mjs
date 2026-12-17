@@ -134,6 +134,27 @@ test('W4-30: cumulative creep is refused even when every step is inside the step
   store.db.close();
 });
 
+test('W4-30: a wall clock that keeps creeping ahead never requalifies while it creeps, so L does not ratchet forward', () => {
+  // 1.5 s per 20 s round is 4.5 s a minute: under the old 5 s steady-window allowance, far over the drift allowance.
+  const { store, c } = open({ horizonMs: 31 * MIN });
+  store.settlement.drain();
+  submit(store, 'creeping');
+  const start = clockRow(store);
+  for (let t = 0; t < 30 * MIN; t += 20 * SEC) {
+    advance(c, 20 * SEC); c.wall += 1.5 * SEC;
+    store.settlement.drain();
+    const row = clockRow(store);
+    // Everything the elapsed clock proves: the anchor plus elapsed time plus the step and drift allowance.
+    const proven = start.anchor_wall_ms + (c.mono - start.anchor_mono_ms) + 5 * SEC + (c.mono - start.anchor_mono_ms) * 100 / 1e6;
+    assert.ok(row.high_water_ms <= proven, `the high-water moved ${row.high_water_ms - proven} ms past the elapsed evidence at t=${t / SEC} s`);
+    assert.notEqual(row.state, 'draining', `the creeping clock requalified at t=${t / SEC} s`);
+  }
+  assert.equal(clockRow(store).state, 'unverified');
+  assert.equal(clockRow(store).reason, 'wall_ahead_elapsed');
+  assert.equal(env(store, 'creeping').state, 'open', 'a job due after true time is not ended by the crept wall clock');
+  store.db.close();
+});
+
 test('W4-30 W4-31: a rollback below the high-water refuses; attestation cannot move trusted time back', () => {
   const { store, c } = open();
   store.settlement.drain();
