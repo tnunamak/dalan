@@ -1074,3 +1074,51 @@ test('a resumed apply confirms an already-present patch whose artifact records n
   got.report.workspace_evidence.patch_artifact.sha256 = 'f'.repeat(64);
   await assert.rejects(cli('apply', [id, '--dir', checkout], fakes), /sha256 does not match the recorded digest/);
 });
+
+// R-202: the digest and base gate of an already-present tree runs after the revision check, so an open apply keeps its recovery
+// steps: a revised job still gets the undo steps, a partly changed tree still gets the restore steps, and a refused confirm names --release.
+test('an open apply keeps its recovery steps when the base is missing or the job was revised', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8')
+    .replaceAll("'../src/patch-apply.mjs'", JSON.stringify(new URL('../src/patch-apply.mjs', import.meta.url).href));
+  const apply = source.indexOf("    case 'apply':"), end = source.indexOf("    case 'integrate':", apply);
+  const AsyncFunction = (async () => {}).constructor;
+  const cli = new AsyncFunction('command', 'args', 'fakes', `const {
+    fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash,
+  } = fakes;
+  const json = true;
+  let result, plainOutput = false;
+  switch (command) {
+    ${source.slice(apply, end)}
+  }
+  return result;`);
+  const checkout = path.join(fixture, 'open-recovery');
+  fs.mkdirSync(checkout);
+  const id = 'recovery_fixture_1', missingBase = 'f'.repeat(40);
+  const run = (patchHere, { revised = false, sha256, applyFails = false } = {}) => cli('apply', [id, '--dir', checkout], {
+    fs, os, path, createHash, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
+    refuseUnknownOptions: () => id, indexArtifacts: () => {},
+    download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
+    resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
+    patchMatchesWorktree: () => patchHere, worktreeRoot: () => checkout, listPatchFiles: () => ['item.txt'],
+    applyPatch: () => { throw new Error('not applied: git apply --check failed: item.txt does not match'); },
+    request: async (route, method, body) => {
+      if (route === '/get?id=' + id) return {
+        request_id: id, apply: { state: 'applying' }, publication_authority: null, ...(revised ? { revised_by: { request_id: 'correction_fixture' } } : {}),
+        report: { workspace_evidence: { base_sha: missingBase, patch_artifact: { artifact_id: 'artifact_fixture', size: 5, ...(sha256 ? { sha256 } : {}) } } },
+      };
+      assert.equal(route, '/decide');
+      if (body.phase === 'reserve' && revised) throw Object.assign(new Error('stale_revision: revised by correction_fixture;'), { http_status: 400 });
+      return body.phase === 'reserve' ? { state: 'applying', attempt: 'fixture-attempt' } : { decision: 'applied' };
+    },
+  });
+  // (a) A revised job whose superseded patch is in the tree: undo steps, not a bare base error.
+  await assert.rejects(run(true, { revised: true }), error => error.local_code === 'stale_revision' && /To undo it: git -C .* apply -R/.test(error.message) && /--release/.test(error.message));
+  // (b) A partly changed tree with a base that is not here: the restore steps, not a generic base error.
+  await assert.rejects(run(false), /matches neither the patch nor the base[\s\S]*To recover: \(1\) inspect them[\s\S]*--release/);
+  // (c) The patch is in the tree but the base cannot be checked here: refused, and the message names --release.
+  await assert.rejects(run(true), /not applied: [\s\S]*dalan apply recovery_fixture_1 --release/);
+  // (d) A digest that does not match names --release too.
+  await assert.rejects(run(true, { sha256: 'e'.repeat(64) }), /sha256 does not match the recorded digest[\s\S]*--release/);
+});

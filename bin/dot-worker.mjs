@@ -32,7 +32,7 @@ import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
-import { recentJobCliOptions, recentReceiptProofs } from '../src/recent-requester-jobs.mjs';
+import { recentJobCliOptions, recentReceiptProofs, recentJobTargetText } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
 import { applyLocalAttachmentResult } from '../src/local-attachment-result-apply.mjs';
 import { readLines } from '../src/request-log.mjs';
@@ -67,8 +67,8 @@ import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mj
 import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
-import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
-import { validPrBase } from '../src/publication-binding.mjs';
+import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
+import { plainBranchName } from '../src/publication-binding.mjs';
 // An answer reply that takes longer than this counts as lost; the journaled envelope is sent again.
 const ANSWER_TIMEOUT_MS=30000;
 
@@ -213,6 +213,7 @@ const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
 const targetBranchLine=(target,publication)=>typeof target==='string'?`Target branch: ${target}`:
   `Target branch: none${publication==='branch'||publication==='draft'?' named; the owner\'s pr_base for this repository applies':' (the patch is not published)'}`;
+const publicationOpShape=op=>!!op&&typeof op==='object'&&typeof op.op_id==='string'&&Array.isArray(op.observations);
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
@@ -378,12 +379,12 @@ function acpReceipt(id) {
   const secret=acpOwnerSecret();
   return secret?{request_id:id,token:acpOwnerToken(secret,id),acp:true}:null;
 }
-function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null) {
+function writeReceipt(id, token, body, delivery, review=false, background=false, meta=null, producer=null, routing=null, destinationRevisions=null, revises=null, follows=null, callerWaiting=false,w2Submission=null,wakeIntent=null,workerPush=false) {
   fs.mkdirSync(receipts,{recursive:true,mode:0o700});
   const file=receiptPath(id);
   try {
     const fd=fs.openSync(file,'wx',0o600);
-    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{})})+'\n'); fs.fsyncSync(fd); }
+    try { fs.writeSync(fd,JSON.stringify({request_id:id,token,body,delivery,...(delivery.startsWith('t3:')?{thread:delivery.slice(3)}:{}),...(review?{review:true}:{}),...(background?{background:true}:{}),...(meta?{meta}:{}),...(producer?{producer}:{}),...(routing?{routing,destination_revisions:destinationRevisions??{}}:{}),...(revises?{revises}:{}),...(follows?{follows}:{}),...(callerWaiting?{caller_waiting:true}:{}),...(wakeIntent?{wake_intent:wakeIntent}:{}),...(w2Submission?{w2_submission:w2Submission}:{}),...(workerPush?{worker_push:true}:{})})+'\n'); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch(e) { if(e.code!=='EEXIST') throw e; }
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -812,9 +813,15 @@ async function main() {
       const [action,relationshipId,...extra]=args.filter(a=>a!=='--json');
       const headers={'x-operator-key':operator()};
       if(action==='list'&&!relationshipId&&!extra.length) result=await request('/relationships','GET',null,headers);
-      else if((action==='publish'||action==='worker-push')&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant')))
-        result=await request(`/relationships/${action}`,'POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:extra.filter((_,i)=>i%2).map(String)},headers);
-      else if(action==='end'&&relationshipId&&!extra.length) { result=await request('/relationships/end','POST',{relationship_id:relationshipId},headers); if(!json) { result=`ended ${relationshipId}: ${result.cancelled} queued job(s) cancelled, ${result.fenced} claimed job(s) fenced`+(result.held?.length?`; ${result.held.length} job(s) could not be stopped yet and stay pending:\n${result.held.map(h=>`  ${h.request_id} (${h.reason})`).join('\n')}\nThe owner was alerted. Settle them, then run dalan relationships end ${relationshipId} again.`:''); plainOutput=true; } }
+      else if((action==='publish'||action==='worker-push')&&relationshipId&&(extra.length===1&&extra[0]==='--revoke'||extra.length>=1&&extra.length%2===0&&extra.every((a,i)=>i%2?true:a==='--grant'))) {
+        // A grant names an organization or one repository; a typo is refused here, before it reaches the bridge (R-223).
+        const grants=extra[0]==='--revoke'?[]:extra.filter((_,i)=>i%2);
+        const badGrant=grants.find(g=>!/^(?:org:[A-Za-z0-9][A-Za-z0-9-]{0,38}|repo:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})$/.test(g));
+        if(badGrant!==undefined) throw Object.assign(new Error(`${JSON.stringify(badGrant)} is not a grant: a grant is org:NAME or repo:OWNER/NAME`),{fix:[`${cli} relationships ${action} ${relationshipId} --grant org:NAME`,`or ${cli} relationships ${action} ${relationshipId} --grant repo:OWNER/NAME`]});
+        const repeated=grants.find((g,i)=>grants.indexOf(g)!==i);
+        if(repeated!==undefined) throw Object.assign(new Error(`the grant ${repeated} is given more than once`),{fix:['name each grant once, then run the command again']});
+        result=await request(`/relationships/${action}`,'POST',{relationship_id:relationshipId,grant:extra[0]==='--revoke'?null:grants},headers);
+      } else if(action==='end'&&relationshipId&&!extra.length) { result=await request('/relationships/end','POST',{relationship_id:relationshipId},headers); if(!json) { result=`ended ${relationshipId}: ${result.cancelled} queued job(s) cancelled, ${result.fenced} claimed job(s) fenced`+(result.held?.length?`; ${result.held.length} job(s) could not be stopped yet and stay pending:\n${result.held.map(h=>`  ${h.request_id} (${h.reason})`).join('\n')}\nThe owner was alerted. Settle them, then run dalan relationships end ${relationshipId} again.`:''); plainOutput=true; } }
       else throw new Error('usage: dalan relationships list | end RELATIONSHIP_ID | publish|worker-push RELATIONSHIP_ID (--grant org:NAME|repo:OWNER/NAME)... | publish|worker-push RELATIONSHIP_ID --revoke [--json]');
       break;
     }
@@ -957,11 +964,18 @@ async function main() {
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
       if(args.includes('--base')) {
         const target=option('--base');
-        if(!target||target.startsWith('--')||!validPrBase(target)) throw jobFix('--base needs one branch name, such as main', `${cli} submit --file job.json --base main`);
+        // A second --base would silently lose to the first, so a corrected value must not be appended (R-220).
+        if(args.filter(a=>a==='--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
+        if(!target||target.startsWith('--')||!plainBranchName(target)) throw jobFix('--base needs one branch name, such as main (a plain name: not HEAD, a refs/ path, or a name with an empty part or a part starting with a period)', `${cli} submit --file job.json --base main`);
+        // The older {kind:'repo',repo,ref} entry is a repository input too: turn it into the pin it becomes, so --base can name its branch (R-218).
+        if(Array.isArray(body.inputs)) body.inputs=body.inputs.map(input=>{ const alias=repositoryAlias(input); return alias?{github_repo:alias.github_repo,...(alias.ref!==undefined?{base_sha:alias.ref}:{})}:input; });
         const pinned=Array.isArray(body.inputs)?body.inputs.filter(input=>input?.github_repo!==undefined):[];
-        if(pinned.length!==1) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', 'give the job exactly one inputs entry with github_repo, then run the same command again');
-        if(pinned[0].base_ref!==undefined&&pinned[0].base_ref!==target) throw jobFix(`--base ${target} differs from the job's base_ref ${JSON.stringify(pinned[0].base_ref)}`, 'keep one of them, then run the same command again');
-        pinned[0].base_ref=target;
+        // A dry run leaves the job's shape to the bridge, which answers with a typed verdict (R-222).
+        if(pinned.length!==1&&!args.includes('--dry-run')) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', briefGiven?'a --brief job has no repository input: use --file or --stdin with a job that has exactly one inputs entry with github_repo, or drop --base':'give the job exactly one inputs entry with github_repo, then run the same command again');
+        if(pinned.length===1) {
+          if(pinned[0].base_ref!==undefined&&pinned[0].base_ref!==target) throw jobFix(`--base ${target} differs from the job's base_ref ${JSON.stringify(pinned[0].base_ref)}`, 'keep one of them, then run the same command again');
+          pinned[0].base_ref=target;
+        }
       }
       // A repository named by a branch, tag or short name is pinned here, before anything is sent: the bridge takes only a
       // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
@@ -1102,7 +1116,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent);
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,args.includes('--worker-push'));
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1123,7 +1137,7 @@ async function main() {
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
       const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven; };
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||args.includes('--worker-push')&&saved.worker_push!==true; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
@@ -1137,6 +1151,8 @@ async function main() {
       const meta=Object.fromEntries(metaFields.map(k=>[k,given[k]??savedMeta()[k]??(k==='source'?'agent':null)]));
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
+      // The saved receipt keeps the push request, so a replay without the flag still sends it (R-199).
+      const workerPush=saved.worker_push===true||args.includes('--worker-push');
       // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
       const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
       if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
@@ -1144,7 +1160,7 @@ async function main() {
       const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
       if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(args.includes('--worker-push')?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1187,7 +1203,8 @@ async function main() {
       for(const w of result?.submission_warnings??[]) console.error(`dalan: WARNING: ${w}`);
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
-      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}`); earlyId=true; }
+      // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
+      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
       if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { result.verification_evidence=jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
@@ -1374,7 +1391,7 @@ async function main() {
       result=items.length?await request('/owner-recent-jobs','POST',{...options,items}):{jobs:[]};
       if(partial) result={...result,partial:true,warning};
       if(!json&&process.stdout.isTTY) {
-        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,`target: ${job.target_branch??'none'}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
+        result=(result.jobs.map(job=>[job.request_id,job.status,job.worker??'-',job.created_at,`target: ${recentJobTargetText(job)}`,job.summary??''].join('  ')).join('\n')||'No matching jobs with a recent receipt in this home.')+(partial?`\nWarning: ${warning}`:'');
         plainOutput=true;
       }
       break;
@@ -1570,14 +1587,20 @@ async function main() {
         result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers)).op;
       } else if(sub==='nonapplication') {
         // The owner's record of GitHub's own statement that a stage did not happen (v3:609), which proved_nonapplication needs. Nothing is sent to GitHub.
-        if(!['branch','draft'].includes(action)||!option('--evidence')||option('--evidence').startsWith('--')) throw new Error(usage);
+        // Exactly OPERATION_ID, the stage, one --evidence TEXT and at most one --json; anything else could record the wrong stage or text (R-203).
+        const rest=args.slice(3), evidenceAt=rest.indexOf('--evidence');
+        if(!['branch','draft'].includes(action)||evidenceAt<0||!option('--evidence')||option('--evidence').startsWith('--')||
+           rest.some((a,i)=>i!==evidenceAt&&i!==evidenceAt+1&&a!=='--json')||rest.filter(a=>a==='--json').length>1) throw new Error(usage);
         const reply=await request('/publication/observe','POST',{op_id:opId,kind:'provider_nonapplication',stage:action,evidence:option('--evidence')},headers);
         if(reply.ok!==true) throw Object.assign(new Error('evidence not recorded: '+reply.code),{local_code:reply.code});
+        // The evidence is stored once the bridge says ok; a reply without the operation must not make a retry record it again (R-204).
+        if(!publicationOpShape(reply.op)) throw new Error(`the evidence was recorded, but the bridge returned no operation to show; do not record it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
       } else {
         if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
         const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);
         if(reply.ok!==true) throw Object.assign(new Error('publication not resolved: '+reply.code),{local_code:reply.code});
+        if(!publicationOpShape(reply.op)) throw new Error(`the resolution was recorded, but the bridge returned no operation to show; do not resolve it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
       }
       if(!json) { plainOutput=true; result=[result.op_id+'  '+(result.terminal??result.stage)+(result.tombstone?'  (ref fenced)':''),'  branch '+result.branch_ref+' at '+result.commit_oid,
@@ -1595,6 +1618,8 @@ async function main() {
         if(!value || (['--dir','--base'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
         parsed.set(flag,value);
       }
+      // A dry run publishes nothing, so it never starts the new operation this flag asks for (R-205).
+      if(parsed.has('--new-operation')&&parsed.has('--dry-run')) throw Object.assign(new Error('--new-operation cannot be combined with --dry-run: a dry run publishes nothing, so it cannot start a new operation'),{fix:['run the dry run without --new-operation to preview, then run the real command with --new-operation']});
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
          parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
@@ -1617,7 +1642,8 @@ async function main() {
         const help=publicationReasonHelp(reason,id,parsed.get('--dir')||'DIR');
         const message=result.pr_url ? 'Draft pull request: '+result.pr_url
           : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
-          : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'');
+          : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+
+            (parsed.has('--new-operation')&&reason==='per_pr_approval_required'?' (--new-operation had no effect: nothing was published; add --approve to publish)':'');
         result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
@@ -1710,15 +1736,6 @@ async function main() {
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
-        if(open) {
-          // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first:
-          // a patch whose bytes do not match the recorded digest, or whose base is not in this checkout, is never confirmed.
-          // With no recorded digest there is nothing to compare, as in applyPatch, so a resumed apply is not refused for it.
-          if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error('not applied: patch sha256 does not match the recorded digest');
-          const {baseProblem}=await import('../src/patch-apply.mjs');
-          const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
-          if(problem) throw new Error(`not applied: ${problem}`);
-        }
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The
@@ -1727,6 +1744,18 @@ async function main() {
         let files=[], written=false;
         if(open&&patchMatchesWorktree(dir,patch)) {
           // The tree already holds the patch. The bridge still checks for a correction: a revised job's result is never recorded.
+          // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first: a patch whose bytes
+          // do not match the recorded digest, or whose base is not in this checkout, is never confirmed. This runs only on this path,
+          // and not for a job already known to be revised, which gets the bridge's stale_revision refusal and its undo steps below; every
+          // other open apply still reaches applyPatch's own checks and the partly-changed recovery steps (R-202). With no recorded digest
+          // there is nothing to compare.
+          if(!got.revised_by) {
+            const stuck=`The reservation is still open; to give up without applying run: dalan apply ${id} --release (it changes no file).`;
+            if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error(`not applied: patch sha256 does not match the recorded digest\n${stuck}`);
+            const {baseProblem}=await import('../src/patch-apply.mjs');
+            const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
+            if(problem) throw new Error(`not applied: ${problem}\n${stuck}`);
+          }
           let reserved;
           try { reserved=await reserve(); }
           catch(e) {

@@ -51,6 +51,21 @@ const sleep = (ms, signal) => new Promise(resolve => {
   signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
 });
 
+// Result text plus the requester advice lines that the first delivery carries (R-215).
+async function resultTextWithAdvice(row, s, observeOnly = false) {
+  return (await resultText(row, s, observeOnly))
+    + safeRequesterAdvice(row.requester_advice).map(item=>`\n\n${item.cause} Next: ${item.fix}`).join('');
+}
+// The delivery event that carried the result, else the report receipt (R-216).
+const terminalEventId = row => row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'))?.id ?? row.report?.receipt_id ?? null;
+// Settles with the work, or rejects when the signal aborts first (R-213).
+const abortable = (promise, signal) => new Promise((resolve, reject) => {
+  if (signal.aborted) { reject(new Error('cancelled')); return; }
+  const onAbort = () => reject(new Error('cancelled'));
+  signal.addEventListener('abort', onAbort, { once: true });
+  promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+});
+
 // ---------------------------------------------------------------- durable session state
 // One file per session (several adapter processes share the directory). Written atomically, mode 0600.
 const sessions = new Map();
@@ -1088,6 +1103,19 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         return false;
       }
     };
+    // The notice a cancelled prompt ends with; a lost chunk or a caught error still carries withdrawal_confirmed in _meta (R-208, R-209).
+    const cancelledOutcome = async () => {
+      await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
+      const workId = ctl.pending?.rid ?? ctl.cancelledWorkId ?? null;
+      await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${workId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
+      const unconfirmed = !!(ctl.graceNotRecorded || ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested);
+      if (ctl.graceNotRecorded)
+        await say('agent_message_chunk', `withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running and the work may still be running. ${ctl.graceNotRecorded.file} could not be read or written (${ctl.graceNotRecorded.reason}). Fix that file or its folder, or delete it, then run "dalan cancel ${workId ?? 'WORK_ID'}" to stop the work.\n`);
+      else if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
+        await say('agent_message_chunk', 'withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.\n');
+      return { stopReason: 'cancelled', ...(unconfirmed ? { _meta: { dalan: { withdrawal_confirmed: false, work_id: workId } } } : {}) };
+    };
+    let inTurn = false;
     let lock;
     try {
       lock = await lockSession(s.id);
@@ -1113,7 +1141,11 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.cancelledByGrace = saved?.cancelledByGrace === true;
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
       const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
-      let intent = readJsonPrivate(cancellationFile(s.id));
+      let intent;
+      try { intent = readJsonPrivate(cancellationFile(s.id)); }
+      catch (error) {
+        throw refuse(`The saved cancellation record ${cancellationFile(s.id)} could not be read (${error.message}). No new work was submitted. Delete that file or restore its 0600 mode, then send the message again; the cancelled work may still be running.`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
+      }
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
         const followUp = !isContinuation(text);
         const insideGrace = Date.now() < intent.not_before;
@@ -1176,10 +1208,13 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           // A job that finished after its withdrawal started keeps its result; build the text only when asked.
           const row = await readRowOrThrow(replay.rid, ctl.abort.signal);
           if (row.status !== 'finished') throw new Refusal('The bridge could not confirm the original result.', 'adapter_error');
-          const text = await resultText(row, s, !!replay.decisionAttachment?.handle);
+          const text = await abortable(resultTextWithAdvice(row, s, !!replay.decisionAttachment?.handle), ctl.abort.signal);
+          if (ctl.cancelled) return await cancelledOutcome();
           trackBuild(s, row);
           replay.terminal = { text, report_receipt_id: row.report?.receipt_id ?? null };
-          replay.terminal_event_id ??= row.report?.receipt_id ?? null;
+          replay.terminal_event_id ??= terminalEventId(row);
+          // The result is delivered by Recover now, so a later Continue replays it like any delivered result (R-211).
+          delete replay.finished_after_withdrawal;
           replay.later_prompt_request_ids ??= []; replay.later_host_task_ids ??= [];
         }
         if(replay.continuing||replay.decisionAttachment) {
@@ -1212,6 +1247,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       // T3 allows 10 s after session/cancel; if acquire or a notification stalls, answer anyway and let runTurn finish
       // in the background. The background operation preserves work unless a scoped withdrawal was requested.
       const cancelled = new Promise(r => ctl.abort.signal.addEventListener('abort', () => setTimeout(() => r({ cancelled: true }), CANCEL_BUDGET_MS), { once: true }));
+      inTurn = true;
       const turn = runTurn(s, ctl, text, say, client);
       turn.catch(() => {});
       try { outcome = await Promise.race([turn, cancelled]); }
@@ -1221,15 +1257,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         outcome = { cancelled: true };
       }
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
-      if (outcome.cancelled) {
-        await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
-        await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
-        if (ctl.graceNotRecorded)
-          await say('agent_message_chunk', 'withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running and the work may still be running. The saved session state is unreadable; start a new session or restore it.\n');
-        else if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
-          await say('agent_message_chunk', 'withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.\n');
-        return { stopReason: 'cancelled' };
-      }
+      if (outcome.cancelled) return await cancelledOutcome();
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
       // Record completion before sending: a crash between the two then replays the saved result once on
       // CONTINUE_PROMPT, instead of finding the terminal still pending and sending it a second time.
@@ -1239,12 +1267,14 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       await say('agent_message_chunk', outcome.text + notes);
       return { stopReason: 'end_turn' };
     } catch (e) {
+      // Under a cancel every error class ends in the same interrupted notice (R-209).
+      if (ctl.cancelled) { try { return await cancelledOutcome(); } catch { return { stopReason: 'cancelled' }; } }
       if (e instanceof acp.RequestError) throw e;
-      if (ctl.cancelled) return { stopReason: 'cancelled' };
       if (e instanceof Refusal) {
         const data={};
         for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty','code','action']) if(e[key]!==undefined) data[key]=e[key];
-        throw refuse(`worker refused: ${e.message}`,data);
+        // Only the worker's own refusals say so; adapter, bridge and binding checks before the turn keep their own words (R-217).
+        throw refuse(inTurn ? `worker refused: ${e.message}` : e.message,data);
       }
       throw refuse(`worker adapter error: ${e.message}`,{failure_type:transient(e)?'transport_error':'adapter_error',failure_type_source:'dot_acp_adapter'});
     } finally {
@@ -1287,11 +1317,13 @@ async function armWithdrawalGrace(s, rid, ctl) {
   const file = cancellationFile(s.id);
   const newIntent=()=>({rid,requested_at:Date.now(),not_before:Date.now()+CANCEL_GRACE_MS,bridge:randomUUID(),
     before_admission:(ctl?.pending??s.pending)?.submission_pending===true});
-  let intent;
+  let intent, recorded=false;
   try {
     const saved = readJsonPrivate(file);
     intent = saved?.rid===rid && saved.not_before ? saved :newIntent();
-    writeJsonPrivate(file,intent);
+    // A matching saved intent is already on disk, so a failed rewrite of it still leaves a retryable record (R-207).
+    recorded = intent===saved;
+    writeJsonPrivate(file,intent); recorded=true;
     if (intent.bridge) {
       let reply = await askGraceBridge(intent,'arm');
       if(reply.kept) {
@@ -1307,17 +1339,20 @@ async function armWithdrawalGrace(s, rid, ctl) {
       ctl.workerState=intent.bridge ? 'withdrawal_scheduled' : 'withdrawal_pending_grace';
     }
   } catch (error) {
-    if (!intent) {
-      // The saved intent could not be read or written, so no retry is scheduled: the next prompt in this session reports it.
-      // The prompt handler must not claim a background retry is running (R-103).
+    if (!recorded) {
+      // The cancellation record could not be read or first written, so nothing durable names this job and no retry is
+      // scheduled. The prompt handler must not claim a background retry is running (R-103, R-206, R-207).
       log(`grace withdrawal was not recorded for ${rid}: ${error.message}`);
-      if (ctl) { ctl.graceUnconfirmed=false; ctl.graceNotRecorded=true; }
+      if (ctl) { ctl.graceUnconfirmed=false; ctl.graceNotRecorded={file,reason:error.message}; }
       return;
     }
     try {
       if (error.http_status===404 || error.message==='unknown route') {
         // Compatibility with a serving bridge from before durable withdrawal.
-        delete intent.bridge; writeJsonPrivate(file,intent);
+        delete intent.bridge;
+        // Even if the rewrite fails, retries must not keep asking a bridge that has no such route (R-214).
+        s.graceWithoutBridge = rid;
+        writeJsonPrivate(file,intent);
         if (ctl) ctl.graceUnconfirmed=false;
       } else {
         log(`grace withdrawal was not confirmed for ${rid}: ${error.message}`);
@@ -1345,7 +1380,9 @@ function completedReplay(s, text, recovery) {
     (isContinuation(text) && (s.loaded || last?.preserved_on_cancel) && !last?.finished_after_withdrawal ? last : null);
 }
 const cancellationRetries = new Map();
-function retryWithdrawal(s, rid) {
+// A transient failure to read the saved state backs off and tries again; only a settled state ends the retries (R-210).
+const MAX_WITHDRAWAL_STATE_FAILURES = 8;
+function retryWithdrawal(s, rid, failures = 0) {
   if (cancellationRetries.has(s.id)) return;
   const timer=setTimeout(async () => {
     cancellationRetries.delete(s.id);
@@ -1359,10 +1396,15 @@ function retryWithdrawal(s, rid) {
       const remaining=readSession(s.id)?.pending;
       if(remaining?.rid===rid && (remaining.cancel_requested || readJsonPrivate(cancellationFile(s.id))?.rid===rid)) retryWithdrawal(s,rid);
     } catch (error) {
-      // Unreadable session state stops background retries; the next prompt in this session reports it.
-      log(`background withdrawal of ${rid} stopped: ${error.message}`);
+      if (failures + 1 >= MAX_WITHDRAWAL_STATE_FAILURES) {
+        // Still unreadable after the bounded retries: the next prompt in this session reports it.
+        log(`background withdrawal of ${rid} stopped after ${failures + 1} failures: ${error.message}`);
+        return;
+      }
+      log(`background withdrawal of ${rid} will retry after: ${error.message}`);
+      retryWithdrawal(s, rid, failures + 1);
     }
-  },500);
+  }, Math.min(500 * 2 ** failures, 8000));
   timer.unref(); cancellationRetries.set(s.id,timer);
 }
 async function cancelYieldedSession(s, rid) {
@@ -1436,7 +1478,7 @@ async function cancelPending(s, ctl) {
       return;
     }
     const grace = readJsonPrivate(cancellationFile(s.id));
-    if (grace?.bridge && !ctl.withdrawWork) {
+    if (grace?.bridge && !ctl.withdrawWork && s.graceWithoutBridge !== pending.rid) {
       const decision=await askGraceBridge(grace,'settle');
       if(decision.kept) {
         delete pending.cancel_requested;
@@ -1463,12 +1505,11 @@ async function cancelPending(s, ctl) {
     if (row.status === 'finished' && (pending.withdrawal_started || finishedDuringGrace)) { keepFinished(); return; }
     // A worker may have already finished. Cancel the wait, not its result.
     if (row.status === 'finished') {
-      const text = pending.terminal?.text ?? await resultText(row, s, !!pending.decisionAttachment?.handle);
+      const text = pending.terminal?.text ?? await resultTextWithAdvice(row, s, !!pending.decisionAttachment?.handle);
       if (ctl.pending !== pending) return;
       trackBuild(s, row);
-      const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
       const completed = {...pending,work_id:pending.work_id ?? pending.rid,preserved_on_cancel:true,
-        terminal_event_id:terminal?.id ?? row.report?.receipt_id ?? null,
+        terminal_event_id:terminalEventId(row),
         terminal:{text,report_receipt_id:row.report?.receipt_id ?? null}};
       s.completed ??= [];
       if (!s.completed.some(item => item.rid === completed.rid)) s.completed.push(completed);

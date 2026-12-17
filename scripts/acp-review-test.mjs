@@ -2323,6 +2323,151 @@ registerCase(608, async () => fixture(async f => {
   assert.match(text,/withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running/);
   assert.doesNotMatch(text,/Retrying in the background/);
 }));
+// R-207: a first cancellation record that cannot be written is reported as not recorded; no background retry is claimed.
+registerCase(609, async () => fixture(async f => {
+  const rid='review_grace_write_fails';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel when the cancellation record cannot be written.`);
+  await f.waitForAdmission(sid, rid);
+  // The adapter writes the record through <file>.<pid>.tmp; a directory there makes only that write fail.
+  await mkdir(join(f.home,'state',`${sid}.json.cancel.${adapter.pid}.tmp`));
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  const text=adapter.rawText('agent_message_chunk');
+  assert.doesNotMatch(text,/Retrying in the background/);
+  assert.match(text,/withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running/);
+  assert.match(text,new RegExp(`dalan cancel ${rid}`),'the notice names the job and how to cancel it');
+  // R-208: the caller also gets a machine-readable signal that does not depend on the chunk arriving.
+  assert.equal((await bounded(running)).result?._meta?.dalan?.withdrawal_confirmed,false);
+}));
+// R-206: a later prompt that meets an unreadable cancellation record says which file and how to fix it.
+registerCase(610, async () => fixture(async f => {
+  const rid='review_grace_unreadable_next_prompt';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel with an unreadable intent file.`);
+  await f.waitForAdmission(sid, rid);
+  await writeFile(join(f.home,'state',`${sid}.json.cancel`),'{}',{mode:0o644});
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  const reply=await bounded(adapter.prompt(sid,'Continue.'));
+  const message=reply.error?.message??'';
+  assert.match(message,/\.json\.cancel/,message);
+  assert.match(message,/delete it|remove it|restore/i,message);
+  assert.doesNotMatch(message,/worker adapter error/,message);
+  assert.equal(f.rows.size,1,'no new work was submitted');
+}));
+// R-209: an error that ends a cancelled prompt before the turn starts still ends with the interrupted notice.
+registerCase(611, async () => fixture(async f => {
+  const rid='review_cancel_before_turn';
+  let stalled=false;
+  f.hook(async ({url}) => { if(url.pathname==='/status'){stalled=true; await new Promise(()=>{});} return false; });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel while the bridge status is slow.`);
+  await waitFor(()=>stalled,'the status read stalls');
+  adapter.cancel(sid);
+  const reply=await bounded(running);
+  assert.equal(reply.result?.stopReason,'cancelled',JSON.stringify(reply));
+  assert.match(adapter.rawText('agent_message_chunk'),/requester_interrupted: true/);
+}));
+// R-210: a transient failure to read the saved cancellation does not stop the background withdrawal.
+registerCase(612, async () => fixture(async f => {
+  const rid='review_withdrawal_state_read_blip';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel, then a state read fails once.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  const intentFile=join(f.home,'state',`${sid}.json.cancel`);
+  await waitFor(async()=>{ try { const i=JSON.parse(await readFile(intentFile,'utf8')); return i.rid===rid&&!i.bridge; } catch { return false; } },'compat intent written');
+  chmodSync(intentFile,0o644);
+  await sleep(1200);
+  chmodSync(intentFile,0o600);
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','the withdrawal resumes after the read recovers',9000);
+}));
+// R-211, R-215, R-216: Recover delivers a kept result once with its fix lines; a later Continue replays it instead of submitting work.
+registerCase(613, async () => fixture(async f => {
+  const rid='review_recover_then_continue';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nRecover, then continue.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  f.finish(rid,'KEPT RESULT');
+  const row=f.rows.get(rid);
+  row.report.created_at=new Date().toISOString(); row.report.receipt_id='receipt_fixture';
+  row.requester_advice=[{code:'owner_access_unavailable'}];
+  row.delivery=[{id:'event_fixture_result',kind:'result',state:'delivered'}];
+  await waitFor(async()=>(await f.state(sid))?.cancelledRid===rid,'background withdrawal keeps the finished job');
+  const recovered=await bounded(adapter.prompt(sid,`Recover ${rid}`));
+  assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+  assert.match(adapter.rawText('agent_message_chunk'),/KEPT RESULT[\s\S]*Next: /,'Recover carries the requester advice the first delivery would');
+  const stored=(await f.state(sid)).completed.find(item=>item.rid===rid);
+  assert.equal(stored.terminal_event_id,'event_fixture_result');
+  assert.ok(!stored.finished_after_withdrawal,'a delivered result is no longer marked as undelivered');
+  const before=adapter.rawText('agent_message_chunk').length;
+  const again=await bounded(adapter.prompt(sid,'Continue where you left off.'));
+  assert.equal(again.result?.stopReason,'end_turn',again.error?.message);
+  assert.match(adapter.rawText('agent_message_chunk').slice(before),/KEPT RESULT/);
+  assert.equal(f.rows.size,1,'Continue submitted no new work');
+}));
+// R-213: a cancel during a slow result rebuild ends the prompt as cancelled and saves nothing.
+registerCase(614, async () => fixture(async f => {
+  const rid='review_cancel_during_rebuild';
+  let stalled=false;
+  f.hook(async ({url}) => { if(url.pathname==='/artifact'){stalled=true; await new Promise(()=>{});} return false; });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nA build whose result rebuild is slow.`);
+  await f.waitForAdmission(sid, rid);
+  const row=f.rows.get(rid);
+  row.assignment={...row.assignment,brief:'[dot-build]\nFix the fixture.'}; row.request_id=rid;
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  f.finish(rid,'SLOW BUILD RESULT');
+  row.report.created_at=new Date().toISOString();
+  row.report.workspace_evidence={patch_artifact:{artifact_id:'artifact_slow_fixture',size:5}};
+  await waitFor(async()=>(await f.state(sid))?.cancelledRid===rid,'background withdrawal keeps the finished job');
+  const recovering=adapter.prompt(sid,`Recover ${rid}`);
+  await waitFor(()=>stalled,'the artifact read stalls');
+  adapter.cancel(sid);
+  const reply=await bounded(recovering,3000);
+  assert.equal(reply.result?.stopReason,'cancelled',JSON.stringify(reply));
+  assert.equal((await f.state(sid)).completed.find(item=>item.rid===rid).terminal,null,'nothing was saved from the cancelled rebuild');
+}));
+// R-214: when the compatibility rewrite of the cancellation record fails, retries stop asking a bridge that lacks the route.
+registerCase(615, async () => fixture(async f => {
+  const rid='review_compat_rewrite_fails';
+  let graceCalls=0;
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const tmpDir=join(f.home,'state',`${sid}.json.cancel.${adapter.pid}.tmp`);
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname!=='/cancel-grace')return false;
+    graceCalls++;
+    if(graceCalls===1){ await mkdir(tmpDir); setTimeout(()=>{ rm(tmpDir,{recursive:true,force:true}).catch(()=>{}); },300); }
+    json(res,{error:'unknown route'},400); return true;
+  });
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel against a bridge without the grace route.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  await waitFor(()=>f.rows.get(rid).status==='cancelled','the withdrawal completes without the grace route',9000);
+  assert.ok(graceCalls<=2,`the old bridge was asked ${graceCalls} times`);
+}));
+// R-217: a refusal raised before the turn keeps its own words; only the worker's refusals say "worker refused".
+registerCase(616, async () => fixture(async f => {
+  const rid='review_pre_turn_refusal_wording';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nKeep a result, then lose it on the bridge.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  f.finish(rid,'KEPT');
+  f.rows.get(rid).report.created_at=new Date().toISOString();
+  await waitFor(async()=>(await f.state(sid))?.cancelledRid===rid,'background withdrawal keeps the finished job');
+  f.rows.get(rid).status='queued';
+  const reply=await bounded(adapter.prompt(sid,`Recover ${rid}`));
+  assert.match(reply.error?.message??'',/could not confirm the original result/,JSON.stringify(reply));
+  assert.doesNotMatch(reply.error?.message??'',/^worker refused/);
+}));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {

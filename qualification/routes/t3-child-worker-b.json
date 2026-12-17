@@ -23,7 +23,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:345#9da7ae727b25",
+        "bin/dot-acp-agent.mjs:360#9da7ae727b25",
         "scripts/acp-e2e.mjs",
         "scripts/acp-review-test.mjs"
       ]
@@ -34,7 +34,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1234#90fe38fab685",
+        "bin/dot-acp-agent.mjs:1262#90fe38fab685",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -44,7 +44,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:770#56282e4cce61",
+        "bin/dot-acp-agent.mjs:785#56282e4cce61",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -54,7 +54,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:967#3f55e4a05d29",
+        "bin/dot-acp-agent.mjs:982#3f55e4a05d29",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -64,7 +64,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1260#f653187c5747",
+        "bin/dot-acp-agent.mjs:1290#f653187c5747",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -74,7 +74,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1051#e863f6c78c8f",
+        "bin/dot-acp-agent.mjs:1066#e863f6c78c8f",
         "scripts/acp-e2e.mjs"
       ]
     }

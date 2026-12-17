@@ -186,5 +186,8 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   return recentResult(jobs);
 }
 
+// Only an explicit null means the job has no target branch; a row without the field, or with an empty one, is not known (R-201).
+export const recentJobTargetText = job => job.target_branch === null ? 'none' : typeof job.target_branch === 'string' && job.target_branch ? job.target_branch : 'unknown';
+
 // The steward reads every receipt header itself (it cannot rely on the newest-80 window above).
 export { readReceiptHeader };
