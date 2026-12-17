@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createComposerFixture } from '../src/w6-requester-composer.mjs';
-import { createIntentFixture, createIntentJournal, comparePollOnlyFixture, confirmationFixture } from '../src/w6-direct-intent.mjs';
+import { createIntentFixture, createIntentJournal, comparePollOnlyFixture, confirmationFixture, CONFIRMATION_TTL_MS } from '../src/w6-direct-intent.mjs';
 
 const human={ id:'fixture-human',uid:'same-uid',role:'human-composer',peer:'verified-peer',session:'session-a' };
 const model={ id:'fixture-model',uid:'same-uid',role:'model',peer:'model-peer',session:'session-a' };
@@ -60,7 +60,7 @@ test('DirectActClockBoundAndStrictExpiry',()=>{
 });
 
 test('ConfirmationRequiresIndependentHumanAndExactPlan',()=>{
-  const c=composer(), inspected=c.inspect(p);
+  const c=composer(), inspected={...c.inspect(p),inspectedAt:1000};
   const setup={ reviewer, requesterId:human.id };
   const approve={ actor:reviewer,decision:'approve',digest:inspected.digest };
   assert.deepEqual(confirmationFixture(p,inspected,approve,setup,at(1001)),{status:'fixture-confirmed-manual'});
@@ -85,4 +85,19 @@ test('PollOnlyFirstJobUsesOriginalResult',()=>{
   assert.deepEqual(comparePollOnlyFixture(operation,{...capture,followUpOp:'op'}),{status:'not-observed'});
   assert.deepEqual(comparePollOnlyFixture(operation,{...capture,followUpOp:'op-2',followUpAuthorized:true}),
     {status:'fixture-chain-observed',op:'op',digest:'fixture-result'});
+});
+
+test('ConfirmationBoundedByInspectionTtl',()=>{
+  assert.equal(CONFIRMATION_TTL_MS,15*60_000);
+  const c=composer(), long={...p,expiresAt:1000+86_400_000};
+  const inspected={...c.inspect(long),inspectedAt:1000};
+  const setup={ reviewer, requesterId:human.id };
+  const approve={ actor:reviewer,decision:'approve',digest:inspected.digest };
+  assert.deepEqual(confirmationFixture(long,inspected,approve,setup,at(1000+CONFIRMATION_TTL_MS-1)),
+    {status:'fixture-confirmed-manual'});
+  // Mutant: dropping the CONFIRMATION_TTL_MS bound confirms both of these.
+  for(const now of [1000+CONFIRMATION_TTL_MS,1000+20*60_000])
+    assert.deepEqual(confirmationFixture(long,inspected,approve,setup,at(now)),{status:'expired'});
+  assert.deepEqual(confirmationFixture(long,{...inspected,inspectedAt:undefined},approve,setup,at(1001)),refused);
+  assert.deepEqual(confirmationFixture(long,inspected,approve,setup,at(999)),refused);
 });
