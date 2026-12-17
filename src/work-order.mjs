@@ -237,7 +237,7 @@ export function accountBytes(submitted, expanded, {privateOwnerProse=false}={}) 
   };
 }
 
-// request:  { assignment, review, backgroundPriority, excludeSensitive, sensitiveScopeOverride, jobExecution, requiredCapabilities,
+// request:  { assignment, review, priority ('normal' | 'background'), excludeSensitive, sensitiveScopeOverride, jobExecution, requiredCapabilities,
 //             meta, maxQueued, target, deferQueued }
 // deps:     { render(assignment), shapeOk(payload), validate(payload, opts), admitExecution(payload, request), admitReadiness(payload, request),
 //             preflight(payload), state(request) -> {paused, pause_reason, worker_break, queued, claimed, ...}, kind(request, payload),
