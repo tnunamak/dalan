@@ -23,6 +23,7 @@ if(_a[1]==='user'&&_jq==='.login')_say(_t.user??'fixture');
 if(/^repos\\/[^/]+\\/[^/]+$/.test(_a[1])&&_jq.startsWith('.visibility'))_say((_t.visibility??'public')+' '+(_t.repo_id??1001)+' '+(_t.owner_id??2002));
 if(/^repos\\/[^/]+\\/[^/]+\\/rules\\/branches\\//.test(_a[1])&&_jq==='length')_say(_t.rules??0);
 if(/^repos\\/[^/]+\\/[^/]+\\/branches\\/.+\\/protection$/.test(_a[1])&&_jq==='length'){if(_t.classic_403){console.error('gh: Resource not accessible by personal access token (HTTP 403)');process.exit(1)}if(_t.classic==null){console.error('gh: Branch not protected (HTTP 404)');process.exit(1)}_say(_t.classic)}
+if(/^repos\\/[^/]+\\/[^/]+\\/branches\\/.+/.test(_a[1])&&_jq.startsWith('if .protected')){if(_t.branch_403){console.error('gh: HTTP 403');process.exit(1)}if(_t.branch_absent){console.error('gh: HTTP 404');process.exit(1)}_say(String(_t.branch_protected??false));}
 if(_a[1]==='graphql')_say(_t.patterns??'');
 if(/\\/pulls\\/\\d+$/.test(_a[1])&&_jq==='.user.login')_say(_t.author??'fixture');}}
 `;

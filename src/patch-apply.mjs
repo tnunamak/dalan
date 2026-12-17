@@ -1069,7 +1069,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
-      catch(error) { if(ledger) await evidence('settle',{claim,outcome:'unknown'}); throw error; }
+      catch(error) {
+        if(ledger) await evidence('settle',{claim,outcome:'unknown'});
+        // A forge refusal is not a second permission check: do not retry or infer durable nonapplication from stderr.
+        if(/\bGH006:\s*Protected branch update failed\b|\bGH013:\s*Repository rule violations found\b/i.test(String(error.message)))
+          throw Object.assign(publicationError('authority','materialize: protected_namespace: GitHub refused the branch update; no retry was attempted',error),{local_code:'protected_namespace'});
+        throw error;
+      }
       branchState = 'push_succeeded';
       if(ledger) {
         await evidence('settle',{claim,outcome:'sent'});
@@ -1194,7 +1200,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       const completed=await evidence('complete',{});
       if(completed&&completed.ok!==true) warnings.push('the publication record did not record this publication as published ('+String(completed.code??'no reply').slice(0,60)+'); it ends by its reconciliation bound');
     }
-    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
+    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,protection_sources:target.protection_sources,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

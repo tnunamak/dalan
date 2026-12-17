@@ -13,7 +13,20 @@ export function readPublicationTarget(gh, { repo, branch }) {
   const identity = api(`repos/${repo}`, '.visibility + " " + (.id|tostring) + " " + (.owner.id|tostring)', 'read repository visibility and identity');
   const [visibility, repoId, ownerId, ...extra] = identity.split(/\s+/);
   // The rules that would apply to this exact branch name, from every ruleset that reaches it. The branch need not exist yet.
-  const rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
+  let rules, branchState;
+  try {
+    rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
+  } catch {
+    return { problem: { code: 'namespace_unavailable', detail: 'GitHub could not certify rules for ' + branch } };
+  }
+  const notFound = error => /\bHTTP 404\b|\(404\)/i.test(String(error?.message ?? error));
+  try {
+    branchState = api(`repos/${repo}/branches/${branch}`, 'if .protected == true then "true" elif .protected == false then "false" else "invalid" end', 'read publication branch protection status');
+  } catch (error) {
+    if (!notFound(error)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub could not certify branch protection for ' + branch } };
+    branchState = 'absent';
+  }
+  if (!['true','false','absent'].includes(branchState)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub gave no readable protected field for ' + branch } };
   // Classic branch protection is separate from rulesets and the rules read above cannot see it (v3:561).
   // The branch's own protection: an object, so its length counts its keys; GitHub answers 404 when there is none. It needs admin read,
   // which the publisher token (contents and pull requests only) does not have: a 403 means "cannot read", not "protected", so it is
@@ -24,27 +37,27 @@ export function readPublicationTarget(gh, { repo, branch }) {
   try {
     classic = api(`repos/${repo}/branches/${branch}/protection`, 'length', 'read classic branch protection for the publication namespace');
   } catch (error) {
-    if (unknown(error)) unreadable = true;
-    else if (!/\b404\b|branch not protected/i.test(String(error?.message ?? error))) throw error;
+    if (unknown(error) || !/\b404\b|branch not protected/i.test(String(error?.message ?? error))) unreadable = true;
   }
   let patterns = '';
   try {
     const [owner, name] = repo.split('/');
-    patterns = gh(['api', 'graphql', '-f', 'query=query($o:String!,$n:String!){repository(owner:$o,name:$n){branchProtectionRules(first:100){pageInfo{hasNextPage} nodes{pattern}}}}', '-F', 'o=' + owner, '-F', 'n=' + name,
+    patterns = gh(['api', 'graphql', '-f', 'query=query($o:String!,$n:String!){repository(owner:$o,name:$n){branchProtectionRules(first:100){pageInfo{hasNextPage} nodes{pattern}}}}', '-f', 'o=' + owner, '-f', 'n=' + name,
       '--jq', '[.data.repository.branchProtectionRules | (if .pageInfo.hasNextPage then "~" else empty end), (.nodes[].pattern)] | join(" ")'], 'read classic branch protection patterns for the repository');
   } catch (error) {
-    if (unknown(error)) unreadable = true; else throw error;
+    unreadable = true;
   }
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
   if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
-  if (!/^\d{1,6}$/.test(classic)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the classic branch protection for ' + branch } };
+  if (!/^\d{1,6}$/.test(classic)) unreadable = true;
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
   const patternList = patterns.split(/\s+/).filter(Boolean);
-  if (patternList.includes('~')) return { problem: { code: 'namespace_unavailable', detail: repo + ' has more branch protection patterns than Dalan can read at once' } };
-  const byPattern = patternList.some(pattern => patternMatches(pattern, branch));
-  return { visibility, rules: Number(rules), classic_protection: Number(classic) > 0 || byPattern, classic_unreadable: unreadable, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  if (patternList.includes('~')) unreadable = true;
+  const byPattern = patternList.some(pattern => pattern !== '~' && patternMatches(pattern, branch));
+  return { visibility, rules: Number(rules), classic_protection: branchState === 'true' || Number(classic) > 0 || byPattern, classic_unreadable: unreadable,
+    protection_sources: { rulesets: 'read', branch: branchState, classic: unreadable ? 'partial_or_unreadable' : 'read' }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
 }
 
 // GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash.

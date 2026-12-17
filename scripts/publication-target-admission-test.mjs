@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../src/store.mjs';
+import { readPublicationTarget, judgeTarget } from '../src/publication-target.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-publication-target-'));
@@ -165,4 +166,27 @@ try {
     await closed;
   }
   fs.rmSync(home, { recursive: true, force: true });
+}
+
+// Offline R-122 reader fixture: decisions use readable permissions, not an admin token.
+{
+  const selector={repo:'example/123',branch:'dalan/v1/example'}, principal='publisher';
+  function read({rules=0,branch='false',rulesDenied=false,branchDenied=false}={}) {
+    return readPublicationTarget(([command, route, ...args])=>{
+      assert.equal(command,'api');
+      if(route==='repos/example/123') return 'private 123 456';
+      if(route.includes('/rules/branches/')) { if(rulesDenied) throw new Error('gh: HTTP 403'); return String(rules); }
+      if(route.endsWith('/protection')) throw new Error('gh: HTTP 403');
+      if(route.includes('/branches/')) { if(branchDenied) throw new Error('gh: HTTP 403'); if(branch==='absent') throw new Error('gh: HTTP 404'); return branch; }
+      if(route==='graphql'){ assert.deepEqual(args.slice(2,6),['-f','o=example','-f','n=123']); return ''; }
+      if(route==='user') return principal;
+      throw new Error('unexpected fixture route: '+route);
+    },selector);
+  }
+  assert.equal(judgeTarget(read(),{principal}),null,'classic admin endpoint unavailable with readable unprotected ref');
+  assert.equal(judgeTarget(read({branch:'absent'}),{principal}),null,'create-once ref need not exist');
+  assert.equal(judgeTarget(read({rules:1}),{principal}).code,'protected_namespace');
+  assert.equal(judgeTarget(read({branch:'true'}),{principal}).code,'protected_namespace');
+  assert.equal(judgeTarget(read({rulesDenied:true}),{principal}).code,'namespace_unavailable');
+  assert.equal(judgeTarget(read({branchDenied:true}),{principal}).code,'namespace_unavailable');
 }

@@ -52,6 +52,7 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
     qualification: { state: qualification?.state ?? 'not_run', receipt_id: qualification?.receipt_id ?? null },
     publisher: { principal: publisher.attestation.principal, credential_id: publisher.attestation.credential_id },
     audience: { visibility: target.visibility },
+    ...(target.protection_sources ? { protection_sources: { ...target.protection_sources } } : {}),
     outgoing: { head_digest: outgoingDigest },
     scan: { rules_version: PUBLICATION_SCAN_RULES_VERSION, epoch: scanEpoch },
   };
@@ -61,8 +62,8 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
 // base ref and commit, the policy revision, the base_advance mode, the publisher principal (not its credential: rotating the
 // credential under the same principal is not a change of publisher, W3-10), the audience
 // visibility and the qualification state and receipt (v3:593: recheck visibility/protection and qualification at every effect). Branch
-// protection is not stored here: the publication target refuses a protected dalan/ namespace at every effect (judgeTarget in
-// src/publication-target.mjs), so a binding is only ever built for an unprotected one.
+// evidence is stored as provenance for the first read, not compared for branch availability: the exact ref can go from absent
+// to created. judgeTarget in src/publication-target.mjs still refuses protection on every effect.
 // Returns the names that differ.
 export function bindingMismatch(stored, fresh) {
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
