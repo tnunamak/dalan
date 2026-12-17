@@ -429,7 +429,7 @@ function restoreFiles(home, tx) {
       rest.push(path.basename(at)); at = up;
     }
   };
-  const leftover = fs.existsSync(parked), keep = ['.config', '.local'].some(item => witnessInsideHome(real(witness), real(path.join(home, item)))) && (leftover || fs.existsSync(witness));
+  const leftover = fs.existsSync(parked), witnessReal = real(witness), keep = ['.config', '.local'].some(item => { const root = real(path.join(home, item)); return witnessReal === root || witnessInsideHome(witnessReal, root); }) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
   try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
   finally {
