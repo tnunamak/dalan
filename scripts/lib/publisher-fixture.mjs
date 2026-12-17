@@ -9,8 +9,8 @@ export function installFixturePublisher(grantFile, repositories = ['example-owne
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
   fs.writeFileSync(path.join(dir, 'hosts.yml'), 'github.com:\n    oauth_token: fixture-placeholder\n    user: fixture\n', { mode: 0o600 });
-  fs.writeFileSync(publisherAttestationFile(grantFile), JSON.stringify({ schema: PUBLISHER_ATTESTATION_SCHEMA, service: 'fixture publisher', principal: 'fixture',
-    credential_kind: 'github_fine_grained_pat', credential_id: 'sha256:0123456789abcdef', generation: 1, repositories, reserved_namespace: 'refs/heads/dalan/', ...extra }), { mode: 0o600 });
+  fs.writeFileSync(publisherAttestationFile(grantFile), JSON.stringify({ schema: PUBLISHER_ATTESTATION_SCHEMA, service: 'fixture publisher', custody: 'single', principal: 'fixture',
+    credential_kind: 'github_fine_grained_pat', credential_id: 'sha256:0123456789abcdef', generation: 1, repositories, permissions: ['contents:write', 'pull_requests:write'], reserved_namespace: 'refs/heads/dalan/v1/', ...extra }), { mode: 0o600 });
   return dir;
 }
 

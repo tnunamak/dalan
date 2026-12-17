@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ROUTE_NAMESPACE } from '../qualification/publication-routes.mjs';
 
 export const PUBLISHER_CREDENTIAL_DIR = 'publisher-gh';
 export const PUBLISHER_ATTESTATION = 'publisher.json';
@@ -34,10 +35,22 @@ export function readPublisherCredential(grantFile) {
     const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
     if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
     const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (attestation?.schema !== PUBLISHER_ATTESTATION_SCHEMA || typeof attestation.principal !== 'string' || !attestation.principal ||
+    // Amendment 4 item 3: every listed field, with its type, and the reserved namespace bound to the route's. Unknown keys are
+    // refused, so a credential secret (token, secret, password, ...) can never ride in the attestation; commit_email is the one
+    // documented optional field (publisherCommitIdentity below).
+    const fields = ['schema', 'service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace', 'commit_email'];
+    const word = value => typeof value === 'string' && value.trim() !== '';
+    const permissions = attestation?.permissions;
+    const permissionsOk = (Array.isArray(permissions) && permissions.length > 0 && permissions.every(word)) ||
+      (permissions !== null && typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length > 0 && Object.values(permissions).every(word));
+    if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation) ||
+        !Object.keys(attestation).every(key => fields.includes(key)) ||
+        attestation.schema !== PUBLISHER_ATTESTATION_SCHEMA || !word(attestation.service) || !word(attestation.custody) ||
+        !word(attestation.principal) || !word(attestation.credential_kind) ||
         typeof attestation.credential_id !== 'string' || !/^sha256:[a-f0-9]{16}$/.test(attestation.credential_id) ||
         !Number.isSafeInteger(attestation.generation) || attestation.generation < 1 ||
-        !Array.isArray(attestation.repositories) || !attestation.repositories.length || !attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo))) return null;
+        !Array.isArray(attestation.repositories) || !attestation.repositories.length || !attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo)) ||
+        !permissionsOk || attestation.reserved_namespace !== ROUTE_NAMESPACE) return null;
     const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
     return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
   } catch { return null; }

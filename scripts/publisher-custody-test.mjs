@@ -6,6 +6,7 @@
 //    if one got through.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PUBLISHER_CREDENTIAL_ENV, maskedCredentials, credentialMaskProperties } from '../src/lent-run.mjs';
@@ -38,4 +39,31 @@ assert.deepEqual(maskedCredentials({ GH_TOKEN: 'lent-on-purpose' }).includes('GH
 const expect = { unset: maskedCredentials({}) };
 assert.equal(isolationFailure(expect, { env: { PATH: '/usr/bin' } }), null);
 assert.match(isolationFailure(expect, { env: { PATH: '/usr/bin', SSH_AUTH_SOCK: '/run/agent' } }), /publisher credential is still in the environment \(SSH_AUTH_SOCK\)/);
+// M-049: publisher.json must carry every Amendment 4 field, bind the reserved namespace, and never carry a secret.
+{
+  const { readPublisherCredential, publisherAttestationFile } = await import('../src/publisher-credential.mjs');
+  const { installFixturePublisher } = await import('./lib/publisher-fixture.mjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publisher-attestation-')));
+  try {
+    const grantFile = path.join(root, 'materialize.json');
+    installFixturePublisher(grantFile);
+    const file = publisherAttestationFile(grantFile);
+    const good = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.ok(readPublisherCredential(grantFile), 'a complete attestation is accepted');
+    const rejects = (label, mutate) => {
+      const value = structuredClone(good); mutate(value);
+      fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+      assert.equal(readPublisherCredential(grantFile), null, label);
+    };
+    for (const field of ['service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace'])
+      rejects('missing ' + field + ' is refused', v => { delete v[field]; });
+    rejects('wrong reserved_namespace is refused', v => { v.reserved_namespace = 'refs/heads/dalan/'; });
+    rejects('a secret field is refused', v => { v.token = 'fixture-secret'; });
+    rejects('an unknown field is refused', v => { v.extra = true; });
+    rejects('permissions of the wrong type is refused', v => { v.permissions = 'write'; });
+    rejects('empty permissions is refused', v => { v.permissions = []; });
+    fs.writeFileSync(file, JSON.stringify({ ...good, commit_email: 'fixture@example.invalid' }), { mode: 0o600 });
+    assert.ok(readPublisherCredential(grantFile), 'the documented optional commit_email stays accepted');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
 console.log('publisher custody: ok');

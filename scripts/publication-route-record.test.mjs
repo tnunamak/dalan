@@ -19,7 +19,7 @@ const sh = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'use
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, {mode: 0o700});
 const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
 const grantFile = path.join(root, 'materialize.json');
-const amendment = {receipt_id: 'a1', kind: 'amendment', issuer: 'Lead (via the Dalan audit thread)', date: '2026-12-14', evidence_ref: 'v3:476 amendment: one owner service, one gh login'};
+const amendment = {receipt_id: 'a1', kind: 'amendment', issuer: 'Lead (via the Dalan audit thread)', date: '2026-12-14', evidence_ref: 'v3:476 amendment: takeover disabled: one owner service, one gh login'};
 const live = {receipt_id: 'l1', kind: 'live', issuer: 'owner', date: '2026-12-14', evidence_ref: 'materialize-audit.jsonl line 1', work_id: 'bridge_request_1',
   publication: {branch_ref: 'refs/heads/dalan/v1/bridge_request_1', head_sha: 'a'.repeat(40)}};
 const route = (receipts, state) => ({route_id: 'github-create-once', forge: 'github.com', object_format: 'sha1', effects: ['branch_create_once', 'draft_pr'], namespace: 'refs/heads/dalan/v1/', state, receipts});
@@ -105,6 +105,15 @@ test('a live receipt alone qualifies the branch route but not drafts', async () 
   const result = await publish(recordFile('live', record), {publication: 'branch'});
   assert.equal(result.published, true, 'the branch is published'); assert.ok(!result.pr_url); assert.equal(result.decision.draft_refused, 'draft_route_unfenced');
   assert.equal(drafts(), before, 'no draft');
+});
+
+test('M-246 an amendment receipt fences drafts only with the takeover-disabled statement', () => {
+  const bare = { ...amendment, evidence_ref: 'v3:476' };
+  assert.deepEqual(publicationRouteDecision(route([bare], 'qualified')), { qualified: true, fenced: false, reasons: [] }, 'v3:476 alone does not fence');
+  const structured = { ...amendment, evidence_ref: 'v3:476', takeover: 'disabled', services: 1, logins: 1 };
+  assert.deepEqual(publicationRouteDecision(route([structured], 'qualified_fenced')), { qualified: true, fenced: true, reasons: [] }, 'structured takeover fields fence');
+  const twoLogins = { ...structured, logins: 2 };
+  assert.equal(publicationRouteDecision(route([twoLogins], 'qualified')).fenced, false, 'two logins do not fence');
 });
 
 test('stateProblems flags a state that disagrees with the receipts', () => {
