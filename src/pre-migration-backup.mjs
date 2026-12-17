@@ -38,7 +38,8 @@ export function discardScratch(file) {
 }
 
 // A sealing run takes seconds to minutes. A scratch copy whose name stamps a start time older than this is stale whatever process now holds its pid
-// (a pid is reused by any long-lived process, which would otherwise keep a plain copy of the database forever).
+// (a pid is reused by any long-lived process, which would otherwise keep a plain copy of the database forever). A stamp implausibly far in the
+// future (clock set ahead at creation, then corrected) is likewise stale, or it would not become "old" until wall time passed stamp + this.
 export const SCRATCH_STALE_MS = 24 * 3600e3;
 
 // The scratch copies a process that stopped mid-copy left beside `filename` (`.bridge.db.sealing-<pid>-<ms>` from the pre-upgrade copy,
@@ -51,7 +52,7 @@ export function sweepStaleScratch(filename, { now = Date.now() } = {}) {
   for (const name of names) {
     const found = pattern.exec(name), pid = Number(found?.[1] ?? 0), stamp = Number(found?.[2] ?? 0);
     if (!pid) continue;
-    const old = now - stamp > SCRATCH_STALE_MS;
+    const old = now - stamp > SCRATCH_STALE_MS || stamp - now > SCRATCH_STALE_MS;
     if (!old) {
       if (pid === process.pid) continue;
       try { process.kill(pid, 0); continue; } catch (error) { if (error.code !== 'ESRCH') continue; }
