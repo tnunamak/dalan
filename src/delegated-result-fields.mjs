@@ -47,7 +47,7 @@ export function withCheckEvidence(verification) {
   return {...verification,
     ...(Array.isArray(verification.checks)?{checks:verification.checks.map(label)}:{}),
     ...(Array.isArray(verification.acceptance)?{acceptance:verification.acceptance.map(label)}:{}),
-    evidence:verificationEvidenceClass([...(verification.checks??[])])};
+    evidence:verificationEvidenceClass([...(Array.isArray(verification.checks)?verification.checks:[]),...(Array.isArray(verification.acceptance)?verification.acceptance:[])])};
 }
 
 // Legacy results keep their historical prose. Typed reports keep the raw
@@ -66,7 +66,7 @@ export function describeHostCheckObservations(rows,delegated) {
   const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
   return {
     checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE,
-      evidence:check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
+      evidence:check.phase==='check'&&check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
     checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
   };

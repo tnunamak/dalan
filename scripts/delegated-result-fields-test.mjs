@@ -263,13 +263,18 @@ test('a stored result written before the label existed is labelled from its own 
   assert.equal(withCheckEvidence({ state: 'not_run', checks: [{ check_id: 'unit', state: 'not_run' }], acceptance: [] }).evidence, 'none');
   assert.equal(withCheckEvidence({ state: 'passed', checks: [{ check_id: 'a', state: 'passed', case_observation: { issuer: 'bridge_finish', count: 3 } }], acceptance: [] }).evidence, 'observed_cases');
   assert.equal(withCheckEvidence({ state: 'passed', checks: [{ check_id: 'a', state: 'passed', case_observation: { issuer: 'bridge_finish', count: 3 } }, { check_id: 'b', state: 'passed' }], acceptance: [] }).evidence, 'attested_exit');
+  // M-476: acceptance checks count toward the aggregate evidence class.
+  assert.equal(withCheckEvidence({ state: 'passed', checks: [{ check_id: 'a', state: 'passed', case_observation: { issuer: 'bridge_finish', count: 3 } }], acceptance: [{ check_id: 'acc', state: 'passed' }] }).evidence, 'attested_exit');
+  assert.equal(withCheckEvidence({ state: 'passed', checks: [], acceptance: [{ check_id: 'acc', state: 'passed' }] }).evidence, 'attested_exit');
   assert.equal(withCheckEvidence(undefined), undefined);
 });
 
 test('the host check observation of a typed result carries the evidence class beside its exit', () => {
   const rows = [{ check_id: 'unit', status: 'completed', phase: 'check', exit_code: 0, timed_out: false, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' },
-    { check_id: 'slow', status: 'completed', phase: 'check', exit_code: null, timed_out: true, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' }];
-  assert.deepEqual(describeHostCheckObservations(rows, { verification: { state: 'not_run' } }).checks.map(check => check.evidence), ['attested_exit', 'none']);
+    { check_id: 'slow', status: 'completed', phase: 'check', exit_code: null, timed_out: true, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' },
+    // M-476: an install-phase exit is not an attested check exit.
+    { check_id: 'deps', status: 'completed', phase: 'install', exit_code: 0, timed_out: false, duration_ms: 5, claim_relation: 'report_claim', diff_relation: 'delivered' }];
+  assert.deepEqual(describeHostCheckObservations(rows, { verification: { state: 'not_run' } }).checks.map(check => check.evidence), ['attested_exit', 'none', 'none']);
 });
 
 test('dalan get says an exit is an attested exit and never says tests passed', () => {
