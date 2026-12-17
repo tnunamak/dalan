@@ -10,6 +10,20 @@ export function migrateJobDeletion(db) {
     CREATE TABLE IF NOT EXISTS job_deleted_artifacts(artifact_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, path TEXT);`);
   // path is the file still to be unlinked; NULL once it is gone. A table made before the column existed gets it here.
   if(!db.prepare('PRAGMA table_info(job_deleted_artifacts)').all().some(c=>c.name==='path'))db.exec('ALTER TABLE job_deleted_artifacts ADD COLUMN path TEXT');
+  // The candidate remains immutable except for one-way erasure after a job tombstone.
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_candidates'").get()) db.exec(`
+    CREATE TRIGGER IF NOT EXISTS integration_candidates_only_tombstone_erase
+    BEFORE UPDATE ON integration_candidates
+    WHEN NOT (
+      NEW.patch IS X'' AND OLD.patch IS NOT X''
+      AND EXISTS (SELECT 1 FROM job_deletions WHERE request_id=OLD.request_id)
+      AND NEW.candidate_id IS OLD.candidate_id AND NEW.request_id IS OLD.request_id
+      AND NEW.kind IS OLD.kind AND NEW.linked_from IS OLD.linked_from
+      AND NEW.patch_digest IS OLD.patch_digest AND NEW.patch_base_sha IS OLD.patch_base_sha
+      AND NEW.target_sha IS OLD.target_sha AND NEW.github_repo IS OLD.github_repo
+      AND NEW.created_at IS OLD.created_at
+    ) BEGIN SELECT RAISE(ABORT,'integration candidates are immutable'); END;
+    DROP TRIGGER IF EXISTS integration_candidates_no_update;`);
 }
 
 export const jobDeletion=(db,id)=>db.prepare('SELECT request_id,deleted_at FROM job_deletions WHERE request_id=?').get(id)??null;
@@ -28,6 +42,9 @@ export function removeJobBytesInTransaction(db,id) {
   db.prepare('UPDATE notifications SET body=NULL,argv=NULL WHERE request_id=?').run(id);
   // Output a worker filed after cancellation is stored here; it is result text too.
   db.prepare('DELETE FROM late_evidence WHERE request_id=?').run(id);
+  db.prepare("UPDATE integration_candidates SET patch=X'' WHERE request_id=? AND patch IS NOT X''").run(id);
+  // The JSON can contain owner-visible reason text and the private finish replay.
+  db.prepare("UPDATE delegated_results SET fields='{}' WHERE request_id=?").run(id);
   return artifacts.map(row=>row.id);
 }
 

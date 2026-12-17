@@ -12,7 +12,7 @@ import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
-const h = await harness('job-delete');
+const h = await harness('job-delete', {isolatedServiceHome:true,cleanEnvironment:true});
 let passed = false;
 try {
   await h.start();
@@ -22,6 +22,15 @@ try {
   const f = h.fixture(); await h.submit(f);
   const claim = h.inspect(s => s.claim(f.id, 'dot'));
   h.inspect(s => s.finish(f.id, claim.claim_id, 'completed', 'the summary', 'the result text'));
+  const syntheticPatch = Buffer.from('synthetic candidate for deletion');
+  const digest = createHash('sha256').update(syntheticPatch).digest('hex');
+  h.inspect(s => {
+    const {receipt_id: receipt} = s.db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(f.id);
+    s.db.prepare(`INSERT INTO integration_candidates(candidate_id,request_id,kind,patch,patch_digest,patch_base_sha,target_sha,created_at)
+      VALUES (?,?, 'patch', ?,?,?,?,?)`).run('candidate-delete-test', f.id, syntheticPatch, digest, 'a'.repeat(40), 'b'.repeat(40), new Date().toISOString());
+    s.db.prepare("INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?) ON CONFLICT(report_id) DO UPDATE SET fields=excluded.fields")
+      .run(receipt, f.id, JSON.stringify({reason: 'synthetic reason'}));
+  });
   const bytes = Buffer.from('artifact bytes');
   const file = path.join(dir, 'art_deletefixture01');
   fs.writeFileSync(file, bytes);
@@ -51,6 +60,10 @@ try {
   assert.equal(row('SELECT count(*) n FROM artifacts WHERE request_id=?', f.id).n, 0);
   const report = row('SELECT summary,result FROM reports WHERE request_id=?', f.id);
   assert.deepEqual([report.summary, report.result], ['', ''], 'the stored result text is gone');
+  const candidate = row('SELECT length(patch) AS bytes,patch_digest FROM integration_candidates WHERE candidate_id=?', 'candidate-delete-test');
+  assert.equal(candidate.bytes, 0, 'the deleted job no longer retains candidate patch bytes');
+  assert.equal(candidate.patch_digest, digest, 'the immutable candidate audit digest remains');
+  assert.deepEqual(JSON.parse(row('SELECT fields FROM delegated_results WHERE request_id=?', f.id).fields), {}, 'the stored delegated fields are gone');
 
   // Every later fetch is the typed refusal.
   const got = await h.admin('/get?id=' + f.id + '&peek=1', null, auth(f));
@@ -98,7 +111,7 @@ try {
   fs.mkdirSync(receipts, { recursive: true, mode: 0o700 });
   fs.writeFileSync(ownerReceiptFile(receipts, f.id), JSON.stringify({ request_id: f.id, token: f.owner, body: 'x', delivery: 'none' }) + '\n');
   const cli = args => new Promise(resolve => {
-    const child = spawn(process.execPath, [new URL('../bin/dot-worker.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, HOME: h.home, DALAN_LEGACY_PROFILE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [new URL('../bin/dot-worker.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, HOME: h.home, DALAN_HOME: h.home, DALAN_LEGACY_PROFILE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = ''; child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b);
     child.on('close', code => resolve({ code, out, err }));
   });
