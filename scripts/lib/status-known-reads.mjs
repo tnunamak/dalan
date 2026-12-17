@@ -96,8 +96,6 @@ export const KNOWN_READS = [
     reason: "timer read while idle: open stop-unproved holds, read through the partial index stop_unproved_holds_open, which holds only unresolved rows (stop observer and W1 debt sweeps); 84 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
   { table: "w1_debt_reviews", cache: null, sql: "SELECT h.* FROM stop_unproved_holds h WHERE h.resolved_at IS NULL AND NOT EXISTS(SELECT 1 FROM w1_debt_reviews r WHERE r.request_id=h.request_id AND r.claim_id=h.claim_id AND r.held_at=h.held_at) ORDER BY h.held_at LIMIT ?",
     reason: "timer read while idle: open W1 debt reviews (index w1_debt_reviews_one_open); 3 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
-  { table: "stop_unproved_holds", cache: null, sql: "SELECT h.* FROM stop_unproved_holds h CROSS JOIN assignments a ON a.request_id=h.request_id WHERE h.resolved_at IS NULL AND (a.status='claimed' OR (a.status='cancelled' AND a.cancelled_reason='execution_unknown')) ORDER BY h.held_at LIMIT 50",
-    reason: "timer read while idle: open stop-unproved holds, read through the partial index stop_unproved_holds_open, which holds only unresolved rows (stop observer and W1 debt sweeps); 84 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
   { table: "w1_holds", cache: null, sql: "SELECT * FROM w1_holds WHERE cleared_at IS NULL AND expired_at IS NULL ORDER BY id",
     reason: "timer read while idle: open W1 holds; 0 rows live 2026-12-15; a known cost kept visible here until it is bounded", scope: 'idle' },
   { table: "w1_exchanges", cache: null, sql: "SELECT * FROM w1_exchanges WHERE disposition IS NULL",
