@@ -1015,6 +1015,10 @@ exec "$FIXTURE_REAL_GIT" "$@"
     assert.equal(continuation.result?.stopReason,'cancelled');
     assert.doesNotMatch(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/);
     assert.equal(status(workId),'finished','worker finished without the adapter returning a result');
+    const recovered=await child.prompt(session,`Recover ${workId}`);
+    assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+    assert.match(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/,'Recover returns the preserved result');
+    console.log('PASS a job that finishes after cancellation stays cancelled for Continue and Recover returns its result');
   }
   {
     const workId='dec_keep_reply_lost';

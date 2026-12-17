@@ -1084,6 +1084,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       s.cancelledAt = saved?.cancelledAt ?? null;
       s.cancelledByGrace = saved?.cancelledByGrace === true;
       s.finishedAfterCancel = saved?.finishedAfterCancel === true;
+      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       let intent = readJsonPrivate(cancellationFile(s.id));
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
         const followUp = !isContinuation(text);
@@ -1102,7 +1103,9 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       if (ctl.pending?.cancel_requested || (ctl.pending && intent?.rid === ctl.pending.rid)) {
         const completed = await withdrawSavedCancellation(s, ctl);
         if (completed?.terminal) {
-          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+          const unsent = isContinuation(text) || recovery === completed.rid ? ''
+            : '\n\nThis message was not submitted. Resend the full task if you want new work.\n';
+          await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('') + unsent);
           return { stopReason: 'end_turn' };
         }
         if ((!ctl.pending && isContinuation(text)) || ctl.pending?.cancel_requested) {
@@ -1112,15 +1115,14 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           return { stopReason: 'cancelled' };
         }
       }
-      if (!ctl.pending && s.cancelledRid && s.cancelledByGrace && Date.now()-Date.parse(s.cancelledAt)<60000) {
+      if (!ctl.pending && s.cancelledRid && s.cancelledByGrace && recovery !== s.cancelledRid && Date.now()-Date.parse(s.cancelledAt)<60000) {
         s.cancelledByGrace=false;saveSession(s);
         const state = s.finishedAfterCancel
-          ? 'finished after cancellation was requested. Its result was not delivered to this turn.'
+          ? `finished after cancellation was requested. Its result was not delivered to this turn; read it with "Recover ${s.cancelledRid}".`
           : `was cancelled at ${s.cancelledAt} (no follow-up within 2 s).`;
         await say('agent_message_chunk', `Your earlier work ${s.cancelledRid} ${state} This message was not submitted. Resend the full task if you want new work.\n`);
         return {stopReason:'end_turn'};
       }
-      const recovery=/^(?:Recover|Retrieve|Read) ([-\w]{8,128})$/i.exec(text.trim())?.[1];
       if (!ctl.pending && s.cancelledRid && s.keyedWithdrawal &&
           (isContinuation(text)||recovery===s.cancelledRid)) {
         const original=await readRow(s.cancelledRid,ctl.abort.signal);
@@ -1142,6 +1144,16 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         throw refuse('This child cannot recover the named work. No new job was submitted.',{failure_type:'adapter_error'});
       s.loaded = false;
       if (!ctl.pending && replay) {
+        if (!replay.terminal) {
+          // A job that finished after its withdrawal started keeps its result; build the text only when asked.
+          const row = await readRowOrThrow(replay.rid, ctl.abort.signal);
+          if (row.status !== 'finished') throw new Refusal('The bridge could not confirm the original result.', 'adapter_error');
+          const text = await resultText(row, s, !!replay.decisionAttachment?.handle);
+          trackBuild(s, row);
+          replay.terminal = { text, report_receipt_id: row.report?.receipt_id ?? null };
+          replay.terminal_event_id ??= row.report?.receipt_id ?? null;
+          replay.later_prompt_request_ids ??= []; replay.later_host_task_ids ??= [];
+        }
         if(replay.continuing||replay.decisionAttachment) {
           const original=await readRow(replay.rid,ctl.abort.signal);
           if(!original||original.status!=='finished'||original.report?.receipt_id!==replay.terminal?.report_receipt_id)
@@ -1173,20 +1185,15 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       try { outcome = await Promise.race([turn, cancelled]); }
       catch (e) {
         await flushPatchObservations(s, ctl, say);
-        if (ctl.cancelled) outcome = { cancelled: true };
-        else if (e instanceof Refusal) {
-          const data={};
-          for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty','code','action']) if(e[key]!==undefined) data[key]=e[key];
-          throw refuse(`worker refused: ${e.message}`,data);
-        }
-        else if (e instanceof acp.RequestError) throw e;
-        else throw refuse(`worker adapter error: ${e.message}`,{failure_type:transient(e)?'transport_error':'adapter_error',failure_type_source:'dot_acp_adapter'});
+        if (!ctl.cancelled) throw e;
+        outcome = { cancelled: true };
       }
       // Bounded: the 5 s fallback plus at most 2 s here stays inside T3's 10 s cancel window.
       if (outcome.cancelled) {
         await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
         await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
-        if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested) throw refuse('Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.', {failure_type:'transport_error',failure_type_source:'dot_acp_cancel_pending'});
+        if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
+          await say('agent_message_chunk', 'withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.\n');
         return { stopReason: 'cancelled' };
       }
       const notes = ctl.pending.notes.map(n => `\n\nnot sent to the worker: ${n}`).join('');
@@ -1197,6 +1204,15 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       publishPending(s, ctl);
       await say('agent_message_chunk', outcome.text + notes);
       return { stopReason: 'end_turn' };
+    } catch (e) {
+      if (e instanceof acp.RequestError) throw e;
+      if (ctl.cancelled) return { stopReason: 'cancelled' };
+      if (e instanceof Refusal) {
+        const data={};
+        for(const key of ['failure_type','failure_type_source','verdict','reasons','bytes','requester_advice','request_certainty','code','action']) if(e[key]!==undefined) data[key]=e[key];
+        throw refuse(`worker refused: ${e.message}`,data);
+      }
+      throw refuse(`worker adapter error: ${e.message}`,{failure_type:transient(e)?'transport_error':'adapter_error',failure_type_source:'dot_acp_adapter'});
     } finally {
       if (currentTurn(s, ctl)) {
         s.ctl = null;
@@ -1217,7 +1233,8 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       : ctl?.pending?.rid ?? s.pending?.rid ?? readSession(s.id)?.pending?.rid;
     const observed=ctl?.pending??s.pending??readSession(s.id)?.pending;
     const waitOnly=!!observed?.decisionAttachment?.handle;
-    const grace = !waitOnly&&!explicitControl&&withdrawalRid ? armWithdrawalGrace(s, withdrawalRid, ctl) : null;
+    const grace = !waitOnly&&!explicitControl&&withdrawalRid
+      ? armWithdrawalGrace(s, withdrawalRid, ctl).catch(error => log(`grace withdrawal failed for ${withdrawalRid}: ${error.message}`)) : null;
     if (!ctl) { if (!waitOnly&&explicitControl&&withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
     ctl.cancelled = true;
     ctl.withdrawWork = !waitOnly&&explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
@@ -1234,12 +1251,13 @@ function askGraceBridge(intent, action, signal) {
 async function armWithdrawalGrace(s, rid, ctl) {
   if (ctl) ctl.graceUnconfirmed=true;
   const file = cancellationFile(s.id);
-  const saved = readJsonPrivate(file);
   const newIntent=()=>({rid,requested_at:Date.now(),not_before:Date.now()+CANCEL_GRACE_MS,bridge:randomUUID(),
     before_admission:(ctl?.pending??s.pending)?.submission_pending===true});
-  let intent = saved?.rid===rid && saved.not_before ? saved :newIntent();
-  writeJsonPrivate(file,intent);
+  let intent;
   try {
+    const saved = readJsonPrivate(file);
+    intent = saved?.rid===rid && saved.not_before ? saved :newIntent();
+    writeJsonPrivate(file,intent);
     if (intent.bridge) {
       let reply = await askGraceBridge(intent,'arm');
       if(reply.kept) {
@@ -1255,12 +1273,21 @@ async function armWithdrawalGrace(s, rid, ctl) {
       ctl.workerState=intent.bridge ? 'withdrawal_scheduled' : 'withdrawal_pending_grace';
     }
   } catch (error) {
-    if (error.http_status===404 || error.message==='unknown route') {
-      // Compatibility with a serving bridge from before durable withdrawal.
-      delete intent.bridge; writeJsonPrivate(file,intent);
-      if (ctl) ctl.graceUnconfirmed=false;
-    } else {
-      log(`grace withdrawal was not confirmed for ${rid}: ${error.message}`);
+    if (!intent) {
+      // The saved intent could not be read or written; the next prompt in this session reports it.
+      log(`grace withdrawal was not recorded for ${rid}: ${error.message}`);
+      return;
+    }
+    try {
+      if (error.http_status===404 || error.message==='unknown route') {
+        // Compatibility with a serving bridge from before durable withdrawal.
+        delete intent.bridge; writeJsonPrivate(file,intent);
+        if (ctl) ctl.graceUnconfirmed=false;
+      } else {
+        log(`grace withdrawal was not confirmed for ${rid}: ${error.message}`);
+      }
+    } catch (writeError) {
+      log(`grace withdrawal was not recorded for ${rid}: ${writeError.message}`);
     }
   }
   retryWithdrawal(s,rid);
@@ -1279,22 +1306,25 @@ function completedReplay(s, text, recovery) {
   const explicitFollow=/^Follow-up(?:\s|$)/i.test(parsePrompt(text,{worker:WORKER}).brief.trim());
   if(explicitFollow)return null;
   return s.completed.findLast(item=>item.work_id===exact) ??
-    (isContinuation(text) && (s.loaded || last?.preserved_on_cancel) ? last : null);
+    (isContinuation(text) && (s.loaded || last?.preserved_on_cancel) && !last?.finished_after_withdrawal ? last : null);
 }
 const cancellationRetries = new Map();
 function retryWithdrawal(s, rid) {
   if (cancellationRetries.has(s.id)) return;
   const timer=setTimeout(async () => {
     cancellationRetries.delete(s.id);
-    const pending=readSession(s.id)?.pending;
-    const intent=readJsonPrivate(cancellationFile(s.id));
-    if(pending?.rid !== rid || (!pending.cancel_requested && intent?.rid !== rid)) return;
-    if(intent?.not_before && Date.now()<intent.not_before) {retryWithdrawal(s,rid);return;}
-    if(s.ctl) { retryWithdrawal(s,rid); return; }
-    try { await cancelYieldedSession(s,rid); }
-    finally {
+    try {
+      const pending=readSession(s.id)?.pending;
+      const intent=readJsonPrivate(cancellationFile(s.id));
+      if(pending?.rid !== rid || (!pending.cancel_requested && intent?.rid !== rid)) return;
+      if(intent?.not_before && Date.now()<intent.not_before) {retryWithdrawal(s,rid);return;}
+      if(s.ctl) { retryWithdrawal(s,rid); return; }
+      await cancelYieldedSession(s,rid);
       const remaining=readSession(s.id)?.pending;
       if(remaining?.rid===rid && (remaining.cancel_requested || readJsonPrivate(cancellationFile(s.id))?.rid===rid)) retryWithdrawal(s,rid);
+    } catch (error) {
+      // Unreadable session state stops background retries; the next prompt in this session reports it.
+      log(`background withdrawal of ${rid} stopped: ${error.message}`);
     }
   },500);
   timer.unref(); cancellationRetries.set(s.id,timer);
@@ -1384,12 +1414,17 @@ async function cancelPending(s, ctl) {
       }
       if(decision.status!==row.status) row=await readRowOrThrow(pending.rid);
     }
+    // The result stays on the bridge. Keep it for an explicit Recover; Continue still reports the cancellation.
+    const keepFinished = () => {
+      ctl.workerState = 'finished_after_withdrawal_request';
+      s.completed ??= [];
+      if (!s.completed.some(item => item.rid === pending.rid)) s.completed.push({...pending, work_id:pending.work_id ?? pending.rid,
+        preserved_on_cancel:true, finished_after_withdrawal:true, terminal:null});
+      s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl); clearIntent();
+    };
     const requestedAt = grace?.requested_at ?? (grace?.not_before-CANCEL_GRACE_MS);
     const finishedDuringGrace = Date.parse(row.report?.created_at)>=requestedAt;
-    if (row.status === 'finished' && (pending.withdrawal_started || finishedDuringGrace)) {
-      ctl.workerState = 'finished_after_withdrawal_request';
-      s.cancelledRid = pending.rid; ctl.pending = null; publishPending(s, ctl); clearIntent(); return;
-    }
+    if (row.status === 'finished' && (pending.withdrawal_started || finishedDuringGrace)) { keepFinished(); return; }
     // A worker may have already finished. Cancel the wait, not its result.
     if (row.status === 'finished') {
       const text = pending.terminal?.text ?? await resultText(row, s, !!pending.decisionAttachment?.handle);
@@ -1425,9 +1460,7 @@ async function cancelPending(s, ctl) {
       } catch (error) {
         if (!/revision_conflict/.test(error.message) || attempt === 2) throw error;
         row = await readRowOrThrow(pending.rid);
-        if (row.status === 'finished') {
-          ctl.workerState='finished_after_withdrawal_request';s.cancelledRid=pending.rid;ctl.pending=null;publishPending(s,ctl);clearIntent();return;
-        }
+        if (row.status === 'finished') { keepFinished(); return; }
       }
     }
     ctl.computeStopped = r?.compute_stopped === true ? true : r?.compute_stopped === false ? false : null;
