@@ -5975,10 +5975,7 @@ export class Store {
     const keys=[domain.pool,domain.execution,domain.required_capabilities,domain.protocol?1:0];
     const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
     const requested=one.get(a.request_id,...keys);
-    if(!requested)return null; // out of domain: its own admission rules decide
-    // M-343: an in-domain row the chooser cannot select (filler closed, handoff of the reserved id, blocked)
-    // is refused, never granted as if there were no chooser.
-    if(!selectable(requested))throw allocationOrderError(a.request_id);
+    if(!requested||!selectable(requested))return null;
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
     const pointer=this.w1Pointer(domain.key);
