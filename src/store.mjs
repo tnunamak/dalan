@@ -70,7 +70,8 @@ import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_R
 import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
 import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
-import {createInputs,migrateInputs} from './w4-inputs.mjs';
+import {createInputs,migrateInputs,mirrorRepoObject} from './w4-inputs.mjs';
+import {mirrorPath} from './projects.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {createReturningPoll,migrateReturningPoll,claimGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
@@ -762,7 +763,8 @@ export class Store {
       // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       installClockWitness(this.db);
-      this.inputs=createInputs(this);
+      this.inputs=createInputs(this,{repoObject:options.inputRepoObject??mirrorRepoObject((repo,worker)=>{
+        const paths=[]; for(const w of [worker,undefined]){ try{paths.push(mirrorPath(repo,{worker:w}));}catch{} } return paths; })});
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
       // A parked question ends its job its own way (question_unanswered or input_ready_deadline); register it first.
