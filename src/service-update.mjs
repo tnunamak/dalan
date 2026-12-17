@@ -353,7 +353,7 @@ function refuseRollbackPastNewRows(home, tx) {
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before && before.history_digest === now.history_digest) return;
   if (before === null && rows(now) === 0) return;
-  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
+  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
 }
 // The guard decides twice and rewrites nothing in between. Once before the service is stopped (a cheap early exit), and once after it has stopped and
 // drained, when no writer is left, so a claim taken during the drain is seen. Only the second answer is final: if it refuses, the service is started
@@ -889,5 +889,5 @@ function pendingUpdateStatus(home, receipt) {
 }
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
-  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`.`;
+  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
 }

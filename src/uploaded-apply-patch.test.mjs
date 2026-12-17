@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { selectUploadedPatch, uploadedArtifactId } from './uploaded-apply-patch.mjs';
+import { uploadedPatchRefusal } from './workspace.mjs';
 
 const first='art_finish_upload_test_first',second='art_finish_upload_test_other';
 const patch=Buffer.from('diff --git a/docs/fixture.txt b/docs/fixture.txt\n--- a/docs/fixture.txt\n+++ b/docs/fixture.txt\n@@ -1 +1 @@\n-before\n+after\n');
@@ -137,4 +138,17 @@ test('adoption names why an upload was not applied, records it as progress, and 
   const packed=await adoptFixture([[first,gzipSync(patch)]]);
   assert.deepEqual(packed.result,{adopted:true,artifact_id:first});
   assert.equal(packed.applied[0],patch.toString());
+});
+
+test('R-098 a completed finish is refused when the uploaded patch did not apply or adoption threw; no report is claimed stored wrongly',()=>{
+  const failed={adopted:false,reason:'apply_failed',detail:'the uploaded patch art_x: does not apply'};
+  assert.match(uploadedPatchRefusal('completed',failed),/^uploaded_patch_not_adopted: the bridge did not apply the uploaded patch art_x/);
+  assert.doesNotMatch(uploadedPatchRefusal('completed',failed),/Nothing was stored/);
+  assert.match(uploadedPatchRefusal('completed',failed),/No report was stored/);
+  assert.match(uploadedPatchRefusal('completed',null,new Error('workspace could not be created')),/uploaded_patch_not_adopted: .*workspace could not be created/,'a thrown adoption error refuses a completed report too');
+  assert.equal(uploadedPatchRefusal('blocked',failed),null,'a blocked report is stored');
+  assert.equal(uploadedPatchRefusal('blocked',null,new Error('x')),null);
+  assert.equal(uploadedPatchRefusal('completed',{adopted:false,reason:'no_unified_diff',detail:'none'}),null,'an upload that is no diff is not a patch to adopt');
+  assert.equal(uploadedPatchRefusal('completed',{adopted:true,artifact_id:'a'}),null);
+  assert.equal(uploadedPatchRefusal('completed',null),null);
 });

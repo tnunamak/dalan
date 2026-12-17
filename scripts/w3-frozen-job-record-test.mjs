@@ -118,10 +118,13 @@ test('M-509 the owner\'s enrolled pr_base for the repository is a selected targe
   const { store } = fixture(t, { readPrBase: repo => (repo === REPO ? owner : undefined) });
   submit(store, job('owner_bound', { publication: 'draft' }));
   assert.equal(store.hasAssignment('owner_bound'), true, 'the steward\'s binding covers unattended publication');
-  assert.equal(store.publicationTarget('owner_bound'), null, 'the job itself named none; publication reads pr_base as before');
+  assert.equal(store.publicationTarget('owner_bound'), 'main', 'R-084: the owner\'s binding is frozen with the job, so publication never reads steward.json again');
+  submit(store, job('owner_plain', {}));
+  assert.equal(store.publicationTarget('owner_plain'), null, 'a job that is not to be published freezes no target');
   const otherRepo = { ...job('owner_other_repo', { publication: 'draft' }), inputs: [{ github_repo: 'example-owner/other', base_sha: BASE }] };
   assert.throws(() => submit(store, otherRepo), error => error.code === 'publication_binding_unavailable', 'a binding for one repository covers no other');
   owner = undefined;
+  assert.equal(store.publicationTarget('owner_bound'), 'main', 'R-084: removing pr_base after admission does not unbind the admitted job');
   assert.throws(() => submit(store, job('owner_unbound', { publication: 'branch' })), error => error.code === 'publication_binding_unavailable');
   const broken = fixture(t, { readPrBase: () => { throw new Error('steward.json: must be mode 0600'); } }).store;
   assert.throws(() => submit(broken, job('owner_broken', { publication: 'draft' })), error => error.code === 'publication_binding_unavailable');

@@ -230,3 +230,17 @@ test('settled owner-leg reasons have their own fix, and none promises a later re
   assert.match(fix('host_busy'), /did not run for this result/);
   assert.match(fix('host_busy'), /Resubmit/);
 });
+
+// R-094: a duplicated FIXES key lets the later one win silently; each reason has exactly one entry, and the one for an unreadable
+// checks.json fits both the submit-time and the host-time case.
+test('every not-run fix key is defined once; the checks.json one covers submit time and host time', () => {
+  const source = fs.readFileSync(new URL('../src/forge-verification.mjs', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('const FIXES = {'), source.indexOf('\n};', source.indexOf('const FIXES = {')));
+  const keys = [...block.matchAll(/^  ([a-z_0-9]+): \[/gm)].map(match => match[1]);
+  assert.ok(keys.length > 20);
+  assert.deepEqual(keys.filter((key, index) => keys.indexOf(key) !== index), [], 'a reason has two FIXES entries');
+  const text = notRunFix('owner_verification_config_unavailable', { repo: REPO, id: ID }).join('\n');
+  assert.match(text, /when this job was submitted/);
+  assert.match(text, /no check plan was frozen/);
+  assert.match(text, /owner host/);
+});

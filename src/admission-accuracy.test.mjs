@@ -142,3 +142,27 @@ test('forecast evidence survives an assignments rebuild, unknown start values ca
   assert.equal(db.prepare('SELECT count(*) n FROM submit_admission_evidence').get().n,4);
   db.close();
 });
+
+test('R-099 the evidence-table rebuild is atomic and a leftover _next table cannot stop startup',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));
+    INSERT INTO submit_admission_evidence VALUES('a','2026-01-01T00:00:00.000Z','queued',100);
+    CREATE TABLE submit_admission_evidence_next(stale INTEGER);`);
+  setupAdmissionAccuracy(db);
+  assert.deepEqual(db.prepare('SELECT request_id,queued_start_p50_ms FROM submit_admission_evidence').all().map(r=>({...r})),[{request_id:'a',queued_start_p50_ms:100}]);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence_next'").get().n,0);
+  assert.doesNotThrow(()=>db.prepare("INSERT INTO submit_admission_evidence VALUES('b','x','later',NULL)").run(),'the rebuilt table has no start CHECK');
+  // A failure part-way keeps the old table and every row, and leaves no savepoint open.
+  const bad=new DatabaseSync(':memory:');
+  bad.exec(`CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));
+    INSERT INTO submit_admission_evidence VALUES('a','t','queued',1);
+    CREATE VIEW submit_admission_evidence_next AS SELECT 1 AS x;`);
+  assert.throws(()=>setupAdmissionAccuracy(bad));
+  assert.equal(bad.prepare('SELECT count(*) n FROM submit_admission_evidence').get().n,1);
+  assert.equal(bad.isTransaction,false);
+  db.close(); bad.close();
+});

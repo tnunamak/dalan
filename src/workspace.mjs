@@ -991,6 +991,15 @@ export function hostCheckBlocker(hosted,check,spec,withheld=0) {
   if(check&&withheld>0&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'inputs_withheld';
   return null;
 }
+// R-098 (v3:163 P7): a completed report must not name an uploaded diff the bridge could not apply. Returns the refusal text for a finish
+// whose adoption of the uploaded patch failed (adopted false for a reason other than 'no upload is a diff', or the adoption itself threw),
+// else null. A blocked report is always stored. No report is stored for a refused finish; a progress note may already say why.
+export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
+  if(outcome!=='completed') return null;
+  const detail=adoptionError?`the uploaded change (${String(adoptionError?.message??adoptionError).slice(0,200)})`:adoption?.adopted===false&&adoption.reason!=='no_unified_diff'?adoption.detail:null;
+  if(detail===null) return null;
+  return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of

@@ -80,7 +80,7 @@ const outcomeOf = home => JSON.parse(fs.readFileSync(path.join(home, 'update-res
 // update-result.json is the only record of an unattended run: it keeps the refusal's own words and where the saved copy is.
 function assertRefusalRecorded(f) {
   const recorded = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
-  assert.match(recorded.message ?? '', /the update could not be undone[\s\S]*--archive/);
+  assert.match(recorded.message ?? '', /the update could not be undone[\s\S]*--archive OUT/);
   const [kept] = fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-'));
   assert.equal(recorded.kept, path.join(f.home, kept));
   const status = serviceStatus({ home: f.home }).last_result;
@@ -156,7 +156,7 @@ test('recovery at service start takes the same decision as the live rollback', a
   const result = recoverService({ home: f.home });
   assert.equal(result.outcome, 'rolled_forward');
   assert.equal(result.code, 'rollback_past_new_commit');
-  assert.match(result.message, /the update could not be undone[\s\S]*dalan service update[\s\S]*--archive/);
+  assert.match(result.message, /the update could not be undone[\s\S]*dalan service update[\s\S]*--archive OUT/);
   assert.ok(fs.existsSync(path.join(result.kept, 'update-backup', 'snapshot')), 'the saved copy is kept');
   assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')), 'the service can start; no pending update remains');
   assert.deepEqual(rows(f.dbFile), ['job-1:h1', 'job-2:h2']);

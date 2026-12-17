@@ -130,7 +130,6 @@ const FIXES = {
   bridge_verification_not_recorded: [publish, hostPlan],
   owner_plan_empty: ['The owner verification_plan for {repo} lists no checks; add check IDs to it.', publish],
   owner_plan_invalid: ['The owner verification_plan for {repo} is invalid; fix it in checks.json.', publish],
-  owner_verification_config_unavailable: ['The owner\'s checks.json could not be read when this job was submitted, so no check plan was frozen for it; make the file readable (owner-only, mode 0600), then resubmit.', publish],
   grant_ended_before_finish: ['This result arrived after the job\'s deadline. The bridge kept the report and its change as a sealed patch, but applied and checked nothing.', publish],
   host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
   worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],
@@ -146,7 +145,8 @@ const FIXES = {
   host_busy: ['The owner host was busy, so the owner check did not run for this result. Resubmit, or publish for forge CI.', publish],
   companion_declaration_missing: ['The owner check for {repo} names a companion declaration that is not in the job\'s base commit, so no setup or command ran. Commit the declaration at the approved path, or update the check\'s companion entry in checks.json, then resubmit.', publish],
   companion_digest_mismatch: ['The companion declaration in the job\'s base commit differs from the digest the owner approved, so no setup or command ran. If the change is expected, approve the new digest in the check\'s companion entry for {repo} in checks.json, then resubmit.', publish],
-  owner_verification_config_unavailable: ['The owner host could not read its check configuration, so the owner check did not run. Fix checks.json for {repo}, then resubmit.', publish],
+  // R-094: one entry for both moments: at submit (no check plan was frozen) and on the owner host (the check did not run).
+  owner_verification_config_unavailable: ['The owner\'s checks.json could not be read, when this job was submitted (so no check plan was frozen for it) or by the owner host (so the owner check did not run). Make the file readable (owner-only, mode 0600) and valid for {repo}, then resubmit.', publish],
   setup_cancelled: ['The owner check\'s setup was stopped before it finished, so the check did not run for this result; this is not a test failure. Resubmit, or publish for forge CI.', publish],
   sensitive_policy_unavailable: ['The owner host could not read your sensitive-paths policy, so the owner check did not run. Restore a valid mode-0600 submission policy, then resubmit.', publish],
   verification_permission_changed: ['The owner\'s check permissions changed while the check ran, so Dalan did not use its result. If you mean the check to run, allow it with dalan checks enable {repo}, then resubmit.', publish],

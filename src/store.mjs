@@ -2865,7 +2865,7 @@ export class Store {
     recordFrozenRequirements(this.db,id,requirements);
     // What publication needs from this job is frozen here whether or not it has an owner plan: the requester's declared intent,
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
-    recordFrozenPublication(this.db,id,freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload)}));
+    recordFrozenPublication(this.db,id,freezePublication(payload,{baseAdvance:this.baseAdvanceAtAdmission(payload),ownerPrBase:this.ownerPrBaseAtAdmission(payload)}));
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
     recordW5AdmissionInTransaction(this.db,id,w5AdmissionContribution(requirements));
     // consumer is written in the INSERT above (explicit legacy stamp pre-cutover), so the column default never applies.

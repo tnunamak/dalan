@@ -211,6 +211,28 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
 
+// R-095 (M-168): the poll handoff takes the finish exchange like a finish does, so it offers only the released seat's domain.
+// A failed finish in the none-execution domain opens an exchange that may grant after 30 s; a queued worker-execution job is
+// another domain and is left to the ordinary pull, and the exchange is not disposed as granted by it.
+{
+  const b = await startBridge('poll-exchange-domain', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working', on_poll: true}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
+    {DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_W1_LIVE: '1'});
+  try {
+    const held = await b.claimNew('req_exchange_domain_failed');
+    const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
+    
+    const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_exchange_domain_other') });
+    assert.equal(other.status, 200, JSON.stringify(other));
+    await sleep(31000);
+    const poll = await b.ok('list_pending', { free_slots: 1 });
+    assert.equal(poll.handoff_claims, undefined, 'another domain is not granted under the released seat\'s exchange: ' + JSON.stringify(poll).slice(0, 400));
+    assert.equal((await b.ok('get', { request_id: 'req_exchange_domain_other' })).status, 'queued');
+  } finally { await b.stop(); }
+  pass('a poll handoff under a finish exchange offers only the released seat\'s domain');
+}
+
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
   let now=Date.parse('2026-11-27T00:00:00.000Z');
@@ -484,8 +506,8 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({}), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 0 }), { waitMs: 0, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 45000 }), { waitMs: 45000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, idleLeaseMs: 120000 });
+  assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, declaredMaxJobs: 1, idleLeaseMs: 120000 });
+  assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, declaredMaxJobs: 8, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000 });
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
