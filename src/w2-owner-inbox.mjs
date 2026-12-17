@@ -215,15 +215,20 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) 
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
-  const rows=db.prepare(`SELECT request_id,max(at) at FROM (
-      SELECT request_id,created_at at FROM reports WHERE created_at>=?1
-      UNION ALL SELECT request_id,cancelled_at FROM assignments WHERE cancelled_at>=?1
-      UNION ALL SELECT request_id,created_at FROM progress WHERE created_at>=?1
-      UNION ALL SELECT a.request_id,a.created_at FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
+  // Open questions page outside the bound: the cap counts only other rows (rn is per open_q partition), so newer
+  // recent ids can never cut an old question; `more` still reports recent rows past the cap.
+  const rows=db.prepare(`SELECT request_id,at,open_q,rn FROM (
+      SELECT request_id,max(at) at,max(open_q) open_q,
+        row_number() OVER (PARTITION BY max(open_q) ORDER BY max(at) DESC) rn FROM (
+      SELECT request_id,created_at at,0 open_q FROM reports WHERE created_at>=?1
+      UNION ALL SELECT request_id,cancelled_at,0 FROM assignments WHERE cancelled_at>=?1
+      UNION ALL SELECT request_id,created_at,0 FROM progress WHERE created_at>=?1
+      UNION ALL SELECT a.request_id,a.created_at,1 FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
         AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
         AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
-      UNION ALL SELECT request_id,created_at FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-      ${hasPolicy?'UNION ALL SELECT request_id,created_at FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
-    ) GROUP BY request_id ORDER BY at DESC LIMIT ?4`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1);
-  return {ids:rows.slice(0,cap).map(r=>r.request_id),more:rows.length>cap};
+      UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
+    ) GROUP BY request_id
+    ) WHERE open_q=1 OR rn<=?4 ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1);
+  return {ids:rows.filter(r=>r.open_q||r.rn<=cap).map(r=>r.request_id),more:rows.some(r=>!r.open_q&&r.rn>cap)};
 }

@@ -98,7 +98,7 @@ test('startup inbox uses indexed recent windows without changing the owner resul
     let plan;
     const observed={prepare(sql){
       const q=db.prepare(sql);
-      if(!sql.startsWith('SELECT request_id,max(at)'))return q;
+      if(!sql.startsWith('SELECT request_id,at,open_q,rn'))return q;
       return {all(...args){plan=db.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row=>row.detail);return q.all(...args);}};
     }};
     const before=recentOwnerRequestIds(observed,{sinceMs});
@@ -116,5 +116,26 @@ test('startup inbox uses indexed recent windows without changing the owner resul
       assert(plan.some(line=>line.includes(index)),`missing ${index} in bounded inbox plan: ${plan.join('; ')}`);
     }
     assert(!plan.some(line=>line.includes('lifecycle_events')));
+  } finally {db.close();}
+});
+
+test('an old open question is not cut by newer recent ids filling the bound', () => {
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT);
+      CREATE TABLE reports(request_id TEXT PRIMARY KEY,created_at TEXT);
+      CREATE TABLE progress(id INTEGER PRIMARY KEY,request_id TEXT,note TEXT,created_at TEXT);
+      CREATE TABLE notifications(request_id TEXT,created_at TEXT,held_kind TEXT,state TEXT);
+      INSERT INTO assignments VALUES('old-question','queued','2025-01-01T00:00:00.000Z',NULL);
+      INSERT INTO progress(request_id,note,created_at) VALUES('old-question','QUESTION: still waiting','2025-01-01T00:00:00.000Z');
+      INSERT INTO reports VALUES
+        ('new-1','2026-01-03T00:00:00.000Z'),('new-2','2026-01-02T00:00:00.000Z'),('new-3','2026-01-01T00:00:00.000Z');
+    `);
+    const sinceMs=Date.parse('2026-01-01T00:00:00.000Z');
+    const page=recentOwnerRequestIds(db,{sinceMs,limit:2});
+    assert.ok(page.ids.includes('old-question'),'open question has no age limit, even past the bound');
+    assert.deepEqual(page.ids.filter(id=>id.startsWith('new-')),['new-1','new-2'],'recent ids still fill the bound newest-first');
+    assert.equal(page.more,true,'the cut recent id is still reported');
   } finally {db.close();}
 });
