@@ -9,7 +9,7 @@ const allowFixtureTamper=db=>db.exec(`DROP TRIGGER IF EXISTS w2_return_binding_n
 
 test('two installations advance independent owner recovery positions', t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope=(owner,installation,filter='notice')=>({owner,installation,stream:'fixture-stream',filter});
@@ -54,7 +54,7 @@ test('two installations advance independent owner recovery positions', t=>{
 
 test('W2 cursor replay binds the entire acknowledged tuple without re-reading or advancing history',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope={owner:'owner-fixture',installation:'installation-fixture',stream:'cursor-fixture'};
@@ -97,7 +97,7 @@ test('W2 cursor replay binds the entire acknowledged tuple without re-reading or
 
 test('a bare legacy W2 cursor witness preserves position without claiming exact echo verification',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope={owner:'legacy-fixture',installation:'install-fixture',stream:'legacy-cursor-fixture'};
@@ -212,7 +212,7 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
 
 test('settled carryovers and newly offered events share one page', t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope={owner:'owner-a',installation:'installation-1',stream:'fixture-stream'};

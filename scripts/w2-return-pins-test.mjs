@@ -16,9 +16,9 @@ const src=new URL('../src/',import.meta.url);
 
 function journal(t) {
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec(`PRAGMA foreign_keys=ON;CREATE TABLE assignments(request_id TEXT PRIMARY KEY);`);
+  db.exec(`PRAGMA foreign_keys=ON;CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT);`);
   migrateW2ReturnJournal(db);
-  db.exec(`INSERT INTO assignments VALUES('job-1'),('job-2');
+  db.exec(`INSERT INTO assignments(request_id) VALUES('job-1'),('job-2');
     INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES('job-1',60,60),('job-2',60,60);
     INSERT INTO w2_return_terminal VALUES('job-1','r1','completed',1000,NULL,NULL,NULL,NULL);`);
   return db;
@@ -52,7 +52,7 @@ test('admission inserts, an added column and a repeated migration are not blocke
   const db=journal(t);
   migrateW2ReturnJournal(db);
   db.exec(`ALTER TABLE w2_return_binding ADD COLUMN later_column TEXT`);
-  db.exec(`INSERT INTO assignments VALUES('job-3')`);
+  db.exec(`INSERT INTO assignments(request_id) VALUES('job-3')`);
   db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,later_column) VALUES(?,?,?,?)').run('job-3',60,60,'kept');
   assert.equal(db.prepare('SELECT later_column FROM w2_return_binding WHERE request_id=?').get('job-3').later_column,'kept');
   assert.throws(()=>db.prepare("UPDATE w2_return_binding SET later_column='changed'").run(),/w2_return_binding_immutable/);

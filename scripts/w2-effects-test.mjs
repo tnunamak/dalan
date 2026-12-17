@@ -322,7 +322,7 @@ test('an attention alert never shows host_accepted or turn_started: only a conti
 
 test('a job sealed native_followed never gets a receiver continuation, on any binding (v3:356, W2a-26)', t => {
   const {db,reserve}=ledger(t);
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   for(const id of ['job-native','job-plain']) db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(id);
   db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode) VALUES('job-native',3600,3600,'native_followed')").run();
