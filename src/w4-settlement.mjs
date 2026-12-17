@@ -628,6 +628,14 @@ export function createSettlement(store, options = {}) {
         return { ...recorded.receipt, state: after.state, outcome: after.outcome };
       });
     },
+    // After each drain attempt (server maintain): a held gate opens one service incident with its reason; a verified
+    // round with the gate qualified again closes it (v3:334, v3:357). A version pause has its own incident.
+    noteService(round) {
+      const g = gate();
+      const held = g.status === 'held' && !clock.versionPaused();
+      return clock.noteService({ held, restored: round?.status === 'verified' && g.status === 'qualified',
+        detail: held ? `${g.reason}${lastError ? `; last drain error: ${lastError}` : ''}`.slice(0, 300) : null });
+    },
     pendingIncidentNotices: () => clock.pendingNotices(),
     markIncidentNotice: (id, stage, monitor) => clock.markNotice(id, stage, monitor),
     view(requestId) {

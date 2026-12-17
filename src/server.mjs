@@ -46,6 +46,7 @@ import {createProtocolServices} from './protocol-services.mjs';
 import {requesterCancelReason} from './protocol-owner-mutations.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
@@ -4210,16 +4211,32 @@ async function drain() {
 }
 // W4: one deadline-drain round per maintenance tick (the Store spaces rounds by its interval). It ends jobs whose
 // original settlement deadline passed and answers an attached owner waiter, as the expiry sweep does.
+// After each attempt a held gate opens one service incident (v3:334, v3:357), notified, acknowledged and escalated like the
+// other settlement incidents; a verified round closes it. A writer that cannot record it still refuses at the gate.
 function settleDeadlines() {
   const round=store.settlement.drain();
   if(round.status==='unverified') log({kind:'settlement_drain_error',reason:round.reason});
   if(round.ended.length) log({kind:'settlement_deadline',count:round.ended.length,request_ids:round.ended.slice(0,20)});
   answerSettled(round.ended);
+  try { store.settlement.noteService(round); } catch(error) { log({kind:'settlement_service_incident_error',reason:String(error?.message).slice(0,200)}); }
 }
 function answerSettled(ids) { for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } } }
+// v3:495: tombstone expired protocol jobs and prune their answer journals, every 10 minutes (the prune reads one
+// directory entry per tombstone).
+let retentionSweptAt=-Infinity;
+function sweepRetention() {
+  if(performance.now()-retentionSweptAt<600000)return;
+  retentionSweptAt=performance.now();
+  const r=sweepAnswerJournalRetention({store,receiptsDir:path.join(dataDir,'receipts')});
+  const kept=r.skipped.filter(s=>s.reason!=='journal_missing'&&s.reason!=='receipts_missing');
+  if(r.expired.length||r.failed.length||r.pruned.length||kept.length)
+    log({kind:'retention_sweep',expired:r.expired.length,pruned:r.pruned.length,failed:r.failed.slice(0,20),kept:kept.slice(0,20)});
+}
 function maintain() {
+  // The drain grants no new right, so it keeps running while the bridge seals (v3:333); once sealed the database is
+  // read-only for the restart snapshot, and the drain resumes after the restart.
+  if(restartPhase!=='sealed') try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
   if(sealing())return;
-  try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
   try { store.sweepW2Effects(); } catch(error) { log({kind:'w2_effect_retire_error',reason:String(error?.message).slice(0,200)}); }
   try { const n=store.sweepPublications(); if(n) log({kind:'publication_indeterminate',count:n}); } catch(error) { log({kind:'publication_sweep_error',reason:String(error?.message).slice(0,200)}); }
   try {
@@ -4239,6 +4256,7 @@ function maintain() {
     store.w1Exchanges.sweep(id=>!store.connectionIsLive||store.connectionIsLive(id));
     store.retireUnknownSubscriptions();
   } catch(error) { log({kind:'maintenance_error',reason:error.message}); }
+  try { sweepRetention(); } catch(error) { log({kind:'retention_sweep_error',reason:String(error?.message).slice(0,200)}); }
 }
 // Release held follow-ups whose predecessor ended: the stored submit goes back through the owner socket's /submit, so it meets the
 // same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
