@@ -26,9 +26,9 @@ const makeRepo = (name, text) => {
   return { repo, base: git(repo, 'rev-parse', 'HEAD') };
 };
 const store = path.join(home, 'companion-store');
-const prepare = async (repo, base, ownerSpec) => {
+const prepare = async (repo, base, ownerSpec, options = {}) => {
   const { Workspace } = await import('../src/workspace.mjs');
-  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets, companionCacheDir: store });
+  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets, companionCacheDir: store, ...options });
 };
 const approved = bytes => ({ repo: 'tnunamak/pdpp', path: DECL, digest: companionDigest(Buffer.from(bytes)) });
 
@@ -204,4 +204,20 @@ test('prepareCompanionFile keeps an intact directory a concurrent freeze install
     assert.equal(fs.statSync(file).ino, concurrentIno, 'the intact concurrent directory must not be removed or replaced');
     assert.deepEqual(fs.readFileSync(file), bytes);
   } finally { fs.mkdtempSync = originalMkdtemp; }
+});
+
+test('the receipt plan_digest is the frozen normalized-definition digest (M-226)', async () => {
+  const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
+  const { repo, base } = makeRepo('plan-digest', text);
+  // The frozen checkDigests fingerprint normalizeOwnerCheck minus first_party_build
+  // (delegated-frozen-requirements normalizedDefinition); the receipt must name that digest.
+  const owner = normalizeOwnerCheck({ argv: ['/usr/bin/true'], companion: approved(text) }, 'default');
+  const withBuild = { ...owner, first_party_build: { argv: ['make'] } };
+  assert.equal(planDigest(withBuild), planDigest(owner), 'first_party_build must not change the plan digest');
+  assert.equal((await prepare(repo, base, withBuild)).companion.plan_digest, planDigest(owner));
+  // On the owner-verification leg the frozen digest itself is put in the receipt verbatim.
+  const frozen = 'f'.repeat(64);
+  assert.equal((await prepare(repo, base, withBuild, { planDigest: frozen })).companion.plan_digest, frozen);
+  // A malformed override never reaches a receipt; the normalized digest is used instead.
+  assert.equal((await prepare(repo, base, withBuild, { planDigest: 'nope' })).companion.plan_digest, planDigest(owner));
 });

@@ -40,12 +40,19 @@ export function verifyCompanionBinding({ approved, baseSha, readBlob }) {
   return { receipt: { repo: approved.repo, path: approved.path, digest: actual, algorithm: COMPANION_DIGEST_ALGORITHM, base_sha: baseSha }, bytes };
 }
 
-// The receipt names the approved plan (a digest of the owner's normalized check entry, so a changed command or companion is a different plan) and who vouches for it.
+// The receipt names the approved plan and who vouches for it. Its plan_digest is the digest the owner's plan was frozen
+// under: the fingerprint of the normalized check definition, which leaves first_party_build out (the same shape
+// delegated-frozen-requirements normalizedDefinition hashes into frozen checkDigests), so a changed command or
+// companion is a different plan but the build declaration alone is not. On the owner-verification leg the frozen
+// checkDigests entry itself is passed in and named verbatim.
 export const COMPANION_ISSUER = 'owner_host_check';
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
-export const planDigest = spec => createHash('sha256').update(JSON.stringify(canonical(spec))).digest('hex');
-export const companionReceipt = (receipt, spec) => ({ plan_digest: planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
+export const planDigest = spec => {
+  const definition = spec && typeof spec === 'object' ? (({ first_party_build, ...rest }) => rest)(spec) : spec;
+  return createHash('sha256').update(JSON.stringify(canonical(definition))).digest('hex');
+};
+export const companionReceipt = (receipt, spec, frozenDigest) => ({ plan_digest: /^[0-9a-f]{64}$/.test(frozenDigest ?? '') ? frozenDigest : planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
 
 // The verified bytes, frozen where a check can mount them read-only: one owner-owned file in a directory named by its digest.
 // A file already there is used only if its bytes still hash to the name; anything else is replaced.

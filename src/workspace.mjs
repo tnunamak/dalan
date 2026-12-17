@@ -2318,7 +2318,7 @@ export class Workspace {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
     const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
-    const companion=verified?companionReceipt(verified.receipt,ownerSpec):null;
+    const companion=verified?companionReceipt(verified.receipt,ownerSpec,options.planDigest):null;
     const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
@@ -2484,7 +2484,7 @@ export class Workspace {
           // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
           let environment;
           try {
-            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled});
+            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
