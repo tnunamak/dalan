@@ -1586,7 +1586,8 @@ async function main() {
       const headers={'x-owner-capability':receipt(requestId).token};
       if(sub==='show') {
         if(args.slice(2).some(a=>a!=='--json')) throw new Error(usage);
-        result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers)).op;
+        result=(await request('/publication/show?op='+encodeURIComponent(opId),'GET',null,headers))?.op;
+        if(!publicationOpShape(result)) throw new Error(`the bridge returned no usable publication operation for ${opId}`);
       } else if(sub==='nonapplication') {
         // The owner's record of GitHub's own statement that a stage did not happen (v3:609), which proved_nonapplication needs. Nothing is sent to GitHub.
         // Exactly OPERATION_ID, the stage, one --evidence TEXT and at most one --json; anything else could record the wrong stage or text (R-203).

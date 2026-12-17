@@ -249,6 +249,20 @@ withFixture('W3-11 a base the requester named stays the publication base when th
   assert.equal(f.remoteBranches(), first.branch_ref);
 });
 
+test('publication show refuses an empty reply before the renderer can crash',async()=>{
+  const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=src.indexOf("if(sub==='show') {",src.indexOf("case 'publication':"));
+  const end=src.indexOf("} else if(sub==='nonapplication')",start);
+  assert.ok(start>=0&&end>start);
+  const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
+  assert.ok(shape);
+  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+  const show=AsyncFunction('request','sub','args','opId','headers','usage',shape+'\nlet result;\n'+src.slice(start,end)+'}\nreturn result;');
+  for(const reply of [{},{op:null}]){
+    await assert.rejects(()=>show(async()=>reply,'show',['show','fixture'],'fixture',{},'usage'),/bridge returned no usable publication operation/);
+  }
+});
+
 test('R-204: a malformed observation or reference does not pass publication reply validation',()=>{
   const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
   const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
