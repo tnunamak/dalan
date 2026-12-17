@@ -1,8 +1,8 @@
 {
   "reader": "bounded_archive_read/v1",
-  "reader_sha256": "0cc831bbfe642f4ba2dd53efeaff0c5eba42fc5deeab55f8af05c8be2f65598f",
+  "reader_sha256": "b281b38f71b465ef8f03407d85c464461a534218adcb7f4f2aca916d41f1f1a9",
   "corpus": "passed",
-  "cases": 26,
+  "cases": 28,
   "limits": {
     "maxEntries": 1024,
     "maxEntryBytes": 8388608,

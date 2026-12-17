@@ -63,6 +63,13 @@ test('ManifestBindsRepoAndArtifactAliasesWithTheJob', () => {
   s.db.close();
 });
 
+test('TrailingSlashScopeAdmitsRepoFile', () => {
+  const s = open();
+  submit(s, repoJob('slash-scope', [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path: 'docs/spec.md' }], { scope_paths: ['docs/'] }));
+  assert.equal(s.inputs.manifest('slash-scope').entries[0].path, 'docs/spec.md');
+  s.db.close();
+});
+
 test('JobWithoutInputsIsUnchanged', () => {
   const s = open();
   submit(s, payload('plain'));

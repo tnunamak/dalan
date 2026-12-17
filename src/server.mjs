@@ -1087,7 +1087,7 @@ const archiveReadRegistration={
     entry:{type:'string',minLength:1,maxLength:ARCHIVE_LIMITS.maxNameBytes},offset:{type:'integer',minimum:0},
     max_bytes:{type:'integer',minimum:1,maximum:ARCHIVE_LIMITS.maxReadBytes}},['request_id','claim_id','alias']),
 };
-const ARCHIVE_READ_CODES=new Set(['bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','input_unverified','input_scope_revoked','input_bytes_unavailable']);
+const ARCHIVE_READ_CODES=new Set(['bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','input_unverified','input_scope_revoked','input_bytes_unavailable','invalid_arguments']);
 // The live current claim of the caller on this job: the same checks as every other claim-scoped registry read.
 function archiveReadClaim(args,{worker,subject,builtin,connection_id}) {
   const connection=builtin?(connection_id??''):null;

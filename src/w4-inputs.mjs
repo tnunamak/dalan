@@ -176,7 +176,7 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     const name = normalizedEntryName(entry.path, limits.maxPathBytes);
     if (!name) fail('input_unverified', `Input "${entry.alias}" path is not a normalized repository path.`);
     const scope = Array.isArray(payload.scope_paths) && payload.scope_paths.length ? payload.scope_paths : ['.'];
-    if (!scope.some(s => s === '.' || name === s || name.startsWith(`${s}/`))) fail('input_unverified', `Input "${entry.alias}" is outside the job's scope.`);
+    if (!scope.some(raw => { const s = typeof raw === 'string' ? raw.replace(/\/+$/, '') : raw; return s === '.' || name === s || name.startsWith(`${s}/`); })) fail('input_unverified', `Input "${entry.alias}" is outside the job's scope.`);
     // The bytes are the blob at an immutable commit; the workspace rechecks the object type when it stages them.
     return { kind: 'repo_file', repo, commit_sha: entry.commit, path: name, confinement: { object: 'git_path', commit_pinned: true, normalized: true } };
   }
