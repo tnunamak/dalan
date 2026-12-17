@@ -91,6 +91,10 @@ test('server entries carry the client launch shape and only an explicit home', (
   assert.deepEqual(homed.environment, { DALAN_HOME: '/b/home' });
   assert.deepEqual(serverEntry(requesterClientProfile('zed'), { env: { DALAN_HOME: '/e/home' }, command: '/usr/bin/dalan' }),
     { command: '/usr/bin/dalan', args: ['mcp', '--client', 'zed'], env: { DALAN_HOME: '/e/home' } });
+  // DALAN_HOME gets the same literal-path check as --home: clients such as VS Code expand ${...}.
+  assert.throws(() => serverEntry(requesterClientProfile('vscode-copilot'), { env: { DALAN_HOME: '/x/${HOME}' } }), /DALAN_HOME needs a literal absolute path/);
+  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: '/x/\u0007' } }), /DALAN_HOME needs a literal absolute path/);
+  assert.deepEqual(serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: 'relative-home' } }).env, { DALAN_HOME: path.resolve('relative-home') });
   // Apps that start servers without a shell or a PATH lookup get this Node and this launcher by absolute path.
   for (const id of ['zed', 'claude-desktop']) {
     const absolute = serverEntry(requesterClientProfile(id), { env: {} });
@@ -112,6 +116,7 @@ test('print mode shows a mergeable fragment for each client and touches nothing'
       assert.match(printed.stdout, /^args = \["mcp", "--client", "codex-cli"\]$/m);
       assert.match(printed.stdout, /^tool_timeout_sec = 340$/m);
       assert.match(printed.stdout, /^# .*different.*name/im);
+      assert.match(printed.stdout, /^# Replace "dalan" with its absolute executable path/m);
       assert.doesNotMatch(printed.stdout, /bearer_token_env_var|https?:\/\//u);
     } else {
       const fragment = JSON.parse(printed.stdout);
@@ -137,6 +142,9 @@ test('print mode takes the bridge home and executable from flags or the environm
   const toml = cli(home, ['setup', '--client', 'codex-cli', '--home', bridge]).stdout;
   assert.match(toml, /^\[mcp_servers\.dalan\.env\]$/m);
   assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(bridge).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  const tomlAbsolute = cli(home, ['setup', '--client', 'codex-cli', '--command', bin]).stdout;
+  assert.ok(tomlAbsolute.includes(`command = ${JSON.stringify(bin)}`));
+  assert.doesNotMatch(tomlAbsolute, /Replace "dalan"/);
 });
 
 test('option errors fail before any output, file or connection', () => {
@@ -154,6 +162,9 @@ test('option errors fail before any output, file or connection', () => {
     assert.notEqual(run.status, 89, `${args.join(' ')} must not try a connection`);
     assert.equal(run.stdout, '');
   }
+  const badEnvHome = cli(home, ['setup', '--client', 'vscode-copilot', '--write'], { DALAN_HOME: '/x/${HOME}' });
+  assert.notEqual(badEnvHome.status, 0);
+  assert.equal(badEnvHome.stdout, '');
   assert.deepEqual(fs.readdirSync(home), []);
   assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--write=1']), /takes no value/);
   assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--replace-existing']), /requires --write/);

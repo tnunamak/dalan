@@ -164,7 +164,11 @@ export function literalAbsolutePath(value) {
 // command is `dalan` (or this Node and launcher by absolute path for a `launch: 'absolute'` row) and the home is the
 // caller's DALAN_HOME, made absolute.
 export function serverEntry(profile, { env = process.env, command, home } = {}) {
-  const launchHome = home ?? (env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : undefined);
+  let launchHome = home;
+  if (launchHome === undefined && env.DALAN_HOME) {
+    launchHome = path.resolve(env.DALAN_HOME);
+    if (!literalAbsolutePath(launchHome)) throw new Error('DALAN_HOME needs a literal absolute path');
+  }
   const tail = ['mcp', '--client', profile.id];
   const launch = command !== undefined || profile.launch === 'path'
     ? { command: command ?? DEFAULT_COMMAND, args: tail }
@@ -192,7 +196,7 @@ export function renderTomlFragment(profile, entry) {
   const lines = [
     '# Copy these tables into your Codex config.toml. Nothing has been written.',
     '# If dalan is already configured, merge the settings or choose a different server name.',
-    '# Replace "dalan" with its absolute executable path if Codex cannot find it.',
+    ...(entry.command === DEFAULT_COMMAND ? ['# Replace "dalan" with its absolute executable path if Codex cannot find it.'] : []),
     `[${header}]`,
   ];
   for (const [name, value] of Object.entries(entry)) {
