@@ -217,6 +217,11 @@ export class PullQueue {
   // W1 ruling (2b): with W1 on, orders are listed in the order the chooser serves them: pages follow the reserved service
   // sequence (both priorities together), and within a page each pull domain's orders follow its H,H,H,L pointer, so the
   // first listed order of a domain is that domain's head. The cursor keeps its format: [high-water, 0, last sequence].
+  // M-496 (v3 line 210, Amendment 6 item 2): a page lists only the orders acquire() grants when they are acquired in listing
+  // order (w1OfferRefused). M-279: every page is judged from the queue as it is now, not after the earlier pages' grants, so a
+  // later page leaves out the orders of a pull domain whose head is on an earlier page (they wait behind it). A page lists a
+  // domain's orders only when none on an earlier page come before them, so the stored pointer is their true start. What is
+  // left out is listed, in chooser order, once the orders before it are acquired.
   w1List(worker,admit,cursor=null) {
     let after=0,snapshot;
     if(cursor!==null) [snapshot,,after]=this.readCursor(worker,cursor);
@@ -240,11 +245,26 @@ export class PullQueue {
       return key;
     });
     const ordered=new Map([...domains].map(([key,list])=>[key,w1ServiceOrder(list,this.store.w1Pointer(key)).map(x=>x.row)]));
-    const items=slots.map(key=>ordered.get(key).shift()).map(({order:row})=>{
+    const listing=slots.map(key=>ordered.get(key).shift()), refused=this.w1OfferRefused(listing,worker,admit);
+    const items=listing.filter(candidate=>!refused.has(candidate.request_id)).map(({order:row})=>{
       const {deadline_at}=JSON.parse(row.routing);
       return {request_id:row.request_id,work_order_id:row.work_order_id,title:JSON.parse(row.payload).brief.slice(0,160),created_at:row.created_at,priority:row.priority,deadline_at,remaining_result_slots:1};
     });
-    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. Capacity limits claims, not this backlog.'};
+    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. A later page leaves out orders that wait behind an earlier page\'s orders; they are listed once those are claimed. Capacity limits claims, not this backlog.'};
+  }
+  // M-496: the request_ids of listed orders that acquire() would refuse with a W1 chooser refusal when acquired in listing order.
+  // An order's acquisition decides in Store.w1GateInTransaction, which hands a work order to w1PullGateInTransaction with the
+  // admission check in hand (w1WithOrderAdmit); each order is judged after the grants of the orders listed before it, and a grant
+  // takes its order out of the queue, all rolled back (Store.w1SimulatedRefusals). acquire() hands the gate the child it has just
+  // inserted at the order's reserved sequence; the gate reads only these fields of it. (A consumer-less order after the legacy
+  // cutover never reaches here: w1OrderSelectable leaves it out.)
+  w1OfferRefused(candidates,worker,admit) {
+    const grant=this.db.prepare("UPDATE policy_work_orders SET state='acquired' WHERE request_id=?");
+    return this.store.w1WithOrderAdmit(admit,()=>this.store.w1SimulatedRefusals(candidates,{
+      domainOf:c=>this.store.w1PullDomain(worker,c.execution),
+      gate:c=>this.store.w1GateInTransaction({request_id:c.request_id,status:'queued',priority:c.priority,service_sequence:c.service_sequence,
+        execution:c.execution,consumer:JSON.parse(c.order.options).consumer??null},worker),
+      grant:c=>grant.run(c.request_id)}));
   }
   contended(id,run) { return w1Live()?this.store.w1Contended(id,run):run(); }
   acquire(id,{worker,subject,connectionId,claimant,acquisitionId,leaseMs,capacity,preflight,admit}) {
