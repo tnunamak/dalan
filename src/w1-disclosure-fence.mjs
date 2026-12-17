@@ -94,7 +94,12 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
     // reconciled after the latest observation. Retirement reads these ledger facts; the caller cannot assert them.
     fence:(exact,at)=>change(s=>{
       const x=find(s,exact);
-      if(!x || x.accounting!=='charged' || !time(at) || at<x.at) return status('stale');
+      // A fence only counts as post-exposure revocation once exposure is committed
+      // and execution is terminal-unknown, at or after both of those ticks; an
+      // earlier fence (e.g. at registration, before mark) must not satisfy
+      // retirement, and first-fencedAt-wins must not lock in such a stale tick.
+      if(!x || x.accounting!=='charged' || x.markerAt===null || !x.terminal ||
+        !time(at) || at<x.markerAt || at<x.terminal.at) return status('stale');
       if(x.fencedAt===null) x.fencedAt=at;
       return status('fenced');
     }),
