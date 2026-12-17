@@ -57,7 +57,7 @@ export function reduceW1FixtureDebt(s, command) {
   // mediated/shared effects are ledger facts (fence(), reconcileEffects()), not caller flags.
   const fence =
     others.some(c=>c.id===x.id || c.lineage===x.lineage) ? 'lineage-overlap' :
-    x.markerAt===null ? 'marker-missing' :
+    !when(x.markerAt) ? 'marker-missing' :
     x.terminal?.kind!=='execution-unknown' ? 'terminal-not-unknown' :
     others.some(c=>c.seat===x.seat) ? 'seat-overlap' :
     !when(x.fencedAt) ? 'old-epoch-unfenced' :
