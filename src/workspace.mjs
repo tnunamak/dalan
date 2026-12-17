@@ -358,17 +358,27 @@ function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path out
 // so the worker could not list anything; now it gets the first `max` files and truncated:true.
 export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
 function patchPaths(patch) {
-  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false;
+  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0;
   for(const line of patch.split('\n')) {
+    // Inside a hunk, ---/+++ are body lines (a removed '-- comment', an added '++ x'), not headers:
+    // count body lines from the @@ header and treat them as headers only once the hunk is exhausted.
+    if(hunkOld>0||hunkNew>0) {
+      if(line.startsWith('-')) {hunkOld--;continue;}
+      if(line.startsWith('+')) {hunkNew--;continue;}
+      if(line.startsWith(' ')||line==='') {hunkOld--;hunkNew--;continue;}
+      if(line.startsWith('\\')) continue;
+    }
     if(line.startsWith('diff --git ')) {
       if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
       const match=/^diff --git a\/(.+) b\/(.+)$/.exec(line);
       if(!match||match[1]!==match[2]||match[1].includes('"')||/[\x00-\x1f]/.test(match[1])) throw new Error('renames or quoted paths unsupported');
-      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;
+      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;
       continue;
     }
     if(!current) {if(line.trim()) throw new Error('patch must start with diff --git');continue;}
-    if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
+    const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if(hunk) {inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
+    else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
     if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&line!==`--- a/${current}`)throw new Error('patch header path mismatch');oldHeader=true;}
     if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&line!==`+++ b/${current}`)throw new Error('patch header path mismatch');newHeader=true;}
@@ -2549,7 +2559,9 @@ export class Workspace {
       // the owner plan to check, which is not a materialization failure.
       if(!sealedPatch||sealedPatch==='none') return NO_CHANGE_TO_CHECK;
       const baseSha=JSON.parse(row.workspace_evidence??'null')?.base_sha;
-      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>16*1024*1024) return null;
+      // One cap: materialization accepts every patch diff() can seal (DIFF_TOTAL_CAP), so no sealed
+      // patch is silently left unverified solely because it falls between two different size caps.
+      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>DIFF_TOTAL_CAP) return null;
       const mirror=savedWorkspaceMirror(row.path,requestId);
       if(!mirror) return null;
       const stored=this.artifact(sealedPatch.artifact_id,requestId);
