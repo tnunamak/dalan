@@ -16,7 +16,8 @@ function withRunFacts(check, receipt, seal) {
     issuer: { kind: 'owner_host_check', plan },
     selector: { check_id: receipt.check_id, plan },
     result: { state: check.state, reason: check.reason, exit_code: receipt.exit_code },
-    test_count: receipt.test_count, test_count_reason: receipt.test_count_reason,
+    // Parsed from candidate-produced runner output: a claim by the runner, not an observed count (v3:672).
+    runner_reported_test_count: receipt.test_count, runner_reported_test_count_reason: receipt.test_count_reason,
     toolchain: receipt.toolchain,
     candidate: { tree_digest: seal.tree_digest, patch_sha256: seal.patch_sha256, base_sha: seal.base_sha },
     output_sha256: receipt.output_sha256,

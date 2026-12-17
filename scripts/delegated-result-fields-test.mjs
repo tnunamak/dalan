@@ -310,7 +310,7 @@ test('a verified check entry carries issuer, selector, test count, toolchain, ca
   assert.equal(verification.state, 'passed');
   assert.deepEqual(unit.issuer, { kind: 'owner_host_check', plan: { id: 'frozen', version: 2 } });
   assert.deepEqual(unit.selector, { check_id: 'unit', plan: { id: 'frozen', version: 2 } });
-  assert.deepEqual(unit.test_count, { tests: 2, pass: 2, fail: 0, skipped: 0 });
+  assert.deepEqual(unit.runner_reported_test_count, { tests: 2, pass: 2, fail: 0, skipped: 0 });
   assert.deepEqual(unit.toolchain, toolchain);
   assert.deepEqual(unit.candidate, { tree_digest: materialized.tree_digest, patch_sha256: materialized.patch_sha256, base_sha: materialized.base_sha });
   assert.deepEqual(unit.result, { state: 'passed', reason: null, exit_code: 0 });
@@ -318,8 +318,8 @@ test('a verified check entry carries issuer, selector, test count, toolchain, ca
   assert.match(unit.finished_at, /^\d{4}-\d\d-\d\dT/);
   assert.equal(unit.output_sha256, receipts[0].output_sha256);
   assert.equal(unit.check_run_id, receipts[0].run_id);
-  assert.equal(integration.test_count, null);
-  assert.equal(integration.test_count_reason, 'no_test_summary');
+  assert.equal(integration.runner_reported_test_count, null);
+  assert.equal(integration.runner_reported_test_count_reason, 'no_test_summary');
   assert.equal(integration.state, 'passed');
 });
 
@@ -329,7 +329,7 @@ test('a required check that ran zero tests is not run with no_tests_ran, never p
   assert.equal(verification.state, 'not_run');
   assert.equal(verification.checks[0].state, 'not_run');
   assert.equal(verification.checks[0].reason, 'no_tests_ran');
-  assert.deepEqual(verification.checks[0].test_count, { tests: 0, pass: 0, fail: 0, skipped: 0 });
+  assert.deepEqual(verification.checks[0].runner_reported_test_count, { tests: 0, pass: 0, fail: 0, skipped: 0 });
   assert.equal(receipts[0].state, 'not_run');
   assert.equal(receipts[0].exit_code, 0, 'the observed exit is kept');
   assert.equal(receipts[0].reason, 'no_tests_ran');
@@ -338,11 +338,11 @@ test('a required check that ran zero tests is not run with no_tests_ran, never p
 test('dalan get shows the test count, toolchain and candidate of each check', async () => {
   const { verification } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(2, 2, 0)), integration: exitWith(NODE_SUMMARY(0, 0, 0)) } });
   const text = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(verification) } } }, { id: 'req_x', cli: 'dalan' });
-  assert.match(text, /plan frozen v2; 2 tests, 2 passed, 0 failed, 0 skipped; node v22\.1\.0; environment lock e{64}; candidate c{64}/);
+  assert.match(text, /plan frozen v2; 2 tests, 2 passed, 0 failed, 0 skipped as reported by the test runner \(not observed\); node v22\.1\.0; environment lock e{64}; candidate c{64}/);
   assert.match(text, /integration: exited 0 but ran no tests/);
   assert.doesNotMatch(text, /not run \(no_tests_ran\)/);
   const bare = await verifyFixture();
-  assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /test count unavailable \(no test summary printed\)/);
+  assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /runner-reported test count unavailable \(no test summary printed\)/);
 });
 
 test('an owner plan admission could not read or validate is named in the result, never reported as absent', async () => {

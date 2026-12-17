@@ -55,11 +55,11 @@ const EVIDENCE_WORDS = {
   none: 'none (no check ran)'
 };
 const checkWords = check => check.reason === 'no_tests_ran' ? 'exited 0 but ran no tests' : check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? 'exited with an error' : `not run${check.reason ? ` (${check.reason})` : ''}`;
-const testWords = count => count ? `${count.tests} tests, ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped` : 'test count unavailable (no test summary printed)';
+const testWords = count => count ? `${count.tests} tests, ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped as reported by the test runner (not observed)` : 'runner-reported test count unavailable (no test summary printed)';
 function runFactLine(check) {
   if (!check.selector) return null;
   const { plan } = check.selector, tool = check.toolchain ?? {};
-  return `    plan ${plan.id} v${plan.version}; ${testWords(check.test_count)}; node ${tool.node ?? 'unknown'}; environment lock ${tool.environment_lock_sha256 ?? 'none'}; candidate ${check.candidate?.tree_digest ?? 'unknown'}; ${check.started_at} to ${check.finished_at}`;
+  return `    plan ${plan.id} v${plan.version}; ${testWords(check.runner_reported_test_count ?? check.test_count)}; node ${tool.node ?? 'unknown'}; environment lock ${tool.environment_lock_sha256 ?? 'none'}; candidate ${check.candidate?.tree_digest ?? 'unknown'}; ${check.started_at} to ${check.finished_at}`;
 }
 // v3 Amendment 3 item 3: a result whose check ran an owner setup command says its dependencies are not pinned and not offline.
 const DEPENDENCY_WORDS = {
