@@ -166,7 +166,9 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       if(current.page.through!==receipt.through||current.page.witness!==receipt.witness)throw new Error('w2_inbox_snapshot_changed');
       // Dispositions commit with the position in the caller's one transaction: a failure below undoes both.
       for(const w of current.writes)record(fields,w);
-      if(current.page.through!==current.page.position) {
+      // Store an empty-page witness for an existing position. Do not create a
+      // position on a first empty ack: the legacy key still aliases request scopes.
+      if(row||current.page.through!==current.page.position) {
         const changed=db.prepare(`
         INSERT INTO w2_inbox_positions(owner_ref,installation_ref,stream_ref,filter,request_id,after_seq,last_witness) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(owner_ref,installation_ref,stream_ref,filter) DO UPDATE

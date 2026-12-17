@@ -84,6 +84,15 @@ test('W2 cursor replay binds the entire acknowledged tuple without re-reading or
   assert.deepEqual(acknowledge(evidence),{position:1,replayed:true});
   assert.equal(reads,beforeReplay,'an exact committed receipt remains read-free after wrapper reconstruction');
   assert.deepEqual(stored(),committed);
+  assert.deepEqual(acknowledge(api.read(scope,{limit:1})),{position:2,replayed:false});
+  const unchanged=api.read(scope,{limit:1});
+  assert.equal(unchanged.position,unchanged.through);
+  assert.deepEqual(acknowledge(unchanged),{position:2,replayed:false});
+  events.push({sequence:3,kind:'notice',eventId:'metadata_3'});
+  api=open();
+  const beforeUnchangedReplay=reads;
+  assert.deepEqual(acknowledge(unchanged),{position:2,replayed:true});
+  assert.equal(reads,beforeUnchangedReplay,'a retry of the no-move acknowledgement does not scan new events');
 });
 
 test('a bare legacy W2 cursor witness preserves position without claiming exact echo verification',t=>{
