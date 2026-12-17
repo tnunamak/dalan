@@ -137,7 +137,12 @@ async function settleProcessGroup(groupId) {
     try { process.kill(-groupId,0); return true; }
     catch(error) { if(error.code==='ESRCH') return false; throw error; }
   };
-  while(groupHasExecutingProcess()) await new Promise(resolve=>setTimeout(resolve,10));
+  const deadline = performance.now() + 2500;
+  while(groupHasExecutingProcess()) {
+    const remaining = deadline - performance.now();
+    if(remaining <= 0) throw new Error('T3 process group stop was not confirmed');
+    await new Promise(resolve=>setTimeout(resolve,Math.min(10,remaining)));
+  }
 }
 
 function add(args, flag, value) { if (value !== undefined && value !== null && value !== '') args.push(flag, String(value)); }
