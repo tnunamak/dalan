@@ -11,7 +11,8 @@ export const DOCTOR_LAYER_ORDER = Object.freeze(['home_platform_service', 'origi
 export const DOCTOR_WORKER_IDLE_MS = DEFAULT_WORKER_SILENCE_MS;
 // Every finding that is not ok names who can fix it and the exact step. Today the only actor is the bridge owner.
 const finding = (id, status, reason, remedy) => status === 'ok' ? { id, status, reason } : { id, status, reason, actor: 'owner', remedy };
-const NOT_OBSERVED_V1 = 'not checked in v1 (one-owner bridge); no step to take';
+// Snapshot strings shown to the owner: a short snake_case reason and a worker name; anything else is dropped, not echoed.
+const SAFE_REASON = /^[a-z0-9_]{1,50}$/, WORKER_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export function buildDoctorLayers(facts) {
   const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers,
@@ -25,14 +26,16 @@ export function buildDoctorLayers(facts) {
       : snapshotReason === 'snapshot_timed_out' ? `the service is running but did not answer in time, so it is overloaded or stuck; an update does not fix this. Run ${cli} doctor again in a minute; if it still times out, check the service's CPU use and log (${cli} service status --home ${homeArg} shows how it runs)`
       : `restart the service on the current release so it serves the doctor snapshot: ${cli} service update --home ${homeArg}`));
   if (snapshot?.port_bound === false) home.push(finding('port_not_bound', 'blocked', 'public_port_not_bound', `restart the service and check that its port is free: ${cli} service status --home ${homeArg}`));
-  if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present', `finish or roll back the interrupted update: ${cli} service update --home ${homeArg}`));
+  // A marker the updater did not leave as a 0600 file still holds the update window (service-update-gate.mjs), so it is reported, never ignored.
+  if (snapshot?.update_restore_marker === true && snapshot.update_restore_marker_mode_ok === false) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_wrong_mode',
+    `${homeArg}/update-transaction.json is present but is not a 0600 file, so the updater did not leave it as it is; check who changed it, then finish or roll back the update: ${cli} service recover --home ${homeArg}`));
+  else if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present', `finish or roll back the interrupted update: ${cli} service update --home ${homeArg}`));
   if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor', `free disk space on the volume that holds ${homeArg} until at least ${diskFloor} bytes are free`));
   if (serviceInstall === 'installer-plan-binding-mismatch') home.push(finding('stale_plan', 'blocked', serviceInstall, `the install record no longer matches its setup plan; run again: ${cli} service install --home ${homeArg}`));
   if (serviceInstall === 'installer-home-binding-mismatch') home.push(finding('home_drift', 'blocked', serviceInstall, `the install record belongs to a different home or config directory; select that home, or run: ${cli} service install --home ${homeArg}`));
+  // v3 W6.4 unsupported store/replica: one finding covers the home's storage (sync marker or unsupported mount) and the schema.
   // A marker or unsupported mount is reported where observable; finding none is not evidence that the home is isolated.
-  if (homeStorage?.supported === false) home.push(finding('home_storage_unsupported', 'blocked', homeStorageReason ?? 'home_storage_unsupported', 'move the home to a local, unsynced disk'));
-  else if (homeStorage?.supported === 'unknown') home.push(finding('home_storage_not_observed', 'unknown', homeStorageReason ?? 'home_storage_not_observed', 'run doctor on Linux, or check by hand that the home is on a local, unsynced disk'));
-  // v3 W6.4 unsupported store/replica. A restore archive copy is never written inside a home (restore refuses that path), so no replica check is made here.
+  // A restore archive copy is never written inside a home (restore refuses that path), so no replica check is made here.
   // Nothing observed is `unknown`; `ok` needs both the storage and the schema observed.
   const storageObserved = typeof homeStorage?.supported === 'boolean', schemaObserved = Number.isSafeInteger(serviceSchema) && Number.isSafeInteger(supportedSchema);
   if (homeStorage?.supported === false) home.push({ ...finding('store_unsupported', 'blocked', 'storage_unsupported',
@@ -41,11 +44,25 @@ export function buildDoctorLayers(facts) {
     `update this CLI to the newer release with ${cli} service update --home ${homeArg}; never downgrade`), detail: `service schema ${serviceSchema} is newer than the ${supportedSchema} this CLI supports` });
   if (!home.some(f => f.id === 'store_unsupported')) {
     if (storageObserved && schemaObserved) home.push(finding('store_unsupported', 'ok', 'store_supported'));
-    else home.push(finding('store_unsupported', 'unknown', storageObserved ? 'schema_not_observed' : schemaObserved ? 'storage_not_observed' : 'store_not_observed',
-      `${cli} doctor needs a running service (and Linux storage observation) to check the store; start the service for this home, then run ${cli} doctor again`));
+    else home.push({ ...finding('store_unsupported', 'unknown', storageObserved ? 'schema_not_observed' : schemaObserved ? 'storage_not_observed' : 'store_not_observed',
+      storageObserved ? `${cli} doctor reads the store schema from the running service; start the service for this home, then run ${cli} doctor again`
+        : `${cli} doctor observes storage on Linux only: run it there, or check by hand that the home is on a local, unsynced disk${schemaObserved ? '' : `; start the service for this home, then run ${cli} doctor again`}`),
+      ...(homeStorage?.supported === 'unknown' && homeStorageReason ? { detail: homeStorageReason } : {}) });
   }
-  home.push(finding('clock', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1));
-  const identity = [finding('token_expiry', 'unknown', 'not_observed_in_v1', NOT_OBSERVED_V1)];
+  // v3 W6.4 clock: the service's one W4 clock. Until it is verified the bridge opens no pairing and grants no new right (as.mjs assertClock).
+  const clockState = snapshot?.clock, clockReason = typeof clockState?.reason === 'string' && SAFE_REASON.test(clockState.reason) ? clockState.reason : null;
+  if (clockState?.status === 'verified') home.push(finding('clock', 'ok', 'clock_verified'));
+  else if (clockState?.status === 'unverified') home.push({ ...finding('clock', 'blocked', 'clock_unverified',
+    `the bridge cannot bound the current time, so it opens no pairing and grants no new right; correct the host clock (check its time sync), then run ${cli} doctor again. ${cli} status --json shows settlement.clock`), ...(clockReason ? { detail: clockReason } : {}) });
+  else if (clockState?.status === 'draining') home.push({ ...finding('clock', 'blocked', 'clock_draining',
+    `the host clock is back, but the bridge first drains work that went overdue; new pairing stays refused until then. Wait, then run ${cli} doctor again`), ...(clockReason ? { detail: clockReason } : {}) });
+  else home.push(finding('clock', 'unknown', 'clock_not_observed', `${cli} doctor reads the clock from the running service; start the service on the current release (${cli} service update --home ${homeArg}), then run ${cli} doctor again`));
+  // v3 W6.4 expired token: a worker whose connection grant expired cannot refresh; it must pair again.
+  const expired = Array.isArray(snapshot?.expired_grants) ? snapshot.expired_grants.filter(name => typeof name === 'string' && WORKER_NAME.test(name)) : null;
+  const identity = expired === null
+    ? [finding('token_expiry', 'unknown', 'token_expiry_not_observed', `${cli} doctor reads expired connections from the running service's built-in sign-in; start the service on the current release (${cli} service update --home ${homeArg}), then run ${cli} doctor again`)]
+    : expired.length === 0 ? [finding('token_expiry', 'ok', 'no_expired_grants')]
+      : expired.map(name => finding('token_expiry', 'blocked', `worker_${name}_grant_expired`, `the connection of worker "${name}" has expired; pair it again: ${cli} connect start --worker ${name}`));
   const scope = [];
   if (hostReady === false) scope.push(finding('host_executor_not_ready', 'blocked', hostReason ?? 'host_executor_not_ready', hostRemedy));
   const w2 = Array.isArray(workers) ? workers.filter(row => row.last_activity_age_ms !== null && row.last_activity_age_ms > workerIdleMs)
@@ -64,7 +81,8 @@ export function buildDoctorLayers(facts) {
   const layers = [
     layer('home_platform_service', home, Boolean(snapshot) && homeStorage?.supported !== 'unknown',
       { home_selected: homeSelected, platform: facts.platform, admin_socket: homeSelected ? running : null, port_bound: tri(snapshot?.port_bound),
-        disk_free_bytes: diskFree, disk_floor_bytes: diskFloor, home_storage: homeStorage, update_restore_marker: tri(snapshot?.update_restore_marker) }),
+        disk_free_bytes: diskFree, disk_floor_bytes: diskFloor, home_storage: homeStorage, update_restore_marker: tri(snapshot?.update_restore_marker),
+        update_restore_marker_mode_ok: tri(snapshot?.update_restore_marker_mode_ok) }),
     layer('origin_identity_role', identity, resourceOrigin !== null, { resource_origin: resourceOrigin }),
     layer('tools_attestor', [], false, {}),
     layer('scope_capacity_checks', scope, hostReady === true, { host_executor_ready: tri(hostReady) }),
@@ -73,9 +91,11 @@ export function buildDoctorLayers(facts) {
   return { layers, first_blocking: layers.find(entry => entry.status === 'blocked')?.name ?? null };
 }
 
+// Plain text: each layer, then one indented fix line (actor and remedy) under it for every finding that is not ok.
 export function formatDoctorLayers({ layers, first_blocking }) {
-  return ['setup layers:', ...layers.map(entry => {
+  return ['setup layers:', ...layers.flatMap(entry => {
     const why = entry.findings.filter(f => f.status === 'blocked').map(f => `${f.id}: ${f.reason}`).join('; ');
-    return `  ${entry.name}: ${entry.status === 'unknown' ? 'not observed' : entry.status}${why ? ` (${why})` : ''}`;
+    return [`  ${entry.name}: ${entry.status === 'unknown' ? 'not observed' : entry.status}${why ? ` (${why})` : ''}`,
+      ...entry.findings.filter(f => f.status !== 'ok' && f.remedy).map(f => `    fix (${f.actor}): ${f.remedy}`)];
   }), ...layers.flatMap(entry => entry.findings.filter(f => f.note).map(f => `  ${f.note}`)), `first blocking layer: ${first_blocking ?? 'none'}`];
 }
