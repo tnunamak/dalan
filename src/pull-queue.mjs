@@ -221,7 +221,8 @@ export class PullQueue {
   // order (w1OfferRefused). M-279: every page is judged from the queue as it is now, not after the earlier pages' grants, so a
   // later page leaves out the orders of a pull domain whose head is on an earlier page (they wait behind it). A page lists a
   // domain's orders only when none on an earlier page come before them, so the stored pointer is their true start. What is
-  // left out is listed, in chooser order, once the orders before it are acquired.
+  // left out is listed, in chooser order, once the orders before it are acquired. M-501: page one leads with each pull domain's
+  // next grant even when it lies beyond the orders one page scans, so a worker that never pages still finds it.
   w1List(worker,admit,cursor=null) {
     let after=0,snapshot;
     if(cursor!==null) [snapshot,,after]=this.readCursor(worker,cursor);
@@ -229,10 +230,14 @@ export class PullQueue {
     const rows=this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders WHERE state='queued' AND service_sequence>? AND service_sequence<=?
       ORDER BY service_sequence,request_id LIMIT ?`).all(after,snapshot,MAX_PAGE_SCAN+1);
     const more=rows.length>MAX_PAGE_SCAN;
-    const offered=[];let last=null,next=null;
+    // M-501: page one starts with each pull domain's next grant (Store.w1PullHeads), wherever it lies in the queue, so a worker
+    // that reads only page one always finds it. A later page leaves it out: it is listed on page one.
+    const heads=this.store.w1PullHeads(worker,admit), headIds=new Set(heads.map(c=>c.request_id));
+    const offered=cursor===null?[...heads]:[];let last=null,next=null;
     for(const row of rows.slice(0,MAX_PAGE_SCAN)) {
       if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last]);break;}
       last=row.service_sequence;
+      if(headIds.has(row.request_id))continue;
       const candidate=this.w1OrderRow(row,worker);
       if(this.w1OrderSelectable(candidate,worker,admit))offered.push(candidate);
     }
