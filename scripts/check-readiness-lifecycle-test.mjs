@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {admitImplementation, observeHostChecks} from '../src/check-readiness.mjs';
+import {assignmentNamedCheck, normalizeOwnerCheck} from '../src/projects.mjs';
 
 const scratch=path.join(os.homedir(),'.tmp');
 fs.mkdirSync(scratch,{recursive:true});
@@ -88,4 +89,19 @@ syncBuiltinESMExports();\n`);
   assert.equal(withNamedPath('unknown').checks[0].status,'not_observed');
   assert.equal(withNamedPath('regular').checks[1].status,'not_observed');
   console.log('PASS named checks require the exact pinned regular path and never run readiness or setup commands');
+
+  // M-161: a named check inherits the owner default's setup, prepared dependencies and first-party build,
+  // so it runs in the same prepared environment instead of failing as a plain test failure.
+  const ownerDefault=normalizeOwnerCheck({argv:['npm','test'],dependencies:'prepared-npm',
+    setup:{argv:['node','scripts/owner-setup.mjs'],inputs:['package-lock.json']},
+    first_party_build:{argv:['node','scripts/build.mjs'],output_paths:['dist/bundle.js']}},'default');
+  const inherited=assignmentNamedCheck(withNamed,'named/1',ownerDefault);
+  assert.equal(inherited.dependencies,'prepared-npm');
+  assert.deepEqual(inherited.setup,ownerDefault.setup);
+  assert.deepEqual(inherited.first_party_build,ownerDefault.first_party_build);
+  const plain=assignmentNamedCheck(withNamed,'named/1',normalizeOwnerCheck({argv:['npm','test']},'default'));
+  assert.equal(plain.dependencies,null);
+  assert.equal('setup' in plain,false);
+  assert.equal('first_party_build' in plain,false);
+  console.log('PASS named checks inherit owner default setup, dependencies and first_party_build');
 } finally {fs.rmSync(root,{recursive:true,force:true});}
