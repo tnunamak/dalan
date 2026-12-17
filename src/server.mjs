@@ -1361,7 +1361,7 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
   runResume:args=>w2Wake.deliver(args),runnerClaims:true,
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
-  wakeGate:createWakeGate({configDir,qualified:()=>w2Wake.live().ok})});
+  wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
   error=>log({kind:'w2_wake_reconcile_failed',reason:error.message}));
 // A woken turn that never reads its result: the effect records resume_no_fetch and wakes stop until `dalan wake on`.
@@ -3014,7 +3014,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const subagentGrant=store.checkSubagentSubmission(body.assignment.request_id,owner,subagentOptions,
         [follows?.prior_id,revises?.prior_id,supersedes?.target_id]);
       // A wake only reaches the owner's own session: quiet while wake is off for the harness (nothing can start there) or on with that session recorded.
-      const quietRoute=delivery.mode==='none'||(delivery.mode==='resume'&&returnRouteIsQuiet({configDir,dataDir,...delivery}));
+      const quietRoute=delivery.mode==='none'||(delivery.mode==='resume'&&returnRouteIsQuiet({wakeOn:w2Wake.isOn,dataDir,...delivery}));
       const privateOwnerProse=quietRoute&&subagentGrant!==null&&req.headers['x-owner-capability']===owner;
       requireSupportedAssignmentVersion(body.assignment);
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
