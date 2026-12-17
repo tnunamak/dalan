@@ -177,10 +177,13 @@ export function expectedWait(status, worker, { includeSelf = false } = {}) {
   const median = status?.median_job_minutes;
   let minutes_estimate = null;
   const counted = queued === null ? null : queued + (includeSelf ? 1 : 0);
-  if (state !== 'paused' && free_lanes > 0 && counted !== null) {
-    if (counted === 0) minutes_estimate = 0;
+  // The wait is for the jobs ahead of this one; counting the job itself would
+  // estimate a full median job even on an empty queue with a free lane.
+  const ahead = queued;
+  if (state !== 'paused' && free_lanes > 0 && ahead !== null) {
+    if (ahead === 0) minutes_estimate = 0;
     else if (Number.isFinite(median) && median > 0) {
-      const estimate = Math.floor(counted / free_lanes) * median;
+      const estimate = Math.floor(ahead / free_lanes) * median;
       if (Number.isFinite(estimate)) minutes_estimate = estimate;
     }
   }
