@@ -93,7 +93,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       if(message.method==='notifications/cancelled')cancelHttpRequest({requestId:message.params?.requestId,headers,session});
       return;
     }
-    let entry=null;
+    let entry=null,frameSent=false;
     if(cancellableHttpId(message.id)){
       entry={keys:scopes.map(scope=>httpRequestKey(scope,message.id)),controller:new AbortController()};
       for(const key of entry.keys){
@@ -102,7 +102,17 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       }
       registrations.push(entry);
       entry.controller.signal.addEventListener('abort',()=>{
-        if(requestCount<=1){cancelled=true;endCancelled();void sdk.close().catch(()=>{});}
+        if(requestCount<=1){cancelled=true;endCancelled();void sdk.close().catch(()=>{});return;}
+        // Emit the cancelled frame now: dispatch may ignore the signal or
+        // settle only after long uninterruptible work, and JSON mode would
+        // otherwise hold siblings' responses until it settles. frameSent
+        // (claimed synchronously) suppresses dispatch's later frame.
+        if(frameSent||signal?.aborted)return;
+        frameSent=true;
+        const response={jsonrpc:'2.0',id:message.id,error:{code:-32800,message:'Request cancelled'}};
+        onFrame(response);
+        void sdk.send(response,{relatedRequestId:message.id}).catch(()=>sdk.close().catch(()=>{}));
+        unregister(entry);
       },{once:true});
     }
     const requestSignal=entry?(signal?AbortSignal.any([signal,entry.controller.signal]):entry.controller.signal):signal;
@@ -114,11 +124,13 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
         if(!response){try{response=internalErrorFrame?.(message,error);}catch{/* standard fallback below */}}
         response??={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};
       }
+      if(frameSent)return; // cancelled frame already emitted on abort
       if(requestSignal?.aborted){
         // An explicit cancel inside a batch is answered with an error frame so its siblings' responses still go out.
         if(!(entry&&requestCount>1&&entry.controller.signal.aborted&&!signal?.aborted))return;
         response={jsonrpc:'2.0',id:message.id,error:{code:-32800,message:'Request cancelled'}};
       }
+      frameSent=true;
       onFrame(response);
       await sdk.send(response,{relatedRequestId:message.id});
     })().catch(()=>sdk.close().catch(()=>{})).finally(()=>{if(entry)unregister(entry);});
