@@ -54,7 +54,7 @@ State: `queued` (durable record accepted), `preparing` (checkouts being made, re
 Storage: a row in a new `lent_runs` table (id, worker, tool, source of tool, args digest, argv, environment name, unit name, directory, state, started and ended times, exit code and signal, bytes written, last output time, idempotency key) and a directory `$DALAN_HOME/runs/<run_id>/` with mode 0700:
 
 - `out.log`: stdout and stderr, interleaved, raw.
-- `exit.json`: written by the wrapper when the command ends: `{code, signal, ended_at}`. The wrapper then exits with the command's own status (128 plus the signal number for a signal), so the manager records that status independently. The command can write `exit.json` too, so where the manager reports a failed unit, `exit.json` counts only if it names the status the manager saw.
+- `exit.json`: written by the wrapper when the command ends: `{code, signal, ended_at}`. The wrapper then exits with the command's own status (128 plus the signal number for a signal), so the manager records that status independently. The command can write `exit.json` too, so where the manager reports a failed unit, `exit.json` counts only if the manager reports the wrapper's ordinary exit (not a death by signal of the wrapper itself, which is a different category) and `exit.json` names that same exit status.
 - `out/`: a directory the command may write result files into. Its path is passed as `$DALAN_RUN_OUT`.
 - `src/`: the checkout the command runs in, if the call named a source (section 4.2).
 
