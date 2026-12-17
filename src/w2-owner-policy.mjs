@@ -15,6 +15,12 @@ export const QUALIFIED_PRESENCE_SURFACES=Object.freeze([]);
 /** False when the policy requires presence that no qualified source can give (v3:61, falsifier v3:64). */
 export const presenceSourceQualified=policy=>policy?.presenceRequired!==true||QUALIFIED_PRESENCE_SURFACES.length>0;
 
+/** The owner's continuation budget pools (v3:476 "owner opt-in sets existing budget pools"): auto-starts per rooted chain, per
+ *  binding (a session or a T3 thread) and per owner in a rolling 24 hours. A policy that names none of a cap gets the v3:476
+ *  proposed ceiling default (W2_LIMITS.continue in src/w2-effects.mjs); a named cap is a positive integer. */
+export const POLICY_CAP_FIELDS=Object.freeze({chain:'cap_chain',binding24h:'cap_binding_24h',owner24h:'cap_owner_24h'});
+const POSITIVE=value=>Number.isSafeInteger(value)&&value>=1;
+
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const OWNER=/^[A-Za-z0-9_.:@-]{1,128}$/;
 const CLOCK=/^([01][0-9]|2[0-3]):([0-5][0-9])$/;
@@ -32,6 +38,10 @@ export function migrateW2OwnerPolicy(db) {
       observed_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
       PRIMARY KEY(owner_ref,policy_generation,surface));
   `);
+  // Policies sealed before the cap fields existed name no cap (NULL): they keep the v3:476 defaults.
+  const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_owner_policy')").all().map(c=>c.name));
+  for(const column of Object.values(POLICY_CAP_FIELDS))
+    if(!columns.has(column)) db.exec(`ALTER TABLE w2_owner_policy ADD COLUMN ${column} INTEGER CHECK(${column} IS NULL OR ${column}>=1)`);
 }
 
 /** The zone name as typed when this runtime's tzdata knows it, or null. Intl may report a current name under an older alias
@@ -57,24 +67,33 @@ export function parseQuietIntervals(quiet) {
 }
 
 export function currentOwnerPolicy(db,owner) {
-  const row=db.prepare(`SELECT owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms FROM w2_owner_policy
-    WHERE owner_ref=? ORDER BY generation DESC LIMIT 1`).get(owner);
+  const row=db.prepare(`SELECT * FROM w2_owner_policy WHERE owner_ref=? ORDER BY generation DESC LIMIT 1`).get(owner);
   if(!row) return null;
   let quiet=null; try { quiet=JSON.parse(row.quiet_json); } catch {}
+  const caps=Object.fromEntries(Object.entries(POLICY_CAP_FIELDS).map(([cap,column])=>[cap,POSITIVE(row[column])?row[column]:null]));
   return {owner:row.owner_ref,generation:row.generation,timeZone:row.time_zone,quiet,
-    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms};
+    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms,caps};
 }
 
-export function sealOwnerPolicy(db,{owner,timeZone,quiet=DEFAULT_QUIET_INTERVALS,presenceRequired=DEFAULT_PRESENCE_REQUIRED,now}) {
+/** `caps` names any of chain, binding24h, owner24h (see POLICY_CAP_FIELDS). Each seal states the whole policy: a cap it does not
+ *  name is not carried from the previous generation, as quiet intervals are not, and so reads the v3:476 default. */
+export function sealOwnerPolicy(db,{owner,timeZone,quiet=DEFAULT_QUIET_INTERVALS,presenceRequired=DEFAULT_PRESENCE_REQUIRED,caps={},now}) {
   requireTransaction(db);
   if(typeof owner!=='string'||!OWNER.test(owner)||!NAT(now)) throw new Error('w2_owner_policy_invalid_input');
   if(!canonicalTimeZone(timeZone)) return {ok:false,reason:'invalid_time_zone'};
   if(!parseQuietIntervals(quiet)) return {ok:false,reason:'invalid_quiet_interval'};
   if(typeof presenceRequired!=='boolean') return {ok:false,reason:'invalid_presence_rule'};
+  if(caps===null||typeof caps!=='object'||Array.isArray(caps)) return {ok:false,reason:'invalid_cap'};
+  for(const [cap,value] of Object.entries(caps)) {
+    if(!Object.hasOwn(POLICY_CAP_FIELDS,cap)) return {ok:false,reason:'invalid_cap',cap};
+    if(value!==undefined&&value!==null&&!POSITIVE(value)) return {ok:false,reason:'invalid_cap',cap};
+  }
   const generation=(currentOwnerPolicy(db,owner)?.generation??0)+1;
   const stored=quiet.map(({start,end})=>({start,end}));
-  db.prepare('INSERT INTO w2_owner_policy VALUES(?,?,?,?,?,?)')
-    .run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now);
+  const cap=name=>POSITIVE(caps[name])?caps[name]:null;
+  db.prepare(`INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,${Object.values(POLICY_CAP_FIELDS).join(',')})
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now,
+    ...Object.keys(POLICY_CAP_FIELDS).map(cap));
   return {ok:true,generation};
 }
 

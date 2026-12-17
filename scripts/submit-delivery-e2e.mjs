@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const delegated='thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000004%3Adelegate-task%3Afixture-task';
@@ -73,6 +74,9 @@ try {
   service.once('exit',code=>{serviceExit=code;});
   let ready=false,output=''; service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);if(port)ready=true;}); service.stderr.on('data',b=>process.stderr.write(b));
   await waitFor(()=>ready,'server');
+  // A worker question or result sent to a T3 thread starts a turn there, so it is a wake: the owner turns wake on, with --clarify
+  // for questions, before any job is submitted. Each job here sends at most one message.
+  await turnWakeOn({home,clarify:true,caps:{chain:1,binding24h:8,owner24h:8}});
   const secret=readFileSync(join(home,'.config','dot-bridge','env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,arguments_) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:arguments_}})});const body=await response.json();assert(!body.result.isError,body.result.content?.[0]?.text);return JSON.parse(body.result.content[0].text); }
   // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order, and this test leaves
@@ -163,8 +167,11 @@ try {
     db.exec('BEGIN');
     db.prepare('UPDATE assignments SET delivery=?,thread_id=? WHERE request_id=?').run('smtp:other',drainThread,badDeliveryId);
     const insert=db.prepare("INSERT INTO notifications(id,kind,request_id,body,state,next_at,created_at) VALUES(?,'blocker',?,?, 'pending',0,?)");
-    insert.run(`evt_bad_${randomUUID()}`,badDeliveryId,JSON.stringify({note:'bad destination fixture'}),'2000-01-01T00:00:00.000Z');
-    insert.run(`evt_good_${randomUUID()}`,goodDeliveryId,JSON.stringify({note:'valid destination fixture'}),'2000-01-02T00:00:00.000Z');
+    // The bad row drains first. Both are recent: a question is a wake, and a wake runs only inside its 15-minute window from the
+    // moment it became ready (v3:476), which for this row is when it was written.
+    const writtenAt=Date.now();
+    insert.run(`evt_bad_${randomUUID()}`,badDeliveryId,JSON.stringify({note:'bad destination fixture'}),new Date(writtenAt-2000).toISOString());
+    insert.run(`evt_good_${randomUUID()}`,goodDeliveryId,JSON.stringify({note:'valid destination fixture'}),new Date(writtenAt-1000).toISOString());
     db.exec('COMMIT');
   } catch(error) {
     try { db.exec('ROLLBACK'); } catch {}

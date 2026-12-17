@@ -13,6 +13,8 @@ import { parseDelivery } from '../src/delivery.mjs';
 import { Store } from '../src/store.mjs';
 import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, createArgs, threadSendArgs, waitArgs, classifyThread, generationDrift } from '../src/t3.mjs';
 import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 {
   const seen=[];
@@ -121,8 +123,7 @@ async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:
     quietDelivery(id,reason) { seen.quieted.push([id,reason]); },
     holdDelivery(id,reason) { seen.held.push([id,reason]); },
   };
-  const destination=createT3Destination({
-    store,
+  const destination=createT3Destination({ w2Wake: openT3Gate, store,
     inspectThread:async(t,e)=>{ const step=pick(inspect,seen.inspects.length); seen.inspects.push([t,e]); seen.order.push('inspect'); if(pauseOnSecondInspect&&seen.inspects.length===2) seen.pauseRaised=true; if(step instanceof Error) throw step; return step; },
     callT3:async(argv,input,options)=>{ seen.sends.push([argv,input]); seen.sendOptions.push(options); seen.order.push('send'); return send(argv,input); },
     quiet:()=>{ seen.order.push('quiet'); return pick(quiet,seen.quietCalls++); },
@@ -251,7 +252,7 @@ await row('a typed inspect timeout retries once; a persistent timeout never supp
   const timeout=Object.assign(new Error('fixture timeout'),{code:'DALAN_T3_TIMEOUT'});
   const timeouts=[];
   const metadata={thread:{id:thread,status:'active'},runtime:{environmentId:environment}};
-  const transient=createT3Destination({store:{},callT3:async(_argv,_body,options)=>{
+  const transient=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async(_argv,_body,options)=>{
     timeouts.push(options?.timeoutMs??15000);
     if(timeouts.length===1) throw timeout;
     return metadata;
@@ -259,16 +260,16 @@ await row('a typed inspect timeout retries once; a persistent timeout never supp
   assert.equal((await transient.validate({threadId:thread})).environmentId,environment);
   assert.deepEqual(timeouts,[3000,15000]);
   let calls=0;
-  const persistent=createT3Destination({store:{},callT3:async()=>{calls++;throw timeout;}});
+  const persistent=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>{calls++;throw timeout;}});
   await assert.rejects(persistent.validate({threadId:thread}),{code:'t3_metadata_timeout'});
   assert.equal(calls,2);
-  const failed=createT3Destination({store:{},callT3:async()=>{throw new Error('fixture inspect refusal');}});
+  const failed=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>{throw new Error('fixture inspect refusal');}});
   await assert.rejects(failed.validate({threadId:thread}),/fixture inspect refusal/);
 });
 
 // argv: exact T3 command argv, blocker steers, others queue.
-for(const kind of ['t3','blocker','watch']) assert.deepEqual(createT3Destination({store:{}}).argv(items[kind],baseRow()),['threads','send','--thread',thread,'--stdin','--if-busy','steer']);
-assert.deepEqual(createT3Destination({store:{}}).argv(items.t3,baseRow()),sendArgs(thread,'t3'));
+for(const kind of ['t3','blocker','watch']) assert.deepEqual(createT3Destination({w2Wake:openT3Gate,store:{}}).argv(items[kind],baseRow()),['threads','send','--thread',thread,'--stdin','--if-busy','steer']);
+assert.deepEqual(createT3Destination({w2Wake:openT3Gate,store:{}}).argv(items.t3,baseRow()),sendArgs(thread,'t3'));
 
 await row('request cancelled before attempt → suppressed "request resolved"',async()=>{
   const {result,seen}=await run({rows:[baseRow({status:'cancelled'})]});
@@ -370,7 +371,7 @@ await row('releaseHeld: a held wake goes back to the queue only when its parent 
   const sweep=async({inspect,row=baseRow({status:'claimed'}),quietNow=null})=>{
     const released=[],inspected=[],logs=[];
     const store={heldDeliveries:()=>heldRows,get:()=>row,releaseHeld:id=>{released.push(id);return true;},retireHeld:()=>true};
-    const destination=createT3Destination({store,inspectThread:async(t,e)=>{inspected.push([t,e]);const step=inspect;if(step instanceof Error)throw step;return step;},quiet:()=>quietNow,log:e=>logs.push(e),mainThreadIds:()=>[]});
+    const destination=createT3Destination({w2Wake:openT3Gate,store,inspectThread:async(t,e)=>{inspected.push([t,e]);const step=inspect;if(step instanceof Error)throw step;return step;},quiet:()=>quietNow,log:e=>logs.push(e),mainThreadIds:()=>[]});
     return {ids:await destination.releaseHeld(),released,inspected,logs};
   };
   const resumed=await sweep({inspect:{state:'active',generation:{threadId:thread,environmentId:environment,runId:'run:6',ordinal:6}}});
@@ -394,7 +395,7 @@ await row('releaseHeld: a held wake behind a full page of still-held parents is 
   });
   const inspected=[];
   const store=Object.assign(Object.create(real),{get:request=>baseRow({request_id:request,thread_id:`thread-${request}`,status:'claimed'})});
-  const destination=createT3Destination({store,inspectThread:async threadId=>{inspected.push(threadId);return threadId==='thread-r20'?{state:'active',generation:{threadId,environmentId:environment,runId:'run:9',ordinal:9}}:{state:'held',reason:'latest run interrupted'};},quiet:()=>null,log:()=>{},mainThreadIds:()=>[]});
+  const destination=createT3Destination({w2Wake:openT3Gate,store,inspectThread:async threadId=>{inspected.push(threadId);return threadId==='thread-r20'?{state:'active',generation:{threadId,environmentId:environment,runId:'run:9',ordinal:9}}:{state:'held',reason:'latest run interrupted'};},quiet:()=>null,log:()=>{},mainThreadIds:()=>[]});
   const released=[];
   for(let tick=0;tick<3&&!released.length;tick++) released.push(...await destination.releaseHeld({limit:20}));
   assert.deepEqual(released,['evt_r20'],'the 21st held wake is released once its parent resumes, though the oldest 20 stay held');
@@ -434,7 +435,7 @@ await row('a failed latest run is delivered, not held: the run errored on its ow
   assert.equal(woke.result.state,'delivered'); assert.equal(woke.seen.sends.length,1); assert.deepEqual(woke.seen.held,[]);
 });
 await row('generation seam: capture writes one opaque string, readGeneration reads it back, canAdmitContinuation is the fence; none records nothing',async()=>{
-  const make=(data,inspect)=>createT3Destination({store:{},callT3:async()=>data,inspectThread:inspect,quiet:()=>null,mainThreadIds:()=>[]});
+  const make=(data,inspect)=>createT3Destination({w2Wake:openT3Gate,store:{},callT3:async()=>data,inspectThread:inspect,quiet:()=>null,mainThreadIds:()=>[]});
   const stopped=r4Inspect('stopped',{id:thread}), delivery={mode:'t3',threadId:thread};
   const d=make(stopped);
   const captured=await d.capture(delivery);
@@ -522,12 +523,12 @@ await row('quietReason: muted, protected, policy unavailable, none',async()=>{
   assert.equal(quietReason(baseRow(),()=>{ throw new Error('bad limits'); }),'delivery policy unavailable');
   assert.equal(quietReason(baseRow(),()=>['other']),null);
   assert.equal(quietReason(baseRow({thread_id:null}),()=>{ throw new Error('unread'); }),null);
-  const d=createT3Destination({store:{},mainThreadIds:()=>[thread]});
+  const d=createT3Destination({w2Wake:openT3Gate,store:{},mainThreadIds:()=>[thread]});
   assert.equal(d.quietReason(baseRow()),'protected T3 destination','default quiet uses injected mainThreadIds');
 });
 await row('validate: exact inspect argv, environment binding, thread unavailable',async()=>{
   const calls=[];
-  const make=data=>createT3Destination({store:{},callT3:async argv=>{ calls.push(argv); return data; }});
+  const make=data=>createT3Destination({w2Wake:openT3Gate,store:{},callT3:async argv=>{ calls.push(argv); return data; }});
   assert.deepEqual(await make({thread:{id:thread},runtime:{environmentId:'env1'}}).validate({mode:'t3',threadId:thread}),{environmentId:'env1',generation:JSON.stringify({threadId:thread,environmentId:'env1',runId:null,ordinal:null})});
   // validate records the latest run it saw: this is the parent generation stored at submit.
   assert.deepEqual(JSON.parse((await make(r4Inspect('stopped',{id:thread})).validate({mode:'t3',threadId:thread})).generation),{threadId:thread,environmentId:r4Inspect('stopped').runtime.environmentId,runId:r4ThreadStates.stopped.latestRun.runId,ordinal:5});
@@ -535,17 +536,17 @@ await row('validate: exact inspect argv, environment binding, thread unavailable
   for(const data of [{},{thread:{id:thread,deletedAt:'x'},runtime:{environmentId:'e'}},{thread:{id:thread},runtime:{}},{thread:{id:'different'},runtime:{environmentId:'e'}},{thread:{},runtime:{environmentId:'e'}}]) await assert.rejects(make(data).validate({mode:'t3',threadId:thread}),/^Error: thread unavailable$/);
 });
 await row('admit: protected destination refused unless allowMain',async()=>{
-  const d=createT3Destination({store:{},mainThreadIds:()=>[thread]});
+  const d=createT3Destination({w2Wake:openT3Gate,store:{},mainThreadIds:()=>[thread]});
   assert.throws(()=>d.admit({mode:'t3',threadId:thread}),/^Error: protected T3 destination$/);
   assert.throws(()=>d.admit({mode:'t3',threadId:thread},{allowMain:false}),/protected T3 destination/);
   d.admit({mode:'t3',threadId:thread},{allowMain:true}); d.admit({mode:'t3',threadId:'other-thread'});
-  assert.throws(()=>createT3Destination({store:{},mainThreadIds:()=>{ throw new Error('bad limits'); }}).admit({mode:'t3',threadId:thread},{allowMain:true}),/bad limits/,'policy read errors propagate even with allowMain');
+  assert.throws(()=>createT3Destination({w2Wake:openT3Gate,store:{},mainThreadIds:()=>{ throw new Error('bad limits'); }}).admit({mode:'t3',threadId:thread},{allowMain:true}),/bad limits/,'policy read errors propagate even with allowMain');
 });
 await row('reconcile: passes marker outcome through, error → ambiguous',async()=>{
   const args=[];
-  const ok=createT3Destination({store:{},reconcileMarker:async(...a)=>{ args.push(a); return {state:'confirmed'}; }});
+  const ok=createT3Destination({w2Wake:openT3Gate,store:{},reconcileMarker:async(...a)=>{ args.push(a); return {state:'confirmed'}; }});
   assert.deepEqual(await ok.reconcile({id:'evt_t3'},baseRow()),{state:'confirmed'}); assert.deepEqual(args,[[thread,environment,'evt_t3']]);
-  const bad=createT3Destination({store:{},reconcileMarker:async()=>{ throw new Error('t3 down'); }});
+  const bad=createT3Destination({w2Wake:openT3Gate,store:{},reconcileMarker:async()=>{ throw new Error('t3 down'); }});
   assert.deepEqual(await bad.reconcile({id:'evt_t3'},baseRow()),{state:'ambiguous',reason:'T3 reconciliation unavailable'});
 });
 
@@ -653,7 +654,7 @@ await row('metadata process: inspect only, fail-closed identity and lifecycle; t
 });
 await row('validate: unsupported inspect fails closed without transcript fallback',async()=>{
   const calls=[];
-  const d=createT3Destination({store:{},callT3:async argv=>{calls.push(argv);throw new Error('unknown command: inspect');}});
+  const d=createT3Destination({w2Wake:openT3Gate,store:{},callT3:async argv=>{calls.push(argv);throw new Error('unknown command: inspect');}});
   await assert.rejects(d.validate({mode:'t3',threadId:thread}),/requires supported threads inspect/);
   assert.deepEqual(calls,[['threads','inspect','--thread',thread]]);
 });

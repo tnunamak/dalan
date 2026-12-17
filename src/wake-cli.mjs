@@ -8,9 +8,10 @@ import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
  *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
- *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
+ *  owner's sealed policy's, else the ledger's v3:476 defaults; counters used and remaining, and why each wake was refused, are the
+ *  bridge's `ledger`. */
 export function wakeStatus(bridge=null) {
-  const {continue:limits}=W2_LIMITS, on=bridge?.on===true;
+  const {continue:limits}=W2_LIMITS, on=bridge?.on===true, policyCaps=bridge?.policy?.caps??null;
   // Qualified means both: continuation is live on this bridge AND its installation is qualified (isolated account, v3:374).
   // A same-UID installation still wakes when on, but its status must never read as qualified.
   const live=bridge?.live===true, qualified=live&&bridge.installation?.qualified===true;
@@ -18,7 +19,9 @@ export function wakeStatus(bridge=null) {
     ...(bridge&&!live?{reason:bridge.reason??'unknown',...(bridge.detail?{detail:bridge.detail}:{})}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
     installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:on?{claude:{enabled:true}}:{},
     ...(bridge?.qualification?{qualification:bridge.qualification}:{}),...(bridge?.w24?{w24:bridge.w24}:{}),
-    caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
+    caps:{per_chain:policyCaps?.per_chain??limits.chain,per_session_24h:policyCaps?.per_binding_24h??limits.binding24h,
+      per_owner_24h:policyCaps?.per_owner_24h??limits.owner24h,event_window_minutes:limits.windowMs/60000,
+      source:policyCaps?.source??{chain:'default',binding24h:'default',owner24h:'default'}}};
 }
 
 // The release switch is off (v3 Amendment 5 item 2): its own code, not "not set up here", since no setup lifts it.
@@ -27,6 +30,9 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
 const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
+/** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
+const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
+const POLICY_USAGE='usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
@@ -51,8 +57,20 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');
-    if(!zone) throw new Error('usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required]');
-    return ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required')});
+    if(!zone) throw new Error(POLICY_USAGE);
+    // The owner's continuation budget pools (v3:476). A cap not given reads the v3 default; a given one must be a positive integer.
+    const caps={};
+    for(const [flag,cap] of Object.entries(CAP_FLAGS)) {
+      if(!rest.includes(flag)) continue;
+      const text=value(flag);
+      if(typeof text!=='string'||!/^[1-9][0-9]{0,8}$/.test(text))
+        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',fix:POLICY_USAGE});
+      caps[cap]=Number(text);
+    }
+    const result=await ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required'),
+      ...(Object.keys(caps).length?{caps}:{})});
+    if(result?.ok===false&&result.reason==='invalid_cap') throw Object.assign(new Error(`invalid_cap: ${result.cap??'cap'} must be a positive whole number`),{code:'invalid_cap',fix:POLICY_USAGE});
+    return result;
   }
   if(action==='w24') {
     // The owner records a passing W2.4 run for one part; the bridge binds it to its running release and host-receipt protocol.

@@ -424,6 +424,7 @@
   "node scripts/t3-wake-fence-e2e.mjs",
   "node scripts/t3-transport-protocol-test.mjs",
   "node scripts/t3-requester-untrusted-and-retry-test.mjs",
+  "node --test scripts/t3-w2-gate-test.mjs",
   "node scripts/regrant-question-fencing-test.mjs",
   "node scripts/regrant-unknown-delivery-test.mjs",
   "node scripts/regrant-waiter-fencing-test.mjs",

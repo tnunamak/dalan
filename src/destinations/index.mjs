@@ -73,6 +73,7 @@ registerDestination(legacyThreadDestination,{
   routes:(value,address)=>typeof value==='string'?(address===undefined||/^.+$/.test(address)):validT3ThreadId(value?.threadId),
   parse:address=>validT3ThreadId(address)?{mode:'t3',threadId:address}:null,
   pairings:evidence=>t3Pairings(evidence?.records,evidence),
+  // deps.w2Wake (src/w2-wake-service.mjs) gates every turn this route starts; without it the route starts none.
   load:deps=>deps.loadT3?deps.loadT3():import('./t3.mjs').then(({createT3Destination})=>createT3Destination(deps)),
 });
 

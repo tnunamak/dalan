@@ -2,11 +2,13 @@
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
 import {createHash,randomBytes} from 'node:crypto';
-import {continuationPolicyGate} from './w2-owner-policy.mjs';
+import {continuationPolicyGate,currentOwnerPolicy} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
 import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kinds.mjs';
 
-/** v3:360 (continuation) and v3:362 (attention). Default without an enabled binding is zero. */
+/** v3:360 (continuation) and v3:362 (attention). Default without an enabled binding is zero. The continuation counts are the v3:476
+ *  proposed ceiling defaults after opt-in: the owner's sealed policy sets the pools (continuationCaps), and these apply only to a
+ *  cap the policy does not name. */
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
@@ -18,6 +20,18 @@ export const W2_LIMITS=Object.freeze({
 export const W2_COST_CEILINGS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8}),
 });
+/** The continuation caps in force for an owner: each cap the owner's current sealed policy names (src/w2-owner-policy.mjs
+ *  POLICY_CAP_FIELDS), else the v3:476 default. `source` says which, per cap. */
+export function continuationCaps(db,owner) {
+  let named={};
+  try { named=currentOwnerPolicy(db,owner)?.caps??{}; } catch { named={}; }
+  const out={source:{}};
+  for(const cap of ['chain','binding24h','owner24h']) {
+    const own=Number.isSafeInteger(named[cap])&&named[cap]>=1;
+    out[cap]=own?named[cap]:W2_LIMITS.continue[cap]; out.source[cap]=own?'policy':'default';
+  }
+  return out;
+}
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
@@ -171,9 +185,20 @@ const bindingIdOf=(owner,kind,route)=>'bind_'+sha(JSON.stringify([owner,kind,rou
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
 
+/** A requester's T3 thread as a continuation binding: `t3:<thread>`. A T3 result or question starts a turn in that thread, so it
+ *  is a continuation (v3:61, 64) and takes the same reserve as a resume wake. T3 has no Dalan-paired installation: the T3 host
+ *  is reached through its own authenticated transport, so the installation gate does not apply to this route. */
+export const T3_ROUTE_PREFIX='t3:';
+export const isT3Route=route=>typeof route==='string'&&route.startsWith(T3_ROUTE_PREFIX);
+/** A thread id longer than a route name allows is named by its digest, so every thread has exactly one binding. */
+export const t3RouteOf=threadId=>{
+  const plain=T3_ROUTE_PREFIX+threadId;
+  return NAME.test(plain)?plain:`${T3_ROUTE_PREFIX}sha256:${sha(String(threadId)).slice(0,32)}`;
+};
+
 /** The reservation gates, wired to the owner policy and the paired installation (both transaction-only, both return {ok}|{ok:false,reason}).
- *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
- *  quiet-hours part of the policy applies and no installation is needed. */
+ *  Continuation needs quiet hours/presence and a verified installation (a T3 thread route needs no installation: see isT3Route).
+ *  Attention is an alert, not a start: only the quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
   check(db,{binding,installationId=null,incarnation=null,credential=null,wallNow,needCredential=true}) {
     if(binding.kind==='attention') {
@@ -182,6 +207,7 @@ export const w2Gates=Object.freeze({
     }
     const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
     if(!policy.ok) return {state:'held',reason:policy.reason};
+    if(isT3Route(binding.route)) return null;
     if(typeof installationId!=='string') return {state:'held',reason:'inbox_only:installation_missing'};
     const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow,needCredential});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
@@ -238,7 +264,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
-    const limits=W2_LIMITS[kind];
+    const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
     const since=now-DAY_MS;
@@ -247,7 +273,8 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'inbox_only:budget_exhausted:binding';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'inbox_only:budget_exhausted:owner';
       // Summed worst-case cost, over the same scopes. The effect itself is not in a counting state yet, so it is added here.
-      const ceilings=costCeilings.continue;
+      // The default ceilings are the count caps times the unit cost of 1, so they follow the owner's caps.
+      const ceilings=costCeilings===W2_COST_CEILINGS?limits:costCeilings.continue;
       const spent=(where,args)=>db.prepare(`SELECT COALESCE(SUM(cost),0) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
         .get(owner,kind,...args).n;
       if(spent('root_ref=?',[rootRef])+cost>ceilings.chain) return 'inbox_only:budget_exhausted:cost_chain';
@@ -481,7 +508,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const since=now-DAY_MS;
     const out={};
     for(const kind of ['continue','attention']) {
-      const limits=W2_LIMITS[kind];
+      const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
       const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
@@ -489,7 +516,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n)};
       });
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:limits.windowMs/60000}:{chain_limit_24h:limits.chain24h}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h}),bindings};
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)

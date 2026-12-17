@@ -8118,9 +8118,11 @@ export class Store {
     this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error=? WHERE id=? AND state='waiting'").run(reason,id);
     this.suppressFinishedQuestions(row?.request_id??null);
   }); }
-  finishAttempt(id,attemptId,state,reason='') { return this.transaction(() => {
+  // `retryInMs`: a destination's own earliest next try (the W2 ledger's backoff for a T3 start); the row waits at least that long.
+  finishAttempt(id,attemptId,state,reason='',{retryInMs=0}={}) { return this.transaction(() => {
     const row=this.db.prepare('SELECT kind,request_id,attempts,subscription_id,wake_kind,attempt_started_at FROM notifications WHERE id=?').get(id);
-    const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+Math.min(60000,1000*2**Math.min(row.attempts,6)),id,attemptId).changes;
+    const wait=Math.max(Math.min(60000,1000*2**Math.min(row.attempts,6)),Number.isSafeInteger(retryInMs)&&retryInMs>0?retryInMs:0);
+    const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+wait,id,attemptId).changes;
     if(changed&&state==='delivered'&&row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)) {
       const worker=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id)?.worker;
       if(worker) this.openPickupDeadlines(worker,id);

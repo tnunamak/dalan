@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const root = mkdtempSync(join(tmpdir(), 't3prod-'));
@@ -126,6 +127,8 @@ try {
   // 1 and 2: the matching `t3` command exists.
   const good = await startBridge('good', { DALAN_T3_COMMAND: fakeT3 });
   assert.equal(good.env.DALAN_T3CODE_BIN, undefined, 'the production path must not use a fixture T3 command');
+  // The result send starts a turn in the thread, so it is a wake: the owner turns wake on first. One send: caps of 1 fit it.
+  await turnWakeOn({ home: good.home, caps: { chain: 1, binding24h: 1, owner24h: 1 } });
   const id = `req_${randomUUID()}`;
   const accepted = await submit(good, id);
   assert.equal(accepted.code, 0, `submit refused: ${accepted.stderr}`);

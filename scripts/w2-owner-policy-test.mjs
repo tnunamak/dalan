@@ -100,3 +100,23 @@ test('the gate and seal require a transaction', t => {
   assert.throws(()=>continuationPolicyGate(db,{owner:'o',now:1}),/w2_transaction_required/);
   assert.throws(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:1}),/w2_transaction_required/);
 });
+
+// M-016 (v3:476): the owner's continuation caps are policy fields. Adding them is idempotent, and a policy sealed before they
+// existed names no cap, so it keeps the v3 defaults.
+test('the cap fields are added once to an older policy table, whose sealed rows name no cap', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`CREATE TABLE w2_owner_policy(owner_ref TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>=1), time_zone TEXT NOT NULL,
+    quiet_json TEXT NOT NULL, presence_required INTEGER NOT NULL CHECK(presence_required IN (0,1)), sealed_at_ms INTEGER NOT NULL, PRIMARY KEY(owner_ref,generation))`);
+  db.prepare("INSERT INTO w2_owner_policy VALUES('o',1,'UTC','[]',0,1)").run();
+  migrateW2OwnerPolicy(db); migrateW2OwnerPolicy(db);
+  const columns=db.prepare("SELECT name FROM pragma_table_info('w2_owner_policy')").all().map(c=>c.name);
+  assert.deepEqual(columns.filter(c=>c.startsWith('cap_')),['cap_chain','cap_binding_24h','cap_owner_24h']);
+  assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:null,binding24h:null,owner24h:null});
+  const tx=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:3,owner24h:20},now:2})),{ok:true,generation:2});
+  assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:3,binding24h:null,owner24h:20});
+  for(const caps of [{chain:0},{binding24h:2.5},{owner24h:'8'},{unknown:1},null])
+    assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps,now:3})).reason,'invalid_cap',JSON.stringify(caps));
+  assert.equal(currentOwnerPolicy(db,'o').generation,2,'a refused seal writes nothing');
+  assert.throws(()=>db.prepare("INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,cap_chain) VALUES('o',9,'UTC','[]',0,1,0)").run(),/CHECK/);
+});

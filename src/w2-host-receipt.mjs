@@ -202,9 +202,14 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
  *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
 export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
-  const sending=db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue'").all();
+  // A T3 thread start (route t3:<thread>) never goes through the runner. Its `sending` call may have reached T3 before the
+  // restart, so it is unknown, never a release; and no runner can read it back.
+  const runnerRoute="binding_id NOT IN (SELECT binding_id FROM w2_bindings WHERE route GLOB 't3:*')";
+  for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND NOT (${runnerRoute})`).all())
+    effects.transition(key,'sending','uncertain','uncertain:bridge_restarted');
+  const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND ${runnerRoute}`).all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
-  return db.prepare("SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue'").all().map(r=>r.effect_key);
+  return db.prepare(`SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue' AND ${runnerRoute}`).all().map(r=>r.effect_key);
 }
 
 /** The reason a turn becomes used: the owner use receipt (Store.integrated). A read is not use (v3:476). */

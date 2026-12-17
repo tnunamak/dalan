@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
@@ -51,8 +52,14 @@ const lifecycleOutcome=(target,attempt,max)=>target.state==='environment_unavail
   {state:'pending',reason:`T3 environment unavailable before send (attempt ${attempt}/${max}), will retry`}:
   {state:target.state==='uncertain_lifecycle'?'uncertain':'suppressed',reason:`thread ${target.state}`};
 
+// A result or a worker question starts a turn in the requester's thread: an automatic continuation (v3:61, 64). Watch and
+// usage-break notices are attention, not continuation, and do not take this gate.
+const STARTS_TURN=['t3','blocker'];
+// No W2 wake service: nothing can check the owner's switch, quiet hours or caps, so nothing starts a turn (fail closed).
+const noContinuation={claimThread:()=>({state:'refused',reason:'inbox_only:continuation_unavailable'}),settleThread:()=>({ok:false})};
 // Every dependency is injectable so the transition table can be driven without T3 or process state.
-export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
+// `w2Wake` is the W2 wake service (src/w2-wake-service.mjs): its claimThread/settleThread gate every turn this destination starts.
+export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
   const quietItem=(item,reason)=>{ store.quietDelivery(item.id,reason); notify(item.request_id); };
   // A held parent keeps the wake in Dalan's durable wait queue, where dalan inbox and dalan wait still show it. releaseHeld
   // (below) puts it back for delivery when the parent runs again; until then nothing sends it.
@@ -106,7 +113,8 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
     argv:(item,row)=>t3.sendArgs(row.thread_id,item.kind),
     // A quieted item reports 'pending', but finishAttempt is then a no-op: quietDelivery already moved it out of 'sending'.
     async send(item,{started}) {
-      let state='failed',reason='',sendStarted=false;
+      // retryInMs: when the W2 ledger scheduled the next try of a T3 start, the earliest it may run (drain waits at least that long).
+      let state='failed',reason='',sendStarted=false,retryInMs;
       try {
         const row=store.get(item.request_id);
         if(resolved(row,item)) {state='suppressed';reason='request resolved';}
@@ -139,28 +147,49 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
                 const finalMessage=messageFor(item,final,body);
                 if(finalMessage!==message) { state='pending'; reason='T3 delivery body changed before send'; }
                 else {
+                const ack=ackLedger?.key(item.id,finalMessage,`t3\0${final.target_worker}\0${final.thread_id}\0${final.environment_id}`);
+                // The W2 gate (v3:61, 64): the owner's switches, quiet hours, presence and the ledger's caps, and `sending` made
+                // durable before T3 is called. A refusal ends this delivery with its typed reason; the result stays in the inbox.
+                let claimed=null;
+                if(ack&&ackLedger.has(ack)) { state='delivered'; reason='recovered from durable T3 acceptance acknowledgment'; }
+                else if(STARTS_TURN.includes(item.kind)&&(claimed=w2Wake.claimThread({requestId:final.request_id,eventId:item.id,threadId:final.thread_id,
+                  kind:item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
+                  bodyDigest:createHash('sha256').update(finalMessage).digest('hex'),submittedAt:final.created_at})).state!=='sending') {
+                  state=claimed.state==='uncertain'?'uncertain':claimed.state==='pending'?'pending':'suppressed';
+                  reason=claimed.state==='uncertain'?'T3 send unconfirmed':claimed.reason;
+                  if(state==='pending') retryInMs=claimed.retryInMs;
+                }
+                else {
                 sendStarted=true;
+                const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
                 try {
-                  const ack=ackLedger?.key(item.id,finalMessage,`t3\0${final.target_worker}\0${final.thread_id}\0${final.environment_id}`);
-                  if(ack&&ackLedger.has(ack)) { state='delivered'; reason='recovered from durable T3 acceptance acknowledgment'; }
-                  else {
                     // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
-                    const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
+                    const resultDelivery=STARTS_TURN.includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
+                    settle('accepted');
                     if(ack) ackLedger.record(ack); state='delivered';
-                  }
                 }
                 catch(error) {
                   const attempt=started.attempts+1;
-                  if(t3.preAcceptAuthRejection(error)) {
-                    if(attempt<authRetryMax()) { state='pending'; reason=`pre-accept auth rejection (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                    else { state='uncertain'; reason=`pre-accept auth rejection persisted for ${attempt} attempts`; }
-                  } else if(t3.preDispatchFailure(error)) {
-                    // A typed failure before dispatch sent nothing, and the delivery ids are stable, so a retry is safe. After the
-                    // bound it ends uncertain, as any unconfirmed send does.
-                    if(attempt<authRetryMax()) { state='pending'; reason=`T3 failed before dispatch (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                    else { state='uncertain'; reason=`T3 failed before dispatch for ${attempt} attempts`; }
-                  } else { state='uncertain'; reason='T3 send unconfirmed'; }
+                  // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
+                  // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
+                  const preAccept=t3.preAcceptAuthRejection(error), preDispatch=!preAccept&&t3.preDispatchFailure(error);
+                  if(preAccept||preDispatch) {
+                    const again=settle('rejected',{retry:attempt<authRetryMax()});
+                    // The next try waits for the ledger's backoff, so an early try does not spend one of this destination's attempts.
+                    retryInMs=again.retryInMs;
+                    if(attempt<authRetryMax()&&!again.ok) { state='suppressed'; reason=again.reason; }
+                    else if(preAccept) {
+                      if(attempt<authRetryMax()) { state='pending'; reason=`pre-accept auth rejection (attempt ${attempt}/${authRetryMax()}), will retry`; }
+                      else { state='uncertain'; reason=`pre-accept auth rejection persisted for ${attempt} attempts`; }
+                    } else {
+                      // A typed failure before dispatch sent nothing, and the delivery ids are stable, so a retry is safe. After the
+                      // bound it ends uncertain, as any unconfirmed send does.
+                      if(attempt<authRetryMax()) { state='pending'; reason=`T3 failed before dispatch (attempt ${attempt}/${authRetryMax()}), will retry`; }
+                      else { state='uncertain'; reason=`T3 failed before dispatch for ${attempt} attempts`; }
+                    }
+                  } else { settle('unknown'); state='uncertain'; reason='T3 send unconfirmed'; }
+                }
                 }
                 }
               }
@@ -174,7 +203,7 @@ export function createT3Destination({store,callT3=t3.callT3,inspectThread=t3.ins
         else { state='pending'; reason='T3 delivery preparation failed'; }
         log({kind:'delivery_error',event_id:item.id,reason});
       }
-      return {state,reason,sendStarted};
+      return {state,reason,sendStarted,...(state==='pending'&&Number.isSafeInteger(retryInMs)&&retryInMs>0?{retryInMs}:{})};
     },
     // Called on a timer. A held wake is released when its parent is active again with no held reason: the user started a new
     // run, so the latest run is running or completed at a higher ordinal. The released row is an ordinary pending blocker or

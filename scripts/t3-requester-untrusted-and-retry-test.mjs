@@ -9,6 +9,8 @@ import path from 'node:path';
 import { createT3Destination, messageFor } from '../src/destinations/t3.mjs';
 import * as t3 from '../src/t3.mjs';
 import * as transport from '../src/t3-transport.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const passed=[], failed=[];
 // Every row runs, so one failure does not hide the next.
@@ -20,8 +22,7 @@ const resultItem={id:'evt_result',kind:'t3',request_id:rid};
 
 async function send({report,inspect={state:'active'},callT3=async()=>({accepted:true}),attempts=0,max=8}={}) {
   const sends=[];
-  const destination=createT3Destination({
-    store:{get:()=>baseRow(report),paused:()=>false,deliveryAttemptIsCurrent:()=>true,quietDelivery(){},holdDelivery(){}},
+  const destination=createT3Destination({ w2Wake: openT3Gate, store:{get:()=>baseRow(report),paused:()=>false,deliveryAttemptIsCurrent:()=>true,quietDelivery(){},holdDelivery(){}},
     inspectThread:async()=>inspect,
     callT3:async(argv,input,options)=>{ sends.push(input); return callT3(argv,input,options); },
     quiet:()=>null,mainThreadIds:()=>[],env:{},authRetryMax:()=>max,
