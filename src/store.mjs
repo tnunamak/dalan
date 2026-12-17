@@ -28,7 +28,7 @@ import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
 import { TRUST, EXECUTIONS } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
-import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { backupBeforeMigration, sweepStaleScratch } from './pre-migration-backup.mjs';
 import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
 import { archiveRefusal, isArchive } from './archive-marker.mjs';
 import { schemaRefusalFix } from './db-backup.mjs';
@@ -687,6 +687,8 @@ export class Store {
       // The storage lock comes first so the key is read (or, for a database old enough to have none, created) before the copy is made.
       const filename=databasePath(file);
       storage = acquireSubscriptionStorage(file);
+      // M-055: plain scratch copies that a stopped backup or pre-upgrade copy left beside the database are removed.
+      if (filename) sweepStaleScratch(filename);
       const current = this.db.prepare('PRAGMA user_version').get().user_version;
       if (current > SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(current,this.dbPath);
       const hasStorage = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscription_storage_meta'").get();

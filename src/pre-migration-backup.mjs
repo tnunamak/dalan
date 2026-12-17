@@ -8,6 +8,35 @@ const KEEP = 3;
 export const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 export const PRE_UPGRADE_SUFFIX = /\.pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 
+// Overwrite a plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
+// (a full or copy-on-write disk), so no plain copy is left behind. Shared by the pre-upgrade copy and `dalan backup` (db-backup.mjs).
+export function discardScratch(file) {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const size = fs.fstatSync(fd).size, zeros = Buffer.alloc(Math.min(size, 1 << 20));
+      for (let at = 0; at < size; at += zeros.length) fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch { /* the removal below still runs */ }
+  try { fs.unlinkSync(file); } catch { /* already gone */ }
+}
+
+// The scratch copies a process that stopped mid-copy left beside `filename` (`.bridge.db.sealing-<pid>-<ms>` from the pre-upgrade copy,
+// `.bridge.db.backup-sealing-<pid>-<ms>` from `dalan backup`) are plain copies of the database that nothing else removes. The Store removes them
+// when it opens. A copy whose process still runs (or is this one) is being written now and is kept.
+export function sweepStaleScratch(filename) {
+  const dir = path.dirname(filename), pattern = new RegExp(`^\\.${path.basename(filename).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:backup-)?sealing-(\\d+)-\\d+$`);
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const pid = Number(pattern.exec(name)?.[1] ?? 0);
+    if (!pid || pid === process.pid) continue;
+    try { process.kill(pid, 0); continue; } catch (error) { if (error.code !== 'ESRCH') continue; }
+    discardScratch(path.join(dir, name));
+  }
+}
+
 // A consistent, encrypted copy of the database, taken before an upgrade changes its schema: `bridge.db.pre-v<old>-<UTC stamp>.bak`, mode 0600.
 // `key` is the owner's snapshot key (see upgrade-snapshot.mjs); with none this refuses with `owner_key_required` and writes nothing, never a plain copy.
 // The copy is made with VACUUM INTO into a private scratch file in the same folder, checked (integrity_check and the history digest), sealed, and the
@@ -34,7 +63,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {
-    try { const size = fs.statSync(scratch).size; fs.writeFileSync(scratch, Buffer.alloc(size)); fs.unlinkSync(scratch); } catch { /* none */ }
+    discardScratch(scratch);
   }
   const copies = fs.readdirSync(dir).filter(name => name.startsWith(`${base}.pre-v`)).map(name => ({ name, m: PRE_UPGRADE_SUFFIX.exec(name.slice(base.length)) }))
     .filter(entry => entry.m).sort((a, b) => b.m[2].localeCompare(a.m[2]) || Number(b.m[3] ?? 0) - Number(a.m[3] ?? 0));

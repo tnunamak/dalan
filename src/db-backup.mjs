@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { PRE_UPGRADE_SUFFIX, stampOf } from './pre-migration-backup.mjs';
+import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
@@ -34,20 +34,6 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   } catch (error) {
     return { error: error.message, size: fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0 };
   } finally { db?.close(); }
-}
-
-// Overwrite the plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
-// (a full or copy-on-write disk), so no plain copy is left behind.
-function discardScratch(file) {
-  try {
-    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
-    try {
-      const size = fs.fstatSync(fd).size, zeros = Buffer.alloc(Math.min(size, 1 << 20));
-      for (let at = 0; at < size; at += zeros.length) fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-  } catch { /* the removal below still runs */ }
-  try { fs.unlinkSync(file); } catch { /* already gone */ }
 }
 
 // `dalan backup`: a consistent copy of the live database at `out`, mode 0600, sealed to the owner's storage key like a pre-upgrade copy

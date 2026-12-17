@@ -113,6 +113,38 @@ test('a copy that cannot be made stops the upgrade and names the path', () => {
   fs.rmSync(dir, { recursive: true });
 });
 
+// M-055: the plain scratch copy is removed even when overwriting it fails (a full or copy-on-write disk, or no buffer of the database size).
+test('a failed overwrite of the pre-upgrade scratch copy still removes it', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db'), db = openOld(file, 40);
+  const enospc = () => Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  const { writeFileSync, writeSync } = fs;
+  // Only the zero overwrite fails: the copy, the seal and the witness are written as usual.
+  fs.writeFileSync = (target, ...rest) => { if (String(target).includes('.sealing-')) throw enospc(); return writeFileSync(target, ...rest); };
+  fs.writeSync = (fd, buffer, ...rest) => { if (Buffer.isBuffer(buffer) && buffer.length && buffer.every(byte => byte === 0)) throw enospc(); return writeSync(fd, buffer, ...rest); };
+  let made;
+  try { made = backupBeforeMigration(db, file, 40, { key: KEY }); }
+  finally { fs.writeFileSync = writeFileSync; fs.writeSync = writeSync; }
+  assert.ok(isSealed(made));
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.includes('.sealing-')), [], 'no plain copy is left beside the database');
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+// M-055: a scratch copy that a stopped process left behind is removed when the Store opens; one that a running process is still writing is kept.
+test('opening the Store removes plain scratch copies that a stopped process left behind', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  new Store(file, { allowDefaultHomeMigration: true }).db.close();
+  const gone = spawnSync(process.execPath, ['-e', '0']).pid, running = process.ppid;
+  const stale = [`.bridge.db.sealing-${gone}-1765000000000`, `.bridge.db.backup-sealing-${gone}-1765000000001`];
+  const kept = [`.bridge.db.sealing-${running}-1765000000002`, `.bridge.db.backup-sealing-${running}-1765000000003`, '.other.db.sealing-1-1', 'bridge.db.sealing-1-1'];
+  for (const name of [...stale, ...kept]) fs.writeFileSync(path.join(dir, name), 'plain copy', { mode: 0o600 });
+  new Store(file, { allowDefaultHomeMigration: true }).db.close();
+  const left = new Set(fs.readdirSync(dir));
+  for (const name of stale) assert.equal(left.has(name), false, `${name} is removed`);
+  for (const name of kept) assert.equal(left.has(name), true, `${name} is kept`);
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('an upgrade whose owner key is missing is refused with owner_key_required, and the database is not upgraded', () => {
   const dir = tmp(), file = path.join(dir, 'bridge.db');
   new Store(file, { allowDefaultHomeMigration: true }).db.close();
