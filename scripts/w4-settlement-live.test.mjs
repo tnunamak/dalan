@@ -37,6 +37,8 @@ test('MigrationBackfillsOpenJobsOnly', () => {
   assert.equal(envelope(again, 'mig-open').due_source, 'backfill');
   assert.equal(envelope(again, 'mig-open').state, 'open');
   assert.equal(envelope(again, 'mig-done'), undefined, 'a finished job is not an open obligation');
+  assert.equal(refusal(() => again.transaction(() => again.settlement.assertClaimableInTransaction('mig-done')))?.message, 'assignment finished', 'a claim check on a finished job with no envelope is refused');
+  assert.equal(envelope(again, 'mig-done'), undefined, 'the refused claim check inserts no envelope for the finished job');
   const created = Date.parse(again.db.prepare("SELECT created_at FROM assignments WHERE request_id='mig-open'").get().created_at);
   assert.equal(envelope(again, 'mig-open').due_ms, created + again.settlement.config.horizonMs, 'backfill keeps the original deadline');
   again.db.close();

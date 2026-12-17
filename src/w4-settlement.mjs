@@ -485,6 +485,9 @@ export function createSettlement(store, options = {}) {
       if (!e) {
         const a = db.prepare('SELECT request_id,owner_hash,relationship_id,created_at,status,target_worker FROM assignments WHERE request_id=?').get(requestId);
         if (!a || a.target_worker === 'unknown') return;
+        // A finished (or cancelled) job is not claimable: refuse it here instead of inserting an open
+        // envelope for work that already ended (M-459).
+        if (a.status !== 'queued' && a.status !== 'claimed') throw new Error(`assignment ${a.status}`);
         e = insertEnvelope(a, 'claim');
       }
       if (e.state === 'isolated') throw typed('settlement_fault', `Job ${requestId} is held for repair after a settlement fault; it cannot be started.`);
