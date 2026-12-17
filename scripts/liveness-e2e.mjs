@@ -228,12 +228,12 @@ try {
   side.submit(payload(srvId),'t','e','owner');
   const listed=await tool('list_pending',{});
   assert(listed.assignments.some(x=>x.request_id===srvId)&&Array.isArray(listed.attention)&&listed.attention.length===0,'list_pending result shape');
-  assert(listed.free_lanes===3&&listed.guidance.includes('up to free_lanes')&&listed.guidance.includes('Do not claim one and stop'),'list_pending free_lanes/guidance: '+JSON.stringify(listed));
+  assert(listed.free_lanes===3&&listed.guidance.includes('Claim one listed assignment you will start now')&&listed.guidance.includes('Never exceed free_lanes'),'list_pending free_lanes/guidance: '+JSON.stringify(listed));
   const claimed=await tool('claim',{request_id:srvId,claimant:'dot'});
   assert(claimed.guidance.startsWith('If auto-review or Guardian denies'),'claim guidance missing');
   assert(claimed.guidance.includes('credential input field is ordinary UI work')&&claimed.guidance.includes('revealing, copying, changing or transmitting actual secret values'),'credential-input context missing from claim guidance');
   const questionGuidance=WORKER_QUESTION_GUIDANCE;
-  assert(claimed.guidance===`${side.guidanceFor('dot')} If free_lanes > 0 and work is queued, claim more now. ${CHECKPOINT_GUIDANCE} ${questionGuidance}`,'claim guidance: '+claimed.guidance);
+  assert(claimed.guidance===`${side.guidanceFor('dot')} Start this job now. Before you claim another job, post progress on this one, finish it or release it. ${CHECKPOINT_GUIDANCE} ${questionGuidance}`,'claim guidance: '+claimed.guidance);
   assert(claimed.guidance.includes('acquisition_id')&&claimed.guidance.includes('saved run state'),'legacy acquisition guidance missing');
   assert(claimed.free_lanes===2&&claimed.queued_after_claim===0,'claim lane fields: '+JSON.stringify({free_lanes:claimed.free_lanes,queued:claimed.queued_after_claim}));
   side.note(srvId,'please use the other branch');

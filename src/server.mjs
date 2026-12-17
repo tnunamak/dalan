@@ -1573,7 +1573,7 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
     store.paused()?['paused','Claims are paused; call list_pending again later.']:
     next>0?['ready',`claim with next=${next} now`]:
     gap_wait_ms>0&&ready.length>0?['claim_gap',`Continue held work. Retry claiming in ${Math.ceil(gap_wait_ms/1000)} seconds.`]:
-    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','Start or finish one of your held jobs before claiming more.']:
+    unstarted_claim_limited&&ready.length>0?['unstarted_claim_limit','A job you hold has no progress yet. Post progress on it, finish it or release it before claiming more.']:
     available===0?['lanes_full','Continue held work and finish one before claiming more.']:
     ready.length>0&&desired===0?['no_worker_slots',freeSlots===0
       ?'You declared zero free slots. Continue held work and poll again when you can start another job.'
@@ -1608,11 +1608,13 @@ function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
 }
 // Result guidance only; tool descriptions stay fixed.
 const batchGuidance='Follow next_action for any additional acquisition; use a fresh acquisition_id for each new batch.';
-const listGuidance=batchClaimProfile?batchGuidance:'Claim every listed assignment you can start now, up to free_lanes, in this turn. Do not claim one and stop. Never exceed free_lanes.';
-const claimMoreGuidance=batchClaimProfile?batchGuidance:'If free_lanes > 0 and work is queued, claim more now.';
+// M-513: claim only the job you start now; a held claim with no progress yet refuses the next claim (unstarted_claim_limit).
+const startFirstGuidance='Before you claim another job, post progress on this one, finish it or release it.';
+const listGuidance=batchClaimProfile?batchGuidance:`Claim one listed assignment you will start now. ${startFirstGuidance} Never exceed free_lanes.`;
+const claimMoreGuidance=batchClaimProfile?batchGuidance:`Start this job now. ${startFirstGuidance}`;
 function plainClaimGuidance(free, waiting) {
   if(free===0) return 'All your lanes are busy. Finish a job before you claim another.';
-  if(waiting>0) return `${free} of your lanes are free and ${waiting} jobs are waiting. Claim again now, and keep claiming until free_lanes is 0 or no job is waiting. Start every job you claim in this turn.`;
+  if(waiting>0) return `${free} of your lanes are free and ${waiting} jobs are waiting. Start this job now. ${startFirstGuidance}`;
   return claimMoreGuidance;
 }
 // The hint counts claims touched in the last three minutes, not every lane occupied by a live lease.
@@ -1621,7 +1623,7 @@ const hintExplanation=n=>`The worker hint targets ${n} ${hintWindow}; older held
 const hintGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`Hold at most ${n} ${hintWindow}; claim only from the current list. ${hintExplanation(n)} free_lanes is the bridge's limit, not your target.`;
 const hintMoreGuidance=n=>batchClaimProfile?`${batchGuidance} ${hintExplanation(n)}`:`If you hold fewer than ${n} ${hintWindow} and work is queued, claim more now; at ${n}, finish one first. ${hintExplanation(n)}`;
 // A finishing lane takes the next queued item itself; an error on any claim means the list changed, so list again.
-const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself before you end this run, then keep claiming up to free lanes. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
+const finishNextGuidance=next=>batchClaimProfile?batchGuidance:`Claim ${next[0].request_id} yourself and start it before you end this run. After any claim error such as assignment_expired, call list_pending and claim from that list.`;
 // A worker with finish_handoff gets its next job inside the finish reply, or waits a bounded time for work.
 // The claim is the worker's own `claim` call, run by the bridge: same policy, preflight, scope, pause, capacity and
 // connection checks, one claim per job. The claim carries acquisition_id handoff-<finished claim_id>, so a repeated
