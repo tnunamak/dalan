@@ -216,7 +216,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 }
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
-import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
+import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, migrateW1Retirement, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { patchJoin } from './patch-join.mjs';
@@ -630,6 +630,9 @@ export class Store {
     // The bridge home's owner secret file, when the server knows it: lanes of
     // the same owner derive different tokens from it (see homeOwnerTokens).
     this.ownerSecretFile=options.ownerSecretFile??null;
+    // M-347: the owner issuer of a W1 retirement decision for this bridge's current operator key (ownerIssuerFingerprint).
+    // Null: no decision can be made (src/w1-retirement.mjs retire refuses issuer_unverified).
+    this.ownerIssuer=options.ownerIssuer??null;
     const wallNow=options.now??Date.now;
     this.monotonicNow=options.elapsedNow??monotonicMs;
     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
@@ -1660,6 +1663,7 @@ export class Store {
         PRIMARY KEY(request_id,claim_id,error,tool));`);
       // v3 W1.2 explicit retirement: one debt review per hold and the per-pool retirement policy (off by default).
       this.db.exec(w1RetirementSchema);
+      migrateW1Retirement(this.db);
       this.db.exec(starvationSchema);
       this.db.exec(`CREATE TABLE IF NOT EXISTS legacy_result_acks(
         request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -6543,7 +6547,7 @@ export class Store {
     // W1-46 (v3 Amendment 1 item 3): the owner abandoning a live claim is a stop request, never stop proof. With no release basis
     // (the fence, or recorded stop proof) the grant ends now and the lane is held exactly as at a lease expiry (above): the run's
     // calls are refused and cannot revive it, and only stop proof (the lease sweep then requeues the job) or the owner's explicit
-    // retirement (v3 line 120: abandon again, or retire) frees the lane. With a basis, the basis is recorded below and the job requeues.
+    // retirement (v3 line 120: dalan retire decide; M-348: a plain abandon never retires) frees the lane. With a basis, the basis is recorded below and the job requeues.
     // W1-46b: a native protocol job is covered too. Its grant ends now (its fixed deadline no longer gates the successor; the hold does,
     // until stop proof, the run's own release, or retirement), and its fence is never a release basis (fenceRefusal native_protocol_job).
     const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
@@ -6553,7 +6557,7 @@ export class Store {
       this.holdStopUnprovedInTransaction(old,why);
       if(!this.leaseExpired(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id))) throw new Error(`abandon of ${id} could not end its grant`);
       this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
-        `[bridge] the owner abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. There is no proof that its run stopped, so its lane stays held; the job is requeued when stop proof arrives or the owner retires the held run.`,at,old.worker);
+        `[bridge] the owner abandoned epoch ${old.epoch}: its grant has ended and its calls are refused. There is no proof that its run stopped, so its lane stays held; the job is requeued when stop proof arrives. If the owner retires the held run instead, the job ends and is not run again.`,at,old.worker);
       return {request_id:id,status:'claimed',lane:'held',
         abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor},
         stop_unproved:{claim_id:old.claim_id,epoch:old.epoch,reason:why,held_at:this.stopUnprovedHold(id,old.claim_id)?.held_at??at},

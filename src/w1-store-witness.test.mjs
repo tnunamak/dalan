@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { W1_PROTECTED_WRITES } from './w1-store-witness.mjs';
 
 import { scratchDir } from './test-support/scratch.mjs';
@@ -19,7 +20,7 @@ let n=0;
 function fixture({opaque=true}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const file=join(home,`s${n++}.db`);
-  const s=new Store(file,{now:()=>clock.now,capacity:3,limits:base});
+  const s=new Store(file,{now:()=>clock.now,capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
   if(opaque) s.fenceRefusal=()=>'native_protocol_job';
   s.startedMs=clock.now-HOUR;
   return {s,clock,file};
@@ -70,11 +71,11 @@ test('the Store still runs claim, finish, lease expiry hold, cancel and retireme
   s.setRetirementPolicy('dot',{generation:0,actor:'operator',enabled:true});
   const review=s.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id='held'").get();
   clock.now=Date.parse(review.cooling_until)+MIN;
-  const out=s.retire(review.review_id,{actor:'operator',generation:1});
+  const out=s.retire(review.review_id,{actor:'operator',generation:1,issuer:s.ownerIssuer});
   assert.equal(out.review.state,'retired_risk_accepted');
-  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status,'queued');
-  const next=claim(s,'held','acq-held-2');
-  assert.equal(next.epoch,held.epoch+1,'a takeover moves one epoch');
+  // M-087: retirement settles the job terminal; its held epoch stays on the record and no takeover follows.
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status,'cancelled');
+  assert.equal(s.db.prepare("SELECT epoch FROM claims WHERE request_id='held'").get().epoch,held.epoch);
 });
 
 test('every charge transition leaves an append-only log row with its previous state', ()=>{
