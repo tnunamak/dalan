@@ -164,6 +164,91 @@ test('a command that swaps out.log or out/ for a symlink cannot make run_follow 
   } finally { f.cleanup(); }
 });
 
+test('M-493: a folder inside out/ swapped for a link between the path check and the read cannot reach a bridge file', { skip }, async () => {
+  const f = fixture();
+  const saved = { realpathSync: fs.realpathSync, openSync: fs.openSync };
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const out = path.join(f.lent.row(run_id).dir, 'out'), bridge = path.join(f.root, 'bridge');
+    fs.mkdirSync(bridge); fs.writeFileSync(path.join(bridge, 'secret.txt'), 'PUBLISHER-SECRET\n');
+    fs.mkdirSync(path.join(out, 'sub')); fs.writeFileSync(path.join(out, 'sub', 'secret.txt'), 'inside\n');
+    // The still-running command's move, made the moment the bridge has looked the folder up: sub/ becomes a link to a bridge folder.
+    let swaps = 0;
+    const swapAfter = original => function (...args) {
+      const result = original.apply(this, args);
+      const p = String(args[0]);
+      if (!swaps && (p.includes(`${path.sep}sub${path.sep}`) || p.endsWith(`${path.sep}sub`))) {
+        swaps++; fs.renameSync(path.join(out, 'sub'), path.join(out, `sub-${swaps}`)); fs.symlinkSync(bridge, path.join(out, 'sub'));
+      }
+      return result;
+    };
+    fs.realpathSync = swapAfter(saved.realpathSync); fs.openSync = swapAfter(saved.openSync);
+    const read = async args => { try { return JSON.stringify(await f.call('dot', 'run_files', { run_id, path: 'sub/secret.txt', ...args })); } catch (error) { return `refused ${error.code}`; } };
+    const chunk = await read({});
+    assert.equal(swaps, 1, 'the swap happened during the call');
+    assert.ok(!chunk.includes('PUBLISHER-SECRET'), `run_files returned the bridge file: ${chunk}`);
+    fs.rmSync(path.join(out, 'sub')); fs.renameSync(path.join(out, 'sub-1'), path.join(out, 'sub')); swaps = 0;
+    const grep = await read({ grep: 'SECRET|inside' });
+    assert.equal(swaps, 1);
+    assert.ok(!grep.includes('PUBLISHER-SECRET'), `grep searched the bridge file: ${grep}`);
+    fs.realpathSync = saved.realpathSync; fs.openSync = saved.openSync;
+    // A folder already linked before the call is refused outright.
+    fs.symlinkSync(bridge, path.join(out, 'linked'));
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'linked/secret.txt' }), error => error.code === 'invalid_path');
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'result.json/x' }), error => error.code === 'file_not_found', 'a file used as a folder is not there');
+  } finally { Object.assign(fs, saved); f.cleanup(); }
+});
+
+const linkedRun = async () => {
+  const f = fixture();
+  await f.attach(spec());
+  const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+  await finished(f, 'dot', run_id);
+  const dir = f.lent.row(run_id).dir, bridge = path.join(f.root, 'bridge');
+  fs.mkdirSync(bridge); fs.writeFileSync(path.join(bridge, 'hosts.yml'), 'oauth_token: PUBLISHER-SECRET\n'.repeat(500));
+  return { f, run_id, dir, bridge };
+};
+test('M-494: run_files lists nothing from a bridge folder that out/ was swapped to link to', { skip }, async () => {
+  const { f, run_id, dir, bridge } = await linkedRun();
+  try {
+    fs.rmSync(path.join(dir, 'out'), { recursive: true }); fs.symlinkSync(bridge, path.join(dir, 'out'));
+    const listed = await f.call('dot', 'run_files', { run_id });
+    assert.deepEqual(listed.files, [], 'no name or digest from the linked folder');
+  } finally { f.cleanup(); }
+});
+
+test('M-495: a linked out.log reports none of its target\'s size or time, and is not followed', { skip }, async () => {
+  const { f, run_id, dir, bridge } = await linkedRun();
+  try {
+    fs.rmSync(path.join(dir, 'out.log')); fs.symlinkSync(path.join(bridge, 'hosts.yml'), path.join(dir, 'out.log'));
+    const old = new Date('2001-01-01T00:00:00Z'); fs.utimesSync(path.join(bridge, 'hosts.yml'), old, old);
+    const mine = (await f.call('dot', 'run_follow', {})).runs.find(r => r.run_id === run_id);
+    assert.equal(mine.output_bytes, 0); assert.equal(mine.last_output_age_ms, null);
+    assert.equal((await f.call('dot', 'run_files', { run_id })).output_bytes, 0, 'the run_files reply carries the same view');
+    assert.equal(f.tools.owner.get(run_id).output_bytes, 0);
+    await assert.rejects(f.call('dot', 'run_follow', { run_id, offset: 0 }), error => error.code === 'invalid_path', 'a linked out.log is refused, not followed');
+  } finally { f.cleanup(); }
+});
+
+test('M-028: a manifest.json changed after the run ended is not served as its record', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const file = path.join(f.lent.row(run_id).dir, 'manifest.json');
+    assert.equal(f.tools.owner.get(run_id).manifest.run_id, run_id, 'the bridge\'s own manifest is served');
+    assert.deepEqual(f.tools.runsFor('req_00000001').find(r => r.run_id === run_id).files.map(x => x.path), ['result.json']);
+    const forged = { ...JSON.parse(fs.readFileSync(file, 'utf8')), files: [{ path: 'forged.bin', bytes: 1, sha256: '0'.repeat(64) }], out_log_sha256: '0'.repeat(64) };
+    fs.chmodSync(file, 0o600); fs.writeFileSync(file, JSON.stringify(forged, null, 1));
+    assert.equal(f.tools.owner.get(run_id).manifest, null);
+    const projected = f.tools.runsFor('req_00000001').find(r => r.run_id === run_id);
+    assert.deepEqual(projected.files, []); assert.equal(projected.out_log_sha256, null);
+  } finally { f.cleanup(); }
+});
+
 test('a secret from the environment file never reaches the worker, even split across chunks', { skip }, async () => {
   const f = fixture();
   try {
