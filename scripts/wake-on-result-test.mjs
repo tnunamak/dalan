@@ -496,7 +496,7 @@ test('turning wake off holds a pending wake',async()=>{
 test('wake status is qualified only when the installation is, not merely when the bridge is live',async()=>{
   const {wakeStatus}=await import('../src/wake-cli.mjs');
   const sameUid={live:true,on:true,clarify:false,installation:{paired:true,isolation:'same-uid',qualified:false,
-    qualification:'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'}};
+    qualification:'unqualified: same-UID shared setup (v3:374); a wake for a job given push guidance or a write tool is refused, other wakes run'}};
   const s=wakeStatus({configDir,dataDir},sameUid);
   assert.equal(s.qualified,false); assert.equal(s.installation.qualified,false); assert.equal(s.reason,'installation_unqualified');
   const isolated=wakeStatus({configDir,dataDir},{...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
