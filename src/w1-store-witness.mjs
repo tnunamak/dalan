@@ -184,18 +184,30 @@ export function installStoreWitness(db) {
   // acquisition, the order's admission sequence while the order is still queued and unlinked and the child has
   // just taken the tail (OLD is the counter's last). That window exists only inside the acquiring transaction,
   // which holds the write lock. Backdating, clearing and invented sequences abort on every connection.
+  // R-060: a new tail must also be a value no other row holds. The writers take the tail from a counter they just bumped, so
+  // nobody else has it; a raw move of an old row onto the current tail would duplicate it and is refused.
+  // R-061: the trigger is replaced when its stored definition differs (an older database may hold a version made before
+  // policy_work_orders.service_sequence existed, which aborts pull-order acquisition), not kept by IF NOT EXISTS.
   if(db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='service_sequence'").get()
       && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w1_service_counter'").get()) {
     const admission=db.prepare("SELECT 1 FROM pragma_table_info('policy_work_orders') WHERE name='service_sequence'").get()
       ? `OR (OLD.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1)
           AND EXISTS(SELECT 1 FROM policy_work_orders WHERE request_id=NEW.request_id AND state='queued'
             AND child_request_id IS NULL AND service_sequence=NEW.service_sequence))` : '';
-    db.exec(`CREATE TRIGGER IF NOT EXISTS w1_assignments_service_sequence_forward BEFORE UPDATE OF service_sequence ON assignments
+    db.exec('CREATE INDEX IF NOT EXISTS assignments_w1_service_sequence ON assignments(service_sequence)');
+    const forward=`CREATE TRIGGER w1_assignments_service_sequence_forward BEFORE UPDATE OF service_sequence ON assignments
       WHEN NOT (NEW.service_sequence IS OLD.service_sequence
         OR (NEW.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1)
-          AND (OLD.service_sequence IS NULL OR NEW.service_sequence>OLD.service_sequence))
+          AND (OLD.service_sequence IS NULL OR NEW.service_sequence>OLD.service_sequence)
+          AND NOT EXISTS(SELECT 1 FROM assignments WHERE service_sequence=NEW.service_sequence AND rowid<>OLD.rowid))
         ${admission})
-      BEGIN ${refuse('assignments.service_sequence cannot move back; only a new tail or the order admission sequence is allowed')}; END;`);
+      BEGIN ${refuse('assignments.service_sequence cannot move back; only a new tail or the order admission sequence is allowed')}; END;`;
+    const squash=text=>String(text).replace(/\s+/g,' ').trim();
+    const stored=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='w1_assignments_service_sequence_forward'").get()?.sql;
+    if(stored===undefined||squash(stored)!==squash(forward)) {
+      if(stored!==undefined) db.exec('DROP TRIGGER w1_assignments_service_sequence_forward');
+      db.exec(forward);
+    }
   }
 }
 

@@ -154,13 +154,19 @@ export function poolRoom(store,pool,stops=null) {
   return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool,stops).size);
 }
 
+// R-057 (v3:210, 212; Amendment 1 item 4): the only exemption from the tenant gate is held-work resume: the request's own
+// live claim, lease unexpired, so the same epoch. A charged request that would get a new epoch (requeued after a stop that
+// was not proved, or its lease expired) is a fresh grant and passes the gate; being charged is not an exemption.
+const heldResume=(store,id)=>{
+  const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+  return !!live&&!store.leaseExpired(live);
+};
 // M-410: the tenant gate on its own, enforced regardless of the W1 switch (the K cap stays switch-gated).
-// Held work (a request that already holds a charge) is exempt, exactly as in assertPoolCapacity below.
 export function assertTenantGate(store,id,pool) {
   if(!store.db.isTransaction) throw new Error('pool admission requires a transaction');
   const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
   if(status!=='queued'&&status!=='claimed') return;
-  if(poolCharges(store,pool).has(id)) return;
+  if(status==='claimed'&&heldResume(store,id)) return;
   assertSingleTenant(store,{pool,request_id:id});
 }
 // Lane advice with the switch off: no seat is offered while the tenant condition is unbuilt, else unbounded here.
@@ -173,10 +179,11 @@ export function assertPoolCapacity(store,id,pool,subject,capacity) {
   const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
   // A missing, finished or cancelled request gets its own refusal from the claim path.
   if(status!=='queued'&&status!=='claimed') return;
+  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Only a
+  // same-epoch held resume is exempt (R-057); a charged request that takes a new epoch adds no seat but is still a fresh grant.
+  if(!(status==='claimed'&&heldResume(store,id))) assertSingleTenant(store,{pool,request_id:id});
   const charged=poolCharges(store,pool);
   if(charged.has(id)) return;
-  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Held work returned above.
-  assertSingleTenant(store,{pool,request_id:id});
   const state=readPool(store,pool), total=charged.size;
   if(total<state.cap_k) return;
   // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them

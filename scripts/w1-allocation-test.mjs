@@ -255,3 +255,38 @@ test('HeldAndContendedDerivedFromAllocationState', () => {
     store2.close();
   }
 });
+
+test('ExactRouteDoesNotDiscloseAnotherScopesCharge', () => {
+  // R-035 (v3:210): t2's seat charges 'b-job'. t1 naming that id gets the same
+  // answer as naming an id that does not exist at all, never 'contended'.
+  const store = adapter(); const api = store.open(); const a = fact(), b = fact('t2');
+  api.enqueue(todo('b-job', 'H', 't2')); api.enqueue(todo('a-job', 'H'));
+  eq(take(api, b), 'granted');
+  const named = take(api, a, 'exact', 'b-job'), missing = take(api, a, 'exact', 'no-such-job');
+  eq(named, 'allocation-order');
+  assert.deepEqual(named, missing);
+  assert.equal(count(api, 't1'), 0);
+  store.close();
+});
+
+test('CallerHeldAndContendedFlagsAreOptional', () => {
+  // R-037: the derived flags need not be sent; a caller that stops sending them is still authorized.
+  const store = adapter(); const api = store.open();
+  const {held, contended, ...bare} = fact();
+  api.enqueue(todo('only', 'H'));
+  eq(take(api, bare), 'granted');
+  store.close();
+});
+
+test('ChargedSeatCannotChangeScope', () => {
+  // R-036: a seat's charge always carries that seat's tenant and profile, because reconfiguration
+  // refuses to rebind an occupied seat. So any charge on the caller's seat is a hold, never a capacity report.
+  const store = adapter(); const api = store.open(); const a = fact();
+  api.enqueue(todo('h1', 'H')); api.enqueue(todo('h2', 'H'));
+  eq(take(api, a), 'granted');
+  const rebound = {...settings, seats: [{id: 's1', tenant: 't2', profile: 'p'}, settings.seats[1]]};
+  const witness = api.makeConfigWitness({actor, generation: 1, next: rebound});
+  eq(api.reconfigure({next: rebound, witness}), 'occupied-seat');
+  eq(acquire(api, a), 'hold');
+  store.close();
+});

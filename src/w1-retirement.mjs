@@ -79,6 +79,8 @@ const poolOf=hold=>hold.worker;
 // still charges the lane (chargesWithoutStopProof) and only stop proof or this retirement frees it. It is never requeued.
 const jobOf=(store,id)=>store.db.prepare('SELECT status,cancelled_at,cancelled_reason FROM assignments WHERE request_id=?').get(id)??null;
 const isTerminalCancelled=job=>job?.status==='cancelled';
+// R-055: a job that finished (under a newer epoch) has ended just as a cancelled one has; retirement frees its old hold only.
+const jobEnded=job=>job?.status==='cancelled'||job?.status==='finished';
 // Audit ruling R4 (W1-26, W1-32): the provider physical ceiling is the owner-recorded provider_physical_ceiling in limits.json.
 // W1 v3-silent: a retired charge may still be running and no stop proof will arrive for it, so it counts against the
 // ceiling for good (re-pairing cannot create capacity).
@@ -86,14 +88,25 @@ const retiredStillPossiblyRunning=(store,pool)=>store.db.prepare("SELECT count(*
 // M-106 (v3:228): the latest new relevant observation of the held run after its hold, or null: a call of that claim the bridge
 // refused (fenced_call_refusals, tool calls included), late evidence or a late report of that claim, and an issued credential
 // of its worker that an owner revoked or that expired (tool grants). Reading it never moves the decision cutoff.
+// R-056 (v3:228 "issued bounded mediated credentials"): only a credential issued to this run before its hold counts. A grant
+// made after the hold (the old epoch is already fenced) or an assignment grant scoped to another job is not one, so
+// unrelated grant churn cannot push the cooling floor past the cutoff. A revoke is logged under the public worker name for both
+// the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job, so a revoke counts unless the
+// last grant logged for that tool and worker before it came after the hold.
 function lastObservation(store,review) {
   const now=new Date(store.nowMs()).toISOString();
+  const grantExpiry="COALESCE(g.expires_at,CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.expires_at') END)";
   const rows=store.db.prepare(`SELECT 'fenced_call_refusal' kind,max(last_at) at FROM fenced_call_refusals WHERE request_id=? AND claim_id=?
     UNION ALL SELECT 'late_evidence',max(created_at) FROM late_evidence WHERE request_id=? AND claim_id=?
     UNION ALL SELECT 'late_report',max(created_at) FROM reports WHERE request_id=? AND claim_id=? AND late=1
-    UNION ALL SELECT 'grant_revoked',max(at) FROM tool_registry_log WHERE kind='revoke' AND worker=?
-    UNION ALL SELECT 'grant_expired',max(expires_at) FROM tool_grants WHERE worker IN (?,?) AND expires_at IS NOT NULL AND expires_at<=?`)
-    .all(review.request_id,review.claim_id,review.request_id,review.claim_id,review.request_id,review.claim_id,review.pool,review.pool,`@${review.pool}`,now);
+    UNION ALL SELECT 'grant_revoked',max(r.at) FROM tool_registry_log r WHERE r.kind='revoke' AND r.worker=?
+      AND NOT COALESCE((SELECT julianday(g.at)>julianday(?) FROM tool_registry_log g WHERE g.kind='grant' AND g.tool IS r.tool
+        AND g.worker=r.worker AND g.id<r.id ORDER BY g.id DESC LIMIT 1),0)
+    UNION ALL SELECT 'grant_expired',max(${grantExpiry}) FROM tool_grants g
+      WHERE (g.worker=? OR (g.worker=? AND CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id')=? END))
+        AND julianday(g.granted_at)<=julianday(?) AND ${grantExpiry} IS NOT NULL AND ${grantExpiry}<=?`)
+    .all(review.request_id,review.claim_id,review.request_id,review.claim_id,review.request_id,review.claim_id,
+      review.pool,review.held_at,review.pool,`@${review.pool}`,review.request_id,review.held_at,now);
   let latest=null;
   for(const row of rows) if(row.at&&ms(row.at)>ms(review.held_at)&&(!latest||ms(row.at)>ms(latest.at))) latest={kind:row.kind,at:row.at};
   return latest;
@@ -336,7 +349,7 @@ const publicReview=row=>row&&({...row,audit:row.audit_json?JSON.parse(row.audit_
 function retireHeldCharge(store,hold,actor) {
   const basis=retirementDecisionInTransaction(store,hold,`${actor}: retired_risk_accepted`);
   const id=hold.request_id;
-  if(!isTerminalCancelled(jobOf(store,id))) {
+  if(!jobEnded(jobOf(store,id))) {
     store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,
       `[bridge] retired_risk_accepted: the owner retired held epoch ${hold.epoch} without proof that its run stopped. The job has ended and will not run again; submit a new job for any further work.`,
       store.stamp(),hold.worker);
@@ -346,21 +359,26 @@ function retireHeldCharge(store,hold,actor) {
   }
   store.resolveStopUnprovedInTransaction(id,hold.claim_id,'owner_released',`${actor}: retired_risk_accepted; ${basis}`);
   store.laneFreed();
-  return {request_id:id,status:'cancelled',released:{claim_id:hold.claim_id,epoch:hold.epoch,actor,reason:'retired_risk_accepted'}};
+  return {request_id:id,status:jobOf(store,id)?.status??'cancelled',released:{claim_id:hold.claim_id,epoch:hold.epoch,actor,reason:'retired_risk_accepted'}};
 }
 
 // `dalan retire decide`: one named review, never a batch. Exact replay returns the original decision, with no extra release.
 // issuer: the owner issuer the server derived from the operator key it verified (ownerIssuerFingerprint).
 export function retire(store,reviewId,{actor,generation,issuer}) {
   if(!OWNER_ACTORS.has(actor)) throw refuse('not_owner','Only the bridge owner can retire a held charge.');
-  if(!store.ownerIssuer||issuer!==store.ownerIssuer) throw refuse('issuer_unverified','Only the bridge owner, proved by the operator key, can retire a held charge.');
-  if(typeof reviewId!=='string'||!/^w1rev_[0-9a-f-]{36}$/.test(reviewId)) throw refuse('review_not_found','Name exactly one review ID (dalan retire list).');
+  // R-063 (v3:230 "exact replay reads the original decision"): an already-decided review is read back for an owner actor
+  // before the issuer check, so a key rotation cannot turn a replay into a refusal. Every other path still needs the issuer.
+  const unverified=()=>refuse('issuer_unverified','Only the bridge owner, proved by the operator key, can retire a held charge.');
+  const verified=!!store.ownerIssuer&&issuer===store.ownerIssuer;
+  const named=typeof reviewId==='string'&&/^w1rev_[0-9a-f-]{36}$/.test(reviewId);
+  if(!named) throw verified?refuse('review_not_found','Name exactly one review ID (dalan retire list).'):unverified();
   if(!Number.isSafeInteger(generation)) throw new Error('retire decide requires --generation');
   try {
     return store.transaction(()=>{
       const review=store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(reviewId);
+      if(review?.state==='retired_risk_accepted') return {replay:true,review:publicReview(review)};
+      if(!verified) throw unverified();
       if(!review) throw refuse('review_not_found',`No review ${reviewId}.`);
-      if(review.state==='retired_risk_accepted') return {replay:true,review:publicReview(review)};
       if(review.state==='retained') throw refuse('review_retained',`Review ${reviewId} was retained (${review.reason}). Open a linked re-review to try again.`,{review_id:reviewId});
       const hold=store.stopUnprovedHold(review.request_id,review.claim_id);
       if(!hold||hold.held_at!==review.held_at) throw refuse('charge_not_held','That charge is no longer held, so there is nothing to retire.',{review_id:reviewId});

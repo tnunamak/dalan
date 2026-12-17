@@ -223,3 +223,41 @@ test('service_sequence only moves to a new tail or the order admission sequence'
   assert.ok(seq('child')>tail,'requeue takes a new tail');
   refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',admission,'child');
 });
+
+// R-060 (v3:210, 240): a raw move of an old row onto the current tail would duplicate the tail sequence and reorder the queue.
+test('service_sequence: an old row cannot be moved onto the sequence the tail row already holds', ()=>{
+  const {s}=fixture();
+  submit(s,'first'); submit(s,'second'); submit(s,'third');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),tail=seq('third');
+  refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',tail,'first');
+  assert.equal(seq('first'),first,'nothing moved');
+  assert.equal(new Set(['first','second','third'].map(seq)).size,3,'sequences stay unique');
+  // The writers still take a fresh tail: a claim and return to queued works as before.
+  claim(s,'first','acq-first');
+  s.db.prepare("UPDATE assignments SET status='queued' WHERE request_id='first'").run();
+  assert.ok(seq('first')>tail,'requeue takes a new tail');
+});
+
+// R-061: an older database that holds the admission-less trigger gets the current one when the Store opens, once.
+test('the service_sequence trigger is replaced when its stored definition differs, and left alone otherwise', ()=>{
+  const {s,file}=fixture();
+  s.db.close();
+  const old=raw(file);
+  const name='w1_assignments_service_sequence_forward';
+  const sqlOf=db=>db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name)?.sql;
+  const current=sqlOf(old);
+  assert.match(current,/policy_work_orders/,'the current trigger knows the order admission sequence');
+  old.exec(`DROP TRIGGER ${name}; CREATE TRIGGER ${name} BEFORE UPDATE OF service_sequence ON assignments
+    WHEN NOT (NEW.service_sequence IS OLD.service_sequence OR NEW.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1))
+    BEGIN SELECT RAISE(ABORT,'old trigger'); END;`);
+  assert.doesNotMatch(sqlOf(old),/policy_work_orders/);
+  old.close();
+  const reopened=new Store(file,{now:()=>Date.parse('2026-12-14T00:00:00.000Z'),capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
+  assert.equal(sqlOf(reopened.db),current,'the stale trigger was replaced by the current definition');
+  reopened.db.close();
+  const again=raw(file); const before=sqlOf(again); again.close();
+  const third=new Store(file,{now:()=>Date.parse('2026-12-14T00:00:00.000Z'),capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
+  assert.equal(sqlOf(third.db),before,'an up-to-date trigger is not touched');
+  third.db.close();
+});

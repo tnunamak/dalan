@@ -544,3 +544,68 @@ test('M-347: an older database gains next_owner and issuer, and its open reviews
   again.s.db.close();
   assert.equal(review(fixture({file}).s,'a').next_owner,'owner','opening it again changes nothing');
 });
+
+// R-055 (v3:226): a held charge whose job later finished (under a newer epoch) is already ended. Retirement frees only the old
+// hold; it must not try to cancel a finished job, which throws and rolls the whole retirement back.
+test('R-055: retiring the old hold of a job that already finished frees the lane and leaves the job finished', ()=>{
+  const {s,clock}=fixture();
+  held(s,clock,'a'); enable(s); clock.now+=HOUR;
+  s.db.prepare("UPDATE assignments SET status='finished' WHERE request_id='a'").run();
+  const out=decide(s,review(s,'a').review_id);
+  assert.equal(out.review.state,'retired_risk_accepted');
+  assert.equal(out.released.status,'finished','the job keeps its end; it is not cancelled');
+  assert.equal(status(s,'a'),'finished');
+  assert.equal(hold(s,'a').resolution,'owner_released'); assert.equal(lane(s),3,'the lane is freed');
+  assert.equal(s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='a' AND type='cancelled'").get().n,0);
+});
+
+const scoped=pool=>'@'+pool; // an assignment-scoped grant row is keyed '@<worker>'
+// R-056 (v3:228): only a credential issued to the held run before its hold restarts cooling.
+test('R-056: grant churn after the hold, or of another job, does not extend the cooling floor', ()=>{
+  const {s,clock}=fixture();
+  held(s,clock,'a'); enable(s);
+  const heldAt=Date.parse(hold(s,'a').held_at),iso=ms=>new Date(ms).toISOString();
+  const tool=name=>s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES(?,?,?,'write',?,?,1,?)")
+    .run(name,'fixture tool','{}',JSON.stringify({kind:'http'}),'0'.repeat(64),s.stamp());
+  const log=(kind,name,at)=>s.db.prepare("INSERT INTO tool_registry_log(at,kind,tool,worker,outcome) VALUES(?,?,?,'dot','ok')").run(iso(at),kind,name);
+  // A grant made after the hold and revoked at +20 min; a worker grant made after the hold that expired at +20 min;
+  // and an assignment grant of another job that expired at +20 min.
+  tool('later_tool'); log('grant','later_tool',heldAt+5*MIN); log('revoke','later_tool',heldAt+20*MIN);
+  tool('later_expiring');
+  s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,?,NULL)').run('later_expiring','dot',iso(heldAt+5*MIN),iso(heldAt+20*MIN));
+  tool('other_job');
+  s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,?)')
+    .run('other_job',scoped('dot'),iso(heldAt-5*MIN),JSON.stringify({request_id:'someone-else',expires_at:iso(heldAt+20*MIN)}));
+  clock.now=heldAt+31*MIN;
+  const out=decide(s,review(s,'a').review_id);
+  assert.equal(out.review.state,'retired_risk_accepted','cooling ran from the hold only');
+  assert.equal(out.review.audit.last_observation,null);
+});
+
+test('R-056: a credential issued before the hold that expires after it still restarts cooling, in either grant form', ()=>{
+  const {s,clock}=fixture();
+  held(s,clock,'a'); enable(s);
+  const heldAt=Date.parse(hold(s,'a').held_at),iso=ms=>new Date(ms).toISOString();
+  s.db.prepare("INSERT INTO registered_tools(name,description,input_schema,class,handler,schema_hash,enabled,created_at) VALUES('job_tool','t','{}','write',?,?,1,?)")
+    .run(JSON.stringify({kind:'http'}),'0'.repeat(64),s.stamp());
+  s.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,?)')
+    .run('job_tool',scoped('dot'),iso(heldAt-5*MIN),JSON.stringify({request_id:'a',expires_at:iso(heldAt+20*MIN)}));
+  clock.now=heldAt+31*MIN;
+  assert.equal(typed(()=>decide(s,review(s,'a').review_id)),'cooling','the job-scoped credential expired 11 minutes ago');
+  clock.now=heldAt+51*MIN;
+  assert.equal(decide(s,review(s,'a').review_id).review.audit.last_observation.kind,'grant_expired');
+});
+
+// R-063 (v3:230): an exact replay reads the original decision, even when the issuer no longer verifies.
+test('R-063: an exact replay of a decided retirement is returned after the operator key changed; a new decision still needs the issuer', ()=>{
+  const {s,clock}=fixture();
+  held(s,clock,'a'); held(s,clock,'b'); enable(s,{allowance_per_24h:2}); clock.now+=HOUR;
+  const a=review(s,'a').review_id,b=review(s,'b').review_id;
+  const first=decide(s,a);
+  s.ownerIssuer=ownerIssuerFingerprint('rotated-operator-key');
+  const again=decide(s,a,1,ISSUER);
+  assert.equal(again.replay,true); assert.equal(again.review.decided_at,first.review.decided_at);
+  assert.equal(typed(()=>s.retire(a,{actor:'worker:local-principal',generation:1,issuer:ISSUER})),'not_owner','a replay still needs an owner actor');
+  assert.equal(typed(()=>decide(s,b,1,ISSUER)),'issuer_unverified','an undecided review is not decided on the stale issuer');
+  assert.equal(hold(s,'b').resolved_at,null);
+});

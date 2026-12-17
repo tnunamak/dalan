@@ -39,8 +39,8 @@ function boundFact(s, f) {
     'held', 'contended', 'exchangeId', 'exchangeEpoch']) ||
     !label(f.tenant) || !label(f.profile) || !label(f.seat) ||
     f.actor !== `actor-${f.tenant}` ||
-    f.configGeneration !== s.configGeneration || f.authorized !== true || f.qualified !== true ||
-    typeof f.held !== 'boolean' || typeof f.contended !== 'boolean') return null;
+    f.configGeneration !== s.configGeneration || f.authorized !== true || f.qualified !== true) return null;
+  // held/contended are accepted for older callers but never read: acquireIn derives both from allocation state.
   const seat = s.config.seats.find(x => x.id === f.seat && x.tenant === f.tenant && x.profile === f.profile);
   return seat && {seat, domain: key(s.config.pool, f.tenant, f.profile)};
 }
@@ -104,8 +104,10 @@ function acquireIn(s, command, pageSize) {
   // hold = this seat/scope already charges a row; contended = the exact
   // target is already charged by another seat (allocation_contended).
   if (s.charges.some(x => x.seat === f.seat && forScope(x, f))) return result('hold');
+  // Only a charge inside the caller's own scope can contend: naming another tenant's charged job must look the same as
+  // naming any other job outside this domain (v3:210: no disclosure of another request), so it falls through to the order.
   if (command.route === 'exact' &&
-      s.charges.some(x => x.id === command.exact && x.seat !== f.seat)) return result('contended');
+      s.charges.some(x => x.id === command.exact && x.seat !== f.seat && forScope(x, f))) return result('contended');
   let exchange;
   if (command.route === 'exchange') {
     exchange = s.releases.find(x => sameHeld(x, f, f.exchangeId, f.exchangeEpoch) && !x.exchanged &&

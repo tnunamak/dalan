@@ -96,3 +96,23 @@ test('W1ExposedEarlierEpochNeverReissuesEffect', async t => {
     });
   }
 });
+
+test('UnmarkedChargeLeavesOnlyBySealedUnexposedProof', () => {
+  // R-049 (v3:222): a registration whose start window closed unmarked must not hold capacity forever.
+  const store=createW1DisclosureFixture({enabled:true,capacity:1}), ctl=store.open();
+  const a=identity(1), b=identity(2); // fixture-fast: startBy = 30_000
+  expect(ctl.register(a,0),'held');
+  expect(ctl.register(b,0),'capacity');
+  // Before the window closes the charge may still be marked, so no proof releases it.
+  expect(ctl.release(exact(a),proof(a,29_999)),'retained');
+  // A stop proof, a weaker kind or unknown effects never stand in for qualified no-start.
+  expect(ctl.release(exact(a),proof(a,30_000,{kind:'qualified-stopped',effects:'reconciled'})),'retained');
+  expect(ctl.release(exact(a),proof(a,30_000,{effects:'unknown'})),'retained');
+  expect(ctl.release(exact(a),{kind:'unpublished'}),'retained');
+  expect(ctl.mark(exact(a),30_000),'withheld');
+  expect(ctl.release(exact(a),proof(a,30_000)),'released');
+  assert.equal(ctl.observe().charges[0].stopEvidence,'qualified-no-start');
+  expect(ctl.register(b,30_001),'held');
+  expect(ctl.mark(exact(a),30_001),'stale');
+  store.open();
+});

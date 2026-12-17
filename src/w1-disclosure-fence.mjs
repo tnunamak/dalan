@@ -1,4 +1,4 @@
-import {reduceW1FixtureDebt,sameW1FixtureAttempt} from './w1-debt-retirement.mjs';
+import {reduceW1FixtureDebt,sameW1FixtureAttempt,validW1FixtureRetirementPolicy} from './w1-debt-retirement.mjs';
 
 // Disabled unimported plan fixture: the writer and time are synthetic, and
 // there is no transport, tool, host, product Store or actual seat integration.
@@ -20,9 +20,12 @@ function qualifiesRelease(charge, proof) {
 
 export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={}}={}) {
   if (enabled!==true) return {status:'disabled'};
+  // R-047: the window and the physical ceiling reach the reducer; an invalid one is refused here, never defaulted there.
   const policy={enabled:retirement.enabled===true,allowance:retirement.allowance??0,
-    coolingMs:retirement.coolingMs??0,reviewMs:retirement.reviewMs??1};
-  if (!Number.isSafeInteger(capacity) || capacity<1 || capacity>32 ||
+    coolingMs:retirement.coolingMs??0,reviewMs:retirement.reviewMs??1,
+    ...(retirement.windowMs!==undefined&&{windowMs:retirement.windowMs}),
+    ...(retirement.physicalCeiling!==undefined&&{physicalCeiling:retirement.physicalCeiling})};
+  if (!validW1FixtureRetirementPolicy(policy) ||!Number.isSafeInteger(capacity) || capacity<1 || capacity>32 ||
     !Number.isSafeInteger(policy.allowance) || policy.allowance<0 || policy.allowance>capacity ||
     !time(policy.coolingMs) || !time(policy.reviewMs) || policy.reviewMs===0) throw new Error('invalid fixture policy');
   let ledger={charges:[],reviews:[],retirements:[],retirement:policy};
@@ -43,7 +46,8 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
       if(s.charges.filter(r=>r.accounting==='charged').length>=capacity ||
         s.charges.some(r=>r.accounting==='charged' && r.pool===x.pool && r.seat===x.seat)) return status('capacity');
       s.charges.push({...x,at,startBy:at+startWindows[x.profile],markerAt:null,
-        lastObservation:at,accounting:'charged',stopEvidence:'unknown',terminal:null});
+        lastObservation:at,accounting:'charged',stopEvidence:'unknown',terminal:null,
+        fencedAt:null,effects:'unknown',effectsAt:null});
       return status('held');
     }),
     mark:(exact,at,fault)=>change(s=>{
@@ -63,7 +67,11 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
     release:(exact,proof)=>change(s=>{
       const x=find(s,exact);
       if(!x || x.accounting!=='charged') return status('retained');
-      if (x.markerAt!==null && qualifiesRelease(x,proof)) {
+      // R-049 (v3:222): a charge never marked can be released once its start window has closed (mark is withheld from
+      // startBy on, so no disclosure or effect can follow) and a qualified observer proves no start, later than every
+      // observation. Before startBy it can still be marked, so it is retained.
+      const sealedUnexposed=x.markerAt===null && proof?.kind==='qualified-no-start' && time(x.startBy) && proof.observedAt>=x.startBy;
+      if ((x.markerAt!==null || sealedUnexposed) && qualifiesRelease(x,proof)) {
         x.stopEvidence=proof.kind;
         x.accounting='proved-released';
       } else return status('retained');
@@ -81,6 +89,20 @@ export function createW1DisclosureFixture({enabled=false,capacity=1,retirement={
       if(!x || !x.terminal || !time(at) || at<x.lastObservation || x.accounting!=='charged') return status('stale');
       x.lastObservation=at;
       return status('observation-recorded');
+    }),
+    // R-045 (v3:228): the old epoch's mediated credentials were revoked/fenced, and the effects it may have had were
+    // reconciled after the latest observation. Retirement reads these ledger facts; the caller cannot assert them.
+    fence:(exact,at)=>change(s=>{
+      const x=find(s,exact);
+      if(!x || x.accounting!=='charged' || !time(at) || at<x.at) return status('stale');
+      if(x.fencedAt===null) x.fencedAt=at;
+      return status('fenced');
+    }),
+    reconcileEffects:(exact,at,effects)=>change(s=>{
+      const x=find(s,exact);
+      if(!x || x.accounting!=='charged' || !time(at) || at<x.lastObservation || !['none','reconciled'].includes(effects)) return status('stale');
+      x.effects=effects; x.effectsAt=at;
+      return status('effects-recorded');
     }),
     review:event=>change(s=>reduceW1FixtureDebt(s,event)),
   });
