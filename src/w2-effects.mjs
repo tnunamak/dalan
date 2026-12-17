@@ -424,6 +424,16 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     }
     if(refusal) return false;
     const current=row(effectKey), n=attemptsOf(current)+1;
+    // M-083: scheduling checked the route share before any of these retries had started, so recheck started
+    // retries (n>=2) at start time; otherwise four retries scheduled together all start inside the window.
+    if(n>=2) {
+      const since=now-(current.action_kind==='continue'?W2_LIMITS.continue.windowMs:ATTENTION_WINDOW_MS);
+      const routeRetries=db.prepare('SELECT count(*) n FROM w2_attempts WHERE binding_id=? AND n>=2 AND started_ms>?').get(current.binding_id,since).n;
+      if(routeRetries>=ROUTE_RETRIES_PER_WINDOW) {
+        db.prepare("UPDATE w2_effects SET reason='retry_route_limit',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
+        return false;
+      }
+    }
     db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
     const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
     if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);

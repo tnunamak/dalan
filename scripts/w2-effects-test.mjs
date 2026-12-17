@@ -345,3 +345,21 @@ test('one clock rule: gates judge wall time, the ledger clock judges the effect,
   // fall-back to the wall clock (Date.now) when it is omitted.
   assert.throws(()=>tx(()=>w2EffectFence(db,{installationId:'inst-1',incarnation:1})),/w2_ledger_time_required/);
 });
+
+test('a route starts at most ROUTE_RETRIES_PER_WINDOW retries in the window, even when all were scheduled together (M-083)', t => {
+  const {db,effects,state,tx,reserve}=ledger(t);
+  const keys=[];
+  for(let job=1;job<=4;job++) {
+    const r=reserve({job}); assert.equal(r.state,'reserved'); keys.push(r.effectKey);
+    assert.equal(effects.markSending(r.effectKey),true);
+    assert.equal(effects.transition(r.effectKey,'sending','rejected_before_accept','preaccept_rejected:host'),true);
+  }
+  // Each schedule sees zero started retries, so all four retries are scheduled together.
+  for(const key of keys) assert.equal(tx(()=>effects.retry(key)).ok,true);
+  state.now+=5000; // the retry backoff
+  const fences=keys.map((key,i)=>reserve({job:i+1,fenced:true}).fence);
+  for(let i=0;i<3;i++) assert.equal(effects.markSending(keys[i],{fence:fences[i]}),true);
+  assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'the fourth retry start in the window is refused');
+  assert.deepEqual([effects.get(keys[3]).state,effects.get(keys[3]).reason],['reserved','retry_route_limit']);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts WHERE n>=2').get().n,3);
+});
