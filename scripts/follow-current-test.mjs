@@ -29,6 +29,10 @@ try {
     argv: ['status', '--', '--home', "the owner's local check"] }),
   fs.realpathSync(target), 'positional --home must not prevent following current');
   assert.equal(followTarget({ ownBin, env: local, argv: ['status'] }), fs.realpathSync(otherTarget));
+  assert.equal(followTarget({ ownBin, env, argv: ['--home', home, 'status'] }), fs.realpathSync(target),
+    'explicit --home equal to the selected home still follows current');
+  assert.equal(followTarget({ ownBin, env: local, argv: [`--home=${otherHome}`, 'status'] }), fs.realpathSync(otherTarget),
+    'explicit --home equal to the default home still follows current');
 
   // The chosen pointer exists but has no entry. A healthy package in another recorded home must not be used.
   fs.unlinkSync(target);
@@ -40,7 +44,7 @@ try {
       return true;
     });
   }
-  for (const argv of [['--version'], ['--help'], ['status', '--help'], ['doctor', '--readiness'], ['service', '--help'], ['setup', '--help']]) {
+  for (const argv of [['--version'], ['--help'], ['status', '--help'], ['doctor', '--readiness'], ['--json', 'doctor'], ['service', '--help'], ['setup', '--help']]) {
     assert.equal(followTarget({ ownBin, env, argv }), null, `broken current must leave ${argv.join(' ')} usable`);
   }
   assert.equal(followTarget({ ownBin, env,

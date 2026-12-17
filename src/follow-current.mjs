@@ -15,14 +15,30 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   if (env.DALAN_NO_FOLLOW === '1' || env.DALAN_FOLLOWED === '1') return null;
   const separator = argv.indexOf('--');
   const options = separator === -1 ? argv : argv.slice(0, separator);
-  if (options.some(arg => arg === '--home' || arg.startsWith('--home='))) return null;
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
   if (!home) return null;
+  // An explicit --home naming the selected (default) home still follows current; only a different home stays in this package.
+  let explicitHome;
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === '--home') explicitHome = options[i + 1] ?? '';
+    else if (options[i].startsWith('--home=')) explicitHome = options[i].slice('--home='.length);
+  }
+  if (explicitHome !== undefined) {
+    const named = explicitHome ? (real(path.resolve(explicitHome)) ?? path.resolve(explicitHome)) : null;
+    if (named !== (real(home) ?? path.resolve(home))) return null;
+  }
   const current = path.join(home, 'current');
   const currentBin = path.join(current, 'bin', 'dalan.mjs');
   // Repair and identification commands run this copy when the pointer is broken, so they stay usable to fix it.
-  const repair = ['--help', '-h', 'help', '--version', '-v', 'doctor', 'service', 'setup'].includes(argv[0])
-    || (argv.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
+  // Scan past global options (e.g. `dalan --json doctor`) for the command word.
+  let command = null;
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === '--home') { i++; continue; }
+    if (!options[i].startsWith('-')) { command = options[i]; break; }
+  }
+  const repair = ['help', 'doctor', 'service', 'setup'].includes(command)
+    || options.some(arg => ['--help', '-h', '--version', '-v'].includes(arg))
+    || (options.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
   const fail = () => {
     if (repair) return null;
     throw Object.assign(new Error(`The service’s current CLI cannot be read at ${JSON.stringify(currentBin)}. ${recovery}`), { code: 'DALAN_CURRENT_UNAVAILABLE' });
@@ -43,7 +59,9 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
 // Runs the other package with the same arguments and exits with its status. Never returns.
 export function handOver(target, { argv = process.argv.slice(2), env = process.env } = {}) {
   const child = spawn(process.execPath, [target, ...argv], { stdio: 'inherit', env: { ...env, DALAN_FOLLOWED: '1' } });
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+  // The child shares this process group, so terminal signals already reach it directly; forwarding would deliver
+  // Ctrl-C twice. Swallow them here and mirror the child's exit below instead.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {});
   child.on('error', error => { process.stderr.write(`dalan: could not run the selected service CLI at ${JSON.stringify(target)} (${error.message}). ${recovery}\n`); process.exit(1); });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exit(code ?? 1); });
 }
