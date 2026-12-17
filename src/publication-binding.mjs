@@ -53,7 +53,8 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
 }
 // What must still be true when the same publication is reserved again (the draft after the branch, or a run after a crash): the
 // forge instance, both repositories and their owners by ID (a rename keeps them, a deleted and recreated repository does not), the
-// base ref and commit, the policy revision, the base_advance mode, the publisher principal and credential, the audience
+// base ref and commit, the policy revision, the base_advance mode, the publisher principal (not its credential: rotating the
+// credential under the same principal is not a change of publisher, W3-10), the audience
 // visibility and the qualification receipt (v3:593: recheck visibility/protection and qualification at every effect).
 // Returns the names that differ.
 export function bindingMismatch(stored, fresh) {
@@ -62,7 +63,6 @@ export function bindingMismatch(stored, fresh) {
     ['forge', stored.forge, fresh.forge], ['base', stored.base, fresh.base], ['head', stored.head, fresh.head],
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
-    ['publisher.credential_id', stored.publisher?.credential_id, fresh.publisher?.credential_id],
     ['audience.visibility', stored.audience?.visibility, fresh.audience?.visibility],
     ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
