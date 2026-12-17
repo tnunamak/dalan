@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { Store } from '../src/store.mjs';
-import { BATCH_SLOT_DECISION_MS } from '../src/w4-batch-slot.mjs';
+import { BATCH_SLOT_DECISION_MS, decideDueBatchSlot } from '../src/w4-batch-slot.mjs';
 
 const subject = 'local-principal', worker = 'dot', claimant = 'batch-fixture';
 const start = Date.parse('2026-11-27T00:00:00Z');
@@ -103,5 +103,45 @@ test('a due slot whose records disagree ends as batch_slot_unreconciled, never a
   assert.equal(store.settlement.drain().status, 'verified');
   assert.deepEqual(slots(store).map(row => [row.request_id, row.outcome]), [['u1', 'batch_slot_unreconciled'], ['u2', 'batch_slot_unreconciled']]);
   assert.equal(JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value).settlement.sealed, false, 'an unreconciled slot is not fenced by guess');
+  store.db.close();
+});
+
+test('M-379: sealing for one due slot does not cancel a pending sibling that has a claim', async () => {
+  const { store, clock } = fixture(['u1', 'u2'], { capacity: 10 });
+  await store.claimBatch(batch('sibling', 2), take(store));
+  const [{ key, value }] = plans(store), plan = JSON.parse(value);
+  plan.settlement.sealed = false;
+  plan.settlement.slots = [{ slot: 0, request_id: 'u1', status: 'pending' }, { slot: 1, request_id: 'u2', status: 'pending' }];
+  store.db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan), key);
+  store.db.exec("UPDATE settlement_envelopes SET state='open', outcome=NULL, settled_at=NULL WHERE kind='batch_slot'");
+  store.db.prepare("UPDATE claims SET acquisition_id='not-the-slot-token' WHERE request_id='u1'").run();
+  clock.now += BATCH_SLOT_DECISION_MS + 10_000;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.deepEqual(slots(store).map(row => [row.request_id, row.outcome]), [['u1', 'cancelled'], ['u2', 'batch_slot_unreconciled']]);
+  assert.equal(JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value).settlement.sealed, true);
+  store.db.close();
+});
+
+test('M-381b: slot numbers above 7 / not equal to array position still resolve from the stored plan', async () => {
+  const { store } = fixture(['u1', 'u2'], { capacity: 10 });
+  const digest = 'a'.repeat(64), key = `claim_batch_v1_${digest}`;
+  const plan = { settlement: { sealed: false, slots: [{ slot: 10, request_id: 'u2', status: 'pending' }, { slot: 9, request_id: 'u1', status: 'pending' }] } };
+  store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key, JSON.stringify(plan));
+  assert.deepEqual(decideDueBatchSlot(store, { obligation_id: `${digest}_9`, request_id: 'u1' }), { outcome: 'cancelled' });
+  const after = JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
+  assert.equal(after.settlement.sealed, true);
+  assert.deepEqual(after.settlement.slots.map(slot => slot.status), ['not_granted', 'not_granted']);
+  store.db.close();
+});
+
+test('M-381a: batch slot due uses the authority wall sample, not the elapsed record clock', async () => {
+  const { store } = fixture(['w1'], { capacity: 10 });
+  store.settlement.admissionWall = () => start + 123_456;
+  let due;
+  await store.claimBatch(batch('wall', 1), (id, acquisitionId, mode) => {
+    due = store.db.prepare("SELECT due_ms FROM settlement_envelopes WHERE kind='batch_slot'").get().due_ms;
+    return take(store)(id, acquisitionId, mode);
+  });
+  assert.equal(due, start + 123_456 + BATCH_SLOT_DECISION_MS);
   store.db.close();
 });

@@ -43,7 +43,7 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
     const held = db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE relationship=? AND state IN ('open','isolated')").get(relationship).n;
     if (held + count > capR) throw refuseFull(`This batch needs ${count} settlement slots in one worker relationship, which has ${Math.max(0, capR - held)} of ${capR} free. No slot was reserved.`, { scope: 'relationship' });
   }
-  const due = store.nowMs() + BATCH_SLOT_DECISION_MS;
+  const due = (store.settlement.admissionWall ? store.settlement.admissionWall('admits no new batch slot until it is') : store.nowMs()) + BATCH_SLOT_DECISION_MS;
   return pending.map(slot => store.settlement.reserveObligationInTransaction({
     kind: 'batch_slot', obligationId: slotObligation(digest, slot.slot), requestId: slot.request_id, dueMs: due }));
 }
@@ -54,18 +54,19 @@ const outcomeOf = slot => slot?.status === 'granted' ? 'finished' : 'cancelled';
 export function settleBatchSlotsInTransaction(store, key, plan) {
   if (!plan?.settlement?.sealed || !key.startsWith(PLAN_PREFIX)) return;
   const digest = key.slice(PLAN_PREFIX.length);
-  for (const slot of plan.settlement.slots) store.settlement.settleObligationInTransaction('batch_slot', slotObligation(digest, slot.slot), outcomeOf(slot));
+  for (const slot of plan.settlement.slots) if (slot.status !== 'pending') store.settlement.settleObligationInTransaction('batch_slot', slotObligation(digest, slot.slot), outcomeOf(slot));
 }
 
 // The drain's decision for a due slot, inside the drain's per-row savepoint.
 export function decideDueBatchSlot(store, envelope) {
   const db = store.db;
-  const match = /^([0-9a-f]{64})_([0-7])$/.exec(envelope.obligation_id);
+  const match = /^([0-9a-f]{64})_(\d+)$/.exec(envelope.obligation_id);
   if (!match) return { outcome: 'batch_slot_unreconciled' };
   const [, digest, index] = match, key = PLAN_PREFIX + digest;
   let plan;
   try { plan = JSON.parse(db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value ?? 'null'); } catch { plan = null; }
-  const slot = plan?.settlement?.slots?.[Number(index)];
+  const matches = (plan?.settlement?.slots ?? []).filter(item => item.slot === Number(index));
+  const slot = matches.length === 1 ? matches[0] : null;
   if (!slot || (slot.request_id ?? null) !== envelope.request_id) return { outcome: 'batch_slot_unreconciled' };
   const claimed = !!db.prepare('SELECT 1 FROM claims WHERE request_id=? AND acquisition_id=?').get(envelope.request_id, slotAcquisition(digest, slot.slot));
   if (slot.status === 'granted') return { outcome: 'finished' };
@@ -74,7 +75,13 @@ export function decideDueBatchSlot(store, envelope) {
   if (slot.status === 'not_granted') return { outcome: 'cancelled' };
   if (plan.settlement.sealed) return { outcome: 'batch_slot_unreconciled' };
   // Pending, unsealed, and no claim under its token: seal the plan here. From this commit on no grant of this plan can commit.
-  plan.settlement.slots = plan.settlement.slots.map(item => item.status !== 'pending' ? item : { ...item, status: 'not_granted', reason: 'settlement_deadline' });
+  plan.settlement.slots = plan.settlement.slots.map(item => {
+    if (item.status !== 'pending') return item;
+    // A pending sibling with a claim under its own token is not proved uncommitted by sealing: leave it
+    // pending (and its envelope open) so its own drain ends it batch_slot_unreconciled, not cancelled.
+    const siblingClaimed = !!db.prepare('SELECT 1 FROM claims WHERE request_id=? AND acquisition_id=?').get(item.request_id, slotAcquisition(digest, item.slot));
+    return siblingClaimed ? item : { ...item, status: 'not_granted', reason: 'settlement_deadline' };
+  });
   plan.settlement.sealed = true;
   db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan), key);
   settleBatchSlotsInTransaction(store, key, plan);

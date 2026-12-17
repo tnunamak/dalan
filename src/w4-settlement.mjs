@@ -378,6 +378,9 @@ export function createSettlement(store, options = {}) {
   return {
     config: cfg,
     gate,
+    // The authority wall sample for a new deadline (reserveInTransaction's clock), for other obligation
+    // kinds; unarmed (library use, no drain yet) falls back to the record clock.
+    admissionWall: what => armed ? clock.admissionWall(what) : store.nowMs(),
     // Called inside the admitting transaction, after the assignment row exists and before any receipt.
     reserveInTransaction(requestId) {
       if (!db.isTransaction) throw new Error('transaction_required');
