@@ -10,7 +10,7 @@ import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuati
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,repairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,parseQuietIntervals,presenceSourceQualified,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
-import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,w24Receipt} from './w2-route-qualification.mjs';
+import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,describeW24Receipts,isW24Refusal,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,recordW24Receipt,w24Receipt} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -213,9 +213,11 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const result=tx(()=>{
       for(const route of clarify?[MASTER_ROUTE,CLARIFY_ROUTE]:[MASTER_ROUTE]) {
         const checked=qualification(route,inst);
-        // v3:60: no recorded W2.4 pass for host receipt, installation and quiet hours refuses every binding by that reason.
+        // v3:60: no counting W2.4 pass for host receipt, installation and quiet hours refuses every binding by that reason.
         if(!checked.ok) return {...checked,fix:checked.detail===W24_RECEIPT_MISSING
-          ?'No W2.4 pass is recorded on this bridge for host receipt, installation and quiet hours. Results and questions wait in the inbox: run dalan inbox.'
+          ?'No W2.4 pass is recorded on this bridge for host receipt, installation and quiet hours. Record each with dalan wake w24 record PART --evidence REF. Results and questions wait in the inbox: run dalan inbox.'
+          :isW24Refusal(checked.detail)
+          ?'A W2.4 pass recorded here was made under another release or host-receipt protocol. Record it again with dalan wake w24 record PART --evidence REF. Results and questions wait in the inbox: run dalan inbox.'
           :'This exact route is not qualified. Results and questions wait in the inbox: run dalan inbox.'};
       }
       effects.bind({owner:W2_OWNER,kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
@@ -235,13 +237,21 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return {ok:true,...status()};
   }
 
+  /** `dalan wake w24 record PART --evidence REF`: the owner records that one part passed its W2.4 rows. The record is bound to
+   *  this bridge's running release and host-receipt protocol; the caller cannot name other versions. */
+  function w24Record({part,evidenceRef}={}) {
+    try { const w24=tx(()=>recordW24Receipt(db,{part,evidenceRef,now:clock()})); return {ok:true,recorded:w24.parts.find(p=>p.part===part),w24}; }
+    catch(error) { return {ok:false,reason:'w24_record_invalid',detail:error.message}; }
+  }
+  const w24Status=()=>describeW24Receipts(db);
+
   function status() {
     const inst=describeInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS});
     const p=currentOwnerPolicy(db,W2_OWNER), l=live();
     return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
       ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
       policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired}:null,
-      ledger:effects.status(W2_OWNER)};
+      w24:w24Status(),ledger:effects.status(W2_OWNER)};
   }
 
   /** The resume destination's runner (it passes `runnerClaims`). `effectId` is the destination's [request_id, item id];
@@ -313,5 +323,5 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   const used=requestId=>tx(()=>markContinuationUsed(db,effects,{requestId}));
-  return {live,isOn,parts,pair,depair,policy,present,on,off,status,deliver,reconcile,used,effects};
+  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,reconcile,used,effects};
 }
