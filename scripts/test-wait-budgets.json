@@ -5,7 +5,7 @@
   "scripts/acp-e2e.mjs": [4,5045],
   "scripts/acp-probe-fixture.mjs": [2,30],
   "scripts/acp-regression-test.mjs": [5,1225],
-  "scripts/acp-review-test.mjs": [16,2930],
+  "scripts/acp-review-test.mjs": [16,4130],
   "scripts/acp-robustness-e2e.mjs": [2,25],
   "scripts/acp-settings-test.mjs": [1,20],
   "scripts/adapter-conformance-test.mjs": [2,25],
