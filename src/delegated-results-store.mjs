@@ -143,16 +143,26 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   const frozen=readFrozenRequirements(db,requestId);
   if(typeof replay?.attachmentSet==='string')
     fields._busy_finish_replay={version:1,attachment_set:replay.attachmentSet,outcome:replay.outcome};
-  if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
+  // The owner check runs on a candidate (Amendment 3 item 4). Without a sealed
+  // change, or with a candidate known not to have materialized, there is
+  // nothing to check: settle here as typed not_run, never as pending.
+  const unmaterialized=candidateDigest&&materializedCandidate&&materializedCandidate.state!=='materialized'
+    ? materializedCandidate.reason??'candidate_materialization_failed' : null;
+  const checkable=!!frozen&&!!candidateDigest&&!unmaterialized;
+  if(checkable) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
+  else if(frozen&&unmaterialized) fields.verification={...fields.verification,state:'not_run',reason:unmaterialized};
   // A job that sealed no change has nothing for any plan to check. Say so,
   // rather than blaming a missing owner plan that may well exist (Amendment 3).
-  else if(!candidateDigest&&(!implementation||noChange))
+  else if(!candidateDigest&&(!implementation||noChange||frozen))
     fields.verification={state:'not_run',reason:'no_change_to_check',plan:null,checks:[],acceptance:[]};
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
   // A status with no planned work is a result field, not a terminal obligation.
-  if(frozen) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
+  if(checkable) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
+  // Settled as a later not-run settlement would be (settleVerificationWithoutRun).
+  else if(frozen) insert.run(receipt,requestId,'verification','failed',receipt+':verification',
+    JSON.stringify({state:'not_run',reason:fields.verification.reason}),at,at);
   else if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
     fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
   if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',

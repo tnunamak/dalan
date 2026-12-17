@@ -444,7 +444,8 @@ test('a crash-equivalent or full materialization slots settle visible obligation
       checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
     const requirements=freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner);
     store.transaction(()=>recordFrozenRequirements(store.db,id,requirements));
-    const receipt=finish(store,id,claim);
+    artifact(store,id,claim);
+    const receipt=finish(store,id,claim,evidence);
     const result=()=>store.get(id).report.delegated_result;
     const obligation=()=>result().obligations.find(o=>o.kind==='verification');
     assert.equal(obligation().state,'open');
@@ -468,13 +469,56 @@ test('a frozen job that sealed no change settles as nothing to check, not a mate
     .run(id,claim.claim_id,'a'.repeat(40),join(workspaceRoot(),'worktrees',id),store.stamp());
   const receipt=finish(store,id,claim);
   const result=()=>store.get(id).report.delegated_result;
-  assert.equal(result().verification.reason,'verification_pending');
+  // Settled at intake (M-342); the later materialization pass changes nothing.
+  assert.equal(result().verification.reason,'no_change_to_check');
   const workspace=Object.assign(Object.create(Workspace.prototype),{store});
   let launched=false;
   assert.equal(await workspace.scheduleCommittedMaterialization(id,receipt.receipt_id,async()=>{launched=true;return null;}),null);
   assert.equal(launched,false);
   assert.deepEqual([result().verification.state,result().verification.reason],['not_run','no_change_to_check']);
   assert.equal(result().obligations.find(o=>o.kind==='verification')?.receipt?.reason,'no_change_to_check');
+});
+// M-342: an owner check needs a candidate. Without one the result settles at intake, so it never reads pending.
+test('a frozen job with no candidate to check settles at intake as typed not_run',async t=>{
+  for(const shape of ['completed-zero-diff','blocked-no-patch','unmaterialized']) await t.test(shape,t=>{
+    const {store}=fixture(t), id='frozen-nothing-'+shape;
+    const claim=start(store,id), repo='fixture/repo';
+    const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+      checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+    store.transaction(()=>recordFrozenRequirements(store.db,id,
+      freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+    let expected='no_change_to_check';
+    if(shape==='completed-zero-diff')
+      store.finish(id,claim.claim_id,'completed','made no change','exact result',subject,
+        {diff_sha256:sha,diff_bytes:0,diff_omissions_total:0},worker);
+    else if(shape==='blocked-no-patch') finish(store,id,claim);
+    else {
+      artifact(store,id,claim);
+      const base_sha='c'.repeat(40);
+      const prepared={request_id:id,claim_id:claim.claim_id,epoch:claim.epoch,report_id:`report_${randomUUID()}`,
+        base_sha,patch_sha256:sha,candidate:null,reason:'patch_does_not_apply'};
+      finish(store,id,claim,{...evidence,base_sha,[FINISH_MATERIALIZATION]:prepared});
+      expected='patch_does_not_apply';
+    }
+    const result=store.get(id).report.delegated_result;
+    assert.deepEqual([result.verification.state,result.verification.reason],['not_run',expected],shape);
+    const obligation=result.obligations.find(o=>o.kind==='verification');
+    assert.deepEqual([obligation?.state,obligation?.receipt],['failed',{state:'not_run',reason:expected}],shape);
+    assert.equal(store.verificationSettling(id),false,shape);
+  });
+});
+test('a frozen job with a sealed candidate still opens its owner check',t=>{
+  const {store}=fixture(t), id='frozen-candidate', claim=start(store,id), repo='fixture/repo';
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit']},
+    checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
+  store.transaction(()=>recordFrozenRequirements(store.db,id,
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
+  artifact(store,id,claim);
+  finish(store,id,claim,evidence);
+  const result=store.get(id).report.delegated_result;
+  assert.equal(result.verification.reason,'verification_pending');
+  assert.equal(result.obligations.find(o=>o.kind==='verification')?.state,'open');
+  assert.equal(store.verificationSettling(id),true);
 });
 test('a frozen job result reaches no requester route until its owner check settles',t=>{
   const {store}=fixture(t), id='frozen-held-delivery';
@@ -483,7 +527,8 @@ test('a frozen job result reaches no requester route until its owner check settl
     checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
   store.transaction(()=>recordFrozenRequirements(store.db,id,
     freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
-  const receipt=finish(store,id,claim);
+  artifact(store,id,claim);
+  const receipt=finish(store,id,claim,evidence);
   const delivery=store.db.prepare(`SELECT n.id,n.kind FROM delegated_result_obligations o JOIN notifications n ON n.id=o.operation_id
     WHERE o.report_id=? AND o.kind='delivery'`).get(receipt.receipt_id);
   assert.ok(delivery);
