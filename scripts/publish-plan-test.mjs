@@ -332,3 +332,13 @@ test('planner bounds key size and aggregate UTF-8 text across values and keys', 
   ));
   assert.throws(() => createPublicationPlan(input), /JSON input exceeds text byte budget/);
 });
+
+test('M-283: plan branch is outside dalan/ so it cannot read as a legacy Dalan job branch', async () => {
+  const { isDalanBranch, legacyRequestId } = await import('../src/publication-ref.mjs');
+  const { plan } = createPublicationPlan(fixture());
+  assert.match(plan.branch.name, /^dalan-plan\/[a-f0-9]{64}$/);
+  assert.equal(plan.branch.ref, `refs/heads/${plan.branch.name}`);
+  assert.equal(plan.pull_request.head_ref, plan.branch.ref);
+  assert.equal(isDalanBranch(plan.branch.name), false);
+  assert.equal(legacyRequestId(plan.branch.name), null);
+});
