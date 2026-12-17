@@ -245,11 +245,11 @@ export function enrollTenant(store,pool,tenant,capC,expectedGeneration,actor) {
     if(row) { row.cap_c=capC; return; }
     const caps=[...next.tenants.map(t=>t.cap_c),capC];
     // A recorded count that disagrees with the rows (it can only be written outside the Store) is the same typed refusal, with its own reason.
-    const reasons=[...(current.enrolled_tenants!==W1_ENROLLED_TENANTS||current.tenants.length!==W1_ENROLLED_TENANTS?['tenant_count_record_mismatch']:[]),
+    const reasons=[...(current.enrolled_tenants!==current.tenants.length?['tenant_count_record_mismatch']:[]),
       ...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
       ...(caps.every(c=>c!==null)&&caps.reduce((sum,c)=>sum+c,0)>current.cap_k?['tenant_caps_exceed_k']:[]),
       'tenant_fairness_domain_not_in_chooser','two_principal_approval_not_enforced'];
-    throw refusal('tenant_enrollment_refused',`Pool ${pool} has one enrolled tenant; a second tenant is refused until every rule that partitions it is in force.`,
+    throw refusal('tenant_enrollment_refused',`Pool ${pool} has ${current.enrolled_tenants} enrolled tenant${current.enrolled_tenants===1?'':'s'}; a second tenant is refused until every rule that partitions it is in force.`,
       {pool,enrolled_tenants:current.enrolled_tenants,tenant,cap_k:current.cap_k,tenants:[...next.tenants.map(({tenant,cap_c})=>({tenant,cap_c})),{tenant,cap_c:capC}],reasons});
   });
 }
