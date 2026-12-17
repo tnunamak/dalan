@@ -111,6 +111,11 @@ export function createReturningPoll(store, options = {}) {
       WHERE t.place<=? AND o.member<=? ORDER BY o.due_ms IS NOT NULL, o.due_ms, o.seq`)
     .all(JSON.stringify(own.map(c => c.request_id)), cfg.tuplesPerPoll, cfg.membersPerTuple);
   const byDeadline = (a, b) => (a.e?.due_ms ?? -Infinity) - (b.e?.due_ms ?? -Infinity) || (a.e?.seq ?? 0) - (b.e?.seq ?? 0);
+  // scan_bound as of each worker's last poll: worker -> { generation, excess } where excess is the set of
+  // request_ids past the K*R bound in that poll. Cached by scan() so the owner read never re-runs the
+  // unbounded idleClaims + boundedRows scan R-067 removed from the poll. One entry per worker, replaced
+  // wholesale on its next poll.
+  const scanBoundByWorker = new Map();
 
   return {
     config: cfg,
@@ -163,6 +168,10 @@ export function createReturningPoll(store, options = {}) {
       }
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
       const keep = new Set(offered.map(c => c.request_id));
+      // Cache the excess ids for requesterView. Ids only, taken from the claims already handed to this poll,
+      // so no claim past the bound is read or written here either.
+      const evaluatedIds = new Set(evaluated.map(c => c.request_id));
+      scanBoundByWorker.set(worker, { generation, excess: new Set(own.filter(c => !evaluatedIds.has(c.request_id)).map(c => c.request_id)) });
       return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings, excess };
     },
     // Called in the claim transaction before a held claim is resumed (a new epoch of the same run). Only the tuple's
@@ -182,16 +191,20 @@ export function createReturningPoll(store, options = {}) {
         finding = { code: 'blocked_binding_changed', reason: 'credential_renewed', at: null };
       } else if (e && relationshipChanged(e, c.worker)) {
         finding = { code: 'blocked_binding_changed', reason: 'relationship_changed', at: null };
-      } else {
-        finding = db.prepare("SELECT code,reason,at FROM returning_poll_findings WHERE request_id=? AND claim_id=? ORDER BY code='blocked_binding_changed' DESC LIMIT 1").get(requestId, c.claim_id) ?? null;
       }
-      // A claim past the K*R bound has no stored finding (a poll writes none for it); say why it is not offered.
-      if (!finding && typeof store.idleClaims === 'function') {
-        const generation = claimGeneration(c);
-        const own = store.idleClaims(c.worker).filter(x => claimGeneration(x) === generation);
-        if (own.some(x => x.request_id === requestId) && !boundedRows(own).some(r => r.request_id === requestId))
+      // A claim past the K*R bound has no stored finding (a poll writes none for it); say why it is not offered,
+      // from the last poll's cached excess set rather than re-scanning every held claim on each owner read.
+      // Checked before the stored finding so a code stored by an earlier in-bound poll cannot mask scan_bound
+      // once the claim has fallen past the bound; the live binding findings above still win. A claim no poll
+      // has covered yet, or whose credential generation has moved on since the cached poll, gets no
+      // scan_bound until the next poll caches it.
+      if (!finding) {
+        const cached = scanBoundByWorker.get(c.worker);
+        if (cached && cached.generation === claimGeneration(c) && cached.excess.has(requestId))
           finding = { code: 'eligibility_unverified', reason: 'scan_bound', at: null };
       }
+      if (!finding)
+        finding = db.prepare("SELECT code,reason,at FROM returning_poll_findings WHERE request_id=? AND claim_id=? ORDER BY code='blocked_binding_changed' DESC LIMIT 1").get(requestId, c.claim_id) ?? null;
       if (!finding) return {};
       return { returning_worker: { code: finding.code, reason: finding.reason, ...(finding.at ? { observed_at: finding.at } : {}),
         ...(e ? { deadline_at: new Date(e.due_ms).toISOString() } : {}), advice: refusalText(finding.code) } };
