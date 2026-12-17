@@ -201,7 +201,7 @@ test('lock parser: importers come from the project document of a two-document lo
   assert.deepEqual(parseLock(two).importers, ['.', 'apps/site', 'packages/q']);
   assert.match(parseLock("lockfileVersion: '6.0'\nimporters:\n").error, /version 9/);
   assert.match(parseLock("lockfileVersion: '9.0'\n").error, /importers/);
-  assert.deepEqual(pnpmInputFiles(Buffer.from(lockText())), ['package.json', 'packages/w1/package.json', 'pnpm-lock.yaml']);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lockText())), ['package.json', 'packages/w1/package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
 });
 test('lock parser: an importer written as `{}` is still an importer', () => {
   assert.deepEqual(parseLock("lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/w2: {}\n").importers, ['.', 'packages/w2']);
@@ -317,7 +317,7 @@ test('local pnpm archive aliases, specifiers, overrides and snapshots share pinn
   assert.equal(pnpmUnsupportedReason(name => { opened.push(name); return localRead(files)(name); }), null);
   assert.equal(opened.includes(archivePath), false, 'offer inspection never opens an archive in a mutable checkout');
   assert.equal(opened.includes('packages/w1/package.json'), false);
-  assert.deepEqual(pnpmInputFiles(Buffer.from(lock)), ['package.json', 'packages/w1/package.json', archivePath, 'pnpm-lock.yaml']);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lock)), ['package.json', 'packages/w1/package.json', archivePath, 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
   const found = parseLock(lock).archives.get(archivePath);
   assert.deepEqual(found, { name: archiveName, file: archivePath, integrity: archiveSRI(archiveBytes) });
   const multiline = lock.replace('    resolution: {integrity: ' + found.integrity + ', tarball: file:' + archivePath + '}',

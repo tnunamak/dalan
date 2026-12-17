@@ -471,7 +471,7 @@ export function pnpmInputFiles(lock) {
   if (parsed.error) throw failure('dependencies_unsupported', parsed.error);
   if (!parsed.importers.includes('.') || parsed.importers.some(name => name !== '.' && !safeImporter(name)))
     throw failure('dependencies_unsupported', 'an importer path is unsupported');
-  return [...new Set(['pnpm-lock.yaml', 'package.json', ...parsed.importers.filter(name => name !== '.').map(name => name + '/package.json'), ...parsed.archives.keys()])].sort();
+  return [...new Set(['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml', ...parsed.importers.filter(name => name !== '.').map(name => name + '/package.json'), ...parsed.archives.keys()])].sort();
 }
 
 function inputs(source, env = process.env, versionTimeoutMs = 5000) {
@@ -589,7 +589,7 @@ export function preparePnpm(sourceDir, options = {}) {
     if (input.hasWorkspaceYaml) write('pnpm-workspace.yaml', input.workspaceYaml);
     for (const [name, bytes] of input.files) write(`${name}/package.json`, bytes);
     for (const [name, bytes] of input.archives) write(name, bytes, 0o400);
-    // Settings come from the host environment only: an empty user and global rc, no repository rc (refused above).
+    // No repository rc (refused above) and the npm user/global rc are emptied below, but HOME and XDG_* pass through safeEnv (only XDG_CACHE_HOME is overridden), so pnpm can still read the owner's own global pnpm config under HOME/XDG_CONFIG_HOME; that owner config is trusted, it is not a repository setting.
     const empty = path.join(stage, 'empty-npmrc'); fs.writeFileSync(empty, '', { mode: 0o600 });
     // HOME stays the owner's so pnpm finds the pinned release it switches to; the stage-private store and XDG_CACHE_HOME (pnpm's metadata cache) hold everything this install fetches: the offline install reads the package metadata that fetch cached.
     const childEnv = { ...safeEnv(env), XDG_CACHE_HOME: cache, CI: 'true', COREPACK_ENABLE_AUTO_PIN: '0', npm_config_userconfig: empty, npm_config_globalconfig: empty,
