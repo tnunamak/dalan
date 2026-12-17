@@ -140,7 +140,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     report: {
       receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
-      delegated_result: { requirements: { publication: 'branch' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'branch', pr_base: 'main' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: {
         base_sha: base, diff_sha256: 'b'.repeat(64),
         patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
@@ -487,6 +487,10 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       return row(Buffer.concat(frames));
     }
     if (args.includes('fetch')) return row('');
+    // The named base `main` (M-048): the pinned base is present, and the target branch is still at it, so nothing has moved.
+    if (args[0] === 'cat-file' && args[1] === '-e') return row('');
+    if (args.includes('rev-parse') && args.includes('--verify')) return row(base);
+    if (args.includes('merge-base') || args.includes('update-ref')) return row('');
     if (args.includes('show')) {
       if (args.includes('--format=%P %T')) return row(base + ' ' + tree);
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
@@ -546,7 +550,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, generationFor: () => 1, draft: true,
+    commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
     introduction, fetchBase: false, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
@@ -577,12 +581,15 @@ test('materialize rejects a changed prepared tree, parent or unapproved path bef
   }
 });
 
+// The read of the named base `main` into a private ref of prep.git (M-048) is the one fetch a run without a write makes.
+const otherFetch = args => args.includes('fetch') && !args.some(arg => arg.startsWith('+refs/heads/main:refs/dalan/materialize-base/'));
+
 test('materialize an exact existing branch can recover an observed draft without any new write', async () => {
   const f = preparedCommitProbe({ priorTip: 'exact' });
   assert.equal((await f.run()).verified_head_sha, f.head);
   assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
   assert.equal(f.forgeCommands.filter(args => args.includes('create')).length, 0);
-  assert.equal(f.commands.filter(args => args.includes('push') || args.includes('fetch')).length, 0);
+  assert.equal(f.commands.filter(args => args.includes('push') || otherFetch(args)).length, 0);
 });
 
 function assertUnverifiedBranchReadback(remoteError, expected, text) {
@@ -603,7 +610,7 @@ test('materialize an equivalent but different existing commit never becomes the 
       && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false;
   });
   assert.ok(!f.forgeCommands.some(args => args.includes('create') || args.includes('list') || args.includes('api')));
-  assert.ok(!f.commands.some(args => args.includes('push') || args.includes('fetch')));
+  assert.ok(!f.commands.some(args => args.includes('push') || otherFetch(args)));
 });
 
 test('materialize an existing branch without visible draft does not start another write', async () => {
@@ -661,7 +668,7 @@ test('materialize preserves an exact independent draft observation after final b
     return error.publicationCode==='identity';
   });
   assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
-  assert.ok(!f.commands.some(args=>args.includes('push') || args.includes('fetch')));
+  assert.ok(!f.commands.some(args=>args.includes('push') || otherFetch(args)));
   assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
   assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
 });

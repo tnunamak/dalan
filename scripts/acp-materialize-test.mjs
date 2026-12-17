@@ -65,7 +65,7 @@ try {
   installFixturePublisher(grant);
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({policy_revision:'fixture-1',mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
   const rawRow={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
-    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft',pr_base:'main'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const row=bindCheckReceipts(rawRow);
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{ledger:testLedger(),cwd,getCurrent:async()=>r})
@@ -122,8 +122,9 @@ try {
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_fetch'}),behind);
   assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(fetched),fetched);
-  assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
-  assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
+  // M-019: the missing base is fetched into Dalan's private repository, so the owner's clone is left exactly as it was.
+  assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
+  assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags","--no-write-fetch-head",'+JSON.stringify(remote)+','+JSON.stringify(base))));
   const badCheckout=await answer(row,root);
   assert.match(badCheckout,/Not published: could not verify publication/);
   assert.doesNotMatch(badCheckout,/verify checkout failed/);

@@ -62,7 +62,7 @@ const publish = (file, { publication = 'draft', ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
   const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
-    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
   return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ledger: testLedger(), ...extra});
 };
@@ -134,7 +134,7 @@ const flipDuring = async (name, flipOnCall, change) => {
   const id = 'route_flip_' + (++n);
   const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
-    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft', pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
   const p0 = pushes(), d0 = drafts();
   const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, fetchBase: true, routeRecordFile: file, ledger: testLedger(),

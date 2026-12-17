@@ -226,7 +226,7 @@ let reservation = null, dropConfirm = false, correctionAfterReserve = false, rel
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -312,6 +312,8 @@ try {
   git(checkout,'config','user.name','Materialize Fixture');
   const remote = 'https://github.com/example-owner/example-repo.git';
   git(checkout,'remote','set-url','origin',remote);
+  // The job names main (M-048); the remote holds it, at the job's base.
+  git(checkout,'push','-q',bare,CLI_BASE+':refs/heads/main');
   const gitBin = path.join(base,'materialize-git'), ghBin = path.join(base,'materialize-gh');
   const trace = path.join(base,'materialize-gh.log'), fail = path.join(base,'fail-materialize-push');
   const pull = path.join(base,'draft-pull');
@@ -355,7 +357,7 @@ try {
   const legacyBranch='refs/heads/dalan/'+RID;
   let branch;
   const worktrees=git(checkout,'worktree','list','--porcelain');
-  const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads'),'');
+  const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads/dalan'),'');
   const denied=await materialize();
   assert.equal(denied.code,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).decision.needs_approval,true);
@@ -416,13 +418,13 @@ try {
   assert.equal(args[args.indexOf('--head')+1],publishedBranch);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   git(checkout,'push','--force',bare,'HEAD:'+branch);
-  // This result carries no timestamp, so a rerun makes a different commit: it gets a new
-  // generation and a new branch name, and never touches the branch someone else moved.
+  // This result carries no timestamp, so a rerun makes a different commit: it gets a new branch name, and never touches the branch
+  // someone else moved. Its generation is the ledger's (M-140), never a count in the local log; this fixture ledger holds no earlier one.
   const reforce=await materialize('--approve');
   assert.equal(reforce.code,0,reforce.stderr);
   const second=JSON.parse(reforce.stdout);
   assert.notEqual(second.branch,publishedBranch);
-  assert.equal(second.generation,2);
+  assert.equal(second.generation,1);
   assert.equal(git(bare,'rev-parse',branch),CLI_BASE);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
 

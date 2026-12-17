@@ -35,14 +35,8 @@ export function recordPublication(grantFile, { request_id, repo, patch_sha256, b
   fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
 }
 
-// Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
-// than the newest. A republication on a moved base is a new commit, so it gets a new generation and a new branch name; the same head
-// asked for again keeps its name.
-export function nextGeneration(grantFile, { request_id, repo, patch_sha256 }, head_sha) {
-  const rows = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.request_id === request_id && row.patch_sha256 === patch_sha256
-    && String(row.repo).toLowerCase() === repo.toLowerCase() && Number.isSafeInteger(row.generation) && row.generation >= 1);
-  return rows.find(row => row.head_sha === head_sha)?.generation ?? Math.max(0, ...rows.map(row => row.generation)) + 1;
-}
+// M-140: the generation of a publication is the ledger's (publication-operations.mjs), never counted from this log; a record here only
+// repeats the generation the ledger gave.
 
 // The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
 export function readPublication(grantFile, requestId, { repo = null, patchSha256 = null } = {}) {

@@ -13,7 +13,8 @@ export const PUBLICATION_CLAIM_MS = 2 * 60 * 1000;      // a dispatch claim not 
 export const PUBLICATION_STAGES = Object.freeze(['reserved_branch', 'dispatched_branch', 'observed_branch', 'reserved_draft', 'dispatched_draft', 'observed_draft', 'dispatch_uncertain']);
 export const PUBLICATION_TERMINALS = Object.freeze(['published', 'refused_before_write', 'no_change', 'publication_indeterminate', 'observed_conflict']);
 // W3-18: why an owner's later selection became a new intent: a different base, or less than the earlier intent would have done.
-export const LINK_REASONS = Object.freeze(['owner_base', 'owner_narrowed']);
+// M-218 (v3:609): or the owner's explicit choice of a separate publication (dalan materialize --new-operation), for example after abandon_with_tombstone.
+export const LINK_REASONS = Object.freeze(['owner_base', 'owner_narrowed', 'owner_new_target']);
 export const PUBLICATION_RESOLUTIONS = Object.freeze(['accept_observed', 'proved_nonapplication', 'abandon_with_tombstone']);
 // The effect each stage has reached: 0 nothing sent, 1 branch reserved, 2 branch sent, 3 branch seen, 4 draft reserved, 5 draft sent, 6 draft seen.
 const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_branch: 3, reserved_draft: 4, dispatched_draft: 5, observed_draft: 6 });
@@ -168,7 +169,11 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const from = get(link.from);
     if (!from || from.request_id !== input.request_id || from.repo.toLowerCase() !== input.repo.toLowerCase() || from.generation >= fields[9]) return refuse('link_invalid', { message: 'the earlier publication is not one of this job and repository, or is not older' });
     const before = JSON.parse(from.intent_fields);
-    if (link.reason === 'owner_base') {
+    if (link.reason === 'owner_new_target') {
+      // A separate publication follows only settled ones: nothing in flight, no conflict, and no indeterminate send the owner has not resolved.
+      const open = db.prepare("SELECT generation FROM publication_operations WHERE request_id=? AND (terminal IS NULL OR terminal='observed_conflict' OR (terminal='publication_indeterminate' AND resolution IS NULL)) ORDER BY generation LIMIT 1").get(input.request_id);
+      if (open) return refuse('earlier_publication_unresolved', { message: 'generation ' + open.generation + ' of this job is not settled' });
+    } else if (link.reason === 'owner_base') {
       if (before[6] === fields[6] && before[7] === fields[7]) return refuse('link_not_a_selection', { message: 'the base is the same' });
     } else {
       const was = from.binding ? JSON.parse(from.binding).effect?.selected : null;
