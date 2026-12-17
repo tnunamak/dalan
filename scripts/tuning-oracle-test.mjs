@@ -15,7 +15,10 @@ const copies = ['src/store.mjs', 'src/pull-pacing.mjs', 'src/worker-silence.mjs'
 
 function copyTree() {
   const dir = fs.mkdtempSync(path.join(scratch, 'tree-'));
-  for (const f of copies) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.copyFileSync(path.join(root, f), path.join(dir, f)); }
+  // The committed manifest's own named oracles must exist in the copy too.
+  const oracleFiles = JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf8')).constants
+    .map(c => /^((?:scripts|docs)\/[^#\s]+)#/.exec(c.oracle ?? '')?.[1]).filter(Boolean);
+  for (const f of new Set([...copies, ...oracleFiles])) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.copyFileSync(path.join(root, f), path.join(dir, f)); }
   fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'scripts/pacing-comparison.mjs'), '// a recorded comparison\n');
   return dir;

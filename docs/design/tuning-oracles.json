@@ -57,6 +57,12 @@
   },
   {
    "file": "src/store.mjs",
+   "name": "defaultRedeliveryLimits.workerStartWindowMs",
+   "value": {},
+   "oracle": "docs/operations.md#worker_start_window_ms is empty by default, so no worker gets the start-window guard until its owner sets a window from that worker's measured claim pattern (M-513: Dot marked 5 claims started within 4 s and worked one)"
+  },
+  {
+   "file": "src/store.mjs",
    "name": "defaultRedeliveryLimits.workerClaimHint",
    "value": {},
    "oracle": "baseline-pre-v3"
