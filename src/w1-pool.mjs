@@ -30,18 +30,32 @@ export function migrateW1Pools(db,witness) {
   // (recreated below) are preserved. legacy_alter_table keeps w1_tenants' foreign key naming w1_pools.
   const poolsSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='w1_pools'").get()?.sql??'';
   if(poolsSql.includes(`CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS})`)) {
-    db.exec(`PRAGMA legacy_alter_table=ON;
-      DROP TRIGGER IF EXISTS w1_pools_witness_insert; DROP TRIGGER IF EXISTS w1_pools_witness_update;
-      DROP TRIGGER IF EXISTS w1_pools_no_delete; DROP TRIGGER IF EXISTS w1_pools_generation;
-      ALTER TABLE w1_pools RENAME TO w1_pools_pre_m410;
-      CREATE TABLE w1_pools(
-        pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
-        enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
-        generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
-        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
-      INSERT INTO w1_pools SELECT * FROM w1_pools_pre_m410;
-      DROP TABLE w1_pools_pre_m410;
-      PRAGMA legacy_alter_table=OFF;`);
+    // R-054: w1_tenants rows reference w1_pools by name. The Store migrates inside a transaction, where foreign_keys
+    // cannot be switched off, so the parent is never renamed (that would repoint or orphan the children): the rows
+    // are parked in a plain table, the old parent is dropped (its children count as deferred violations), the new
+    // table takes the name, and re-inserting the rows clears every violation before commit.
+    const own=!db.isTransaction;
+    if(own) db.exec('BEGIN');
+    try {
+      db.exec(`PRAGMA defer_foreign_keys=ON; PRAGMA legacy_alter_table=ON;
+        DROP TRIGGER IF EXISTS w1_pools_witness_insert; DROP TRIGGER IF EXISTS w1_pools_witness_update;
+        DROP TRIGGER IF EXISTS w1_pools_no_delete; DROP TRIGGER IF EXISTS w1_pools_generation;
+        CREATE TABLE w1_pools_rows_pre_m410 AS SELECT * FROM w1_pools;
+        CREATE TABLE w1_pools_m410(
+          pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
+          enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
+          generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
+          updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+        DROP TABLE w1_pools;
+        ALTER TABLE w1_pools_m410 RENAME TO w1_pools;
+        INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at)
+          SELECT pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at FROM w1_pools_rows_pre_m410;
+        DROP TABLE w1_pools_rows_pre_m410;
+        PRAGMA legacy_alter_table=OFF;`);
+      const broken=db.prepare('PRAGMA foreign_key_check').all();
+      if(broken.length) throw new Error(`w1_pools rebuild left ${broken.length} broken foreign key(s) in ${broken[0].table}`);
+      if(own) db.exec('COMMIT');
+    } catch(error) { if(own&&db.isTransaction) db.exec('ROLLBACK'); throw error; }
   }
   // cap_k NULL: K follows the worker's live job limit. enrolled_tenants is the recorded count of Amendment 1 item 2.
   db.exec(`CREATE TABLE IF NOT EXISTS w1_pools(

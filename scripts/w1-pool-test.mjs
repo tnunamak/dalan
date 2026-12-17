@@ -303,4 +303,27 @@ try {
     s.db.close();
   }
   pass('with W1 off the pool cap does not refuse a claim');
+
+  // R-054: a bridge upgraded from a release whose w1_pools pinned enrolled_tenants=1, with recorded pools and tenants
+  // (every live bridge), must still open: the rebuild must not trip the w1_tenants foreign key.
+  {
+    const file=join(dir,'pre-m410.db');
+    const raw=new DatabaseSync(file);
+    raw.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE w1_pools(pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND 64),
+        enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants=1), generation INTEGER NOT NULL CHECK(generation>=1),
+        profile TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE w1_tenants(pool TEXT NOT NULL REFERENCES w1_pools(pool), tenant TEXT NOT NULL,
+        cap_c INTEGER CHECK(cap_c IS NULL OR cap_c BETWEEN 0 AND 64), generation INTEGER NOT NULL, PRIMARY KEY(pool,tenant));
+      INSERT INTO w1_pools VALUES('dot',4,1,2,'worker:dot','operator','2026-12-17T00:00:00.000Z');
+      INSERT INTO w1_tenants VALUES('dot','owner',NULL,1);`);
+    raw.close();
+    const s=new Store(file,{now:()=>now,random:()=>0.5,capacity:CAP,limits});
+    assert.equal(pool(s).cap_k,4,'the recorded cap survives the rebuild');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM w1_tenants WHERE pool='dot'").get().n,1,'tenant rows survive');
+    assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(),[],'no broken foreign keys');
+    assert.equal(s.db.prepare('PRAGMA foreign_keys').get().foreign_keys,1,'foreign keys are back on');
+    s.db.close();
+  }
+  pass('R-054 a pre-M-410 pool table with tenants is rebuilt on open');
 } finally { if(w1Before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=w1Before; rmSync(dir,{recursive:true,force:true}); }
