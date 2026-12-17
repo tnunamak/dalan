@@ -232,9 +232,12 @@ export function readFrozenRequirements(db, requestId) {
   const frozen = readFrozenRecord(db, requestId);
   return frozen && Object.hasOwn(frozen, 'plan_unavailable') ? null : frozen;
 }
-// The typed reason a host job's owner plan could not be frozen at admission, or null.
+// The typed reason a host job's owner plan could not be frozen at admission, or null. A marker whose reason is not a known typed
+// reason still proves a plan was frozen unavailable, so it reads as the generic unreadable reason, never as no plan.
 export function readFrozenPlanUnavailable(db, requestId) {
-  return knownPlanUnavailable(readFrozenRecord(db, requestId)?.plan_unavailable);
+  const frozen=readFrozenRecord(db, requestId);
+  if(!frozen||!Object.hasOwn(frozen,'plan_unavailable')) return null;
+  return knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON;
 }
 
 // What a reader of the job sees of the frozen record: the owner plan (when there is one) and what publication needs. A job admitted
@@ -244,7 +247,9 @@ export function readFrozenPlanUnavailable(db, requestId) {
 // record passed as `frozen` is read the same way. Either shows as `plan_unavailable` (no plan, no acceptance), never as a plan that is absent.
 export function publicFrozenRequirements(frozen, publication=null, planUnavailable=null) {
   const marker=frozen&&Object.hasOwn(frozen,'plan_unavailable');
-  const unavailable=knownPlanUnavailable(marker?frozen.plan_unavailable:planUnavailable);
+  const unavailable=marker
+    ? knownPlanUnavailable(frozen.plan_unavailable)??knownPlanUnavailable(planUnavailable)??UNREADABLE_PLAN_REASON
+    : knownPlanUnavailable(planUnavailable);
   if(marker) frozen=null;
   const intent=publication ? publication.publication : frozen?.publication;
   const parts={
