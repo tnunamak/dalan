@@ -2890,21 +2890,29 @@ const adminServer=http.createServer(async(req,res)=>{
           return {name,last_activity_age_ms:Number.isFinite(at)&&at<=capturedAt?capturedAt-at:null,unmediated_effects:typeof declared==='boolean'?declared:null};
         });
       } catch { /* Store busy or closing during a restart: workers were not observed. */ }
-      let origin=null, pendingRestore=null;
+      let origin=null, pendingRestore=null, markerModeOk=null, clock=null, expiredGrants=null;
       try {
         const resource=new URL(oauth?.OAUTH_AUDIENCE);
         if(['http:','https:'].includes(resource.protocol))origin=resource.origin;
       } catch { /* The configured resource is not available. */ }
       try {
+        // Any entry holds the update window (updateWindowOpen); one the updater did not leave as a 0600 file is reported as such.
         const marker=fs.lstatSync(path.join(home,'update-transaction.json'));
-        if(marker.isFile()&&(marker.mode&0o777)===0o600)pendingRestore=true;
+        pendingRestore=true; markerModeOk=marker.isFile()&&(marker.mode&0o777)===0o600;
       } catch(error) {
         if(error.code==='ENOENT')pendingRestore=false;
       }
+      // The one W4 clock the sign-in consults before any pairing (as.mjs assertClock): status and a short reason only.
+      try { const read=store.settlement.readClock(); clock={status:read.status,reason:read.reason??null}; } catch { /* Clock not observed. */ }
+      // Built-in sign-in only: configured workers whose unrevoked connection has an expired or missing grant (as-store connectionIsLive).
+      if(as) try {
+        expiredGrants=as.store.db.prepare("SELECT DISTINCT c.worker FROM connections c LEFT JOIN oidc o ON o.model='Grant' AND o.id=c.grant_id WHERE c.revoked_at IS NULL AND (o.id IS NULL OR (o.expires_at IS NOT NULL AND o.expires_at<=?)) ORDER BY c.worker")
+          .all(as.store.now()).map(row=>row.worker).filter(name=>workers.workers.has(name));
+      } catch { /* Sign-in store busy: expiry not observed. */ }
       return json(res,200,{schema_version:1,captured_at_ms:capturedAt,
         owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
         workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
-        update_restore_marker:pendingRestore});
+        update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});
     }
     dryRequested=url.pathname==='/submit-preview';
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
