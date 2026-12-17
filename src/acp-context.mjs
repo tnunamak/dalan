@@ -38,7 +38,13 @@ function git(cwd, args, { maxBuffer = 4 * 1024 * 1024, diff = false, deadline } 
     });
   });
 }
-const names = buffer => new TextDecoder('utf-8', { fatal: true }).decode(buffer).split('\0').filter(Boolean);
+// Decode each NUL-separated name on its own and drop the ones that are not UTF-8: one unrepresentable
+// file name must not fail the whole submit; that file is simply omitted from the packed context.
+const names = buffer => {
+  const parts = []; let start = 0;
+  for (let i = 0; i <= buffer.length; i++) if (i === buffer.length || buffer[i] === 0) { parts.push(buffer.subarray(start, i)); start = i + 1; }
+  return parts.flatMap(part => { try { const name = new TextDecoder('utf-8', { fatal: true }).decode(part); return name ? [name] : []; } catch { return []; } });
+};
 const sensitiveError = error => /^(?:hard sensitive (?:path|content|patch content) exclusion|sensitive scope path):?/.test(error.message);
 const sizeError = error => /^(?:brief|task instructions): \d+ UTF-8 bytes exceeds/.test(error.message);
 
@@ -59,11 +65,18 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
     scanInput: () => ({ files: [file], diffFiles: [file], diff, symlinks: [] }),
   });
   // Check paths before asking git for their contents; never collect an env/key/signing file's hunk.
+  const unrepresentable = new Set();
   for (const file of changed) {
     try { probe(file); }
-    catch (error) { if (!sensitiveError(error)) throw error;omitted.add(file); }
+    catch (error) {
+      if (sensitiveError(error)) omitted.add(file);
+      // A name scope paths cannot hold (*, ?, backslash, control character) omits that file
+      // instead of failing the whole submit, matching the second probe's fallback behaviour.
+      else if (/^invalid scope_paths\b/.test(error.message)) { unrepresentable.add(file); omitted.add(file); }
+      else throw error;
+    }
   }
-  const diagnostics = () => changed.map(file => omitted.has(file) ? `omitted: ${file} (sensitive)` : `changed: ${file}`);
+  const diagnostics = () => changed.map(file => unrepresentable.has(file) ? 'omitted: (unrepresentable file name)' : omitted.has(file) ? `omitted: ${file} (sensitive)` : `changed: ${file}`);
   const fallback = reason => {
     let context = `Context not packed: ${reason}.\nChanged files:`;
     // File lists can themselves be larger than a brief. Keep complete names, then report the number left out.
