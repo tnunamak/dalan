@@ -92,8 +92,10 @@ test('server entries carry the client launch shape and only an explicit home', (
   assert.deepEqual(serverEntry(requesterClientProfile('zed'), { env: { DALAN_HOME: '/e/home' }, command: '/usr/bin/dalan' }),
     { command: '/usr/bin/dalan', args: ['mcp', '--client', 'zed'], env: { DALAN_HOME: '/e/home' } });
   // DALAN_HOME gets the same literal-path check as --home: clients such as VS Code expand ${...}.
-  assert.throws(() => serverEntry(requesterClientProfile('vscode-copilot'), { env: { DALAN_HOME: '/x/${HOME}' } }), /DALAN_HOME needs a literal absolute path/);
-  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: '/x/\u0007' } }), /DALAN_HOME needs a literal absolute path/);
+  assert.throws(() => serverEntry(requesterClientProfile('vscode-copilot'), { env: { DALAN_HOME: '/x/${HOME}' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
+  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: '/x/\u0007' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
+  // R-147: a home that did not come from DALAN_HOME (a detected one) is checked the same way, and the message names it.
+  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: {}, home: '/srv/${HOME}/dalan' }), /--home "\/srv\/\$\{HOME\}\/dalan" needs a literal absolute path; set DALAN_HOME/);
   assert.deepEqual(serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: 'relative-home' } }).env, { DALAN_HOME: path.resolve('relative-home') });
   // Apps that start servers without a shell or a PATH lookup get this Node and this launcher by absolute path.
   for (const id of ['zed', 'claude-desktop']) {

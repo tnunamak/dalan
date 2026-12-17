@@ -5,6 +5,8 @@ const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('h
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 export const PULL_PAGE_PREFIX='pullpage_';
 const MAX_PAGE_ITEMS=50, MAX_PAGE_SCAN=200;
+// A W1 page cursor pins the sequences of the page-one heads (one per pull domain, one domain per execution kind).
+const W1_CURSOR_HEADS=8, W1_CURSOR_MAX_CHARS=300;
 const priorityRank="CASE priority WHEN 'normal' THEN 0 ELSE 1 END";
 const absoluteTime=/^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 function parseDeadline(value) {
@@ -80,16 +82,17 @@ export class PullQueue {
   }
   readCursor(worker,cursor) {
     try {
-      // The nonce, tag and three safe integers encode to 47–87 base64url characters.
-      if(typeof cursor!=='string'||!cursor.startsWith(PULL_PAGE_PREFIX)||cursor.length>PULL_PAGE_PREFIX.length+87) throw new Error();
+      // The nonce, tag and three safe integers encode to 47–87 base64url characters; a W1 page cursor also carries the page-one
+      // heads' sequences (at most W1_CURSOR_HEADS), which is what the longer bound allows.
+      if(typeof cursor!=='string'||!cursor.startsWith(PULL_PAGE_PREFIX)||cursor.length>PULL_PAGE_PREFIX.length+W1_CURSOR_MAX_CHARS) throw new Error();
       const encoded=cursor.slice(PULL_PAGE_PREFIX.length);
-      if(!/^[A-Za-z0-9_-]{47,87}$/.test(encoded)) throw new Error();
+      if(!new RegExp(`^[A-Za-z0-9_-]{47,${W1_CURSOR_MAX_CHARS}}$`).test(encoded)) throw new Error();
       const bytes=Buffer.from(encoded,'base64url');
       if(bytes.toString('base64url')!==encoded) throw new Error();
       const decipher=createDecipheriv('aes-256-gcm',this.cursorKey,bytes.subarray(0,12));
       decipher.setAAD(Buffer.from(worker));decipher.setAuthTag(bytes.subarray(12,28));
       const value=JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString());
-      if(!Array.isArray(value)||value.length!==3||value.some(n=>!Number.isSafeInteger(n)||n<0)||value[1]>1||value[2]>value[0])throw new Error();
+      if(!Array.isArray(value)||value.length<3||value.length>3+W1_CURSOR_HEADS||value.some(n=>!Number.isSafeInteger(n)||n<0)||value[1]>1||value[2]>value[0])throw new Error();
       return value;
     }catch{throw new Error('assignment not found');}
   }
@@ -224,24 +227,28 @@ export class PullQueue {
   // left out is listed, in chooser order, once the orders before it are acquired. M-501: page one leads with each pull domain's
   // next grant even when it lies beyond the orders one page scans, so a worker that never pages still finds it.
   w1List(worker,admit,cursor=null) {
-    let after=0,snapshot;
-    if(cursor!==null) [snapshot,,after]=this.readCursor(worker,cursor);
+    let after=0,snapshot,pinned=[];
+    if(cursor!==null) { const value=this.readCursor(worker,cursor); [snapshot,,after]=value; pinned=value.slice(3); }
     else snapshot=this.db.prepare("SELECT COALESCE(max(service_sequence),0) n FROM policy_work_orders WHERE state='queued'").get().n;
     const rows=this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders WHERE state='queued' AND service_sequence>? AND service_sequence<=?
       ORDER BY service_sequence,request_id LIMIT ?`).all(after,snapshot,MAX_PAGE_SCAN+1);
     const more=rows.length>MAX_PAGE_SCAN;
     // M-501: page one starts with each pull domain's next grant (Store.w1PullHeads), wherever it lies in the queue, so a worker
     // that reads only page one always finds it. A later page leaves it out: it is listed on page one.
-    const heads=this.store.w1PullHeads(worker,admit), headIds=new Set(heads.map(c=>c.request_id));
-    const offered=cursor===null?[...heads]:[];let last=null,next=null;
+    // R-120: the heads are read once, on page one, and their sequences ride in the cursor, so a later page skips exactly the orders
+    // page one listed even when a head was claimed between the two reads (the order that became head then is listed on this page).
+    const heads=cursor===null?this.store.w1PullHeads(worker,admit):[];
+    if(cursor===null)pinned=heads.map(c=>c.service_sequence).filter(n=>Number.isSafeInteger(n)&&n>=0).slice(0,W1_CURSOR_HEADS);
+    const headSequences=new Set(pinned);
+    const offered=[...heads];let last=null,next=null;
     for(const row of rows.slice(0,MAX_PAGE_SCAN)) {
-      if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last]);break;}
+      if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last,...pinned]);break;}
       last=row.service_sequence;
-      if(headIds.has(row.request_id))continue;
+      if(headSequences.has(row.service_sequence))continue;
       const candidate=this.w1OrderRow(row,worker);
       if(this.w1OrderSelectable(candidate,worker,admit))offered.push(candidate);
     }
-    if(next===null&&more)next=this.cursor(worker,[snapshot,0,last]);
+    if(next===null&&more)next=this.cursor(worker,[snapshot,0,last,...pinned]);
     const domains=new Map();
     const slots=offered.map(candidate=>{
       const key=this.store.w1PullDomain(worker,candidate.execution);

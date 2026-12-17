@@ -164,11 +164,11 @@ export function literalAbsolutePath(value) {
 // command is `dalan` (or this Node and launcher by absolute path for a `launch: 'absolute'` row) and the home is the
 // caller's DALAN_HOME, made absolute.
 export function serverEntry(profile, { env = process.env, command, home } = {}) {
-  let launchHome = home;
-  if (launchHome === undefined && env.DALAN_HOME) {
-    launchHome = path.resolve(env.DALAN_HOME);
-    if (!literalAbsolutePath(launchHome)) throw new Error('DALAN_HOME needs a literal absolute path');
-  }
+  let launchHome = home, source = '--home';
+  if (launchHome === undefined && env.DALAN_HOME) { launchHome = path.resolve(env.DALAN_HOME); source = 'DALAN_HOME'; }
+  // Every source of the home is checked the same way: a passed or detected home is written into the client config too.
+  if (launchHome !== undefined && !literalAbsolutePath(launchHome))
+    throw new Error(`${source} ${JSON.stringify(String(launchHome).slice(0, 80))} needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home ABSOLUTE_BRIDGE_HOME`);
   const tail = ['mcp', '--client', profile.id];
   const launch = command !== undefined || profile.launch === 'path'
     ? { command: command ?? DEFAULT_COMMAND, args: tail }

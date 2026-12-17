@@ -294,6 +294,28 @@ test('M-501: page one lists the chooser\'s next order even when it lies beyond t
   assert.deepEqual(ids.slice(0, 4), ['req_bg_turn', 'req_h001', 'req_h002', 'req_h003'], 'the following orders are in chooser order');
 });
 
+// R-120: page two judged "a head" from the queue as it is at page two's read, so an order that became head after page one was
+// read (the old head was claimed in between) was left out of page two and was never on page one. The heads are now read once, on
+// page one, and ride in the cursor: page two skips only what page one listed.
+test('R-120: a head claimed between two page reads leaves the next head on page two, not nowhere', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  const pad = n => String(n).padStart(3, '0');
+  for (let n = 1; n <= 60; n++) f.order(`req_h${pad(n)}`);
+  f.order('req_l001', 'background');
+  orderPointer(f, 2); // one more normal grant, then the L turn
+  const first = f.store.pullQueue.list('alpha', admit);
+  const firstIds = first.items.map(item => item.request_id);
+  assert.equal(firstIds[0], 'req_h001', 'the chooser\'s head leads page one');
+  assert.ok(!firstIds.includes('req_l001'), 'the background order lies beyond page one');
+  assert.ok(first.next_page_request_id);
+  const granted = f.acquire('req_h001'); f.store.transaction(() => f.store.cancelInTransaction('req_h001', 'fixture frees the lane'));
+  assert.ok(granted.claim_id);
+  const second = f.store.pullQueue.list('alpha', admit, first.next_page_request_id).items.map(item => item.request_id);
+  assert.equal(second[0], 'req_l001', 'the order that became head after page one was read is listed first on page two');
+  assert.ok(!second.includes('req_h001'));
+});
+
 // M-107: a child whose lease ended and was requeued is a fresh grant: it passes the pull-domain
 // chooser as a tail entrant, so it cannot jump an older queued order, and its grant commits the pointer.
 test('a requeued acquired child does not jump an older queued order', t => {

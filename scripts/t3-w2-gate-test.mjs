@@ -55,7 +55,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   };
   const send=(item,attempts=0)=>destination.send(item,{started:{attempt_id:'a1',attempts}});
   const effect=item=>db.prepare('SELECT * FROM w2_effects WHERE event_id=?').get(item.id);
-  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx};
+  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows};
 }
 
 test('an allowed T3 result proceeds once, under one charged effect on the thread binding', async t => {
@@ -229,4 +229,33 @@ test('a cap that is not a positive whole number is refused, by the bridge and by
   // dalan wake status shows the caps in force, from the bridge's policy.
   assert.deepEqual(wakeStatus({live:true,on:true,policy:{caps:{per_chain:3,per_binding_24h:5,per_owner_24h:12,source:{chain:'policy',binding24h:'policy',owner24h:'policy'}}}}).caps,
     {per_chain:3,per_session_24h:5,per_owner_24h:12,event_window_minutes:15,source:{chain:'policy',binding24h:'policy',owner24h:'policy'}});
+});
+
+// R-157: a watch or usage-break notice is sent with the same `threads send` as a result, so it starts a turn and takes the same gate.
+test('R-157 a watch or break notice is refused with the owner switch off and sent once with it on', async t => {
+  for(const kind of ['watch','break']) {
+    const off=fixture(t,{wakeOn:false});
+    const item=off.job('t3');
+    const row=off.rows.get(item.request_id); row.status='claimed'; row.watch={state:'fired',notification_id:`n_${item.request_id}`};
+    const notice={...item,kind,...(kind==='break'?{body:JSON.stringify({note:'Usage break',break_id:1,request_ids:[item.request_id]})}:{})};
+    const refused=await off.send(notice);
+    assert.deepEqual([refused.state,refused.reason,off.sends.length],['suppressed','inbox_only:wake_off',0],`${kind}: ${JSON.stringify(refused)}`);
+    const on=fixture(t);
+    const live=on.job('t3');
+    const liveRow=on.rows.get(live.request_id); liveRow.status='claimed'; liveRow.watch={state:'fired',notification_id:`n_${live.request_id}`};
+    const sent=await on.send({...notice,id:live.id,request_id:live.request_id,...(kind==='break'?{body:JSON.stringify({note:'Usage break',break_id:1,request_ids:[live.request_id]})}:{})});
+    assert.deepEqual([sent.state,on.sends.length],['delivered',1],`${kind}: ${JSON.stringify(sent)}`);
+    assert.equal(on.wake.status().ledger.continue.owner_24h.used,1,`${kind} is one charged start`);
+  }
+});
+
+// R-163: a human-only question is attention for the human, not a model clarification, so `dalan wake on` alone lets it reach the thread.
+test('R-163 a human-only question reaches the thread with wake on and no clarification switch; an ordinary question does not', async t => {
+  const f=fixture(t,{clarify:false});
+  const human=f.job('blocker');
+  human.body=JSON.stringify({note:'Approve the deploy?',purpose:'human_decision'});
+  const out=await f.send(human);
+  assert.deepEqual([out.state,f.sends.length],['delivered',1],JSON.stringify(out));
+  const ordinary=await f.send(f.job('blocker'));
+  assert.deepEqual([ordinary.state,ordinary.reason,f.sends.length],['suppressed','inbox_only:clarify_off',1]);
 });

@@ -137,21 +137,21 @@ try {
     writer.close();
   }
 
-  // 5b. A reclaimed job counts once, under its latest claim's worker (M-124): one cli job, two claims.
+  // 5b. A requeued job (R-148): claims holds one row per job, so a job whose claim was abandoned is not served; one with an active claim is, under that worker.
   {
     const { routeShareReport } = await import('../src/requester-route.mjs');
     const mem = new DatabaseSync(':memory:');
-    mem.exec('CREATE TABLE assignments (request_id TEXT, requester_route TEXT, target_worker TEXT, delivery_adapter TEXT, created_at TEXT); CREATE TABLE claims (request_id TEXT, worker TEXT, epoch INTEGER);');
-    mem.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)').run('req_reclaimed', 'cli', 'target', 'none', '2026-01-01T00:00:00Z');
-    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_reclaimed', 'worker-a', 1);
-    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_reclaimed', 'worker-b', 2);
-    const reclaimed = routeShareReport(mem, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
-    assert.equal(reclaimed.total, 1, 'a reclaimed job must count once');
-    assert.deepEqual(reclaimed.by_route, { cli: 1 });
-    assert.equal(reclaimed.buckets.length, 1);
-    assert.equal(reclaimed.buckets[0].worker, 'worker-b', 'the latest claim serves the job');
-    assert.equal(reclaimed.buckets[0].served, true);
-    assert.equal(reclaimed.buckets[0].jobs, 1);
+    mem.exec('CREATE TABLE assignments (request_id TEXT, requester_route TEXT, target_worker TEXT, delivery_adapter TEXT, created_at TEXT); CREATE TABLE claims (request_id TEXT PRIMARY KEY, worker TEXT, state TEXT);');
+    for (const id of ['req_requeued', 'req_served']) mem.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)').run(id, 'cli', 'target', 'none', '2026-01-01T00:00:00Z');
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_requeued', 'worker-a', 'abandoned');
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_served', 'worker-b', 'active');
+    const report = routeShareReport(mem, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+    assert.equal(report.total, 2, 'each job counts once');
+    assert.deepEqual(report.by_route, { cli: 2 });
+    const bucket = (worker, served) => report.buckets.find(b => b.worker === worker && b.served === served);
+    assert.equal(bucket('target', false)?.jobs, 1, 'the requeued job shows its target worker, not served');
+    assert.equal(bucket('worker-b', true)?.jobs, 1, 'the active claim serves its job');
+    assert.equal(report.buckets.find(b => b.worker === 'worker-a'), undefined, 'an abandoned claim serves nothing');
     mem.close();
   }
 

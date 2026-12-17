@@ -16,7 +16,7 @@ export const OWNER_INBOX_INSTALLATION='bridge-local';
 // position (nothing is lost, only re-read).
 export const OWNER_INBOX_SCOPE_GENERATION=1;
 export const OWNER_INBOX_PAGE_LIMIT=64;
-const streamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${generation}`).digest('hex').slice(0,40);
+export const streamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${generation}`).digest('hex').slice(0,40);
 /** Effect states parked on the inbox page (v3 sets no list): refused before the host accepted, held for a stated reason, or
  *  accepted-unknown. Each stays in the effects ledger; the inbox only shows it, with its durable reason. */
 export const OWNER_INBOX_PARKED_EFFECT_STATES=Object.freeze(['held','rejected_before_accept','uncertain']);
@@ -54,11 +54,16 @@ function classify(store,row) {
  * generation"). The installation id and its incarnation come from the paired installation. A caller naming an installation
  * that is not active is refused. With none named: the single active installation, else the constants.
  */
+// The scope of a caller that names no installation, from the active installations' rows: the single one, else the constants.
+// owner-unseen counts held items in this same scope, so the status count and the inbox page cannot disagree.
+export const defaultInboxScope=rows=>rows.length===1?{installation:rows[0].installation_id,generation:rows[0].incarnation}
+  :{installation:OWNER_INBOX_INSTALLATION,generation:OWNER_INBOX_SCOPE_GENERATION};
 export function inboxScopeFor({db,installationId=null}) {
   const rows=db?.prepare("SELECT installation_id,incarnation FROM w2_installations WHERE owner_ref=? AND state='active' ORDER BY paired_at_ms,installation_id").all(W2_OWNER)??[];
-  const row=installationId===null?(rows.length===1?rows[0]:null):rows.find(r=>r.installation_id===installationId);
-  if(installationId!==null&&!row) throw new Error('w2_inbox_not_authorized');
-  return row?{installation:row.installation_id,generation:row.incarnation}:{installation:OWNER_INBOX_INSTALLATION,generation:OWNER_INBOX_SCOPE_GENERATION};
+  if(installationId===null) return defaultInboxScope(rows);
+  const row=rows.find(r=>r.installation_id===installationId);
+  if(!row) throw new Error('w2_inbox_not_authorized');
+  return {installation:row.installation_id,generation:row.incarnation};
 }
 
 const soleActiveInstallation=db=>{

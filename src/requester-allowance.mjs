@@ -1,6 +1,6 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import { defaultPath } from './paths.mjs';
+import { readLimitsPolicy } from './limits.mjs';
 
 // v3 W6.2: requesters that do not hold the owner key share one live text job and three independently
 // initiated text jobs per ten minutes between them (not per requester), unless the owner approves more. Approval is a `requester_allowance` entry in
@@ -11,20 +11,9 @@ const whole = (value, low, high) => Number.isSafeInteger(value) && value >= low 
 
 // Returns null when the owner lifted the cap, otherwise the effective limits. Mirrors limits.mjs: mode 0600, loud on bad values.
 export function loadRequesterAllowance(file = defaultPath(os.homedir(), '.config/dot-bridge/limits.json')) {
-  // Open once with O_NOFOLLOW and fstat the descriptor: no symlink following, and the mode checked is the file read.
-  let fd;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
-  catch (error) {
-    if (error.code === 'ENOENT') return DEFAULT_REQUESTER_ALLOWANCE;
-    if (error.code === 'ELOOP') throw new Error('limits policy must not be a symlink');
-    throw error;
-  }
-  let value;
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
-    value = JSON.parse(fs.readFileSync(fd, 'utf8')).requester_allowance;
-  } finally { fs.closeSync(fd); }
+  // The one reader of limits.json (src/limits.mjs): owner-owned, mode 0600, no symlink, size-capped, and a malformed file is a
+  // typed LimitsPolicyError rather than a raw SyntaxError on the submit path.
+  const value = readLimitsPolicy(file)?.requester_allowance;
   if (value === undefined) return DEFAULT_REQUESTER_ALLOWANCE;
   if (value === 'off') return null;
   const known = ['max_live', 'max_per_window', 'window_minutes'];
@@ -60,8 +49,8 @@ const pruneRequesterEvents = (db, nowMs) => db.prepare(`DELETE FROM requester_al
   .run(nowMs - 1440 * 60_000);
 
 // Call in the same synchronous step as the submit it guards, then record the committed job with recordRequesterJob.
+// This only reads: a dry-run preview calls it too and records nothing. Old events are pruned when a job is recorded.
 export function assertRequesterAllowance(db, allowance, nowMs) {
-  pruneRequesterEvents(db, nowMs);
   if (allowance === null) return;
   const live = db.prepare(`SELECT count(*) n FROM requester_allowance_events e JOIN assignments a ON a.request_id=e.request_id
     WHERE a.status IN ('queued','claimed')`).get().n;
@@ -80,6 +69,7 @@ export function assertRequesterAllowance(db, allowance, nowMs) {
 
 export function recordRequesterJob(db, requestId, nowMs) {
   db.prepare('INSERT OR IGNORE INTO requester_allowance_events VALUES(?,?)').run(requestId, nowMs);
+  pruneRequesterEvents(db, nowMs);
 }
 
 // One plain line for `dalan status`: what a requester without the owner key may do right now. A bad setting shows its error.

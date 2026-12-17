@@ -97,12 +97,27 @@ test('M-241 resume reads back a turn only when the W2 host receipt is live',()=>
   const legacy=routeQualification('resume');
   assert.deepEqual([legacy.readback,legacy.notification_only],['transport',true]);
   assert.match(legacy.summary,/notification only/);
-  for(const evidence of [{host_receipt_live:true},
-    {db:{prepare:sql=>{ assert.match(sql,/w2_host_receipts/); return {get:()=>({one:1})}; }}}]) {
-    const live=routeQualification('resume',evidence);
+  // A caller's own flag is not evidence.
+  assert.deepEqual([routeQualification('resume',{host_receipt_live:true}).readback,routeQualification('resume',{hostReceiptLive:true}).readback],['transport','transport']);
+  {
+    const live=routeQualification('resume',{db:{prepare:sql=>{ assert.match(sql,/w2_host_receipts/); assert.match(sql,/state='active'/); return {get:()=>({one:1})}; }}});
     assert.deepEqual([live.readback,live.notification_only],['turn',false]);
     assert.match(live.summary,/turn readback/);
   }
   const noReceipt=routeQualification('resume',{db:{prepare:()=>({get:()=>undefined})}});
   assert.deepEqual([noReceipt.readback,noReceipt.notification_only],['transport',true]);
+});
+test('R-158 a turn_started receipt of a depaired installation does not make resume read back a turn',async()=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE w2_host_receipts(receipt_id TEXT, effect_key TEXT, installation_id TEXT, incarnation INTEGER, stage TEXT);
+    CREATE TABLE w2_installations(installation_id TEXT, incarnation INTEGER, state TEXT);
+    INSERT INTO w2_host_receipts VALUES('r1','e1','inst-1',1,'turn_started');
+    INSERT INTO w2_installations VALUES('inst-1',1,'revoked');`);
+  assert.equal(routeQualification('resume',{db}).readback,'transport','a revoked installation\'s receipt is not live evidence');
+  db.exec("UPDATE w2_installations SET state='active', incarnation=2");
+  assert.equal(routeQualification('resume',{db}).readback,'transport','a receipt of an older incarnation is not live evidence');
+  db.exec("UPDATE w2_installations SET incarnation=1");
+  assert.equal(routeQualification('resume',{db}).readback,'turn','the current installation\'s receipt is');
+  db.close();
 });
