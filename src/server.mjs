@@ -3479,6 +3479,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const received=url.searchParams.get('peek')!=='1'?(store.recordConsumed(requestId,'get',readers),true)
         :['recover','steward-pass'].includes(receiveVia)&&store.receiveResult(requestId,readers,receiveVia);
       if(received) { got.consumption=store.consumptionFor(requestId); { const latest=store.latestDecision(requestId); got.decision=latest&&{...latest,decision:shownDecision(latest)}; } }
+      else if(got.decision) got.decision={...got.decision,decision:shownDecision(got.decision)};
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;

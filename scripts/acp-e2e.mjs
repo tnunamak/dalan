@@ -325,9 +325,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(peek.report.receipt_id,firstReceipt.receipt_id);
   assert.deepEqual(lifecycle(root1), [], 'peek reads do not record consumption');
   const normal = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}`, { token: acpOwner });
-  // The adapter's receipt accepted this read-only result by policy. Only a receiving read shows that decision as accepted_by_policy.
+  // The adapter's receipt accepted this read-only result by policy. Peek and normal reads both show that decision as accepted_by_policy.
+  assert.equal(peek.decision.decision, 'accepted_by_policy');
   assert.equal(normal.decision.decision, 'accepted_by_policy');
-  assert.deepEqual({ ...normal, decision: { ...normal.decision, decision: 'accepted' } }, peek, 'normal and peek reads return the same assignment data');
+  assert.deepEqual(normal, peek, 'normal and peek reads return the same assignment data');
   assert.equal(lifecycle(root1).length, 1, 'a normal owner read still records consumption');
   assert.deepEqual(a.errors, []);
   console.log('PASS round trip without adapter consumption, peek and normal reads, free session/new, 0600 state and secret, token line stripped, heartbeats, clean stdout');
