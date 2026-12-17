@@ -42,7 +42,10 @@ try {
   // 1. Every admission path seals inbox_only with the 30-day horizon, in the admission transaction, and says so.
   const plain = submit('req_plain_default');
   assert.deepEqual(binding('req_plain_default'), { mode: 'inbox_only', explicit: 0, seconds: floor, minimum_seconds: floor });
-  assert.deepEqual(plain.return_record, { mode: 'inbox_only', retention_seconds: floor, retention_from: 'terminal_settlement', inbox: 'owner_inbox' });
+  // M-358: the record also names the owner (by hash), the relationship and the separate byte and metadata floors.
+  const { owner_hash: ownerHash, ...plainRecord } = plain.return_record;
+  assert.match(ownerHash, /^[0-9a-f]{64}$/);
+  assert.deepEqual(plainRecord, { mode: 'inbox_only', retention_seconds: floor, byte_retention_seconds: floor, metadata_retention_seconds: floor, relationship: 'owner_inbox', retention_from: 'terminal_settlement', inbox: 'owner_inbox' });
   assert.match(journal.w2ReturnStatement(plain.return_record), /waits in your inbox.* 30 days after the job finishes/);
   const keyed = submit('req_keyed_default', 'key-keyed-default');
   assert.equal(keyed.return_record.mode, 'inbox_only');

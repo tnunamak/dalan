@@ -8,7 +8,19 @@ import {test} from 'node:test';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
-import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,migrateW2Installation,verifyInstallation,verifyReceiptSignature} from '../src/w2-installation.mjs';
+import {randomBytes} from 'node:crypto';
+import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,receiptKeyId,rotateMessage,rotateReceiptKey,verifyInstallation,verifyReceiptSignature} from '../src/w2-installation.mjs';
+
+// M-043: `wake pair` always fences with a new incarnation; the 15-minute overlap comes only from the separate key rotation,
+// which the current key must sign. This rotates the fake runner's key that way and returns the reply.
+function rotateRunnerKey({store,db,w}) {
+  const next=generateReceiptKeyPair(), nonce=randomBytes(32).toString('base64url');
+  const {installationId,incarnation,kid}=w.installation;
+  const signature=sign(null,rotateMessage({nonce,installationId,incarnation,kid,newKid:receiptKeyId(next.publicKeyPem)}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url');
+  const reply=store.inTransaction(()=>rotateReceiptKey(db,{installationId,incarnation,kid,nonce,signature,receiptPublicKeyPem:next.publicKeyPem,now:w.clock.now}));
+  if(reply.ok){ w.keys=next; w.installation={...w.installation,kid:reply.kid}; }
+  return reply;
+}
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
@@ -363,7 +375,7 @@ test('W2a-50: a credential minted with the old key during the overlap dies with 
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   const first={installation:{...w.installation},keys:w.keys};
   w.clock.now+=1000;
-  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T=w.clock.now, id=first.installation.installationId, inc=first.installation.incarnation, kid=first.installation.kid;
   let n=0;
   const mint=(at,old=first)=>store.inTransaction(()=>{
@@ -379,8 +391,7 @@ test('W2a-50: a credential minted with the old key during the overlap dies with 
   assert.equal(mint(T+16*MIN).reason,'receipt_key_retired','at T+16 min the old key is refused');
   assert.equal(verify(early.credential,T+16*MIN).ok,false,'and so is the credential minted at T+14');
   // De-pair refuses the old key and its credential at once, inside the overlap.
-  const repaired=await wake.pair({isolation:'isolated-account'});
-  assert.equal(repaired.ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T2=w.clock.now;
   const live=mint(T2+MIN,{installation:{...first.installation,kid:w.installation.kid},keys:w.keys});
   assert.equal(live.ok,true);
@@ -397,7 +408,7 @@ test('W2a-50: a credential with no recorded key dies with the key that was curre
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   const id=w.installation.installationId, inc=w.installation.incarnation, issued=w.clock.now;
   w.clock.now+=1000;
-  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T=w.clock.now;
   db.prepare('INSERT INTO w2_installation_credentials(credential_hash,installation_id,incarnation,issued_at_ms,expires_at_ms,revoked_at_ms,kid) VALUES(?,?,?,?,?,NULL,NULL)')
     .run(createHash('sha256').update('pre-migration').digest('hex'),id,inc,issued,T+60*MIN);
@@ -570,7 +581,7 @@ test('W2a-40: an unknown acceptance is never retried', async t => {
 });
 
 // v3:374 (W2a-50, audit ruling): one declared verification-overlap window (max 15 minutes) for a re-pair, never after a revocation.
-test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overlap; de-pair and a lost machine get none', async t => {
+test('W2a-50: rotating keeps the old receipt key valid for the 15 minute overlap; re-pair, de-pair and a lost machine get none', async t => {
   const {wake,db,w,store}=bridge(t);
   const payload=Buffer.from('a receipt payload');
   const accepts=(old,at=w.clock.now)=>store.inTransaction(()=>verifyReceiptSignature(db,{installationId:old.installation.installationId,
@@ -581,10 +592,9 @@ test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overl
   const first={installation:{...w.installation},keys:w.keys};
   assert.equal(accepts(first).ok,true,'the first key verifies');
   w.clock.now+=1000;
-  const repaired=await wake.pair({isolation:'isolated-account'});
-  assert.equal(repaired.ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   assert.equal(w.installation.installationId,first.installation.installationId,'the same installation');
-  assert.equal(w.installation.incarnation,first.installation.incarnation,'a re-pair does not fence the predecessor');
+  assert.equal(w.installation.incarnation,first.installation.incarnation,'a rotation does not fence the predecessor');
   assert.notEqual(w.installation.kid,first.installation.kid);
   const second={installation:{...w.installation},keys:w.keys};
   assert.equal(accepts(second).ok,true,'the new key verifies at once');
@@ -601,6 +611,13 @@ test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overl
   assert.notEqual(w.installation.installationId,second.installation.installationId);
   assert.equal(accepts(first).reason,'installation_revoked');
   assert.equal(accepts(second).reason,'installation_revoked');
+  // A re-pair in the same isolation is a new incarnation with no overlap (M-043): the key it replaces stops at once.
+  const third={installation:{...w.installation},keys:w.keys};
+  assert.equal(accepts(third).ok,true);
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(w.installation.installationId,third.installation.installationId,'the same installation');
+  assert.notEqual(w.installation.incarnation,third.installation.incarnation,'a re-pair fences the predecessor');
+  assert.equal(accepts(third).reason,'incarnation_superseded');
 });
 
 // v3:434: a continuation only for an explicitly enabled exact requester binding. A job submitted before the first `wake on`
