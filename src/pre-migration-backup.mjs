@@ -10,14 +10,19 @@ export const PRE_UPGRADE_SUFFIX = /\.pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/
 
 // Overwrite a plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
 // (a full or copy-on-write disk), so no plain copy is left behind. Shared by the pre-upgrade copy and `dalan backup` (db-backup.mjs).
-// The overwrite advances by the bytes `writeSync` reports and re-reads the size until it is covered, so a short write or a file that grew leaves
-// nothing un-overwritten. A removal that fails is retried; if the file is still there, this throws `scratch_not_removed` naming it.
+// The overwrite advances by the bytes `writeSync` reports, so a short write leaves nothing un-overwritten, and re-reads the size once
+// past the initial size, so a file that grew is covered too. The chase is bounded to that one re-check: a writer that keeps appending
+// cannot hang this (and with it Store open or the backup `finally`) forever; whatever it appends after the re-check is removed by the
+// unlink below rather than overwritten. A removal that fails is retried; if the file is still there, this throws `scratch_not_removed`
+// naming it.
 export function discardScratch(file) {
   try {
     const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
     try {
       const zeros = Buffer.alloc(1 << 20);
-      for (let at = 0, size = fs.fstatSync(fd).size; at < size; size = fs.fstatSync(fd).size) {
+      let size = fs.fstatSync(fd).size, rechecked = false;
+      for (let at = 0; at < size || !rechecked; ) {
+        if (at >= size) { rechecked = true; size = fs.fstatSync(fd).size; continue; }
         const wrote = fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
         if (wrote <= 0) break;
         at += wrote;
