@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 import { workerProbePlan } from './worker-probe-canary.mjs';
-import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
+import { describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
@@ -40,7 +40,7 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width},
   });
@@ -56,30 +56,11 @@ test_H0338();
   assert.equal(capacity(4,4),'claim with next=1 now');
   width=8;
 
-  let at=0;
-  const signals=[];
-  const pacing=createPullPacing({now:()=>at,log:signal=>signals.push(signal)});
-  const worker={worker:'fixture-worker',subject:'synthetic'};
-  assert.equal(pacing.free(worker,0),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,1),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,0),2,'a finish burst cannot train unlimited advice');
-  pacing.observe(worker,'capacity_rate_limited',90000);
-  assert.equal(pacing.free(worker,0),0);
-  assert.equal(pacing.free({...worker,subject:'other'},0),1);
-  at=90000;
-  assert.equal(pacing.free(worker,0),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,0),2);
-  pacing.observe(worker,'live_idle_lease_lost');
-  assert.equal(pacing.free(worker,0),1);
-  assert.deepEqual(signals.map(signal=>signal.signal),['completed','capacity_rate_limited','completed','live_idle_lease_lost']);
   const waiting=['fixture-normal-one','fixture-normal-two','fixture-background'];
   const logged=[],starvationObserved=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),ready_queued:waiting.length,reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8},

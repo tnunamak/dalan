@@ -35,8 +35,6 @@ export const preV3Baseline = {
   'src/store.mjs#defaultRedeliveryLimits.maxResponseBytesPer24h': 100000000,
   'src/store.mjs#learnedFloorFraction': 0.25,
   'src/pull-pacing.mjs#maxBatchPull': 8,
-  'src/pull-pacing.mjs#sampleLifetimeMs': 900000,
-  'src/pull-pacing.mjs#recoveryIntervalMs': 30000,
 };
 
 const numericExpression = /^[0-9_.*+\-/\s()]+$/;

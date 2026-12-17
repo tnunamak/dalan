@@ -37,7 +37,6 @@ try {
   // The parser reads the real constants, including the object-literal keys, the arithmetic value and the empty tables.
   const byName = Object.fromEntries(readSourceConstants(root).map(c => [c.name, c.value]));
   assert.equal(byName['defaultRedeliveryLimits.laneCapacity'], 6);
-  assert.equal(byName.sampleLifetimeMs, 15 * 60_000);
   assert.deepEqual(byName['defaultRedeliveryLimits.workerClaimHint'], {});
   assert.equal(byName.learnedFloorFraction, 0.25);
   assert.equal(byName.maxBatchPull, 8);
@@ -50,7 +49,6 @@ try {
     ['src/store.mjs', 'maxClaimsPerHour:90', 'maxClaimsPerHour:91', 'defaultRedeliveryLimits.maxClaimsPerHour'],
     ['src/store.mjs', 'learnedFloorFraction=0.25', 'learnedFloorFraction=0.5', 'learnedFloorFraction'],
     ['src/pull-pacing.mjs', 'maxBatchPull = 8', 'maxBatchPull = 9', 'maxBatchPull'],
-    ['src/pull-pacing.mjs', '15 * 60_000', '10 * 60_000', 'sampleLifetimeMs'],
   ]) {
     const dir = copyTree();
     edit(dir, file, t => { assert.ok(t.includes(from), `${from} is in ${file}`); return t.replace(from, to); });

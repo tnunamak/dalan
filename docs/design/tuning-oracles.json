@@ -144,18 +144,6 @@
    "name": "maxBatchPull",
    "value": 8,
    "oracle": "baseline-pre-v3"
-  },
-  {
-   "file": "src/pull-pacing.mjs",
-   "name": "sampleLifetimeMs",
-   "value": 900000,
-   "oracle": "baseline-pre-v3"
-  },
-  {
-   "file": "src/pull-pacing.mjs",
-   "name": "recoveryIntervalMs",
-   "value": 30000,
-   "oracle": "baseline-pre-v3"
   }
  ]
 }
