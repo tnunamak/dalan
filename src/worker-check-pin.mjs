@@ -42,7 +42,11 @@ export function workerCheckPin(directory,commit,{request_id,claim_id,repository,
     const tree=treeAt(deadline,dir,commit);
     if(!tree)return reply('worker_pin_missing');
     if(git(deadline,dir,'rev-parse','--verify','HEAD')!==commit)return reply('worker_checkout_mismatch');
-    try { verifyFetchedCommit(dir,commit,'worker',deadline.remaining); }
+    // verifyFetchedCommit feeds this into a spawnSync timeout (projects.mjs probe):
+    // floor it like git() above, and treat <1ms left as exhausted rather than
+    // passing a fractional (ERR_OUT_OF_RANGE) or 0 (no timeout) value.
+    const remainingMs=()=>{const left=Math.floor(deadline.remaining());if(!(left>=1))throw exhausted;return left;};
+    try { verifyFetchedCommit(dir,commit,'worker',remainingMs); }
     catch(error) { return reply(error.mirrorIncomplete?'worker_checkout_incomplete':'worker_checkout_verification_unavailable'); }
     const index=git(deadline,dir,'ls-files','-v','-z');
     const status=git(deadline,dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none');
