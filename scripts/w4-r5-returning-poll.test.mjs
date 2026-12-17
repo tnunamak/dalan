@@ -183,3 +183,27 @@ test('ReturningPollDoesNotDiscloseBlockedMetadata', t => {
   // Internal callers that do not answer a poll keep the unscoped listing.
   assert.deepEqual(f.store.listPending('dot').filter(x => x.resume).map(x => x.request_id).sort(), ['mine', 'theirs']);
 });
+
+test('CredentialKeyedTupleAndFindingsCleared', t => {
+  // M-383: same subject, different credential => different tuple; no credential keeps subject-only.
+  assert.notEqual(pollGeneration({ subject: 's', client_id: 'c1' }), pollGeneration({ subject: 's', client_id: 'c2' }));
+  assert.notEqual(pollGeneration({ subject: 's', client_id: 'c1' }), 'subject:s');
+  assert.equal(pollGeneration({ subject: 's' }), 'subject:s');
+  const f = fixture(t, { builtin: false });
+  f.submit('held'); f.claim('held', null, 'acq-held', 'subject_c'); f.clock(MIN);
+  const repaired = f.store.listPending('dot', { generation: pollGeneration({ subject: 'subject_c', client_id: 'new-credential' }) });
+  assert.deepEqual(repaired.filter(x => x.resume), [], 'a re-paired credential is not offered the old tuple');
+  assert.deepEqual(f.poll(null, 'subject_c').filter(x => x.resume).map(x => x.request_id), ['held']);
+  // M-462: a finding recorded by one poll is cleared by a later poll that offers the claim.
+  const g = fixture(t);
+  const a = g.pair('A');
+  g.store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_old','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date(g.now() - 1000).toISOString());
+  g.submit('rel'); g.claim('rel', a); g.clock(MIN);
+  g.store.db.prepare("UPDATE settlement_envelopes SET relationship='rel_away' WHERE request_id='rel'").run();
+  assert.deepEqual(g.resumes(a), []);
+  assert.deepEqual(g.findings('rel'), [{ code: 'blocked_binding_changed', reason: 'relationship_changed' }]);
+  g.store.db.prepare("UPDATE settlement_envelopes SET relationship='rel_old' WHERE request_id='rel'").run();
+  assert.deepEqual(g.resumes(a), ['rel']);
+  assert.deepEqual(g.findings('rel'), [], 'stale finding cleared once the claim is offered again');
+  assert.deepEqual(g.store.returningPoll.requesterView('rel'), {});
+});

@@ -48,6 +48,11 @@ const generationOf = (connectionId, subject) =>
 export function pollGeneration(principal) {
   if (!principal || typeof principal !== 'object') return null;
   if (principal.builtin) return typeof principal.connection_id === 'string' && principal.connection_id.trim() ? `connection:${principal.connection_id}` : null;
+  // M-383: a non-built-in tuple is keyed on the credential generation as well as the subject, so a re-pairing
+  // (a new client/connection credential) under the same subject starts a fresh tuple and never sees the old
+  // tuple's held claim. A principal naming no credential keeps the subject-only generation.
+  const credential = [principal.connection_id, principal.client_id].find(v => typeof v === 'string' && v.trim());
+  if (credential) return typeof principal.subject === 'string' && principal.subject ? `subject:${principal.subject}:credential:${credential}` : `credential:${credential}`;
   return generationOf(null, principal.subject);
 }
 // For a reply that follows a committed call (a claim or finish hint), never a refusal: an unattributed caller is
@@ -92,29 +97,42 @@ export function createReturningPoll(store, options = {}) {
       const lead = store.settlement.config.clockUncertaintyMs + cfg.scanBudgetMs;
       const now = store.nowMs();
       // Only this credential's own tuples are scanned. Another credential's held claim is not part of this poll.
-      const tuples = new Map();
-      for (const c of heldClaims) {
-        if (c.worker !== worker || claimGeneration(c) !== generation) continue;
-        const e = envelopeOf(c.request_id);
-        const key = JSON.stringify([LOCAL_TENANT, e?.relationship ?? null, classOf(c.request_id)]);
-        if (!tuples.has(key)) tuples.set(key, []);
-        tuples.get(key).push({ c, e });
-      }
-      const ordered = [...tuples.values()].map(members => members.sort(byDeadline)).sort((a, b) => byDeadline(a[0], b[0]));
+      // M-462: bound the scan. Own-tuple claims are filtered in memory, their envelopes/classes are read in
+      // ONE deadline-ordered query, and per-claim relationship lookups happen only inside the K*R bound;
+      // claims past the bound get scan_bound from their ids alone, with no per-claim database touch.
+      const own = heldClaims.filter(c => c.worker === worker && claimGeneration(c) === generation);
       const offered = [], findings = [];
       const hold = (c, code, reason) => findings.push({ request_id: c.request_id, claim_id: c.claim_id, code, reason });
-      ordered.forEach((members, t) => members.forEach(({ c, e }, i) => {
-        if (t >= cfg.tuplesPerPoll || i >= cfg.membersPerTuple) hold(c, 'eligibility_unverified', 'scan_bound');
-        else if (relationshipChanged(e, worker)) hold(c, 'blocked_binding_changed', 'relationship_changed');
-        else if (!e) hold(c, 'eligibility_unverified', 'deadline_unknown');
-        else if (e.due_ms - now <= lead) hold(c, 'eligibility_unverified', 'insufficient_lead_time');
-        else offered.push(c);
-      }));
+      if (own.length) {
+        const byId = new Map(own.map(c => [c.request_id, c]));
+        const rows = db.prepare(`SELECT a.request_id, a.execution, e.seq, e.relationship, e.due_ms
+          FROM assignments a LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=a.request_id AND e.state='open'
+          WHERE a.request_id IN (${own.map(() => '?').join(',')})
+          ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq`).all(...byId.keys());
+        const tupleIndex = new Map(), memberCount = new Map(), seen = new Set();
+        for (const row of rows) {
+          const c = byId.get(row.request_id); if (!c || seen.has(c.request_id)) continue; seen.add(c.request_id);
+          const e = row.due_ms === null && row.seq === null ? null : row;
+          const key = JSON.stringify([LOCAL_TENANT, e?.relationship ?? null, row.execution ?? null]);
+          if (!tupleIndex.has(key)) tupleIndex.set(key, tupleIndex.size);
+          const t = tupleIndex.get(key), i = memberCount.get(key) ?? 0; memberCount.set(key, i + 1);
+          if (t >= cfg.tuplesPerPoll || i >= cfg.membersPerTuple) hold(c, 'eligibility_unverified', 'scan_bound');
+          else if (relationshipChanged(e, worker)) hold(c, 'blocked_binding_changed', 'relationship_changed');
+          else if (!e) hold(c, 'eligibility_unverified', 'deadline_unknown');
+          else if (e.due_ms - now <= lead) hold(c, 'eligibility_unverified', 'insufficient_lead_time');
+          else offered.push(c);
+        }
+        for (const c of own) if (!seen.has(c.request_id)) hold(c, 'eligibility_unverified', 'deadline_unknown');
+      }
       // A scan that ran past its budget cannot show its offers are still timely: offer nothing this poll.
       if (offered.length && elapsed() - started > cfg.scanBudgetMs) {
         for (const c of offered.splice(0)) hold(c, 'eligibility_unverified', 'scan_over_budget');
       }
       const at = store.stamp();
+      // M-462: clear stale findings for every claim this scan touched (offered or held) before recording the
+      // current ones, so the owner read never shows a superseded code. Foreign tuples are untouched.
+      const clear = db.prepare('DELETE FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
+      for (const c of [...offered, ...findings]) clear.run(c.request_id, c.claim_id);
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
       const keep = new Set(offered.map(c => c.request_id));
       return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings };
