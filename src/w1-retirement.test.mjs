@@ -493,8 +493,9 @@ test('M-238: with two enrolled tenants retirement is refused with the W1 switch 
   const {s,clock}=fixture(); held(s,clock,'a'); enable(s); clock.now+=HOUR;
   s.pools();
   s.withPoolWitness(()=>s.db.prepare("INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES('dot','second',NULL,1)").run());
+  const lanesBefore=lane(s);
   mode(false,()=>assert.equal(typed(()=>decide(s,review(s,'a').review_id)),'tenant_partitions_unbuilt'));
-  assert.equal(hold(s,'a').resolved_at,null); assert.equal(lane(s),2);
+  assert.equal(hold(s,'a').resolved_at,null); assert.equal(lane(s),lanesBefore,'the refusal frees no lane');
 });
 
 // v3:230: refuse a stale role/policy generation. A decision must name the generation it saw.
