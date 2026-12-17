@@ -14,9 +14,9 @@ const digest=selector=>createHash('sha256').update(selector).digest('hex');
 export const WORKER_CHECK_PIN_DEADLINE_MS=60000, WORKER_CHECK_PIN_PROBE_MS=30000;
 const exhausted=Symbol('worker_check_pin_deadline');
 const git=(deadline,dir,...args)=>{
-  const left=deadline.remaining();
-  if(left<=0)throw exhausted;
-  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout:Math.min(WORKER_CHECK_PIN_PROBE_MS,left),
+  const timeout=Math.floor(Math.min(WORKER_CHECK_PIN_PROBE_MS,deadline.remaining()));
+  if(!(timeout>=1))throw exhausted;
+  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout,
     maxBuffer:8*1024*1024,
     env:{...gitEnv(),GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0'}});
   if(result.error?.code==='ETIMEDOUT')throw exhausted;

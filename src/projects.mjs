@@ -166,9 +166,9 @@ export function verifyFetchedCommit(mirror, sha, label, remainingMs = null) {
   // A promisor remote must not fetch lazily inside admission; a missing object stays missing.
   const base = { encoding: 'utf8', maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
   const probe = () => {
-    const left = remainingMs === null ? Infinity : remainingMs();
-    if (left <= 0) throw Object.assign(new Error('GitHub revision verification unavailable: the overall time limit was reached'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
-    return { ...base, timeout: Math.min(30000, left) };
+    const timeout = Math.floor(Math.min(30000, remainingMs === null ? Infinity : remainingMs()));
+    if (!(timeout >= 1)) throw Object.assign(new Error('GitHub revision verification unavailable: the overall time limit was reached'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+    return { ...base, timeout };
   };
   const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...probe(), maxBuffer: 1024 });
   if (!result.error && (result.status === 1 || result.status === 0 && result.stdout.trim() !== sha)) throw Object.assign(new Error(`${label} SHA does not identify a fetched GitHub commit`), { code: 'DOT_BRIDGE_INVALID_INPUT' });
