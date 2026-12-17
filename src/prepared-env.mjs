@@ -180,15 +180,21 @@ export function setupNetworkMissing(exists = fs.existsSync) {
   return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
 }
 
-export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES }) {
+export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, _sharedRetry = false }) {
   const input = inputs(dir, setup, toolchain, { repo, read }), base = preparedEnvStore({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
   const missingNetwork = setupNetworkMissing();
   if (missingNetwork.length) return Promise.reject(failure('setup_network_unavailable',
     `setup needs ${missingNetwork.join(' and ')} on the bridge computer, for a network that reaches public addresses only; install passt and iproute2 (for example \`sudo apt install passt iproute2\`)`));
-  const flight = `${input.name}/${input.key}`;
-  if (inFlight.has(flight)) return inFlight.get(flight);
+  const flight = `${base}\0${input.name}/${input.key}`;
+  if (inFlight.has(flight)) return inFlight.get(flight).catch(error => {
+    // The shared run carried the first job's cancel, budgets and masks. A waiter still live must not inherit a rejection
+    // caused by that job (its cancellation, a busy host, or its smaller budget): retry once under its own signal/budgets.
+    const firstJobOnly = ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
+    if (_sharedRetry || !firstJobOnly || cancelled?.()) throw error;
+    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, cancelled, cacheDir, maxBytes, _sharedRetry: true });
+  });
   const work = (async () => {
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
     checkParents(base); checkDirectory(base, true);
@@ -200,6 +206,10 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
       exportBase(source);
       const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), cancelled });
       const phase = result.phases?.find(p => p.name === 'setup');
+      if (result.cancelled || result.error === 'cancelled')
+        throw failure('setup_cancelled', `setup ${JSON.stringify(setup.argv.join(' '))} was cancelled before it finished; no environment published${tail(result.bytes)}`);
+      if (result.check_busy || result.error === 'check_busy')
+        throw failure('host_busy', `setup ${JSON.stringify(setup.argv.join(' '))} could not run because the host is busy; no environment published${tail(result.bytes)}`);
       if (result.error || phase?.exit?.code !== 0) {
         if (result.error === 'budget exceeded: setup disk')
           throw failure('dependencies_install_failed', `setup wrote more than the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment to /cache and was stopped; no environment published${tail(result.bytes)}`);

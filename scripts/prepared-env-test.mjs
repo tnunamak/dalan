@@ -211,3 +211,36 @@ test('tool versions come from the base commit, not from files the job edited', a
   assert.equal(versions, 'python 3.12.1');
   assert.ok(trusted && !trusted.startsWith(repo), trusted);
 });
+
+test('a live waiter retries a shared setup cancelled for the first job; cancelled and busy are typed', { skip: setupSandbox }, async () => {
+  const project = path.join(home, 'project-shared'); fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'deps.lock'), 'a==1\n');
+  const setup = normalizeSetup({ argv: ['/usr/bin/true'], inputs: ['deps.lock'] });
+  const toolchain = resolveToolchain(setup.argv);
+  const exportBase = dest => fs.copyFileSync(path.join(project, 'deps.lock'), path.join(dest, 'deps.lock'));
+  const succeed = options => { fs.writeFileSync(path.join(options.setupCache, 'marker'), 'ok\n');
+    return { error: null, phases: [{ name: 'setup', exit: { code: 0 } }], bytes: Buffer.alloc(0) }; };
+  const cacheDir = path.join(home, 'store-shared'); fs.mkdirSync(cacheDir, { mode: 0o700 });
+  let runs = 0;
+  const run = async options => { runs++;
+    if (runs === 1) { await new Promise(resolve => setTimeout(resolve, 20));
+      return { cancelled: true, error: 'cancelled', phases: [], bytes: Buffer.alloc(0) }; }
+    return succeed(options); };
+  const first = preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, cancelled: () => true });
+  const second = preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, cancelled: () => false });
+  await assert.rejects(first, error => error.code === 'setup_cancelled');
+  assert.equal((await second).state, 'prepared');
+  assert.equal(runs, 2);
+  const busyCache = path.join(home, 'store-busy'); fs.mkdirSync(busyCache, { mode: 0o700 });
+  await assert.rejects(preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, cacheDir: busyCache,
+    run: async () => ({ error: 'check_busy', phases: [], bytes: Buffer.alloc(0) }) }),
+    error => error.code === 'host_busy');
+  const cacheA = path.join(home, 'store-a'); fs.mkdirSync(cacheA, { mode: 0o700 });
+  const cacheB = path.join(home, 'store-b'); fs.mkdirSync(cacheB, { mode: 0o700 });
+  let separate = 0;
+  const slowRun = async options => { separate++; await new Promise(resolve => setTimeout(resolve, 20)); return succeed(options); };
+  const [a, b] = await Promise.all([
+    preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheA }),
+    preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheB })]);
+  assert.equal(a.state, 'prepared'); assert.equal(b.state, 'prepared'); assert.equal(separate, 2);
+});
