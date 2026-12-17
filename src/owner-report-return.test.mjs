@@ -247,6 +247,8 @@ test('A12-2 push guidance names a branch outside the publisher namespace and sti
   assert.equal(pushes(text),true,'an owner job that asked, on an allowed repository, with the setting on');
   assert.ok(text.includes(`named worker/helper/${id} `));
   assert.match(text,/You still return the sealed patch/);
+  assert.match(text,/open a draft pull request against the repository's default branch/,'the PR base is pinned, not chosen by the brief');
+  assert.doesNotMatch(text,/base branch the brief names/);
   assert.match(text,/sealed patch is required/);
   assert.equal(workerPushBranch('helper',id),`worker/helper/${id}`);
   assert.equal(`refs/heads/${workerPushBranch('helper',id)}`.startsWith(RESERVED_PUBLISHER_NAMESPACE),false);
