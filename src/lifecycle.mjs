@@ -63,13 +63,22 @@ export function addControlColumns(db) {
   if(unknown.length) throw new Error(`lifecycle_events has columns this release does not know: ${unknown.join(', ')}; refusing to rebuild it because that would drop their data`);
   const copied=known.filter(c=>columns.includes(c));
   for(const a of attached) db.exec(`DROP ${a.type.toUpperCase()} ${a.name}`);
-  db.exec('ALTER TABLE lifecycle_events RENAME TO lifecycle_events_pre71');
-  db.exec(`CREATE TABLE lifecycle_events (${lifecycleTableBody}, worker TEXT NOT NULL DEFAULT 'unknown', scope TEXT, outcome TEXT)`);
-  db.exec(`INSERT INTO lifecycle_events(${copied.join(',')}) SELECT ${copied.join(',')} FROM lifecycle_events_pre71 ORDER BY id`);
-  // AUTOINCREMENT remembers the highest id ever issued, which can be above the highest id still stored once retention
-  // has removed old events. Copying explicit ids restarts it at the copied max, so carry the old mark over or ids repeat.
-  const issued=db.prepare("SELECT seq FROM sqlite_sequence WHERE name='lifecycle_events_pre71'").get()?.seq??0;
-  db.exec('DROP TABLE lifecycle_events_pre71');
+  // Build the replacement beside the old table and rename it into place last. Renaming the old table away first would
+  // rewrite any child foreign key to the temporary name, leaving it dangling once that table is dropped; dropping the
+  // old table with foreign keys on would also fail while a child row references it, so enforcement is paused for the
+  // swap and restored to whatever the caller had.
+  const foreignKeys=db.prepare('PRAGMA foreign_keys').get()?.foreign_keys??0;
+  let issued=0;
+  db.exec('PRAGMA foreign_keys=OFF');
+  try {
+    db.exec(`CREATE TABLE lifecycle_events_new (${lifecycleTableBody}, worker TEXT NOT NULL DEFAULT 'unknown', scope TEXT, outcome TEXT)`);
+    db.exec(`INSERT INTO lifecycle_events_new(${copied.join(',')}) SELECT ${copied.join(',')} FROM lifecycle_events ORDER BY id`);
+    // AUTOINCREMENT remembers the highest id ever issued, which can be above the highest id still stored once retention
+    // has removed old events. Copying explicit ids restarts it at the copied max, so carry the old mark over or ids repeat.
+    issued=db.prepare("SELECT seq FROM sqlite_sequence WHERE name='lifecycle_events'").get()?.seq??0;
+    db.exec('DROP TABLE lifecycle_events');
+    db.exec('ALTER TABLE lifecycle_events_new RENAME TO lifecycle_events');
+  } finally { db.exec(`PRAGMA foreign_keys=${foreignKeys?'ON':'OFF'}`); }
   const kept=db.prepare("SELECT seq FROM sqlite_sequence WHERE name='lifecycle_events'").get()?.seq??0;
   if(Math.max(issued,kept)>0) {
     if(db.prepare("SELECT 1 FROM sqlite_sequence WHERE name='lifecycle_events'").get()) db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='lifecycle_events'").run(Math.max(issued,kept));
