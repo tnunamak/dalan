@@ -6107,30 +6107,38 @@ export class Store {
   // later rows of its domain wait for the pass to end, so they are refused here. The gate judges every row against the
   // listing's own destination snapshot and one visibility memo, so a listing still reads the destination profile once.
   w1OfferRefused(items,worker,route={},blocked=this.destinationBlockRecheck()) {
-    const refused=new Set();
-    if(!w1Live())return refused;
-    const queued=this.db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'"), scanning=new Set();
+    if(!w1Live())return new Set();
+    const queued=this.db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'");
     const own=Object.hasOwn(this,'destinationBlockRecheck'), recheck=this.destinationBlockRecheck;
     route={...route,memo:new Map()};
     this.destinationBlockRecheck=()=>blocked;
+    try {
+      return this.w1SimulatedRefusals(items.map(item=>item.kind==='assignment'&&!item.blocked&&!item.resume?queued.get(item.request_id):null).filter(Boolean),{
+        domainOf:a=>this.w1Chooses(a)?this.w1DomainOf(a).key:null,
+        gate:a=>this.w1GateInTransaction(a,worker,route),
+        grant:a=>this.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(a.request_id)});
+    } finally { if(own)this.destinationBlockRecheck=recheck; else delete this.destinationBlockRecheck; }
+  }
+  // M-492, M-496: the claims of candidates in listing order, simulated inside a savepoint that is always rolled back. gate(c) is the
+  // claim's own chooser decision, made after the grants of the candidates before it; grant(c) takes a granted candidate out of the
+  // queue (the pointer move is w1CommitInTransaction's, as on a real grant). Returns the request_ids a claim would have refused with
+  // a W1 chooser refusal. A candidate whose claim would answer scan in progress is not refused (its claim continues the pass); the
+  // later candidates of its domain wait for the pass to end, so they are. Used by the job list and the work-order page.
+  w1SimulatedRefusals(candidates,{domainOf,gate,grant}) {
+    const refused=new Set(), scanning=new Set();
     this.db.exec('SAVEPOINT w1_offer');
     try {
-      for(const item of items) {
-        const a=item.kind==='assignment'&&!item.blocked&&!item.resume?queued.get(item.request_id):null;
-        if(!a)continue;
-        const domain=this.w1Chooses(a)?this.w1DomainOf(a).key:null;
-        if(scanning.has(domain)) { refused.add(a.request_id); continue; }
+      for(const c of candidates) {
+        const domain=domainOf(c);
+        if(scanning.has(domain)) { refused.add(c.request_id); continue; }
         let choice;
-        try { choice=this.w1GateInTransaction(a,worker,route); }
-        catch(error) { if(!W1_ROTATION_REFUSALS.has(error?.code))throw error; refused.add(a.request_id); continue; }
+        try { choice=gate(c); }
+        catch(error) { if(!W1_ROTATION_REFUSALS.has(error?.code))throw error; refused.add(c.request_id); continue; }
         if(choice?.w1_scan) { scanning.add(domain); continue; }
-        this.w1CommitInTransaction(choice,a.request_id);
-        this.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id=?").run(a.request_id);
+        this.w1CommitInTransaction(choice,c.request_id);
+        grant(c);
       }
-    } finally {
-      this.db.exec('ROLLBACK TO w1_offer; RELEASE w1_offer');
-      if(own)this.destinationBlockRecheck=recheck; else delete this.destinationBlockRecheck;
-    }
+    } finally { this.db.exec('ROLLBACK TO w1_offer; RELEASE w1_offer'); }
     return refused;
   }
   // Called for each list_pending answer to the worker: the first freeLanes assignments are the ones it could claim now. One that

@@ -208,3 +208,63 @@ test('after the legacy cutover, a pull child of an order with no consumer is ref
   assert.match(f.refusal(() => f.acquire('req_order_noconsumer')).message ?? '', /consumer_required/);
   assert.equal(f.store.hasAssignment('req_order_noconsumer'), false, 'a refused child leaves no assignments row');
 });
+
+// M-496 (v3 line 210, Amendment 6 item 2): the order page is the acquisition's own chooser decision, as M-492 made the job list.
+// On 12-17 a worker was offered orders whose claims then answered queued_no_grant.
+const scanning = error => JSON.parse(error.message).error === 'scan_in_progress';
+const orderPointer = (f, index) => f.store.db.prepare("INSERT INTO w1_domain_pointer(domain,next_index,generation) VALUES(?,?,1) ON CONFLICT(domain) DO UPDATE SET next_index=excluded.next_index")
+  .run(f.store.w1PullDomain('alpha', 'worker'), index);
+const chooserState = f => ({ pointers: f.store.db.prepare('SELECT domain,next_index,generation FROM w1_domain_pointer ORDER BY domain').all().map(row => ({ ...row })),
+  scans: f.store.db.prepare('SELECT domain,high_water,cursor,best_h,best_l FROM w1_scan ORDER BY domain').all().map(row => ({ ...row })),
+  orders: f.store.db.prepare("SELECT request_id,state,child_request_id FROM policy_work_orders ORDER BY request_id").all().map(row => ({ ...row })) });
+test('M-496: with W1 live every listed order is granted when acquired in listing order; one the chooser would refuse is not listed', t => {
+  withW1(t, true);
+  const f = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  // Two orders this worker is not admitted to make the L-first discovery pass for X persist with X as its high-water.
+  const admitSome = (worker, payload) => { if (payload.request_id.startsWith('req_b')) throw new Error('fixture: not admitted'); };
+  const take = id => f.store.pullQueue.acquire(id, { worker: 'alpha', subject: 'alpha', connectionId: null, claimant: 'alpha', acquisitionId: `acq-${id}`, capacity: 10, preflight: null, admit: admitSome });
+  const listed = () => f.store.pullQueue.list('alpha', admitSome).items.map(item => item.request_id);
+  for (const id of ['req_b1', 'req_b2', 'req_x']) f.order(id);
+  orderPointer(f, 3);
+  assert.throws(() => take('req_x'), scanning);
+  f.order('req_l1', 'background'); // queues beyond the pass's high-water, so this pass cannot choose it
+  const before = chooserState(f);
+  assert.deepEqual(listed(), ['req_x'], 'req_l1 would be refused with allocation_order, so it is not listed');
+  assert.deepEqual(chooserState(f), before, 'the listing writes no pointer, no discovery slice and no order state');
+  const served = [];
+  for (let ids = listed(); ids.length; ids = listed()) for (const id of ids) {
+    let granted;
+    for (;;) { try { granted = take(id); break; } catch (error) { if (!scanning(error)) throw error; } }
+    assert.ok(granted.claim_id, `listed ${id} is granted`);
+    served.push(id);
+  }
+  assert.deepEqual(served, ['req_x', 'req_l1'], 'every order is still served, in the chooser order');
+});
+
+// M-279 (v3 line 210): each page restarted the H,H,H,L pointer from the stored one, so a second page was not in the order the
+// chooser serves once the first page is acquired. A page now lists only what is granted when acquired in listing order, so a
+// later page leaves out the orders that wait behind an earlier page's orders; they are listed, in chooser order, once those are.
+test('M-279: orders listed on any page are granted when the pages are acquired in listing order', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  const pad = n => String(n).padStart(2, '0');
+  // Page one (50 orders): twelve background then 38 normal, served H,H,H,L twelve times then H,H, so the pointer ends at index 2.
+  for (let n = 1; n <= 12; n++) f.order(`req_l${pad(n)}`, 'background');
+  for (let n = 1; n <= 38; n++) f.order(`req_h${pad(n)}`);
+  // Page two: from pointer index 2 the chooser serves h39, l13, h40, h41.
+  for (const [id, priority] of [['req_h39', 'normal'], ['req_l13', 'background'], ['req_h40', 'normal'], ['req_h41', 'normal']]) f.order(id, priority);
+  const first = f.store.pullQueue.list('alpha', admit);
+  assert.equal(first.items.length, 50);
+  assert.ok(first.next_page_request_id);
+  const second = f.store.pullQueue.list('alpha', admit, first.next_page_request_id);
+  // Each granted child is cancelled at once, so the lane's claim capacity never refuses the next acquisition.
+  const take = id => { const granted = f.acquire(id); f.store.transaction(() => f.store.cancelInTransaction(id, 'fixture frees the lane')); return granted; };
+  const served = [];
+  for (const { request_id } of [...first.items, ...second.items]) {
+    assert.ok(take(request_id).claim_id, `listed ${request_id} is granted after ${served.length} earlier grants`);
+    served.push(request_id);
+  }
+  assert.equal(served.length, 50, 'page two waits behind page one, so it lists none of this kind of work yet');
+  assert.deepEqual(f.listed(), ['req_h39', 'req_l13', 'req_h40', 'req_h41'], 'once page one is acquired, the rest is listed in chooser order');
+  for (const id of f.listed()) assert.ok(take(id).claim_id, `listed ${id} is granted`);
+});
