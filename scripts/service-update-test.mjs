@@ -7,7 +7,7 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, replaceTree, LIVE_PROBE_TIMEOUT_MS } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
@@ -811,4 +811,28 @@ test('a switched journal without its complete saved copy stays held instead of r
   fs.rmSync(path.join(f.home,'update-backup','snapshot','.snapshot-complete.json'));
   assert.equal(updateWindowOpen(f.home,{onAbandoned:(home,phase)=>seen.push(phase)}),true);
   assert.deepEqual(seen,[]);
+});
+
+test('health window is capped at 270s and probe attempts may exceed 1s (M-205, M-235)', async () => {
+  assert.equal(switchHealthWindow(30_000, { migration_ms: 120_030 }), MAX_SWITCH_HEALTH_WINDOW_MS);
+  assert.equal(switchHealthWindow(60_000, { migration_ms: 120_000 }), MAX_SWITCH_HEALTH_WINDOW_MS);
+  assert.equal(switchHealthWindow(30_000, { migration_ms: 10_000 }), 50_000);
+  assert.ok(HEALTH_PROBE_ATTEMPT_TIMEOUT_MS > 1500);
+  const f = fixture();
+  const healthy = f.seams.probeService;
+  f.seams.probeService = async (home, receipt, options) => {
+    // A candidate answering in 1.5s: only an attempt allowed over 1s can ever see it healthy.
+    if (receipt.repo.includes('/0.7.0/') && !(options?.timeout > 1000)) throw new Error('probe aborted at 1s');
+    return healthy(home, receipt, options);
+  };
+  assert.equal((await updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 5000 })).outcome, 'updated');
+});
+
+test('rewriteUnit preserves ExecStart arguments after server.mjs (M-275)', async () => {
+  const f = fixture();
+  const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+  fs.writeFileSync(unitFile, `WorkingDirectory=${f.repo}\nExecStart=${process.execPath} ${f.repo}/src/server.mjs --inspect=9230\n`, { mode: 0o600 });
+  assert.equal((await updateService({ home: f.home, yes: true }, f.seams)).outcome, 'updated');
+  const unit = fs.readFileSync(unitFile, 'utf8');
+  assert.ok(unit.includes(`ExecStart=${process.execPath} ${path.join(f.home, 'current')}/src/server.mjs --inspect=9230`), unit);
 });

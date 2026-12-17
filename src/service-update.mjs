@@ -22,9 +22,17 @@ const HEALTH_TIMEOUT_MS = 30_000;
 // migration time the rehearsal measured on a copy: the live disk and a loaded host can be slower than the copy. v3 names no
 // figure; 2 is the smallest margin that covers a live start twice as slow as the rehearsal.
 export const MIGRATION_HEALTH_FACTOR = 2;
+// Amendment 4: the rehearsal's 120 s limit bounds the whole window at 270 s, even if a measured
+// migration reads slightly over 120 s or a seam raises the base window.
+export const MAX_SWITCH_HEALTH_WINDOW_MS = 270_000;
+export const MAX_REHEARSAL_MIGRATION_MS = 120_000;
+// One post-switch probe attempt may use the remaining window up to this bound: a slow candidate
+// answering /service-check in over 1 s is healthy, not a rollback reason.
+export const HEALTH_PROBE_ATTEMPT_TIMEOUT_MS = 10_000;
 export const switchHealthWindow = (baseMs, rehearsal) => {
   const migrationMs = rehearsal?.migration_ms;
-  return baseMs + (Number.isSafeInteger(migrationMs) && migrationMs > 0 ? MIGRATION_HEALTH_FACTOR * migrationMs : 0);
+  const migration = Number.isSafeInteger(migrationMs) && migrationMs > 0 ? Math.min(migrationMs, MAX_REHEARSAL_MIGRATION_MS) : 0;
+  return Math.min(MAX_SWITCH_HEALTH_WINDOW_MS, baseMs + MIGRATION_HEALTH_FACTOR * migration);
 };
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -199,8 +207,8 @@ function rewriteUnit(file, current, home) {
   const oldRepoWritten = before.match(/^WorkingDirectory=(.+)$/m)?.[1];
   const oldRepo = oldRepoWritten && path.isAbsolute(oldRepoWritten) ? path.resolve(oldRepoWritten) : oldRepoWritten;
   const exec = before.match(/^ExecStart=(.+)$/m)?.[1];
-  if (!oldRepo || !exec || !exec.endsWith('/src/server.mjs')) fail(`service unit does not contain a supported Dalan command: ${file}`);
-  const after = before.split('\n').map(line => /^WorkingDirectory=/.test(line) ? `WorkingDirectory=${current}` : /^ExecStart=/.test(line) ? line.replace(/\/src\/server\.mjs(?:\s.*)?$/, `${path.sep}src${path.sep}server.mjs`) : line).join('\n');
+  if (!oldRepo || !exec || !/\/src\/server\.mjs(?:\s.*)?$/.test(exec)) fail(`service unit does not contain a supported Dalan command: ${file}`);
+  const after = before.split('\n').map(line => /^WorkingDirectory=/.test(line) ? `WorkingDirectory=${current}` : /^ExecStart=/.test(line) ? line.replace(/\/src\/server\.mjs(\s.*)?$/, (m, tail) => `${path.sep}src${path.sep}server.mjs${tail ?? ''}`) : line).join('\n');
   // Preserve the selected package in ExecStart, including its node executable prefix.
   const fixed = after.replaceAll(`${oldRepo}/src/server.mjs`, `${current}/src/server.mjs`);
   const lines = fixed.split('\n').filter(l => !/^ExecStartPre=.*\sservice recover\s/.test(l));
@@ -264,7 +272,7 @@ async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT
     });
     try {
       const live = await Promise.race([
-        probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, 1000)), signal: controller.signal }),
+        probe(home, receipt, { timeout: Math.max(1, Math.min(remaining, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS)), signal: controller.signal }),
         expired,
       ]);
       if (performance.now() < deadline) return live;
