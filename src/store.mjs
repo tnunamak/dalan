@@ -5910,6 +5910,30 @@ export class Store {
     if(head?.request_id!==a.request_id)throw head?orderTurnError(a.request_id,head.request_id):allocationOrderError(a.request_id);
     return {domain:key,index,service_sequence:a.service_sequence};
   }
+  // M-501 (v3 line 210, Amendment 6 item 2): for each of this worker's pull domains, the order an order acquisition is granted next,
+  // found by the discovery w1PullGateInTransaction runs (same pointer, sources and selectable check), so the work-order page can
+  // show it even when it lies beyond the orders one page scans. Runs inside a savepoint that is always rolled back (discovery may
+  // resume or end a persisted pass). When the pass is still in progress no head is known yet; the domain's oldest selectable order
+  // (within one discovery window) stands in for it, because any of its orders' claims continues the pass.
+  w1PullHeads(worker,admit) {
+    const heads=[], {m}=this.w1DiscoveryLimits();
+    this.db.exec('SAVEPOINT w1_pull_heads');
+    try {
+      for(const execution of EXECUTIONS) {
+        const key=this.w1PullDomain(worker,execution), pointer=this.w1Pointer(key);
+        const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
+        const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
+        const page=(after,high,limit)=>this.pullQueue.w1Orders(worker,execution,after,high,limit);
+        const highWater=()=>this.pullQueue.w1OrderHighWater(worker,execution);
+        const found=this.w1DiscoverInTransaction(key,pointer,{one,selectable,page,highWater});
+        let head=null;
+        if(found.w1_scan)head=page(0,highWater(),m).find(selectable)??null;
+        else { const index=w1RingPick(pointer,cls=>!!found.best[cls]); head=index===null?null:found.best[W1_SERVICE_RING[index]]; }
+        if(head)heads.push(head);
+      }
+    } finally { this.db.exec('ROLLBACK TO w1_pull_heads; RELEASE w1_pull_heads'); }
+    return heads;
+  }
   // v3 W1.1 persisted discovery pass for one domain (high-water H, strict forward cursor, at most `slices` windows of m
   // positions per call). Sources: one(id) rereads a candidate, page(after,high,m) reads the next window in service order,
   // highWater() captures H. Returns {best:{H,L}} (each class's head, as far as the pass needs) or {w1_scan} to call again.

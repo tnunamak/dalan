@@ -268,3 +268,28 @@ test('M-279: orders listed on any page are granted when the pages are acquired i
   assert.deepEqual(f.listed(), ['req_h39', 'req_l13', 'req_h40', 'req_h41'], 'once page one is acquired, the rest is listed in chooser order');
   for (const id of f.listed()) assert.ok(take(id).claim_id, `listed ${id} is granted`);
 });
+
+// M-501 (v3 line 210, Amendment 6 item 2): one page scans at most 200 orders. When a kind of work had more queued orders than
+// that ahead of the order the chooser grants next (here the L turn), page one listed none of that kind of work, so a worker
+// that reads only page one saw nothing to claim. Page one now leads with each kind of work's next grant, found from its pointer.
+test('M-501: page one lists the chooser\'s next order even when it lies beyond the orders one page scans', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  const pad = n => String(n).padStart(3, '0');
+  for (let n = 1; n <= 201; n++) f.order(`req_h${pad(n)}`);
+  f.order('req_bg_turn', 'background');
+  orderPointer(f, 3); // the pointer is at L: the background order is this kind of work's next grant
+  const before = chooserState(f);
+  const first = f.store.pullQueue.list('alpha', admit);
+  assert.deepEqual(chooserState(f), before, 'the listing writes no pointer, no discovery slice and no order state');
+  const ids = first.items.map(item => item.request_id);
+  assert.equal(ids[0], 'req_bg_turn', 'the chooser\'s head is listed first');
+  assert.ok(ids.length <= 50, 'the page keeps its item cap');
+  // A later page does not list the head again (it is on page one); the rest of this kind of work waits behind page one.
+  assert.ok(first.next_page_request_id, 'the queue is longer than one page');
+  const second = f.store.pullQueue.list('alpha', admit, first.next_page_request_id).items.map(item => item.request_id);
+  assert.deepEqual(second, [], 'page two lists nothing of this kind of work: its head is on page one');
+  const take = id => { const granted = f.acquire(id); f.store.transaction(() => f.store.cancelInTransaction(id, 'fixture frees the lane')); return granted; };
+  for (const [i, id] of ids.entries()) assert.ok(take(id).claim_id, `listed ${id} is granted after ${i} earlier grants`);
+  assert.deepEqual(ids.slice(0, 4), ['req_bg_turn', 'req_h001', 'req_h002', 'req_h003'], 'the following orders are in chooser order');
+});
