@@ -2,6 +2,7 @@ import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {checkBlockedReportReason} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
+import {canonicalFinishAttachments,finishReplayIdentity,readPrivateFinishReplay} from './delegated-results-store.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 function canonical(value) {
   if(value===null||typeof value==='string'||typeof value==='boolean')return value;
@@ -50,23 +51,42 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     if(!Array.isArray(ids)||ids.some(x=>typeof x!=='string'||!x)||new Set(ids).size!==ids.length)
       fail('invalid_artifact_ids');
     // Snapshot evidence is server-derived and may be absent on receipt replay.
-    // The key binds caller intent; the original report retains its own evidence.
+    // The client key is advisory (v3:679,702): replay identity is the finish
+    // payload alone, so a regenerated summary, a reordered artifact set, or a
+    // fresh key after a lost response still recovers the stored receipt.
     const args={outcome,summary,result,artifact_ids:ids};
-    const command={job:id,subject,worker,claim:claimId,epoch:claim.epoch,key:ctx.key,
-      expectedRevision:ctx.revision,operation:'finish',args};
-    const identity=json(command);
-    const prior=store.db.prepare('SELECT identity,result FROM claim_command_receipts WHERE job=? AND command_key=?').get(id,ctx.key);
-    if(prior) {
-      if(prior.identity!==identity)fail('command_conflict');
-      const report=store.db.prepare('SELECT receipt_id,claim_id,worker FROM reports WHERE request_id=?').get(id);
+    const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result FROM reports WHERE request_id=?').get(id);
+    if(report) {
       const binding=store.db.prepare('SELECT receipt FROM immutable_result_bindings WHERE job=?').get(id);
-      const saved=JSON.parse(prior.result);
-      if(!report||!binding||report.claim_id!==claimId||report.worker!==worker||
-        saved.value?.receipt_id!==report.receipt_id||JSON.parse(binding.receipt).receipt_id!==report.receipt_id)
+      if(!binding||report.claim_id!==claimId||report.worker!==worker||
+        JSON.parse(binding.receipt).receipt_id!==report.receipt_id)
         fail('retained_receipt_required');
+      const attachmentSet=canonicalFinishAttachments(ids);
+      const replay=readPrivateFinishReplay(store.db,id,report.receipt_id);
+      const stored=replay===undefined
+        ? finishReplayIdentity({outcome:report.outcome,summary:report.summary,result:report.result,attachmentSet})
+        : replay?.version===1
+          ? finishReplayIdentity({outcome:replay.outcome??report.outcome,summary:report.summary,result:report.result,attachmentSet:replay.attachment_set})
+          : null;
+      // A legacy report kept no submitted outcome; compare its effective one.
+      const effective=replay===undefined?store.finishPatchOutcome(id,claimId,outcome,summary):{outcome,summary};
+      const submitted=finishReplayIdentity({...effective,result,attachmentSet});
+      if(submitted===null||stored!==submitted)
+        throw Object.assign(new Error(JSON.stringify({error:'already_accepted',
+          message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+          request_id:id,receipt_id:report.receipt_id,
+          receipt_hash:createHash('sha256').update(binding.receipt).digest('hex')})),{code:'already_accepted'});
+      const saved=store.db.prepare('SELECT result FROM claim_command_receipts WHERE job=?').all(id)
+        .map(row=>JSON.parse(row.result)).find(row=>row.value?.receipt_id===report.receipt_id);
+      if(!saved)fail('retained_receipt_required');
       return {...saved.value,revision:saved.revision};
     }
-    if(store.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id))fail('original_finish_key_required');
+    // No accepted report: a key already spent on another command still conflicts.
+    const command={job:id,subject,worker,claim:claimId,epoch:claim.epoch,key:ctx.key,
+      expectedRevision:ctx.revision,operation:'finish',args};
+    const prior=store.db.prepare('SELECT identity FROM claim_command_receipts WHERE job=? AND command_key=?').get(id,ctx.key);
+    if(prior&&prior.identity!==json(command))fail('command_conflict');
+    if(prior)fail('retained_receipt_required');
     let parsed;try{parsed=JSON.parse(result);}catch{fail('invalid_result_json');}
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
