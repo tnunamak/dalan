@@ -28,6 +28,28 @@ test('git failure while checking cleanliness is unavailable, not dirty',()=>{
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('slow Git probes share one overall deadline and exhaustion is verification unavailable',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worker-pin-deadline-'));
+  try {
+    const env={...process.env,GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@example.invalid',
+      GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@example.invalid'};
+    const git=(...args)=>{const r=spawnSync('git',['-C',dir,...args],{encoding:'utf8',env});
+      assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+    git('init','-q');
+    fs.writeFileSync(path.join(dir,'file.txt'),'x\n');
+    git('add','file.txt');
+    git('commit','-qm','fixture');
+    const commit=git('rev-parse','HEAD'), binding={request_id:'req-1',claim_id:'claim-1',repository:'example/project',selector:'node test'};
+    // R-064: every probe sees the clock advance, as slow storage would, and the sum is what is bounded. The ten or
+    // so probes of one check fit a generous deadline and cannot fit a short one, wherever it runs out.
+    const ticking=step=>{let t=0;return ()=>(t+=step);};
+    assert.equal(workerCheckPin(dir,commit,{...binding,deadlineMs:10_000,now:ticking(10)}).state,'exact_source_resolved');
+    for(const deadlineMs of [1,35,65,95,100]) {
+      assert.equal(workerCheckPin(dir,commit,{...binding,deadlineMs,now:ticking(10)}).state,'worker_checkout_verification_unavailable',`deadline ${deadlineMs}`);
+    }
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('worker pin readiness advises about checks without gating a scoped patch',()=>{
   const base_sha='ab'.repeat(20), github_repo='example/project';
   const assignment={execution_scope:'implementation',inputs:[{base_sha,github_repo}],scope_paths:['src/example.mjs']};

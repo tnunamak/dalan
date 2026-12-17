@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {realpathSync} from 'node:fs';
+import {performance} from 'node:perf_hooks';
 import {gitEnv} from './git-env.mjs';
 import {assignmentInput,verifyFetchedCommit} from './projects.mjs';
 
@@ -8,38 +9,51 @@ const oid=/^[a-f0-9]{40}$/;
 const identifier=/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
 const repoName=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const digest=selector=>createHash('sha256').update(selector).digest('hex');
-const git=(dir,...args)=>{
-  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout:30000,
+// One check has one overall monotonic deadline (a slow-but-successful probe must not add up to minutes); each Git
+// probe keeps its own practical limit and gets no more than the time left. Exhaustion is verification unavailable.
+export const WORKER_CHECK_PIN_DEADLINE_MS=60000, WORKER_CHECK_PIN_PROBE_MS=30000;
+const exhausted=Symbol('worker_check_pin_deadline');
+const git=(deadline,dir,...args)=>{
+  const left=deadline.remaining();
+  if(left<=0)throw exhausted;
+  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout:Math.min(WORKER_CHECK_PIN_PROBE_MS,left),
     maxBuffer:8*1024*1024,
     env:{...gitEnv(),GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0'}});
+  if(result.error?.code==='ETIMEDOUT')throw exhausted;
   return result.status===0?result.stdout.trim():null;
 };
-const treeAt=(directory,commit)=>{
-  if(git(directory,'cat-file','-t',commit)!=='commit')return null;
-  const tree=git(directory,'rev-parse','--verify',commit+'^{tree}');
-  return oid.test(tree??'')&&git(directory,'cat-file','-t',tree)==='tree'?tree:null;
+const treeAt=(deadline,directory,commit)=>{
+  if(git(deadline,directory,'cat-file','-t',commit)!=='commit')return null;
+  const tree=git(deadline,directory,'rev-parse','--verify',commit+'^{tree}');
+  return oid.test(tree??'')&&git(deadline,directory,'cat-file','-t',tree)==='tree'?tree:null;
 };
 
 // This observes the worker's own existing checkout. The bridge never runs this for the worker.
-export function workerCheckPin(directory,commit,{request_id,claim_id,repository,selector}={}){
+export function workerCheckPin(directory,commit,{request_id,claim_id,repository,selector,deadlineMs=WORKER_CHECK_PIN_DEADLINE_MS,now=()=>performance.now()}={}){
   const reply=state=>({state,source:'worker_local_observation'});
   if(typeof commit!=='string'||!oid.test(commit))return reply('invalid_exact_pin');
   if(!identifier.test(request_id??'')||!identifier.test(claim_id??'')||!repoName.test(repository??'')||
     typeof selector!=='string'||!selector.trim()||Buffer.byteLength(selector)>512)return reply('invalid_check_binding');
-  let dir;
-  try {dir=realpathSync(directory);} catch {return reply('worker_checkout_missing');}
-  if(git(dir,'rev-parse','--show-toplevel')!==dir)return reply('worker_checkout_missing');
-  const tree=treeAt(dir,commit);
-  if(!tree)return reply('worker_pin_missing');
-  if(git(dir,'rev-parse','--verify','HEAD')!==commit)return reply('worker_checkout_mismatch');
-  try { verifyFetchedCommit(dir,commit,'worker'); }
-  catch(error) { return reply(error.mirrorIncomplete?'worker_checkout_incomplete':'worker_checkout_verification_unavailable'); }
-  const index=git(dir,'ls-files','-v','-z');
-  const status=git(dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none');
-  if(index===null||status===null)return reply('worker_checkout_verification_unavailable');
-  if(index.split('\0').some(entry=>/^[Sa-z] /.test(entry))||status!=='')
-    return reply('worker_checkout_not_clean');
-  return {...reply('exact_source_resolved'),receipt:{request_id,claim_id,repository,commit,tree,selector_sha256:digest(selector)}};
+  const end=now()+deadlineMs, deadline={remaining:()=>end-now()};
+  try {
+    let dir;
+    try {dir=realpathSync(directory);} catch {return reply('worker_checkout_missing');}
+    if(git(deadline,dir,'rev-parse','--show-toplevel')!==dir)return reply('worker_checkout_missing');
+    const tree=treeAt(deadline,dir,commit);
+    if(!tree)return reply('worker_pin_missing');
+    if(git(deadline,dir,'rev-parse','--verify','HEAD')!==commit)return reply('worker_checkout_mismatch');
+    try { verifyFetchedCommit(dir,commit,'worker',deadline.remaining); }
+    catch(error) { return reply(error.mirrorIncomplete?'worker_checkout_incomplete':'worker_checkout_verification_unavailable'); }
+    const index=git(deadline,dir,'ls-files','-v','-z');
+    const status=git(deadline,dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none');
+    if(index===null||status===null)return reply('worker_checkout_verification_unavailable');
+    if(index.split('\0').some(entry=>/^[Sa-z] /.test(entry))||status!=='')
+      return reply('worker_checkout_not_clean');
+    return {...reply('exact_source_resolved'),receipt:{request_id,claim_id,repository,commit,tree,selector_sha256:digest(selector)}};
+  } catch(error) {
+    if(error===exhausted)return reply('worker_checkout_verification_unavailable');
+    throw error;
+  }
 }
 function pinnedInput(assignment,execution){
   if(execution!=='worker')return null;

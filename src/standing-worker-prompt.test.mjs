@@ -18,6 +18,12 @@ test('standing prompt keeps the work loop short and ordered with bounded grants'
     at=next+term.length;
   }
   assert.match(prompt,/at most 3 concurrent jobs/);
+  // R-041: a worker with spare capacity takes one eligible batch and starts every grant; it is not told to claim one at a time.
+  assert.match(prompt,/take one eligible batch/);
+  assert.match(prompt,/start every grant at once/);
+  assert.match(prompt,/before you claim more, post progress on each job you hold with no work on it yet, finish it or release it/i);
+  assert.match(prompt,/claim a listed job by its exact request_id/);
+  assert.doesNotMatch(prompt,/Claim only the job you start now/);
   assert.match(prompt,/get and acknowledge them with ack_message/);
   assert.match(prompt,/after real work/);
   // M-268: the stable catalog hides direct ask_question, so the prompt must carry the

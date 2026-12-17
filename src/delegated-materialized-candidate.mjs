@@ -7,6 +7,9 @@ import { gitEnv } from './git-env.mjs';
 
 const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+// The one size cap on a sealed patch: the workspace seals no patch above it and the materializer
+// accepts every patch up to it, so no sealed patch falls between two caps.
+export const SEALED_PATCH_MAX_BYTES = 24*2**20;
 const label = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const candidateName = value => typeof value === 'string' && /^candidate-[a-zA-Z0-9]+$/.test(value);
 const contains = (root, other) => {
@@ -146,7 +149,7 @@ function remove(root,dir) {
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
   report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
-    !Buffer.isBuffer(patch)||patch.length===0||patch.length>16*1024*1024||
+    !Buffer.isBuffer(patch)||patch.length===0||patch.length>SEALED_PATCH_MAX_BYTES||
     createHash('sha256').update(patch).digest('hex')!==patch_sha256)
     return {candidate:null,reason:'sealed_patch_invalid'};
   let realRoot, directory;

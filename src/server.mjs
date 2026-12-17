@@ -31,7 +31,7 @@ import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
-import { pollGeneration, hintGeneration } from './w4-returning-poll.mjs';
+import { pollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2824,7 +2824,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       dispatch:async message=>{
         if(tracksClaim)outcome.state.claim_boundary='dispatch';
         try {
-          const result=await grantTransportSession.run(transportSession,()=>dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }})));
+          const result=await grantTransportSession.run(transportSession,()=>grantCredential.run(principal.builtin?null:pollGeneration(principal),()=>dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }}))));
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;

@@ -160,10 +160,17 @@ const COMPLETENESS_MAX_BUFFER = 32 * 1024 * 1024;
 
 // Proves the pinned commit and every tree and blob under it are present in the mirror. A commit object alone is not
 // enough: a mirror can hold the commit and lack an object below it, and the job then fails later in the scope scan.
-export function verifyFetchedCommit(mirror, sha, label) {
+// `remainingMs`, when given, is the time left of the caller's one overall deadline: each Git probe gets at most that
+// much (and never more than its own 30 s), and none starts once it is spent (reported as verification unavailable).
+export function verifyFetchedCommit(mirror, sha, label, remainingMs = null) {
   // A promisor remote must not fetch lazily inside admission; a missing object stays missing.
-  const options = { encoding: 'utf8', timeout: 30000, maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
-  const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...options, maxBuffer: 1024 });
+  const base = { encoding: 'utf8', maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
+  const probe = () => {
+    const left = remainingMs === null ? Infinity : remainingMs();
+    if (left <= 0) throw Object.assign(new Error('GitHub revision verification unavailable: the overall time limit was reached'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+    return { ...base, timeout: Math.min(30000, left) };
+  };
+  const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...probe(), maxBuffer: 1024 });
   if (!result.error && (result.status === 1 || result.status === 0 && result.stdout.trim() !== sha)) throw Object.assign(new Error(`${label} SHA does not identify a fetched GitHub commit`), { code: 'DOT_BRIDGE_INVALID_INPUT' });
   if (result.error || result.status !== 0) throw Object.assign(new Error('GitHub revision verification unavailable'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
   const unavailable = error => Object.assign(new Error(error?.code === 'ENOBUFS' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
@@ -174,7 +181,7 @@ export function verifyFetchedCommit(mirror, sha, label) {
   const missing = (type, oid, file) => Object.assign(new Error(`${label} SHA ${sha}: the bridge's mirror is incomplete: missing ${type} ${oid} for ${file} under the pinned commit.`), { code: 'DOT_BRIDGE_INFRASTRUCTURE', mirrorIncomplete: true });
   // -z preserves paths with whitespace; -t includes tree OIDs for diagnostics. Gitlinks belong to another repository;
   // symlinks are ordinary blob objects, never filesystem targets to follow.
-  const listing = spawnSync('git', ['-C', mirror, 'ls-tree', '-r', '-t', '-z', sha], options);
+  const listing = spawnSync('git', ['-C', mirror, 'ls-tree', '-r', '-t', '-z', sha], probe());
   if (listing.error) throw unavailable(listing.error);
   const entries = (listing.stdout || '').split('\0').filter(Boolean).map(entry => {
     const match = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t([\s\S]*)$/.exec(entry);
@@ -192,7 +199,7 @@ export function verifyFetchedCommit(mirror, sha, label) {
   const unique = [...new Map(entries.map(entry => [entry.oid, entry])).values()];
   if (!unique.length) return;
   // One batch process, fed through stdin rather than one process per object.
-  const batch = spawnSync('git', ['-C', mirror, 'cat-file', '--batch-check'], { ...options, input: unique.map(entry => entry.oid).join('\n') + '\n' });
+  const batch = spawnSync('git', ['-C', mirror, 'cat-file', '--batch-check'], { ...probe(), input: unique.map(entry => entry.oid).join('\n') + '\n' });
   if (batch.error || batch.status !== 0) throw unavailable(batch.error);
   const lines = batch.stdout.trimEnd().split('\n');
   if (lines.length !== unique.length) throw unavailable();

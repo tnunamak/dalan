@@ -10,7 +10,7 @@ import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { AsStore } from '../src/as-store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
-import { pollGeneration, hintGeneration } from '../src/w4-returning-poll.mjs';
+import { pollGeneration, hintGeneration, grantCredential } from '../src/w4-returning-poll.mjs';
 import { approve } from './claim-statechart-fixture.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
@@ -117,8 +117,12 @@ test('ReturningPollPreservesOriginalDeadlineAndOrder', t => {
   // K=2 tuples by earliest deadline, R=2 members each in deadline order: d1,d2 (first tuple) and e1 (second).
   assert.deepEqual([...offered].sort(), ['d1', 'd2', 'e1']);
   assert.equal(new Set(offered).size, offered.length, 'no duplicate offer');
-  assert.deepEqual(f.findings('d3'), [{ code: 'eligibility_unverified', reason: 'scan_bound' }]);
-  assert.deepEqual(f.findings('h1'), [{ code: 'eligibility_unverified', reason: 'scan_bound' }]);
+  // R-067: a claim past the K*R bound is not read or written by the poll (no stored finding, one excess count); the
+  // owner read still says why it is not offered.
+  assert.deepEqual(f.findings('d3'), []);
+  assert.deepEqual(f.findings('h1'), []);
+  assert.equal(f.store.returningPoll.scan(f.store.idleClaims('dot'), { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) }).excess, 2);
+  assert.deepEqual(f.store.returningPoll.requesterView('d3').returning_worker.reason, 'scan_bound');
   assert.equal(f.store.returningPoll.requesterView('d3').returning_worker.code, 'eligibility_unverified');
   // A poll is a read: no grant, no seat, no new epoch.
   assert.deepEqual(f.store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE type='claimed'").get().n, ids.length);
@@ -206,4 +210,27 @@ test('CredentialKeyedTupleAndFindingsCleared', t => {
   assert.deepEqual(g.resumes(a), ['rel']);
   assert.deepEqual(g.findings('rel'), [], 'stale finding cleared once the claim is offered again');
   assert.deepEqual(g.store.returningPoll.requesterView('rel'), {});
+});
+
+test('ExternalCredentialFindsItsOwnHeldClaimOnReturn', t => {
+  // R-066: an external OAuth worker (client_id, no built-in connection) is granted under the generation its poll
+  // names, so returning with the same credential sees its own held job; another credential or a bare subject does not.
+  const f = fixture(t, { builtin: false });
+  const principal = { subject: 'subject_c', client_id: 'client-1' };
+  f.submit('held');
+  grantCredential.run(pollGeneration(principal), () => f.claim('held', null, 'acq-held', 'subject_c'));
+  f.clock(MIN);
+  const resumes = p => f.store.listPending('dot', { generation: pollGeneration(p) }).filter(x => x.resume).map(x => x.request_id);
+  assert.deepEqual(resumes(principal), ['held'], 'the same credential is offered its own held claim');
+  assert.deepEqual(resumes({ subject: 'subject_c', client_id: 'client-2' }), [], 'a different credential is not');
+  assert.deepEqual(resumes({ subject: 'subject_c' }), [], 'a poll naming no credential is not offered a credentialed grant');
+  // The continuation applies the same normalizer: the same credential resumes its run, another one only meets the
+  // ordinary takeover rules.
+  const claimAs = (who, id, acq) => grantCredential.run(pollGeneration(who), () => f.claim(id, null, acq, 'subject_c'));
+  const resumed = claimAs(principal, 'held', 'acq-held-2');
+  assert.equal(resumed.resumed, true, 'the same credential continues its own held run');
+  f.submit('other'); grantCredential.run(pollGeneration(principal), () => f.claim('other', null, 'acq-other', 'subject_c')); f.clock(MIN);
+  const taken = claimAs({ subject: 'subject_c', client_id: 'client-2' }, 'other', 'acq-other-2');
+  assert.notEqual(taken.resumed, true, 'another credential is not a resume');
+  assert.equal(f.lastClaimReason('other'), 'takeover');
 });

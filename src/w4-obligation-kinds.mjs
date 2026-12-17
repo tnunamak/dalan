@@ -56,9 +56,15 @@ BEGIN
     outcome=CASE NEW.state WHEN 'uncertain_terminal' THEN 'effect_uncertain_terminal' WHEN 'delivered' THEN 'completed' ELSE 'cancelled' END
   WHERE kind='effect_reconcile' AND obligation_id='notice:'||OLD.id||':'||OLD.attempts AND state='open';
 END;
+-- R-069: held means this notice's own obligation: 'notice:<id>:<attempts>' with the attempt count as the whole final
+-- segment (reconciliation parses it the same way). A longer notice id that merely shares the prefix is another notice.
+DROP TRIGGER IF EXISTS settlement_notice_delete_held;
 CREATE TRIGGER IF NOT EXISTS settlement_notice_delete_held BEFORE DELETE ON notifications
 WHEN EXISTS (SELECT 1 FROM settlement_envelopes WHERE kind='effect_reconcile'
-  AND instr(obligation_id,'notice:'||OLD.id||':')=1 AND state<>'settled')
+  AND substr(obligation_id,1,length('notice:'||OLD.id||':'))='notice:'||OLD.id||':'
+  AND length(obligation_id)>length('notice:'||OLD.id||':')
+  AND substr(obligation_id,length('notice:'||OLD.id||':')+1) NOT GLOB '*[^0-9]*'
+  AND state<>'settled')
 BEGIN
   SELECT RAISE(ABORT,'notice_reconciliation_pending');
 END;

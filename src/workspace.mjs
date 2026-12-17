@@ -26,7 +26,7 @@ import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFile
 import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
-import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, SEALED_PATCH_MAX_BYTES, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
@@ -504,7 +504,7 @@ const splitNames=buf=>splitRaw(buf).map(decodeName);
 const absBytes=(dir,name)=>Buffer.concat([Buffer.from(dir+path.sep),nameBytes(name)]);
 // An untracked file above the cap, or one that cannot be read, is left out of the diff and named in `omissions` ({path,size,reason}).
 // The diff stays bounded: the cap keeps `git diff --binary` output (base85, about 1.25x) well under its 12 MiB buffer.
-const UNTRACKED_FILE_CAP=8*2**20, UNTRACKED_FILE_COUNT=200, DIFF_TOTAL_CAP=24*2**20;
+const UNTRACKED_FILE_CAP=8*2**20, UNTRACKED_FILE_COUNT=200, DIFF_TOTAL_CAP=SEALED_PATCH_MAX_BYTES;
 // The check the bridge runs for a patch the worker did not check, and how long finish waits for it (the host wall budget is 180 s).
 class FinishCheckPending extends Error { constructor() { super('the default check is still running; call finish again when it ends'); } }
 const CHECK_BEFORE_FINISH='default', CHECK_BEFORE_FINISH_WAIT_MS=Number(process.env.DALAN_FINISH_CHECK_WAIT_MS)||330000;
