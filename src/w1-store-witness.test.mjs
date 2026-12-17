@@ -176,3 +176,50 @@ test('every W1 table is in the inventory with a guard, and route widths are witn
     refused(other,"UPDATE w1_route_widths SET width=8");
   } finally { other.close(); }
 });
+
+// M-133: the inventory names the real allocator-hold writer, and assignments.service_sequence cannot be backdated.
+test('service_sequence only moves to a new tail or the order admission sequence', ()=>{
+  const {s,file}=fixture();
+  const writers=W1_PROTECTED_WRITES.flatMap(e=>e.writers);
+  assert.ok(writers.includes('recordAllocatorHold'),'inventory names recordAllocatorHold');
+  assert.ok(!writers.includes('openAllocatorHold'),'inventory does not name a missing writer');
+  submit(s,'first'); submit(s,'second');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),second=seq('second');
+  assert.ok(second>first);
+  const other=raw(file);
+  try {
+    // A second connection cannot backdate, clear, or invent a sequence; the value is unchanged.
+    refused(other,'UPDATE assignments SET service_sequence=? WHERE request_id=?',first,'second');
+    refused(other,'UPDATE assignments SET service_sequence=NULL WHERE request_id=?','second');
+    refused(other,'UPDATE assignments SET service_sequence=? WHERE request_id=?',second+100,'second');
+    assert.equal(seq('second'),second);
+    // Even the Store connection cannot backdate outside the tail/admission moves.
+    refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',first,'second');
+    assert.equal(seq('second'),second);
+    // A return to queued by any writer still takes a new tail sequence (the enqueue/requeue triggers).
+    const c=claim(s,'first','acq-first');
+    assert.ok(c.claim_id);
+    other.prepare("UPDATE assignments SET status='queued' WHERE request_id='first'").run();
+    assert.ok(seq('first')>second,'requeue takes the tail');
+  } finally { other.close(); }
+  // The pull-order child keeps its admission sequence: order queued and unlinked, child just took the tail.
+  s.db.prepare(`INSERT INTO policy_work_orders(work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority,state)
+    VALUES('wo-1','child','d','h','{}','{}','{}','{}','2026-12-14T00:00:00.000Z','normal','queued')`).run();
+  const admission=s.db.prepare("SELECT service_sequence FROM policy_work_orders WHERE request_id='child'").get().service_sequence;
+  submit(s,'later');
+  // Acquisition inserts the child with the order's owner hash, then moves it to the admission sequence.
+  const childArgs=[payload('child'),{mode:'none'},'','owner',false,null,'normal',null,payload('child'),null,undefined,null,'host',null,null,null,null,null,'h'];
+  childArgs[28]='owner-digest'; childArgs[29]='Read the fixture result.';
+  s.transaction(()=>s.submitInTransaction(...childArgs));
+  const tail=seq('child');
+  assert.ok(tail>admission);
+  s.db.prepare('UPDATE assignments SET service_sequence=? WHERE request_id=?').run(admission,'child');
+  assert.equal(seq('child'),admission,'admission sequence allowed inside acquisition');
+  // Once acquired (order linked), backdating to the admission sequence after a requeue is refused.
+  s.db.prepare("UPDATE policy_work_orders SET state='acquired',child_request_id='child' WHERE request_id='child'").run();
+  s.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id='child'").run();
+  s.db.prepare("UPDATE assignments SET status='queued' WHERE request_id='child'").run();
+  assert.ok(seq('child')>tail,'requeue takes a new tail');
+  refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',admission,'child');
+});

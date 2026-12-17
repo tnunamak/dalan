@@ -26,7 +26,7 @@ export const W1_PROTECTED_WRITES=[
   {table:'stop_unproved_holds',guard:'store_witness',rules:'insert/update witnessed; no delete; keys and held_at fixed forward only; a resolved row (except holder_returned) is immutable apart from its successor link; resolved_at not before held_at',
     writers:['holdStopUnprovedInTransaction (hold/sweep)','resolveStopUnprovedInTransaction (finish/settlement, release)','recordFencedRecovery','takePreviousRunNotice','markStopUnprovedHoldsAlerted (alerted_at only, open rows)']},
   {table:'fenced_call_refusals',guard:'store_witness',rules:'witnessed; no delete',writers:['recordFencedCallRefusal (revoke/fence audit)']},
-  {table:'w1_holds',guard:'store_witness',rules:'witnessed; no delete; key columns and since fixed; cleared/expired set once',writers:['openAllocatorHold','clearAllocatorHold','expireAllocatorHolds (hold/sweep/clock)']},
+  {table:'w1_holds',guard:'store_witness',rules:'witnessed; no delete; key columns and since fixed; cleared/expired set once',writers:['recordAllocatorHold','clearAllocatorHold','expireAllocatorHolds (hold/sweep/clock)']},
   {table:'settlement_clock',guard:'store_witness',rules:'witnessed; no delete; the persisted trusted-time high-water never moves back',writers:['createSettlementClock in src/w4-clock.mjs (clock)']},
   {table:'w1_debt_reviews',guard:'store_witness',rules:'witnessed; append-only (no delete); decided row immutable; decided_at not before opened_at',writers:['openDebtReviewInTransaction','retire / retirementDecisionInTransaction','sweepDebtReviews','openLinkedReview (retirement and audit)']},
   {table:'w1_retirement_policy',guard:'pool_config',rules:'owner authority only; generation advances by one; updated_at never moves back; no delete',writers:['setRetirementPolicy (retirement-policy/risk-budget generation)']},
@@ -38,6 +38,8 @@ export const W1_PROTECTED_WRITES=[
   {table:'w1_exchanges',guard:'store_witness',rules:'witnessed; no delete; a disposed exchange is immutable',writers:['W1Exchanges.open / dispose (finish/settlement)']},
   {table:'w1_domain_pointer / w1_scan',guard:'store_witness',rules:'witnessed; the pointer generation never moves back; the pointer is not deleted',writers:['Store chooser: w1GateInTransaction (allocator pointer and scan)']},
   {table:'w1_service_counter',guard:'not_guarded',rules:'assignment and work-order admission triggers advance it for every writer by design (an enqueue or an admitted pull order by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
+  {table:'assignments',guard:'store_witness',rules:'service_sequence is forward-only: unchanged, a new tail value (the counter last after a bump, from NULL or above the old value), or the pull order admission sequence inside acquisition; no backdating, clearing or invented sequence',
+    writers:['w1_service_sequence_enqueue / w1_service_sequence_requeue triggers','w1TakeoverGateInTransaction (tail)','PullQueue acquire (admission sequence)','migrateW1Chooser legacy backfill']},
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
 // Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,
@@ -173,6 +175,28 @@ export function installStoreWitness(db) {
       WHEN NEW.domain IS NOT OLD.domain OR NEW.generation<OLD.generation
       BEGIN ${refuse('the w1 chooser pointer generation cannot move back')}; END;
     ${guard('w1_scan',{noDelete:false,deleteWitness:true})}`);
+
+  // assignments.service_sequence (M-133): forward-only. The enqueue/requeue triggers assign sequences for every
+  // writer by design, so this trigger cannot call w1_store_witness(): SQLite resolves the function when the
+  // statement is prepared, and a second connection's legitimate enqueue would abort with "no such function".
+  // Instead only the moves the real writers make are allowed: unchanged; a new tail (NEW is the counter's last
+  // after its bump, from NULL or above OLD: enqueue, requeue, takeover, legacy backfill); or, inside pull-order
+  // acquisition, the order's admission sequence while the order is still queued and unlinked and the child has
+  // just taken the tail (OLD is the counter's last). That window exists only inside the acquiring transaction,
+  // which holds the write lock. Backdating, clearing and invented sequences abort on every connection.
+  if(db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='service_sequence'").get()
+      && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w1_service_counter'").get()) {
+    const admission=db.prepare("SELECT 1 FROM pragma_table_info('policy_work_orders') WHERE name='service_sequence'").get()
+      ? `OR (OLD.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1)
+          AND EXISTS(SELECT 1 FROM policy_work_orders WHERE request_id=NEW.request_id AND state='queued'
+            AND child_request_id IS NULL AND service_sequence=NEW.service_sequence))` : '';
+    db.exec(`CREATE TRIGGER IF NOT EXISTS w1_assignments_service_sequence_forward BEFORE UPDATE OF service_sequence ON assignments
+      WHEN NOT (NEW.service_sequence IS OLD.service_sequence
+        OR (NEW.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1)
+          AND (OLD.service_sequence IS NULL OR NEW.service_sequence>OLD.service_sequence))
+        ${admission})
+      BEGIN ${refuse('assignments.service_sequence cannot move back; only a new tail or the order admission sequence is allowed')}; END;`);
+  }
 }
 
 // The W4 settlement clock table is created after the Store migrates (createSettlement), so its guard is installed there.
