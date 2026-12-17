@@ -187,12 +187,10 @@ try {
   assert.equal(c.evidence.execution, 'host'); assert.equal(c.evidence.trust, 'bridge_observed');
   assert.equal(c.evidence.base_sha, base); assert.equal(c.evidence.input_patch_sha256, null);
   assert.equal(c.evidence.input_tree_sha256, pre.sha256, 'digest of the tree the command started on');
-  assert.equal(c.evidence.post_run_tree_sha256, (await treeDigest(clean.dir)).sha256, JSON.stringify({
-    post_run_tree_unavailable: c.evidence.post_run_tree_unavailable,
-    check_stop: c.evidence.sandbox_stop.check
-  }));
-  assert.equal(c.evidence.tree_mutated_by_check, false);
-  assert.equal(c.evidence.candidate_differs_from_base, false); assert.deepEqual(c.evidence.changed_paths.preview, []); assert.equal(c.evidence.source_observation, 'observed');
+  assert.equal(c.evidence.post_run_tree_sha256, null, 'post-run tree of the private execution copy is not exported');
+  assert.equal(c.evidence.post_run_tree_unavailable, 'private_execution_copy_not_exported');
+  assert.equal(c.evidence.tree_mutated_by_check, null, 'mutation of the private copy is unknown, not false');
+  assert.equal(c.evidence.candidate_differs_from_base, false); assert.deepEqual(c.evidence.changed_paths.preview, []); assert.equal(c.evidence.source_observation, 'unavailable');
   assert.equal(c.evidence.input_tree_sha256, c.evidence.base_tree_sha256, 'git tree of the candidate source equals the base tree');
   assert(c.evidence.not_identified.startsWith('Ignored files'), 'every receipt says what it does not identify');
   assert.doesNotMatch(JSON.stringify(c.evidence), /exact executed input|immutable snapshot of the executed/i);
@@ -242,9 +240,9 @@ try {
   const done = await started;
   for (let i = 0; i < 100 && store.db.prepare('SELECT status FROM check_jobs WHERE id=?').get(done.check_run_id).status === 'running'; i++) await sleep(100);
   const bRow = store.db.prepare('SELECT * FROM check_runs WHERE id=?').get(done.check_run_id), bEv = JSON.parse(bRow.evidence);
-  assert.equal(bEv.tree_mutated_by_check, true); assert.notEqual(bEv.post_run_tree_sha256, bEv.input_tree_sha256); assert.deepEqual(bEv.tree_mutated_paths.preview, ['made-by-check.txt']);
-  assert.match(bEv.observed, /The command changed the candidate source/);
-  assert.equal(ws.result(busy.id, busy.claim, 'subject').checks[0].applies_to_current_diff, false, 'the check changed the tree, so its evidence is about the diff it started on, not this one');
+  assert.equal(bEv.tree_mutated_by_check, null); assert.equal(bEv.post_run_tree_sha256, null); assert.equal(bEv.post_run_tree_unavailable, 'private_execution_copy_not_exported'); assert.equal(bEv.tree_mutated_paths, null);
+  assert.doesNotMatch(bEv.observed, /The command changed the candidate source/); assert.match(bEv.observed, /private tmpfs copy; phase and post-run hashes of that copy are unavailable/);
+  assert.equal(ws.result(busy.id, busy.claim, 'subject').checks[0].applies_to_current_diff, true, 'writes stayed in the private copy, so the host diff the evidence describes is unchanged');
   setPackage(busy, 'true');
   assert.equal(ws.result(busy.id, busy.claim, 'subject').checks[0].applies_to_current_diff, false, 'a later patch makes the evidence stale');
 

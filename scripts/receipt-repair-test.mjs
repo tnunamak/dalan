@@ -133,7 +133,7 @@ try {
     assert(names(r.ev.install_changed_paths).includes('run.cjs'));
     assert(names(r.ev.changed_paths).includes('run.cjs'), 'the diff in the receipt is taken after the install');
     assert.match(r.ev.observed, /install phase changed the candidate source before the check ran: run\.cjs/);
-    assert.equal(r.ev.tree_mutated_by_check, false);
+    assert.equal(r.ev.tree_mutated_by_check, null, 'private execution copy mutations are not exported');
     assert.equal(ws.result(a.id, a.claim, 'subject').checks[0].applies_to_current_diff, true);
     // a later edit makes the receipt stale: its diff digest no longer matches
     fs.writeFileSync(path.join(a.dir, 'run.cjs'), 'console.log("LATER");\n');
@@ -347,7 +347,7 @@ try {
       assert.equal(r.ev.sandbox_stop.install.verified, true);
       const leftover = spawnSync('ps', ['-eo', 'pid=,args=']).stdout.toString().split('\n').filter(l => l.includes('setTimeout(()=>{},30000)') && !l.includes('ps -eo'));
       assert.deepEqual(leftover, [], 'the real verification ran: the leftover process was not left alive');
-      assert.equal(r.ev.source_observation, 'unavailable'); assert.equal(r.ev.post_run_tree_unavailable, 'check_stop_unverified'); assert.equal(r.ev.post_run_diff_error, 'check_stop_unverified');
+      assert.equal(r.ev.source_observation, 'unavailable'); assert.equal(r.ev.post_run_tree_unavailable, 'private_execution_copy_not_exported'); assert.equal(r.ev.post_run_diff_error, undefined);
       assert.equal(r.ev.tree_mutated_by_check, null); assert.match(r.ev.claims.trusted_bridge_execution, /Stop NOT verified: check \(test_forced_unverified\)/);
     } finally { delete process.env.DOT_BRIDGE_TEST_STOP; }
     const b = assignment();
