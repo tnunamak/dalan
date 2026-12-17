@@ -842,5 +842,6 @@
   "node --test scripts/dry-run-failure-test.mjs",
   "node --test src/a2a-owner-reconcile.test.mjs",
   "node --test src/lifecycle-rebuild-fk.test.mjs",
+  "node --test src/owner-capability-secret.test.mjs",
   "node --test scripts/worker-readd-bridge.test.mjs"
 ]
