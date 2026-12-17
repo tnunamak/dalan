@@ -517,6 +517,18 @@ try {
   assert.equal(fs.readFileSync(path.join(crashed, 'a.txt'), 'utf8'), 'uno\ntwo\n'); assert.equal(reservation, 'applying'); assert.deepEqual(phases(at), ['reserve']);
   r = await run('apply', RID, '--dir', crashed); assert.equal(r.code, 0, r.stderr); assert.match(r.stdout, /already in|already present/);
   assert.deepEqual(phases(at), ['reserve', 'reserve', 'confirm'], 'the re-run reserves again (a new token and a stale check), confirms and writes nothing'); assert.equal(reservation, 'applied');
+  // M-199: an already-present tree is not confirmed when the served patch bytes do not match the recorded digest.
+  const presentBadDigest = clone('present-bad-digest'); write(presentBadDigest, 'a.txt', 'uno\ntwo\n'); write(presentBadDigest, 'new.txt', 'hello\n');
+  reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length; evidenceSha = sha('lie');
+  r = await run('apply', RID, '--dir', presentBadDigest); evidenceSha = sha(PATCH);
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /sha256 does not match/);
+  assert.deepEqual(phases(at), [], 'a digest mismatch is not confirmed as already present'); assert.equal(reservation, 'applying');
+  // M-199: nor when the recorded base is not in this checkout, even though the tree holds the patch contents.
+  const presentBadBase = repo('present-bad-base'); write(presentBadBase, 'a.txt', 'uno\ntwo\n'); write(presentBadBase, 'new.txt', 'hello\n'); commit(presentBadBase, 'unrelated');
+  reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
+  r = await run('apply', RID, '--dir', presentBadBase);
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /not in this checkout|not an ancestor/);
+  assert.deepEqual(phases(at), [], 'a base problem is not confirmed as already present'); assert.equal(reservation, 'applying');
   // A crash after the reservation and before the write: a re-run resumes the reservation, writes and confirms.
   const early = clone('crash-before-write'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
   r = await run('apply', RID, '--dir', early); assert.equal(r.code, 0, r.stderr);
@@ -524,11 +536,17 @@ try {
   // Crash after the write, then a correction, then a re-run: the tree holds the patch of a job that is now revised. The re-run is
   // refused, records nothing, leaves the reservation open, and says what the tree contains and how to undo it.
   const superseded = clone('superseded-in-tree'); write(superseded, 'a.txt', 'uno\ntwo\n'); write(superseded, 'new.txt', 'hello\n'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length; corrected = true;
+  // M-200: a symlink planted at the old fixed tmp name must not be followed when the undo patch is written.
+  const fixedKeep = path.join(os.tmpdir(), 'dalan-revised-' + RID + '.diff'), keepVictim = path.join(base, 'keep-victim.txt');
+  fs.rmSync(fixedKeep, { force: true }); write(base, 'keep-victim.txt', 'victim\n'); fs.symlinkSync(keepVictim, fixedKeep);
   r = await run('apply', RID, '--dir', superseded); corrected = false;
   assert.notEqual(r.code, 0); assert.match(r.stderr, /stale_revision/);
   assert.match(r.stderr, new RegExp('working tree contains the superseded patch from request ' + RID)); assert.match(r.stderr, /the correction is req_correction1/);
   assert.match(r.stderr, /git -C .* apply -R /); assert.match(r.stderr, /dalan apply .*--release/);
   const undo = /apply -R (\S+)/.exec(r.stderr)?.[1]; assert.ok(undo && fs.existsSync(undo), 'the undo patch file exists: ' + undo);
+  assert.notEqual(undo, fixedKeep, 'the undo patch is not written to the fixed tmp name');
+  assert.equal(fs.readFileSync(keepVictim, 'utf8'), 'victim\n', 'the planted symlink target is untouched');
+  fs.rmSync(fixedKeep, { force: true });
   assert.deepEqual(phases(at), [], 'nothing is recorded'); assert.equal(reservation, 'applying');
   assert.equal(spawnSync('git', ['-C', superseded, 'apply', '-R', undo]).status, 0, 'the printed command undoes the patch'); assert.equal(git(superseded, 'status', '--porcelain'), '');
   fs.rmSync(undo, { force: true });

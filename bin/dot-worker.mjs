@@ -1710,6 +1710,14 @@ async function main() {
           ({artifact:art,patch}=selected);
         }
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
+        if(open) {
+          // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first:
+          // a patch whose bytes do not match the recorded digest, or whose base is not in this checkout, is never confirmed.
+          if(!art.sha256||createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error('not applied: patch sha256 does not match the recorded digest');
+          const {baseProblem}=await import('../src/patch-apply.mjs');
+          const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
+          if(problem) throw new Error(`not applied: ${problem}`);
+        }
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
         // share one transaction, so a correction that landed since any earlier read makes it refuse and nothing is written. The
@@ -1723,7 +1731,7 @@ async function main() {
           catch(e) {
             if(!/^stale_revision/.test(e.message)) throw e;
             const correction=got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see dalan get '+id+')';
-            const keep=path.join(os.tmpdir(),`dalan-revised-${id}.diff`); fs.writeFileSync(keep,patch,{mode:0o600});
+            const keepDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-revised-')), keep=path.join(keepDir,`${id}.diff`); fs.writeFileSync(keep,patch,{mode:0o600,flag:'wx'});
             throw Object.assign(new Error(`${e.message}\nThe working tree contains the superseded patch from request ${id}; the correction is ${correction}. Nothing was recorded and the reservation is still open.\n`
               +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
               +`Or run dalan apply ${id} --release (it changes no file), then revert the files by hand.`),{local_code:'stale_revision'});
