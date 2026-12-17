@@ -26,6 +26,14 @@ try {
   assert.equal(q.qualified, true);
   assert.equal(q.reason, null);
   assert.deepEqual(callerRouteLines([q]), ['Codex lane requester: qualified']);
+  // Malformed records (missing route, missing qualification, not an object) are skipped, not
+  // allowed to hide the usable routes behind 'unavailable'.
+  fs.writeFileSync(path.join(dir, 'no-route.json'), JSON.stringify({ qualification: { state: 'not_run' } }));
+  fs.writeFileSync(path.join(dir, 'no-qualification.json'), JSON.stringify({ route: { route_id: 'broken', product_surface: 'Broken' } }));
+  fs.writeFileSync(path.join(dir, 'not-object.json'), 'null');
+  const mixed = callerRoutes(dir);
+  assert(Array.isArray(mixed) && mixed.length === 1 && mixed[0].route_id === 'codex-lane', 'malformed records skipped, usable route still listed');
+  assert.deepEqual(callerRouteLines(mixed), ['Codex lane requester: qualified']);
   fs.writeFileSync(path.join(dir, 'broken.json'), '{');
   assert.equal(callerRoutes(dir), 'unavailable');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

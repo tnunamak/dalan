@@ -16,8 +16,14 @@ export function callerRoutes(dir = ROUTE_RECORDS_DIR, { workers } = {}) {
     const records = fs.readdirSync(dirUrl).filter(f => f.endsWith('.json')).sort()
       .map(f => JSON.parse(fs.readFileSync(new URL(f, dirUrl), 'utf8')));
     if (!records.length) return 'unavailable';
+    // One malformed record (missing route or qualification) must not hide every other route's
+    // qualified/unqualified state: skip it and list the rest. Only a set with no usable record
+    // at all reports 'unavailable'.
+    const usable = records.filter(r => typeof r?.route?.route_id === 'string' && r.route.route_id
+      && typeof r?.qualification?.state === 'string' && r.qualification.state);
+    if (!usable.length) return 'unavailable';
     const hidden = workers === undefined ? new Set() : unconfiguredHostedRoutes(workers);
-    return records.filter(r => !hidden.has(r.route.route_id)).map(r => ({
+    return usable.filter(r => !hidden.has(r.route.route_id)).map(r => ({
       route_id: r.route.route_id,
       product_surface: r.route.product_surface,
       qualified: r.qualification.state === QUALIFIED_STATE,
