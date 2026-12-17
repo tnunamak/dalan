@@ -210,7 +210,8 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * plus every open request with a blocker note (a question has no age limit) and every held wake. A start-of-session inbox
  * reads these instead of every receipt on the host (v3 R7: "The safe default is inbox only"). Newest first, bounded.
  * `more` says older ones exist beyond the bound. Open questions have no age limit and sit outside the caller's `limit`, but
- * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, and `more_questions` (also folded into `more`) says older ones were cut.
+ * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
+ * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
  */
 export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
@@ -219,9 +220,13 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) 
   // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
   // recent ids can never cut an old question; `more` still reports recent rows past the cap. The question partition has its own
   // bound (RECENT_INBOX_ID_LIMIT), so more than that many unanswered requests cannot make the answer unbounded (R-038).
+  // Within that bound the question partition pages oldest-first (rn ASC by `at`), unlike the recent partition's newest-first:
+  // keeping the newest questions would leave the oldest unreachable forever while newer ones keep arriving.
   const rows=db.prepare(`SELECT request_id,at,open_q,rn FROM (
       SELECT request_id,max(at) at,max(open_q) open_q,
-        row_number() OVER (PARTITION BY max(open_q) ORDER BY max(at) DESC) rn FROM (
+        row_number() OVER (PARTITION BY max(open_q) ORDER BY
+          CASE max(open_q) WHEN 1 THEN max(at) END ASC,
+          CASE max(open_q) WHEN 0 THEN max(at) END DESC, request_id ASC) rn FROM (
       SELECT request_id,created_at at,0 open_q FROM reports WHERE created_at>=?1
       UNION ALL SELECT request_id,cancelled_at,0 FROM assignments WHERE cancelled_at>=?1
       UNION ALL SELECT request_id,created_at,0 FROM progress WHERE created_at>=?1
