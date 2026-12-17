@@ -129,7 +129,7 @@ export const reachabilityEnforcedFor = (consumer, enforced = REACHABILITY_ENFORC
 const WAIT_FIX = 'wait for the result yourself: submit with --wait so this caller takes it in (a later dalan wait does not make an unreturned job reachable)';
 const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
 export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
-  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}`),
+  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}\nTo go on: wait for the result (--wait), or name --consumer owner-digest and read it with dalan get.`),
   { code: CONSUMER_UNREACHABLE, fix: [...(specificFix ? [specificFix] : []), WAIT_FIX, OWNER_DIGEST_FIX] });
 
 // The delivery a submit records, as one route string ('none', 't3:THREAD', 'resume:HARNESS:ID'), from either the
