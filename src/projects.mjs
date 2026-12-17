@@ -354,6 +354,14 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   const target = namedCheckPath(assignment.checks[Number(id.at(-1)) - 1]);
   if (!target) return null;
   const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion, setup, dependencies, first_party_build } = defaultSpec;
+  // The inherited setup and first-party build pass the rule owner checks do (normalizeOwnerCheck): a setup beside the obsolete install command, or
+  // one that is not valid, would give a named spec the owner-verification path refuses or one that runs both commands, so there is no named check.
+  let checkedSetup = null, checkedBuild = null;
+  try {
+    if (setup !== undefined && install_argv != null) return null;
+    if (setup) checkedSetup = normalizeSetup(setup, id);
+    if (first_party_build) checkedBuild = normalizeFirstPartyBuild(first_party_build);
+  } catch { return null; }
   const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
     ...(install_argv ? { install_argv } : {}),
@@ -364,8 +372,8 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   }, id);
   // The owner approved the companion, setup and first-party build for this repository's check; a test the
   // requester names runs under the same approval and in the same prepared environment, verified the same way.
-  return { ...named, ...(companion ? { companion } : {}), ...(setup ? { setup } : {}),
-    ...(first_party_build ? { first_party_build } : {}) };
+  return { ...named, ...(companion ? { companion } : {}), ...(checkedSetup ? { setup: checkedSetup } : {}),
+    ...(checkedBuild ? { first_party_build: checkedBuild } : {}) };
 }
 
 const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
@@ -526,7 +534,8 @@ export function normalizeOwnerCheck(check, id) {
       ['invalid test_paths ', 'test_paths'], ['invalid no_tests_exit_code ', 'no_tests_exit_code'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
       ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
-    const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
+    // M-250: the setup inputs follow one strict rule (prepared-env setupInputsOk), so the error says the form it takes.
+    const detail = budget ? `${budget[1]}: ${budget[2]}` : setting === 'setup' ? 'review setup (inputs must be 1 to 16 distinct repository-relative paths written plainly, such as package-lock.json: no ./ prefix, no //, no . or .. segment)' : setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
     throw Object.assign(new Error(`owner_check_invalid: check ${name} is invalid; ${detail} in owner configuration`), {code:'owner_check_invalid'});
   }

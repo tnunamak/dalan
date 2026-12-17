@@ -44,10 +44,21 @@ import { testLedger } from './lib/test-ledger.mjs';
     assert.throws(() => requirePublicationTarget(job({ publication })), error => error.code === 'publication_binding_unavailable' &&
       error.fix === 'name a target branch with --base <branch>' && /never targets the repository's default branch/.test(error.message), publication);
     assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: '../x' }), error => error.code === 'publication_binding_unavailable', 'an invalid owner value binds nothing');
+    // R-029: an owner binding that exists but is invalid is named as the owner's to fix, not reported as "this job names none".
+    assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: 'not a branch' }), error => error.code === 'publication_binding_unavailable' &&
+      /pr_base in steward\.json/.test(error.message) && !/names none/.test(error.message) && /owner: set pr_base in steward\.json/.test(error.fix) && /--base <branch>/.test(error.fix), 'an invalid owner binding names the owner config');
+    for (const absent of [undefined, null, '']) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'name a target branch with --base <branch>', 'an absent binding keeps the requester fix');
+    assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'not a branch' }), undefined, 'the requester base still wins');
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
     assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);
   }
   for (const extra of [{ publication: 'patch_only' }, {}]) assert.equal(requirePublicationTarget(job(extra)), undefined);
+  // R-027: a plan_unavailable marker is shown with its reason, as a record or as the reader's separate reason; a plan is unchanged.
+  assert.deepEqual(publicFrozenRequirements({ repo, plan_unavailable: 'owner_plan_invalid' }), { plan_unavailable: 'owner_plan_invalid' });
+  assert.deepEqual(publicFrozenRequirements(null, null, 'owner_verification_config_unavailable'), { plan_unavailable: 'owner_verification_config_unavailable' });
+  assert.deepEqual(publicFrozenRequirements(null, freezePublication(job({ publication: 'branch' })), 'owner_plan_invalid').plan_unavailable, 'owner_plan_invalid');
+  assert.equal(publicFrozenRequirements(null, null, 'stale_foreign'), null, 'a reason no reader recognizes is not shown');
+  assert.equal(publicFrozenRequirements({ repo, plan: { id: 'p', version: 1, checks: [] }, acceptance: [] }, null, 'owner_plan_invalid').plan_unavailable, undefined, 'a real plan wins');
   assert.throws(() => requirePublicationTarget(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication', 'an unknown intent keeps its own refusal');
   // The editor adapter declares a branch for every build it sends, and nothing for a read-only job.
   assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'branch');

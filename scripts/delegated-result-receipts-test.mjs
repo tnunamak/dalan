@@ -114,6 +114,27 @@ test('receipt records the frozen owner plan, and its unavailability, instead of 
   finish(unavailable.store,id2,claim2);
   assert.deepEqual(receipts(unavailable.store,id2).plan,{repo,plan_unavailable:'owner_plan_invalid'});
 });
+// R-026, R-028: a frozen record that is there but unreadable or malformed is typed as unavailable, never reported as no plan; a reason no reader
+// recognizes is mapped to the typed fallback.
+test('receipt never reports an existing but unreadable frozen record as no plan',t=>{
+  const repo='fixture/repo';
+  const cases=[
+    ['rec-notobj','"just a string"',{repo:null,plan_unavailable:'owner_plan_invalid'}],
+    ['rec-array','[]',{repo:null,plan_unavailable:'owner_plan_invalid'}],
+    ['rec-empty',JSON.stringify({repo}),{repo,plan_unavailable:'owner_plan_invalid'}],
+    ['rec-badplan',JSON.stringify({repo,plan:{id:7,checks:'x'},acceptance:[]}),{repo,plan_unavailable:'owner_plan_invalid'}],
+    ['rec-foreign',JSON.stringify({repo,plan_unavailable:'stale_foreign_reason'}),{repo,plan_unavailable:'owner_plan_invalid'}],
+    ['rec-known',JSON.stringify({repo,plan_unavailable:'owner_verification_config_unavailable'}),{repo,plan_unavailable:'owner_verification_config_unavailable'}]];
+  for(const [id,fields,expected] of cases) {
+    const {store}=fixture(t), claim=start(store,id);
+    store.transaction(()=>store.db.prepare('INSERT INTO frozen_requirements(request_id,fields) VALUES(?,?)').run(id,fields));
+    finish(store,id,claim);
+    assert.deepEqual(receipts(store,id).plan,expected,id);
+  }
+  const {store}=fixture(t), claim=start(store,'rec-none');
+  finish(store,'rec-none',claim);
+  assert.equal(receipts(store,'rec-none').plan,'none','no frozen record at all is still none');
+});
 // M-477/S-29: a decision is per request, so its use receipt lands on every receipt row for the
 // request rather than the single report a scalar subquery happens to pick.
 test('later use is recorded on every receipt for the request, not one assumed report',t=>{

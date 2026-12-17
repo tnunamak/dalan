@@ -187,7 +187,7 @@ try {
   const { normalizeSetup: runtimeSetup } = await import('../src/prepared-env.mjs');
   const loads = inputs => { try { normalizeOwnerCheck({ argv: ['pytest'], setup: { argv: ['uv', 'sync'], inputs } }, 'default'); return true; } catch { return false; } };
   const runs = inputs => { try { runtimeSetup({ argv: ['uv', 'sync'], inputs }); return true; } catch { return false; } };
-  for (const inputs of [['./uv.lock'], ['a//uv.lock'], ['a/./uv.lock'], ['a/../uv.lock'], ['-uv.lock'], ['a\\uv.lock'], ['uv.lock', 'uv.lock'], ['/uv.lock'], ['../uv.lock']])
+  for (const inputs of [['.'], ['./uv.lock'], ['a//uv.lock'], ['a/./uv.lock'], ['a/../uv.lock'], ['-uv.lock'], ['a\\uv.lock'], ['uv.lock', 'uv.lock'], ['/uv.lock'], ['../uv.lock']])
     assert.deepEqual([loads(inputs), runs(inputs)], [false, false], JSON.stringify(inputs));
   for (const inputs of [['uv.lock'], ['sub/uv.lock', 'pyproject.toml']]) assert.deepEqual([loads(inputs), runs(inputs)], [true, true], JSON.stringify(inputs));
 

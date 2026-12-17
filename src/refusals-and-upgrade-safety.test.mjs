@@ -10,7 +10,7 @@ import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { handleFrame } from './mcp-stdio.mjs';
 import { requesterClientProfile } from './requester-client-profile.mjs';
 import { requesterWaitMaxFor, requesterWaitMaxSec } from './requester-wait-budget.mjs';
-import { backupBeforeMigration } from './pre-migration-backup.mjs';
+import { backupBeforeMigration, discardScratch } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readSealedHeader } from './upgrade-snapshot.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 
@@ -135,13 +135,36 @@ test('opening the Store removes plain scratch copies that a stopped process left
   const dir = tmp(), file = path.join(dir, 'bridge.db');
   new Store(file, { allowDefaultHomeMigration: true }).db.close();
   const gone = spawnSync(process.execPath, ['-e', '0']).pid, running = process.ppid;
-  const stale = [`.bridge.db.sealing-${gone}-1765000000000`, `.bridge.db.backup-sealing-${gone}-1765000000001`];
-  const kept = [`.bridge.db.sealing-${running}-1765000000002`, `.bridge.db.backup-sealing-${running}-1765000000003`, '.other.db.sealing-1-1', 'bridge.db.sealing-1-1'];
+  // R-005: the stamp is the start time; a copy stamped over a day ago is stale even when its pid now belongs to a long-lived process.
+  const recent = Date.now() - 60e3, old = Date.now() - 2 * 24 * 3600e3;
+  const stale = [`.bridge.db.sealing-${gone}-${recent}`, `.bridge.db.backup-sealing-${gone}-${recent + 1}`, `.bridge.db.sealing-${running}-${old}`, `.bridge.db.backup-sealing-${running}-${old + 1}`];
+  const kept = [`.bridge.db.sealing-${running}-${recent + 2}`, `.bridge.db.backup-sealing-${running}-${recent + 3}`, '.other.db.sealing-1-1', 'bridge.db.sealing-1-1'];
   for (const name of [...stale, ...kept]) fs.writeFileSync(path.join(dir, name), 'plain copy', { mode: 0o600 });
   new Store(file, { allowDefaultHomeMigration: true }).db.close();
   const left = new Set(fs.readdirSync(dir));
   for (const name of stale) assert.equal(left.has(name), false, `${name} is removed`);
   for (const name of kept) assert.equal(left.has(name), true, `${name} is kept`);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// R-008: the overwrite follows the bytes writeSync reports and re-reads the size; a removal that fails is retried, then surfaced.
+test('discarding a scratch copy overwrites every byte even after short writes, and surfaces a removal that keeps failing', () => {
+  const dir = tmp(), file = path.join(dir, 'scratch'), size = (1 << 20) + 5000;
+  fs.writeFileSync(file, Buffer.alloc(size, 7), { mode: 0o600 });
+  const { writeSync, unlinkSync } = fs, covered = new Uint8Array(size);
+  fs.writeSync = (fd, buffer, offset, length, at) => { const done = writeSync(fd, buffer, offset, Math.min(length, 4096), at); covered.fill(1, at, at + done); return done; };
+  try { discardScratch(file); } finally { fs.writeSync = writeSync; }
+  assert.equal(covered.every(byte => byte === 1), true, 'every byte was overwritten');
+  assert.equal(fs.existsSync(file), false);
+  let failures = 0;
+  fs.writeFileSync(file, 'plain copy', { mode: 0o600 });
+  fs.unlinkSync = target => { if (target === file && failures++ < 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return unlinkSync(target); };
+  try { discardScratch(file); } finally { fs.unlinkSync = unlinkSync; }
+  assert.equal(fs.existsSync(file), false, 'a failed removal is retried');
+  fs.writeFileSync(file, 'plain copy', { mode: 0o600 });
+  fs.unlinkSync = target => { if (target === file) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return unlinkSync(target); };
+  try { assert.throws(() => discardScratch(file), error => error.code === 'scratch_not_removed' && error.message.includes(file)); } finally { fs.unlinkSync = unlinkSync; }
+  unlinkSync(file);
   fs.rmSync(dir, { recursive: true });
 });
 

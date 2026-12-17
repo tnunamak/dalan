@@ -56,9 +56,12 @@ export function sealFile(plainFile, destFile, key, meta) {
   const prefix = randomBytes(8);
   const raw = Buffer.from(JSON.stringify({ ...meta, v: 1, key_id: keyId(key), chunk: CHUNK, nonce_prefix: prefix.toString('base64') }));
   const headerHash = createHash('sha256').update(raw).digest();
-  const input = fs.openSync(plainFile, 'r'), output = fs.openSync(destFile, 'wx', 0o600);
+  const input = fs.openSync(plainFile, 'r');
+  let output;
+  try { output = fs.openSync(destFile, 'wx', 0o600); } catch (error) { fs.closeSync(input); throw error; }
+  let sealed = false;
   try {
-    const size = fs.fstatSync(input).size, front = Buffer.alloc(4); front.writeUInt32BE(raw.length);
+    const before = fs.fstatSync(input), size = before.size, front = Buffer.alloc(4); front.writeUInt32BE(raw.length);
     fs.writeSync(output, Buffer.concat([MAGIC, front, raw]));
     const buffer = Buffer.alloc(CHUNK);
     let position = 0, counter = 0;
@@ -75,8 +78,17 @@ export function sealFile(plainFile, destFile, key, meta) {
       counter += 1;
       if (final) break;
     } while (true);
+    // The source is a private scratch copy nothing else writes. Any change to it while it was read (it grew, or was rewritten in place) means the
+    // sealed bytes may be a torn mix, so the copy is refused rather than marked final.
+    const after = fs.fstatSync(input);
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs || after.ino !== before.ino) throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
     fs.fsyncSync(output);
-  } finally { fs.closeSync(input); fs.closeSync(output); }
+    sealed = true;
+  } finally {
+    fs.closeSync(input); fs.closeSync(output);
+    // A cut-short copy must not stay behind: its header reads as sealed, a retry to the same path would fail EEXIST, and a restore would fail corrupt.
+    if (!sealed) { try { fs.unlinkSync(destFile); } catch { /* already gone */ } }
+  }
   fs.chmodSync(destFile, 0o600);
 }
 
