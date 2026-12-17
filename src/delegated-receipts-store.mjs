@@ -1,5 +1,6 @@
 // Additive report receipts. Nothing in this module launches an external effect.
 import { decodeRequesterLocalContext } from './requester-local-context.mjs';
+import { knownPlanUnavailable, UNREADABLE_PLAN_REASON } from './delegated-frozen-requirements.mjs';
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bytes = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -81,16 +82,25 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
   const check=checkFacts(db,requestId,claimId,candidate);
   // M-477: record the owner plan frozen at admission, or why it could not be frozen;
   // 'none' only when no frozen record exists for this request.
+  // A database error propagates and fails the report transaction; only a record that is there but unreadable is typed, never 'none'.
   let plan='none';
-  try {
-    const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
-    const frozen=frozenRow?JSON.parse(frozenRow.fields):null;
-    if(frozen?.plan) plan={repo:frozen.repo??null,id:frozen.plan.id,version:frozen.plan.version,
-      checks:frozen.plan.checks??[],acceptance:frozen.acceptance??[],
-      ...(frozen.plan.min_evidence?{min_evidence:frozen.plan.min_evidence}:{}),
-      ...(frozen.plan.allow_partial===true?{allow_partial:true}:{})};
-    else if(frozen?.plan_unavailable) plan={repo:frozen.repo??null,plan_unavailable:frozen.plan_unavailable};
-  } catch { plan='none'; }
+  const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
+  if(frozenRow) {
+    let frozen=null;
+    try { frozen=JSON.parse(frozenRow.fields); } catch { frozen=null; }
+    const sound=frozen!==null&&typeof frozen==='object'&&!Array.isArray(frozen);
+    const unreadable={repo:sound&&typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:UNREADABLE_PLAN_REASON};
+    if(!sound) plan=unreadable;
+    else if(frozen.plan) {
+      const p=frozen.plan, shaped=p!==null&&typeof p==='object'&&typeof p.id==='string'&&p.id&&(p.checks===undefined||Array.isArray(p.checks))&&(frozen.acceptance===undefined||Array.isArray(frozen.acceptance));
+      plan=shaped?{repo:frozen.repo??null,id:p.id,version:p.version,
+        checks:p.checks??[],acceptance:frozen.acceptance??[],
+        ...(p.min_evidence?{min_evidence:p.min_evidence}:{}),
+        ...(p.allow_partial===true?{allow_partial:true}:{})}:unreadable;
+    }
+    else if(Object.hasOwn(frozen,'plan_unavailable')) plan={repo:frozen.repo??null,plan_unavailable:knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON};
+    else plan=unreadable;
+  }
   const body={
     candidate:candidate??'none',
     inputs:assignment?delegatedInputs(assignment.payload):'none',

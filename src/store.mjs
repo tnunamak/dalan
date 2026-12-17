@@ -86,7 +86,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, freezePublication, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -4712,7 +4712,7 @@ export class Store {
     if(report) {
       const delegated = readDelegatedResult(this.db,report.receipt_id);
       if(delegated) {
-        const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id),readFrozenPublication(this.db,id));
+        const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id),readFrozenPublication(this.db,id),readFrozenPlanUnavailable(this.db,id));
         report.delegated_result=requirements?{...delegated,requirements}:delegated;
         // Keep factual timings/exits, but mark their scope where raw evidence is returned.
         report.check_evidence_scope=HOST_CHECK_EVIDENCE_SCOPE;

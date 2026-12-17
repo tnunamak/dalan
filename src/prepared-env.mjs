@@ -22,7 +22,7 @@ export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
 // The one rule for setup inputs. The owner-config reader (projects.mjs) uses it too, so an entry that loads also runs.
 // Each input is a distinct, already-normalized relative path inside the repository that cannot be read as an option.
 const setupInput = name => typeof name === 'string' && name !== '' && !name.includes('\0') && !name.includes('\\') && !name.startsWith('/') &&
-  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../');
+  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '.' && name !== '..' && !name.startsWith('../');
 export const setupInputsOk = inputs => Array.isArray(inputs) && inputs.length > 0 && inputs.length <= 16 && inputs.every(setupInput) && new Set(inputs).size === inputs.length;
 
 export function normalizeSetup(setup) {

@@ -106,5 +106,14 @@ syncBuiltinESMExports();\n`);
   assert.equal(plain.dependencies,null);
   assert.equal('setup' in plain,false);
   assert.equal('first_party_build' in plain,false);
+  // R-025: the inherited setup passes the owner-check rule; a setup beside install_argv, or an invalid one, makes no named check.
+  assert.equal(assignmentNamedCheck(withNamed,'named/1',{...ownerDefault,install_argv:['npm','ci']}),null,'setup and install_argv together');
+  assert.equal(assignmentNamedCheck(withNamed,'named/1',{...ownerDefault,setup:{argv:['node','s.mjs'],inputs:['../escape']}}),null,'an invalid setup input');
+    // R-024: M-250 keeps one strict rule for setup inputs ('./x' and 'a//b' are refused by the loader and the runtime alike); '.' names no file and is
+  // refused too, and the refusal says the form an input takes.
+  const withInputs=inputs=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:['node','s.mjs'],inputs}},'default');
+  assert.deepEqual(withInputs(['package.json','a/b']).setup.inputs,['package.json','a/b']);
+  for(const bad of [['.'],['./package.json'],['a//b']])
+    assert.throws(()=>withInputs(bad),error=>error.code==='owner_check_invalid'&&/review setup \(inputs must be .*written plainly, such as package-lock\.json: no \.\/ prefix, no \/\/, no \. or \.\. segment\)/.test(error.message),JSON.stringify(bad));
   console.log('PASS named checks inherit owner default setup, dependencies and first_party_build');
 } finally {fs.rmSync(root,{recursive:true,force:true});}

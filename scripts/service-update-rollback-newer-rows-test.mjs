@@ -97,21 +97,24 @@ test('a failed update with nothing committed since the snapshot rolls back as be
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
 });
 
-test('a rollback keeps a witness folder inside the home as it is now, so checkpoints written since the snapshot survive', async () => {
-  const saved = process.env.DALAN_WITNESS_DIR;
-  let f;
-  const witness = () => path.join(f.home, '.local', 'share', 'dalan-witness', 'home1');
-  f = fixture(() => fs.writeFileSync(path.join(witness(), 'checkpoint-0000000002.json'), 'written after the snapshot'));
-  process.env.DALAN_WITNESS_DIR = path.join(f.home, '.local', 'share', 'dalan-witness');
-  try {
-    fs.mkdirSync(witness(), { recursive: true });
-    fs.writeFileSync(path.join(witness(), 'checkpoint-0000000001.json'), 'written before the snapshot');
-    await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
-    assert.equal(outcomeOf(f.home), 'rolled_back');
-    assert.deepEqual(fs.readdirSync(witness()).sort(), ['checkpoint-0000000001.json', 'checkpoint-0000000002.json'], 'the newer checkpoint was not rolled back');
-    assert.ok(!fs.existsSync(path.join(f.home, 'update-backup', 'witness-kept')), 'nothing is left parked');
-  } finally { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; }
-});
+// R-081: the restore replaces both `.config` and `.local`, and DALAN_WITNESS_DIR may name a folder in either.
+for (const root of ['.local', '.config']) {
+  test(`a rollback keeps a witness folder inside ${root} as it is now, so checkpoints written since the snapshot survive`, async () => {
+    const saved = process.env.DALAN_WITNESS_DIR;
+    let f;
+    const witness = () => path.join(f.home, root, 'share', 'dalan-witness', 'home1');
+    f = fixture(() => fs.writeFileSync(path.join(witness(), 'checkpoint-0000000002.json'), 'written after the snapshot'));
+    process.env.DALAN_WITNESS_DIR = path.join(f.home, root, 'share', 'dalan-witness');
+    try {
+      fs.mkdirSync(witness(), { recursive: true });
+      fs.writeFileSync(path.join(witness(), 'checkpoint-0000000001.json'), 'written before the snapshot');
+      await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+      assert.equal(outcomeOf(f.home), 'rolled_back');
+      assert.deepEqual(fs.readdirSync(witness()).sort(), ['checkpoint-0000000001.json', 'checkpoint-0000000002.json'], 'the newer checkpoint was not rolled back');
+      assert.ok(!fs.existsSync(path.join(f.home, 'update-backup', 'witness-kept')), 'nothing is left parked');
+    } finally { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; }
+  });
+}
 
 for (const [name, change, expectRows] of [
   ['a new job', db => db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"), ['job-1:h1', 'job-2:h2']],
@@ -136,6 +139,21 @@ test('a rollback is refused when the saved copy of the database cannot be read b
   } };
   await assert.rejects(updateService({ home: f.home }, seams), /rollback_past_new_commit: the update could not be undone because the copy of your data saved before it cannot be read/);
   assert.deepEqual(rows(f.dbFile), ['job-1:h1']);
+});
+
+// R-080: a live database that cannot be read is refused as its own typed outcome, and the update record keeps its words, the kept copy and the release selected.
+test('a rollback is refused as rollback_unverified when the live database cannot be read, and the record keeps the kept copy', async () => {
+  const f = fixture(file => fs.writeFileSync(file, 'not a database'));
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_unverified: the live database could not be read/);
+  assert.equal(outcomeOf(f.home), 'rollback_unverified');
+  const recorded = JSON.parse(fs.readFileSync(path.join(f.home, 'update-result.json'), 'utf8'));
+  const [kept] = fs.readdirSync(f.home).filter(name => name.startsWith('update-backup.kept-'));
+  assert.match(recorded.message ?? '', /the live database could not be read[\s\S]*release/);
+  assert.equal(recorded.kept, path.join(f.home, kept));
+  const status = serviceStatus({ home: f.home }).last_result;
+  assert.equal(status.outcome, 'rollback_unverified');
+  assert.equal(status.kept, recorded.kept);
+  assertForwardRepair(f);
 });
 
 test('recovery at service start takes the same decision as the live rollback', async () => {

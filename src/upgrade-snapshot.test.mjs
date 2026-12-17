@@ -44,7 +44,22 @@ test('sealing stops with an error if the plain file shrinks during the read', ()
     assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }), /shrank|ended before/);
     assert.equal(zeroReads, 1, 'stops at the first empty read');
   } finally { fs.readSync = realReadSync; }
+  assert.equal(fs.existsSync(sealed), false, 'a cut-short sealed copy is removed, not left readable as sealed');
+  sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 });
+  openSealed(sealed, KEY, `${plain}.out`);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('sealing refuses a plain file that grows or is rewritten during the read, and leaves no sealed copy', () => {
+  for (const change of [file => fs.appendFileSync(file, 'more'), file => { const fd = fs.openSync(file, 'r+'); fs.writeSync(fd, Buffer.from([9]), 0, 1, 0); fs.closeSync(fd); }]) {
+    const dir = tmp(), plain = path.join(dir, 'p'), sealed = `${plain}.sealed`;
+    fs.writeFileSync(plain, Buffer.alloc(10, 1));
+    const realReadSync = fs.readSync;
+    fs.readSync = (...args) => { fs.readSync = realReadSync; const length = realReadSync(...args); change(plain); return length; };
+    try { assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }), /changed during the read/); } finally { fs.readSync = realReadSync; }
+    assert.equal(fs.existsSync(sealed), false);
+    fs.rmSync(dir, { recursive: true });
+  }
 });
 
 test('a sealed copy that is changed, reordered, cut short or opened with another key is refused', () => {

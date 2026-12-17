@@ -740,6 +740,18 @@ test('prune leaves an old empty lock directory while a live stage may publish in
   pruneNodeStore({ cacheDir: base, keep: 4, now });
   assert(!fs.existsSync(target), 'with no live stage the stale empty lock directory is removed');
 });
+test('prune gives an old empty lock directory back when a stage starts just as it is removed (R-022)', () => {
+  const now = Date.now(), { base } = fakeStore('prune-race', [10 * D], now);
+  const target = path.join(base, 'b'.repeat(64)); fs.mkdirSync(target, { mode: 0o700 });
+  fs.utimesSync(target, new Date(now - 2 * D), new Date(now - 2 * D));
+  const stage = path.join(base, '.stage-456-racing'), realRmdir = fs.rmdirSync;
+  // The preparation creates its stage after the scan and the first stage check, before the directory is removed.
+  fs.rmdirSync = (dir, ...rest) => { if (dir === target) fs.mkdirSync(stage, { mode: 0o700 }); return realRmdir(dir, ...rest); };
+  try { pruneNodeStore({ cacheDir: base, keep: 4, now }); } finally { fs.rmdirSync = realRmdir; }
+  assert(fs.existsSync(stage), 'the stage is untouched');
+  assert(fs.existsSync(target), 'the lock directory the new stage publishes into is in place');
+  assert.equal(fs.statSync(target).mode & 0o777, 0o700);
+});
 test('prune ranks by last use: an entry a check resolved lately outlives newer idle ones', () => {
   const now = Date.now(), { base, entries } = fakeStore('prune-last-use', [20 * D, 15 * D, 14 * D, 13 * D], now); // entries 1..3 are newer than 0
   markUsed(entries[0], now); // a check resolved the oldest entry just now

@@ -404,10 +404,20 @@ function restoreFiles(home, tx) {
   select(home, tx.oldRepo);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
-  // own home, puts them inside `.local`, putting back the saved `.local` would delete every checkpoint written since the snapshot: the tail deletion the
+  // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
   const witness = witnessRootFor(home), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
-  const leftover = fs.existsSync(parked), keep = witnessInsideHome(witness, path.join(home, '.local')) && (leftover || fs.existsSync(witness));
+  // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
+  const real = target => {
+    const rest = []; let at = path.resolve(target);
+    for (;;) {
+      try { return path.join(fs.realpathSync(at), ...rest.reverse()); } catch { /* resolve the nearest folder that exists */ }
+      const up = path.dirname(at);
+      if (up === at) return path.resolve(target);
+      rest.push(path.basename(at)); at = up;
+    }
+  };
+  const leftover = fs.existsSync(parked), keep = ['.config', '.local'].some(item => witnessInsideHome(real(witness), real(path.join(home, item)))) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
   try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
   finally {
@@ -570,7 +580,9 @@ async function probeLive(probe, home, receipt) {
     throw Object.assign(new Error(detail), { updateOutcome: 'live_service_unresponsive', detail });
   }
 }
-const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
+// A refused rollback that closed the update as a forward repair, by the reason it was refused: newer data, or a live database that could not be read.
+const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified']);
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'rollback_unverified', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
 // A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
@@ -582,7 +594,7 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || outcome === 'rollback_past_new_commit' || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(outcome === 'rollback_past_new_commit' && error.kept ? { kept: error.kept } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -808,7 +820,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (rollbackError) {
         const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
-        if (rollbackError.code === 'rollback_past_new_commit' && rollbackError.kept) Object.assign(e, { updateOutcome: 'rollback_past_new_commit', detail: rollbackError.message, kept: rollbackError.kept });
+        if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
         else e.updateOutcome = 'rollback_failed';
         e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
       }
@@ -839,7 +851,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit',
+  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
@@ -889,5 +901,5 @@ function pendingUpdateStatus(home, receipt) {
 }
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
-  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`.`;
+  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`.`;
 }
