@@ -105,5 +105,21 @@ try {
   assert.equal(loadCapacity(file), 1);
   write({ max_claimed_outer_assignments: 0 });
   assert.throws(() => loadCapacity(file), /invalid max_claimed_outer_assignments/);
+
+  // M-208: limits loaders refuse symlinks, non-regular files and other owners, and wrap parse errors.
+  const typed = error => error.name === 'LimitsPolicyError' && error.code === 'LIMITS_POLICY_INVALID' && !(error instanceof SyntaxError);
+  write({ main_thread_ids: [], t3_read_tools: 'off', max_claimed_outer_assignments: 2 });
+  const target = path.join(dir, 'target.json'); fs.renameSync(file, target); fs.symlinkSync(target, file);
+  for (const load of [loadMainThreadIds, t3ReadToolsOff, loadCapacity]) assert.throws(() => load(file), error => typed(error) && /owner-owned mode-0600 regular file/.test(error.message), 'symlinked limits policy refused');
+  fs.unlinkSync(file); fs.renameSync(target, file);
+  const subdir = path.join(dir, 'limits-dir'); fs.mkdirSync(subdir);
+  for (const load of [loadMainThreadIds, t3ReadToolsOff, loadCapacity]) assert.throws(() => load(subdir), error => typed(error) && /owner-owned mode-0600 regular file/.test(error.message), 'directory limits policy refused');
+  if (typeof process.getuid === 'function') {
+    for (const load of [loadMainThreadIds, t3ReadToolsOff, loadCapacity]) assert.throws(() => load(file, process.getuid() + 1), error => typed(error) && /owner-owned mode-0600 regular file/.test(error.message), 'other-owner limits policy refused');
+  }
+  for (const raw of ['{', 'null', '[]', '"x"']) {
+    fs.writeFileSync(file, raw, { mode: 0o600 }); fs.chmodSync(file, 0o600);
+    for (const load of [loadMainThreadIds, t3ReadToolsOff, loadCapacity]) assert.throws(() => load(file), error => typed(error) && /invalid limits policy JSON/.test(error.message), `typed parse error for ${raw}`);
+  }
   console.log('PASS main_thread_ids validation');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
