@@ -58,3 +58,7 @@ const text = formatStatusSummary({ by_worker: {}, caller_routes: shipped }, { ho
 assert.match(text, /Codex lane requester: unqualified — Unqualified/);
 assert.doesNotMatch(formatStatusSummary({ by_worker: {} }, { home: '/h' }), /Caller routes|unqualified/);
 console.log('caller-route-status-test ok');
+
+const notice = formatStatusSummary({by_worker:{},w1:{enforced:false,notice:'paused\nforged row\u001b[31m'}},{home:'/h'});
+assert.equal(notice.split('\n').some(line=>line.startsWith('forged row')),false);
+assert.equal(notice.includes('\u001b'),false);
