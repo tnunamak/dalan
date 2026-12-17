@@ -35,6 +35,7 @@ export function migrateW1Pools(db,witness) {
     // are parked in a plain table, the old parent is dropped (its children count as deferred violations), the new
     // table takes the name, and re-inserting the rows clears every violation before commit.
     const own=!db.isTransaction;
+    const legacyAlterTable=db.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table?1:0;
     if(own) db.exec('BEGIN');
     try {
       db.exec(`PRAGMA defer_foreign_keys=ON; PRAGMA legacy_alter_table=ON;
@@ -50,12 +51,12 @@ export function migrateW1Pools(db,witness) {
         ALTER TABLE w1_pools_m410 RENAME TO w1_pools;
         INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at)
           SELECT pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at FROM w1_pools_rows_pre_m410;
-        DROP TABLE w1_pools_rows_pre_m410;
-        PRAGMA legacy_alter_table=OFF;`);
+        DROP TABLE w1_pools_rows_pre_m410;`);
       const broken=db.prepare('PRAGMA foreign_key_check').all();
       if(broken.length) throw new Error(`w1_pools rebuild left ${broken.length} broken foreign key(s) in ${broken[0].table}`);
       if(own) db.exec('COMMIT');
     } catch(error) { if(own&&db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    finally { db.exec(`PRAGMA legacy_alter_table=${legacyAlterTable?'ON':'OFF'}`); }
   }
   // cap_k NULL: K follows the worker's live job limit. enrolled_tenants is the recorded count of Amendment 1 item 2.
   db.exec(`CREATE TABLE IF NOT EXISTS w1_pools(
