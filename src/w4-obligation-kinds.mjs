@@ -81,8 +81,20 @@ BEGIN
 END;`;
 
 // Additive and idempotent; runs after the settlement, notifications, w2_effects and scope_confirmations tables exist.
+// The DROP+CREATE pairs above must be atomic: in autocommit a crash or a concurrent delete between a DROP and
+// its CREATE would delete a notice whose reconciliation is still held. A savepoint starts a transaction when
+// the caller holds none and nests inside the caller's when it does, so neither case needs caller cooperation;
+// on failure only this migration is rolled back, restoring any trigger it had dropped.
 export function migrateObligationKinds(db) {
-  db.exec(triggers);
+  db.exec('SAVEPOINT migrate_obligation_kinds');
+  try {
+    db.exec(triggers);
+    db.exec('RELEASE migrate_obligation_kinds');
+  } catch (err) {
+    db.exec('ROLLBACK TO migrate_obligation_kinds');
+    db.exec('RELEASE migrate_obligation_kinds');
+    throw err;
+  }
 }
 
 // The terminal transition of one aged unknown notice: shared by Store.releaseAgedUncertain and the W4 deadline handler,
