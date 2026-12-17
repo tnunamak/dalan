@@ -72,6 +72,7 @@ function compile(schema, depth, path) {
   if (schema.enum !== undefined) {
     if (schema.type === 'object' || schema.type === 'array') bad('enum applies to scalar types only');
     if (!Array.isArray(schema.enum) || !schema.enum.length || schema.enum.length > SUBSET_LIMITS.maxEnum || schema.enum.some(v => !['string', 'number', 'boolean'].includes(typeof v))) bad(`enum must hold 1-${SUBSET_LIMITS.maxEnum} scalars`);
+    if (schema.enum.some(v => typeof v !== (schema.type === 'integer' ? 'number' : schema.type) || (schema.type === 'integer' && !Number.isInteger(v)) || (schema.type === 'number' && !Number.isFinite(v)))) bad(`enum values must match type ${schema.type}`);
     out.enum = [...schema.enum];
   }
   switch (schema.type) {
