@@ -37,20 +37,20 @@ export const sessionFingerprint=inst=>({release:inst?`host-receipt:${inst.instal
 export const productionRouteFingerprint=servingReleaseId=>inst=>({release:servingReleaseId,
   protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`,
   permission:inst?`installation:${inst.installationId}:${inst.incarnation}:active:${inst.isolation}`:'unknown'});
-/** v3:490 "protected automatic dispatch" (Lead ruling B on M-171, recorded in v3 next to that line): a wake is protected when
- *  the job it continues has a grant that carries an outside effect, as Amendment 6 (v3:69) classifies a grant: push guidance
- *  given to the job, or a write tool granted for it (Store.workerPushGuided, Store.outsideEffectTools). A same-UID
- *  installation is refused at host accept for such a wake (src/w2-host-receipt.mjs hostAccept). A Store that cannot answer
- *  counts as protected (fail closed), so a same-UID installation is refused for a protected or unclassifiable wake; every other
- *  wake still passes only through the remaining gates (wake on, quiet hours, presence, caps, auto-continuation). v3:490 also
- *  names "a publisher login": a job never holds it (publication is owner-mediated and lent runs cover the publisher folder),
- *  so it adds no case here; the two tests below are the whole classification. */
+/** v3:490 / R-196: classify the exact job from Store-owned grants and sealed artifacts.
+ *  Same-UID hosts refuse protected or unclassifiable wakes; an ordinary wake still crosses every other gate. */
 export function jobGrantCarriesOutsideEffect(store,requestId) {
   try {
-    if(typeof store?.workerPushGuided!=='function'||typeof store?.outsideEffectTools!=='function') return true;
+    if(typeof store?.workerPushGuided!=='function'||typeof store?.outsideEffectTools!=='function'
+      ||typeof store?.publicationAuthority!=='function'||typeof store?.workerPushAuthority!=='function') return true;
+    const job=store.db.prepare('SELECT target_worker w FROM assignments WHERE request_id=?').get(requestId);
+    if(!job) return true;
     if(store.workerPushGuided(requestId)) return true;
-    const workers=new Set([store.db.prepare('SELECT target_worker w FROM assignments WHERE request_id=?').get(requestId)?.w,
-      store.db.prepare('SELECT claimant w FROM claims WHERE request_id=?').get(requestId)?.w].filter(w=>typeof w==='string'&&w));
+    const publication=store.publicationAuthority(requestId),push=store.workerPushAuthority(requestId);
+    if(publication?.publish_grant!=null||push?.worker_push_grant!=null) return true;
+    if(store.db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND sealed=1 LIMIT 1').get(requestId)) return true;
+    const workers=new Set([job.w,store.db.prepare('SELECT claimant w FROM claims WHERE request_id=?').get(requestId)?.w]
+      .filter(w=>typeof w==='string'));
     return [...workers].some(worker=>store.outsideEffectTools({worker,request_id:requestId}).length>0);
   } catch { return true; }
 }
@@ -194,7 +194,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     });
   }
 
-  /** `caps` (chain, binding24h, owner24h) are the owner's continuation budget pools (v3:476); one not named reads the v3 default. */
+  /** `caps` (chain, binding24h, owner24h) are the owner's continuation budget pools (v3:476); an omitted field keeps its previous sealed value. */
   function policy({timeZone,quiet,presenceRequired,caps}) {
     return tx(()=>sealOwnerPolicy(db,{owner:W2_OWNER,timeZone,quiet,presenceRequired,...(caps===undefined?{}:{caps}),now:clock()}));
   }

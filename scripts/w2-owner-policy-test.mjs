@@ -121,15 +121,15 @@ test('the cap fields are added once to an older policy table, whose sealed rows 
   assert.throws(()=>db.prepare("INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,cap_chain) VALUES('o',9,'UTC','[]',0,1,0)").run(),/CHECK/);
 });
 
-test('R-039: resealing without a cap the last seal named says that cap went back to its default',t=>{
+test('R-166: a quiet-hours-only reseal and a partial cap update keep omitted safety settings',t=>{
   const {db,tx}=store(t);
-  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:1,owner24h:20},now:1})),{ok:true,generation:1});
-  const again=tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[{start:'22:00',end:'07:00'}],now:2}));
-  assert.deepEqual([again.ok,again.generation,again.reset_caps],[true,2,{chain:1,owner24h:20}]);
-  assert.match(again.note,/back at its v3 default/);
-  assert.equal(currentOwnerPolicy(db,'o').caps.chain,null,'the semantics are unchanged: the unnamed cap reads its default');
-  // Naming it again keeps it, and nothing is reported as reset.
-  const kept=tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:1,owner24h:20},now:3}));
-  assert.deepEqual(kept,{ok:true,generation:3});
-  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',caps:{chain:2,owner24h:20},now:4})),{ok:true,generation:4});
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:true,caps:{chain:1,owner24h:20},now:1})),{ok:true,generation:1});
+  const quiet=[{start:'22:00',end:'07:00'}];
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',quiet,now:2})),{ok:true,generation:2});
+  assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:1,binding24h:null,owner24h:20});
+  assert.equal(currentOwnerPolicy(db,'o').presenceRequired,true);
+  assert.equal(currentOwnerPolicy(db,'o').timeZone,'UTC');
+  assert.deepEqual(tx(()=>sealOwnerPolicy(db,{owner:'o',caps:{binding24h:2},now:3})),{ok:true,generation:3});
+  assert.deepEqual(currentOwnerPolicy(db,'o').caps,{chain:1,binding24h:2,owner24h:20});
+  assert.deepEqual(currentOwnerPolicy(db,'o').quiet,quiet);
 });

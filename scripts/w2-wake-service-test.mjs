@@ -45,14 +45,17 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
   db.exec('CREATE TABLE claims(request_id TEXT PRIMARY KEY, claimant TEXT NOT NULL)'); // read for the claiming worker's write tools
   // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
-  const w={clock:{now:T0},pushGuided:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  db.exec('CREATE TABLE artifacts(request_id TEXT NOT NULL, sealed INTEGER NOT NULL)');
+  const w={clock:{now:T0},pushGuided:new Set(),publishGrants:new Set(),pushGrants:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
   const wallClock=()=>w.clock.now+w.wallOffset;
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
   const store={db,nowMs:()=>w.clock.now,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
     settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf}),
     // The Store's Amendment 6 grant reads (src/store.mjs): a job in `w.pushGuided` was given push guidance; `w.writeTools` maps a worker to its write tools.
-    workerPushGuided:id=>w.pushGuided.has(id),outsideEffectTools:c=>w.writeTools[c.worker]??[]};
+    workerPushGuided:id=>w.pushGuided.has(id),outsideEffectTools:c=>w.writeTools[c.worker]??[],
+    publicationAuthority:id=>w.publishGrants.has(id)?{publish_grant:{ fixture:true }}:null,
+    workerPushAuthority:id=>w.pushGrants.has(id)?{worker_push_grant:{ fixture:true }}:null};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
@@ -246,6 +249,16 @@ test('a same-UID installation resumes ordinary work but is refused at accept for
   const tooled=await deliver('tooled','n3');
   assert.equal(tooled.state,'held'); assert.equal(runner.calls.ownerTurns,1);
   assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='tooled'").get().reason,'preaccept_rejected:installation_unqualified');
+});
+
+test('R-196 refuses a same-UID wake with only publish authority', async t => {
+  const {wake,runner,deliver,db,w}=bridge(t,{pairUid:1000});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'same-uid'})).ok,true); assert.equal(wake.on().ok,true);
+  w.publishGrants.add('publish-only');
+  const offered=await deliver('publish-only','n1');
+  assert.equal(offered.state,'held',JSON.stringify(offered));
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='publish-only'").get().reason,'preaccept_rejected:installation_unqualified');
 });
 
 test('an isolated-account installation resumes a job whose grant carries an outside effect', async t => {

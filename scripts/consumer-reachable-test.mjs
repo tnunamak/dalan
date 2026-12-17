@@ -72,9 +72,9 @@ test('the reachability table names one rule per consumer kind', () => {
   assert.deepEqual(Object.keys(READER_REACHABILITY).sort(), ['owner-digest', 'session', 'steward', 'subagent', 't3', 'unnamed-legacy']);
   assert.equal(CONSUMER_UNREACHABLE, 'consumer_unreachable');
   // The T3 route's qualification is the value /status shows; the admitted case is the qualified one.
-  assert.equal(assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: true }), 't3:thread-1234567890');
-  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: false }),
-    e => e.code === 'consumer_unreachable' && /--wait/.test(e.fix.join(' ')) && /owner-digest/.test(e.fix.join(' ')) && /qualified T3 route/.test(e.fix.join(' ')));
+  assert.equal(assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: true }), 't3:thread-1234567890');
+  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: false, callerWaiting: true }),
+    e => e.code === 'consumer_unreachable' && /route-wave qualification receipts/.test(e.fix[0]));
   // M-062b: the refusal message itself ends with the one-line way to go on, not only its fix array.
   assert.throws(() => assertConsumerReachable('steward', { enforced: true }),
     e => e.code === 'consumer_unreachable' && e.message.endsWith(`\n${GO_ON}`), 'message ends with the go-on line');
@@ -128,7 +128,7 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
     const t3Job = { consumer: 't3:thread-1234567890' };
     assert.equal(routeQualifications().find(r => r.name === 't3').qualification, 'compatibility', 'the registry label stays compatibility');
     const t3 = await refused('no T3 route record', t3Job);
-    assert.match(t3.body.fix.join(' '), /qualified T3 route/);
+    assert.match(t3.body.fix.join(' '), /route-wave qualification receipts/);
     bridge.setT3Qualified(false);
     await refused('no T3 record file', t3Job);
     bridge.setT3Qualified(true);
@@ -155,14 +155,14 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
   } finally { await bridge.stop(); }
 });
 
-test('M-062 by default (production) the bridge refuses unreachable steward, session and subagent consumers, and keeps t3 ungated until a T3 route is qualified', async () => {
-  assert.deepEqual({ ...REACHABILITY_ENFORCED }, { steward: true, session: true, subagent: true, t3: false });
+test('R-114 production admission requires a qualified T3 route', async () => {
+  assert.deepEqual({ ...REACHABILITY_ENFORCED }, { steward: true, session: true, subagent: true, t3: true });
   assert.throws(() => assertConsumerReachable(`subagent:${OTHER_HANDLE}`, {}), e => e.code === 'consumer_unreachable', 'the default refuses a subagent with no matching offer');
-  assert.equal(assertConsumerReachable('t3:thread-1234567890', {}), 't3:thread-1234567890', 'the default leaves t3 to its qualified route');
+  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', {}), e => e.code === 'consumer_unreachable');
   assert.equal(assertConsumerReachable(`subagent:${OTHER_HANDLE}`, { enforced: false }), `subagent:${OTHER_HANDLE}`, 'enforced false turns every kind off');
   const bridge = await bridgeUp('http-default', { enforced: false });
   try {
-    for (const extra of [{ consumer: 'steward' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }]) {
+    for (const extra of [{ consumer: 'steward' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }, { consumer: 't3:thread-1234567890' }]) {
       const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
       assert.equal(out.status, 400, `${extra.consumer}: ${JSON.stringify(out.body)}`);
       assert.equal(out.body.code, 'consumer_unreachable', extra.consumer);
@@ -172,6 +172,7 @@ test('M-062 by default (production) the bridge refuses unreachable steward, sess
     assert.equal(placeholder.status, 400, JSON.stringify(placeholder.body));
     assert.equal(placeholder.body.code, 'invalid_consumer', JSON.stringify(placeholder.body));
     assert.equal(bridge.count(), 0, 'a refusal stores nothing');
+    bridge.setT3Qualified(true);
     for (const extra of [{ consumer: 't3:thread-1234567890' }, { consumer: `subagent:${HANDLE}`, subagent_id: HANDLE }, { consumer: `session:claude:${CLAUDE_ID}`, caller_waiting: true }]) {
       const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
       assert.equal(out.status, 200, `${extra.consumer}: ${JSON.stringify(out.body)}`);

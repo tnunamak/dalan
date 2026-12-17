@@ -117,12 +117,9 @@ export const READER_REACHABILITY = Object.freeze({
   [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
 });
 export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
-// The switch, one entry per kind (M-062, v3:62 and its falsifier v3:64): from the W2a-11 flip release, steward, session and
-// subagent consumers that cannot take the result in are refused. t3 stays off until a T3 route is qualified on a live bridge,
-// because the T3 rule would otherwise refuse every t3 consumer; it turns on in the release whose route records carry one.
-// `enforced: true` turns every kind on and `false` every kind off (tests; the bridge reads DALAN_TEST_REACHABILITY_ENFORCED
-// outside production only).
-export const REACHABILITY_ENFORCED = Object.freeze({ steward: true, session: true, subagent: true, t3: false });
+// Release R-114 enables T3 admission alongside steward, session and subagent. The bridge supplies live qualification.
+// `enforced: true` turns every kind on and `false` every kind off for the test-only bridge override.
+export const REACHABILITY_ENFORCED = Object.freeze({ steward: true, session: true, subagent: true, t3: true });
 const consumerKind = consumer => consumer.includes(':') ? consumer.slice(0, consumer.indexOf(':')) : consumer;
 export const reachabilityEnforcedFor = (consumer, enforced = REACHABILITY_ENFORCED) =>
   enforced === true || (typeof consumer === 'string' && enforced !== null && typeof enforced === 'object' && enforced[consumerKind(consumer)] === true);
@@ -156,7 +153,7 @@ export function assertConsumerReachable(consumer, { delivery = 'none', callerWai
   if (consumer.startsWith('t3:')) {
     if (READER_REACHABILITY.t3 === 't3-route-qualified' && !t3RouteQualified)
       throw consumerUnreachableError(consumer, 'the T3 route is not qualified on this bridge, so the result cannot be delivered to that thread',
-        'use a qualified T3 route on this bridge, or deliver to a thread this bridge can reach');
+        'qualify the T3 route and record its route-wave qualification receipts on this bridge, then submit again');
     return consumer;
   }
   if (consumer.startsWith('session:')) {

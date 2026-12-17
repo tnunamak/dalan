@@ -146,7 +146,7 @@ if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean
 process.umask(0o077);
 const home = os.homedir();
 // New admission only: refuse a consumer with no way to take the result in (src/consumer.mjs READER_REACHABILITY), for each
-// kind REACHABILITY_ENFORCED turns on (M-062: steward, session and subagent; t3 not yet). Steward state is stewardHealth(), the
+// kind REACHABILITY_ENFORCED turns on (steward, session, subagent and T3). Steward state is stewardHealth(), the
 // same source /status and the alerts use. T3 state is the live route records /status shows as caller_routes (callerRoutes), read
 // at each check: qualified only when the records hold at least one T3 route and every T3 route is qualified; an unreadable record
 // set counts as not qualified. The return mode is the one admission seals, so a session its own host follows (native_followed,
@@ -3913,7 +3913,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref}));
       if(action==='pair') return json(res,200,await w2Wake.pair({isolation:body.isolation}));
       if(action==='depair') return json(res,200,w2Wake.depair());
-      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required===true,
+      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required,
         ...(body.caps===undefined?{}:{caps:body.caps})}));
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));

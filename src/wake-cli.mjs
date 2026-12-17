@@ -32,7 +32,7 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
 const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
-const POLICY_USAGE='usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
+const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
@@ -57,8 +57,9 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');
-    if(!zone) throw new Error(POLICY_USAGE);
-    // The owner's continuation budget pools (v3:476). A cap not given reads the v3 default; a given one must be a positive integer.
+    const hasQuiet=rest.includes('--quiet'), requirePresence=rest.includes('--presence-required'), noPresence=rest.includes('--no-presence-required');
+    if((rest.includes('--zone')&&!zone)||(hasQuiet&&value('--quiet')===undefined)||(requirePresence&&noPresence)) throw new Error(POLICY_USAGE);
+    // Omitted cap fields retain their previously sealed values.
     const caps={};
     for(const [flag,cap] of Object.entries(CAP_FLAGS)) {
       if(!rest.includes(flag)) continue;
@@ -67,8 +68,10 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
         throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',fix:POLICY_USAGE});
       caps[cap]=Number(text);
     }
-    const result=await ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required'),
-      ...(Object.keys(caps).length?{caps}:{})});
+    if(!zone&&!hasQuiet&&!requirePresence&&!noPresence&&!Object.keys(caps).length) throw new Error(POLICY_USAGE);
+    const result=await ask('policy','POST',{...(zone?{time_zone:zone}:{}),...(hasQuiet?{quiet:quietIntervals(value('--quiet'))}:{}),
+      ...(requirePresence||noPresence?{presence_required:requirePresence}:{}),...(Object.keys(caps).length?{caps}:{})});
+    if(result?.ok===false&&result.reason==='invalid_time_zone') throw new Error(POLICY_USAGE);
     if(result?.ok===false&&result.reason==='invalid_cap') throw Object.assign(new Error(`invalid_cap: ${result.cap??'cap'} must be a positive whole number`),{code:'invalid_cap',fix:POLICY_USAGE});
     return result;
   }
