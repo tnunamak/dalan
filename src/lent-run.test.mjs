@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs } from './lent-run.mjs';
+import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
 const suffix = `t${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -259,12 +259,15 @@ test('a cancel marker on a unit that becomes observable later is acted on by rec
 test('isolation maps to systemd properties; the default adds none', () => {
   assert.deepEqual(isolationProperties(undefined, '/runs/abc'), []);
   assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc'), []);
-  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc'), ['ProtectHome=tmpfs', 'BindPaths=/runs/abc']);
+  // Under a hidden home the run directory is read-only; only out/, src/, out.log and exit.json are writable, each its own mount.
+  const sealed = ['ProtectHome=tmpfs', 'BindReadOnlyPaths=/runs/abc', 'BindPaths=/runs/abc/out', 'BindPaths=/runs/abc/src', 'BindPaths=/runs/abc/out.log', 'BindPaths=/runs/abc/exit.json'];
+  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc'), sealed);
+  assert.ok(!sealed.includes('BindPaths=/runs/abc'), 'the run directory itself is never bound writable (manifest.json, launch.json stay out of reach)');
   assert.deepEqual(isolationProperties({ home: 'visible', network: 'off' }, '/runs/abc'), ['PrivateNetwork=yes']);
-  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'off' }, '/runs/abc'), ['ProtectHome=tmpfs', 'BindPaths=/runs/abc', 'PrivateNetwork=yes']);
+  assert.deepEqual(isolationProperties({ home: 'hidden', network: 'off' }, '/runs/abc'), [...sealed, 'PrivateNetwork=yes']);
   // Programs under a hidden home are bound back read-only, deduplicated, and only for absolute paths without spaces.
   assert.deepEqual(isolationProperties({ home: 'hidden', network: 'on' }, '/runs/abc', ['/home/o/.mise/node', '/home/o/.mise/node', 'rel/bin', '/home/o/my bin', '/usr/bin']),
-    ['ProtectHome=tmpfs', 'BindPaths=/runs/abc', 'BindReadOnlyPaths=-/home/o/.mise/node', 'BindReadOnlyPaths=-/usr/bin']);
+    [...sealed, 'BindReadOnlyPaths=-/home/o/.mise/node', 'BindReadOnlyPaths=-/usr/bin']);
   assert.deepEqual(isolationProperties({ home: 'visible', network: 'on' }, '/runs/abc', ['/home/o/.mise/node']), [], 'a visible home binds nothing');
   const dirs = programDirs('/opt/node/bin/node', '/opt/dalan/src/lent-wrapper.mjs', '/home/o/.local/bin:/usr/bin');
   assert.deepEqual(dirs, ['/opt/node', '/opt/dalan', '/home/o/.local/bin', '/usr/bin']);
@@ -288,7 +291,11 @@ test('a run record and its manifest show the isolation it launched with', async 
     assert.deepEqual(JSON.parse(live.isolation), { home: 'hidden', network: 'off' });
     assert.equal(launched.length, 1);
     assert.ok(launched[0].properties.includes('ProtectHome=tmpfs'));
-    assert.ok(launched[0].properties.includes(`BindPaths=${live.dir}`), 'the run directory stays writable under a hidden home');
+    assert.ok(launched[0].properties.includes(`BindReadOnlyPaths=${live.dir}`) && !launched[0].properties.includes(`BindPaths=${live.dir}`), 'the run directory is read-only under a hidden home');
+    for (const name of ['out', 'src', 'out.log', 'exit.json']) {
+      assert.ok(launched[0].properties.includes(`BindPaths=${path.join(live.dir, name)}`), `${name} stays writable`);
+      assert.ok(fs.existsSync(path.join(live.dir, name)), `${name} exists before launch, so it can be bound`);
+    }
     assert.ok(launched[0].properties.includes('PrivateNetwork=yes'));
     fs.writeFileSync(path.join(live.dir, 'exit.json'), JSON.stringify({ code: 0, signal: null, ended_at: new Date().toISOString() }));
     unitActive = false;
@@ -342,4 +349,147 @@ test('the wrapper covers publisher folders with bwrap and refuses when it cannot
   assert.equal(hiddenFailure([]), null);
   assert.match(hiddenFailure(['/h/p'], { bwrap: '/nonexistent/bwrap' }), /publisher credential is still readable/, 'no bwrap: the run is refused');
   assert.match(hiddenFailure(['/h/p'], { spawn: () => ({ status: 1 }) }), /publisher credential is still readable/, 'a folder still shows files: refused');
+});
+
+// ---- a command that writes its own run directory (M-022, M-028, M-042) --------------------------------------------------------
+// A fake manager the test drives: `shown` is what systemctl show returns; `names` is the manager's environment.
+function scripted({ names = [] } = {}) {
+  const root = scratch(), db = new DatabaseSync(':memory:'), launched = [];
+  const manager = { shown: { LoadState: 'loaded', ActiveState: 'active', Result: 'success' } };
+  const fake = { unitName: id => `dalan-run-${id}.service`, launch: async args => { launched.push(args); }, show: async () => manager.shown,
+    stop: async () => true, resetFailed: async () => {}, environmentNames: async () => names };
+  const logs = [];
+  const lent = createLentRuns({ store: { db }, root: path.join(root, 'runs'), environments: createLentEnvironments({ file: path.join(root, 'none.json') }), systemd: fake, log: e => logs.push(e),
+    source: { record: f => f, materialize: async (_f, dest) => { fs.mkdirSync(dest, { recursive: true }); } } });
+  return { root, db, lent, launched, manager, logs, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+const working = async s => { const { run_id } = begin(s.lent); return until(s.lent, run_id, r => r.state === 'working'); };
+const writeExit = (dir, record) => fs.writeFileSync(path.join(dir, 'exit.json'), JSON.stringify({ signal: null, ...record }));
+
+test('M-022: an out.log the command turned into a FIFO or a link does not hang the bridge or reach the linked file at finish', async () => {
+  const s = scripted();
+  try {
+    const fifo = await working(s);
+    fs.rmSync(path.join(fifo.dir, 'out.log'));
+    assert.equal(spawnSync('mkfifo', [path.join(fifo.dir, 'out.log')]).status, 0);
+    writeExit(fifo.dir, { code: 0 }); s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+    const done = await terminal(s.lent, fifo.id);
+    const manifest = JSON.parse(fs.readFileSync(path.join(done.dir, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.out_log_bytes, 0); assert.equal(manifest.out_log_sha256, null, 'a FIFO is recorded as unreadable, not read');
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+    const linked = await working(s);
+    const secret = path.join(s.root, 'bridge-secret.txt');
+    fs.writeFileSync(secret, 'PUBLISHER-SECRET\n');
+    fs.rmSync(path.join(linked.dir, 'out.log')); fs.symlinkSync(secret, path.join(linked.dir, 'out.log'));
+    // out/ itself swapped for a link to a bridge folder: the manifest lists nothing from it.
+    fs.rmSync(path.join(linked.dir, 'out'), { recursive: true }); fs.symlinkSync(s.root, path.join(linked.dir, 'out'));
+    writeExit(linked.dir, { code: 0 }); s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+    const end = await terminal(s.lent, linked.id);
+    const record = JSON.parse(fs.readFileSync(path.join(end.dir, 'manifest.json'), 'utf8'));
+    assert.equal(record.out_log_sha256, null); assert.equal(record.out_log_bytes, 0, 'the linked file is neither sized nor hashed');
+    assert.deepEqual(record.files, [], 'a linked out/ lists nothing from where it points');
+  } finally { s.cleanup(); }
+});
+
+test('M-028: a manifest.json the command planted is replaced by the bridge\'s own, whose digest is recorded', async () => {
+  const s = scripted();
+  try {
+    for (const plant of [dir => fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ state: 'succeeded', files: [{ path: 'forged' }] })),
+      dir => fs.symlinkSync(path.join(s.root, 'none.json'), path.join(dir, 'manifest.json'))]) {
+      s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+      const live = await working(s);
+      plant(live.dir);
+      writeExit(live.dir, { code: 0 }); s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+      const done = await terminal(s.lent, live.id);
+      const file = path.join(done.dir, 'manifest.json');
+      assert.ok(fs.lstatSync(file).isFile(), 'the manifest is a regular file the bridge wrote');
+      const text = fs.readFileSync(file, 'utf8');
+      assert.equal(JSON.parse(text).run_id, live.id); assert.ok(!text.includes('forged'));
+      assert.equal(s.lent.row(live.id).manifest_sha256, createHash('sha256').update(text).digest('hex'));
+      assert.deepEqual(fs.readdirSync(done.dir).filter(n => n.endsWith('.tmp')), [], 'no temporary file is left behind');
+    }
+  } finally { s.cleanup(); }
+});
+
+test('M-028: exit.json counts only where the manager agrees: a forged success under a failed unit is failed', async () => {
+  const s = scripted();
+  try {
+    // The command wrote {code:0} and killed the wrapper: the manager saw the wrapper die by SIGKILL.
+    const killed = await working(s);
+    writeExit(killed.dir, { code: 0 });
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'failed', Result: 'signal', ExecMainCode: '2', ExecMainStatus: '9' };
+    const a = await terminal(s.lent, killed.id);
+    assert.equal(a.state, 'failed'); assert.equal(a.cause, 'signal'); assert.equal(a.signal, 'SIGKILL');
+    assert.ok(s.logs.some(e => e.kind === 'lent_exit_record_refused' && e.run_id === killed.id));
+    // A grandchild rewrote exit.json after the wrapper: the wrapper exited 3, the record says 0.
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+    const rewritten = await working(s);
+    writeExit(rewritten.dir, { code: 0 });
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'failed', Result: 'exit-code', ExecMainCode: '1', ExecMainStatus: '3' };
+    const b = await terminal(s.lent, rewritten.id);
+    assert.equal(b.state, 'failed'); assert.equal(b.exit_code, 3, 'the manager\'s status is the record');
+    // An honest record agrees with the manager and is used as it is, signals included (128 + the signal number).
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+    const honest = await working(s);
+    writeExit(honest.dir, { code: null, signal: 'SIGSEGV' });
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'failed', Result: 'exit-code', ExecMainCode: '1', ExecMainStatus: String(128 + os.constants.signals.SIGSEGV) };
+    const c = await terminal(s.lent, honest.id);
+    assert.equal(c.state, 'failed'); assert.equal(c.signal, 'SIGSEGV'); assert.equal(c.cause, 'signal');
+  } finally { s.cleanup(); }
+});
+
+test('M-028: a real command that rewrites exit.json after the wrapper is still failed with its own code', { skip }, async () => {
+  const f = fixture(), lent = f.make();
+  try {
+    // The background child ignores the stop signal and forges a success once the wrapper has written the real record and exited.
+    const forge = `(trap '' TERM; sleep 0.5; printf '{"code":0,"signal":null}' > ../exit.json) & exit 3`;
+    const r = await terminal(lent, begin(lent, { argv: ['/bin/sh', '-c', forge] }).run_id, 30000);
+    assert.match(fs.readFileSync(path.join(r.dir, 'exit.json'), 'utf8'), /"code":0/, 'the forged record is in place');
+    assert.equal(r.state, 'failed'); assert.equal(r.exit_code, 3);
+  } finally { f.cleanup(); }
+});
+
+test('M-042: a lent run unsets the manager environment except the locating names, and keeps what the owner lends', async () => {
+  assert.deepEqual(credentialMaskProperties({}), [`UnsetEnvironment=${PUBLISHER_CREDENTIAL_ENV.join(' ')}`], 'no manager names: the fixed list only');
+  const names = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'DISPLAY', 'NPM_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK', 'LENT_ON_PURPOSE', 'DALAN_RUN_OUT', 'bad name'];
+  const masked = maskedCredentials({ LENT_ON_PURPOSE: '1' }, names);
+  for (const name of ['DISPLAY', 'NPM_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK', 'GH_TOKEN']) assert.ok(masked.includes(name), `${name} is unset`);
+  for (const name of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'LENT_ON_PURPOSE', 'DALAN_RUN_OUT', 'bad name']) assert.ok(!masked.includes(name), `${name} is kept`);
+  assert.equal(new Set(masked).size, masked.length, 'each name once');
+  // The launch carries the same list to the manager and to the wrapper's fail-closed check.
+  const s = scripted({ names: ['PATH', 'NPM_TOKEN', 'DISPLAY'] });
+  try {
+    const live = await working(s);
+    const unset = s.launched[0].properties.find(p => p.startsWith('UnsetEnvironment=')).slice('UnsetEnvironment='.length).split(' ');
+    assert.ok(unset.includes('NPM_TOKEN') && unset.includes('DISPLAY') && !unset.includes('PATH'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(live.dir, 'launch.json'), 'utf8')).expect.unset, unset);
+  } finally { s.cleanup(); }
+});
+
+test('M-042: a launch that cannot read the manager environment does not run', async () => {
+  const s = scripted();
+  const failing = { ...s.lent.systemd };
+  try {
+    const db = new DatabaseSync(':memory:');
+    const lent = createLentRuns({ store: { db }, root: path.join(s.root, 'runs2'), environments: createLentEnvironments({ file: path.join(s.root, 'none.json') }),
+      systemd: { ...failing, environmentNames: async () => { throw new Error('manager unreachable'); } },
+      source: { record: f => f, materialize: async (_f, dest) => { fs.mkdirSync(dest, { recursive: true }); } } });
+    const r = await terminal(lent, begin(lent).run_id);
+    assert.equal(r.state, 'failed'); assert.equal(r.cause, 'launch_failed');
+    assert.equal(s.launched.length, 0, 'nothing was launched');
+  } finally { s.cleanup(); }
+});
+
+test('M-042: a real lent command sees none of the manager\'s environment beyond the locating names', { skip }, async () => {
+  const shown = spawnSync('systemctl', ['--user', 'show-environment'], { encoding: 'utf8' }).stdout.split('\n').map(l => /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(l)?.[1]).filter(Boolean);
+  // An oracle apart from the code under test: every manager name except those that locate programs, the user and the locale.
+  const kept = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'TMPDIR', 'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS'];
+  const expected = shown.filter(name => !kept.includes(name) && !name.startsWith('LC_'));
+  const f = fixture(), lent = f.make();
+  try {
+    const r = await terminal(lent, begin(lent, { argv: [nodeBin, '-e', 'console.log("ENV " + JSON.stringify(Object.keys(process.env)))'] }).run_id);
+    assert.equal(r.state, 'succeeded');
+    const seen = JSON.parse(/ENV (.*)/.exec(fs.readFileSync(path.join(r.dir, 'out.log'), 'utf8'))[1]);
+    assert.deepEqual(seen.filter(name => expected.includes(name)), [], 'manager variables reached the command');
+  } finally { f.cleanup(); }
 });
