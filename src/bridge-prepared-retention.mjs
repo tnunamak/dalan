@@ -29,15 +29,22 @@ function attribution(entry) {
   if(!recorded) return null;
   // Additions are independent, write-once records. Concurrent attribution
   // cannot replace a shared JSON array or erase another repository.
-  const names=new Set(recorded.repos);
-  const markers=fs.readdirSync(entry).filter(name=>name.startsWith(markerPrefix));
-  if(markers.length>64) return null;
-  for(const name of markers) {
+  const names=new Set();
+  for(const repo of recorded.repos) { if(names.size>=64) break; names.add(repo); }
+  // Concurrent attribution can push an entry past 64 repositories (two
+  // bridges each adding a different 64th marker). Cap to the 64 oldest
+  // markers instead of failing: an over-limit entry stays attributed and
+  // prunable rather than unattributed forever.
+  const markers=fs.readdirSync(entry).filter(name=>name.startsWith(markerPrefix))
+    .map(name=>{try{return{name,mtimeMs:fs.lstatSync(path.join(entry,name)).mtimeMs};}catch{return{name,mtimeMs:0};}})
+    .sort((a,b)=>a.mtimeMs-b.mtimeMs||a.name.localeCompare(b.name));
+  for(const {name} of markers) {
+    if(names.size>=64) break;
     const repo=ownerJson(path.join(entry,name))?.repo;
     if(typeof repo!=='string'||!REPO.test(repo)||markerName(repo)!==name) return null;
     names.add(repo);
   }
-  return names.size<=64 ? {size:recorded.size,repos:[...names].sort()} : null;
+  return {size:recorded.size,repos:[...names].sort()};
 }
 function writeAttributionOnce(entry,dest,record) {
   const temporary=path.join(entry,'.bridge-usage-'+randomUUID());
@@ -74,7 +81,7 @@ export function rememberBridgePreparation(treePath, repo, {allowInitialize=true}
     if(!known) return null;
   }
   if(known.repos.includes(repo)) return item;
-  if(known.repos.length>=64) throw new Error('prepared entry repository limit reached');
+  if(known.repos.length>=64) return null; // typed refusal: entry is at the repository limit
   writeAttributionOnce(item.entry,markerName(repo),{repo});
   if(!attribution(item.entry)?.repos.includes(repo)) return null;
   return item;
@@ -195,7 +202,14 @@ export function pruneBridgePreparedStore({base,bases=base?[base]:[],defaults={},
 
 /** Private owner config at the bridge's launch boundary; never inferred from a brief. */
 export function bridgePreparedRetentionOptions(env=process.env) {
-  const capBytes=env.DALAN_PREPARED_BYTE_CAP===undefined ? 20*2**30 : Number(env.DALAN_PREPARED_BYTE_CAP);
+  let capBytes=20*2**30;
+  if(env.DALAN_PREPARED_BYTE_CAP!==undefined) {
+    const parsed=Number(env.DALAN_PREPARED_BYTE_CAP);
+    // A non-integer cap (e.g. "20G") would otherwise disable pruning
+    // silently: pruneBridgePreparedStore refuses a non-integer capBytes.
+    if(Number.isSafeInteger(parsed)&&parsed>=1) capBytes=parsed;
+    else console.error('DALAN_PREPARED_BYTE_CAP is not a positive safe integer; using the default prepared-store byte cap');
+  }
   let defaults={}, defaultsReadable=true;
   try {
     const raw=env.DALAN_PREPARED_DEFAULTS_JSON;
