@@ -41,7 +41,7 @@ export function advanceFixturePublication(ledger,event){
       return reply(next,'observation_unbound');
     if(next.observations.some(item=>item.id===event.receipt))return reply(next,'observation_already_recorded');
     if(next.observations.length>=64)return reply(next,'observation_limit');
-    if(next.terminal===null)next=terminal(next,'effect_observed',now,'bound_provider_observation');
+    if(next.terminal===null)next=terminal(next,event.outcome==='refused'?'refused':'effect_observed',now,'bound_provider_observation');
     const row={id:event.receipt,effect_id:next.effect.id,outcome:event.outcome,at_ms:now,revision:2+next.observations.length};
     return reply({...next,observations:[...next.observations,row]},'linked_observation');
   }
