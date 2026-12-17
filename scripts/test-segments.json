@@ -841,5 +841,6 @@
   "node scripts/silence-not-capacity-test.mjs",
   "node --test scripts/dry-run-failure-test.mjs",
   "node --test src/a2a-owner-reconcile.test.mjs",
+  "node --test src/lifecycle-rebuild-fk.test.mjs",
   "node --test scripts/worker-readd-bridge.test.mjs"
 ]
