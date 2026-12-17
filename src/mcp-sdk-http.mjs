@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import {PerRequestHTTPServerTransport,WebStandardStreamableHTTPServerTransport} from '@modelcontextprotocol/server';
 
 // Malformed input must not acquire a different meaning via the replacement character.
@@ -26,9 +27,37 @@ export function workerHttpResult(rpc,headers,result) {
   return {resultType:'complete',...result};
 }
 
+// Explicit cancellation arrives as a separate HTTP POST, so in-flight
+// requests need a registry the cancel POST can reach, as stdio's ownerWaits
+// does for one connection. Keys are scoped by transport session and by a
+// hash of the authorization header (never stored or logged raw), so one
+// principal cannot cancel another's request by reusing its id. Unscoped
+// callers (local/tests) share the empty scope.
+const httpInflight=new Map();
+const httpRequestKey=(scope,id)=>scope+'\0'+typeof id+':'+id;
+
 // The caller has already bounded the body, validated the route, and resolved the
 // authenticated principal. Do not pass its bearer/route secret into the transport.
+// dispatch receives a second argument: a signal aborted by client disconnect
+// or by an explicit notifications/cancelled for that request id.
 export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,recoverDispatch,internalErrorFrame,onFrame=()=>{}}){
+  const headerValue=name=>typeof headers?.get==='function'?headers.get(name)
+    :headers?.[name]??headers?.[name.replace(/(^|-)(\w)/g,(_,p,c)=>p+c.toUpperCase())];
+  // Register under both scopes when present: a request sent before its
+  // session id was issued is cancelled by a POST that carries it.
+  const scopes=[...new Set([headerValue('mcp-session-id'),headerValue('authorization')]
+    .filter(value=>typeof value==='string'&&value)
+    .map(value=>createHash('sha256').update(value).digest('hex')))];
+  if(!scopes.length)scopes.push('');
+  const registrations=[];
+  let cancelled=false;
+  const unregister=entry=>{
+    for(const key of entry.keys){
+      const controllers=httpInflight.get(key);
+      controllers?.delete(entry.controller);
+      if(controllers&&!controllers.size)httpInflight.delete(key);
+    }
+  };
   // The SDK's legacy streamable transport will reject the 2026 header by
   // design. The per-request transport is its modern binding.
   const header=headers?.['mcp-protocol-version'];
@@ -39,26 +68,61 @@ export async function sdkHttpExchange({rpc,headers,stream=false,signal,dispatch,
   if(!modern&&typeof header==='string')normalized.set('mcp-protocol-version',header);
   const request=new Request('http://mcp.internal.invalid/',{method:'POST',headers:normalized,signal});
   sdk.onmessage=message=>{
-    if(message.id===undefined)return;
+    if(message.id===undefined){
+      const requestId=message.params?.requestId;
+      if(message.method==='notifications/cancelled'&&(typeof requestId==='string'||typeof requestId==='number')){
+        const controllers=new Set();
+        for(const scope of scopes){
+          const key=httpRequestKey(scope,requestId);
+          for(const controller of httpInflight.get(key)??[])controllers.add(controller);
+          httpInflight.delete(key);
+        }
+        for(const controller of controllers)controller.abort();
+      }
+      return;
+    }
+    let entry=null;
+    if(typeof message.id==='string'||typeof message.id==='number'){
+      entry={keys:scopes.map(scope=>httpRequestKey(scope,message.id)),controller:new AbortController()};
+      for(const key of entry.keys){
+        if(!httpInflight.has(key))httpInflight.set(key,new Set());
+        httpInflight.get(key).add(entry.controller);
+      }
+      registrations.push(entry);
+      entry.controller.signal.addEventListener('abort',()=>{
+        cancelled=true;void sdk.close().catch(()=>{});
+      },{once:true});
+    }
+    const requestSignal=entry?(signal?AbortSignal.any([signal,entry.controller.signal]):entry.controller.signal):signal;
     void (async()=>{
       let response;
-      try{response=await dispatch(message);}
+      try{response=await dispatch(message,requestSignal);}
       catch(error){
         try { response=recoverDispatch?.(message,error); } catch { /* use the standard fallback if recovery itself fails */ }
         if(!response){try{response=internalErrorFrame?.(message,error);}catch{/* standard fallback below */}}
         response??={jsonrpc:'2.0',id:message.id,error:{code:-32603,message:'MCP dispatch did not complete'}};
       }
-      if(signal?.aborted)return;
+      if(requestSignal?.aborted)return;
       onFrame(response);
       await sdk.send(response,{relatedRequestId:message.id});
-    })().catch(()=>sdk.close().catch(()=>{}));
+    })().catch(()=>sdk.close().catch(()=>{})).finally(()=>{if(entry)unregister(entry);});
   };
   await sdk.start();
   const abort=()=>{void sdk.close().catch(()=>{});};
   signal?.addEventListener('abort',abort,{once:true});
-  const close=async()=>{signal?.removeEventListener('abort',abort);await sdk.close();};
+  const close=async()=>{
+    signal?.removeEventListener('abort',abort);
+    for(const entry of registrations)unregister(entry);
+    await sdk.close();
+  };
   try{return {response:await (modern?sdk.handleMessage(rpc,{request}):sdk.handleRequest(request,{parsedBody:rpc})),close};}
-  catch(error){await close();throw error;}
+  catch(error){
+    await close();
+    // A cancelled request gets no response frame; ending its exchange with
+    // 202 mirrors the cancel POST itself instead of surfacing a transport error.
+    if(cancelled)return {response:new Response(null,{status:202}),close};
+    throw error;
+  }
 }
 
 export async function writeSdkHttpExchange(res,exchange,{signal,stream=false,beforeEnd=()=>{}}={}){
