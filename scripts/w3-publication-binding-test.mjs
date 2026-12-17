@@ -67,7 +67,7 @@ function fixture(root) {
   const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
-      delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', pr_base: 'main', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;

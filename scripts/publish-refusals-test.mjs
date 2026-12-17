@@ -86,7 +86,7 @@ try {
   const makeRow = (id, patch, opts = {}) => bindCheckReceipts(makeRawRow(id, patch, opts));
   const makeRawRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: scope, title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha }] },
-    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication } }), verification },
+    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication, pr_base: 'main' } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
   const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), timeoutMs: 120000, ...extra });
@@ -194,7 +194,8 @@ try {
       assert.equal(republished.published, true, 'a same-repository republish that adopts its own legacy op is not refused');
       assert.equal(republished.disclosure, 'no W4 record');
     }
-    // A stale resolved earlier op naming another repository is not adopted or linked, so it does not block this publish.
+    // A stale resolved earlier op naming another repository is not adopted, and (M-140) no second, unlinked branch of the same job is
+    // started beside it either: refused before any write, with --new-operation as the fix. That explicit link is gated like any other.
     {
       const id = 'refuse_w4_stale_1', ledger = testLedger();
       const stale = { ...ledger, peek: async payload => payload.op_id === id + '~1'
@@ -202,10 +203,12 @@ try {
             intent_fields: ['example-owner', 'github.com', 'someone-else', 'other-repo', 'someone-else', 'other-repo', 'refs/heads/main', base, id, 1, base],
             binding: { repo_name_at_reserve: 'someone-else/other-repo', effect: { selected: 'branch' } } } }
         : ledger.peek(payload) };
-      const before = writes(), published = await publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000 });
-      assert.equal(published.published, true, 'a stale resolved op naming another repository does not block');
-      assert.equal(published.disclosure, 'no W4 record');
-      assert.equal(writes(), before + 1, 'the unblocked publish pushed exactly once');
+      const before = writes();
+      await assert.rejects(publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000 }),
+        error => { refusedShape(error, 'earlier_publication_differs', id); assert.match(error.message, /--new-operation/); return true; }, 'a stale op of the same job');
+      await assert.rejects(publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000, newOperation: true }),
+        error => { refusedShape(error, 'w4_class_missing', id); return true; }, 'a new operation linked to an op naming another repository');
+      assert.equal(writes(), before, 'zero writes');
     }
     // The push-phase and pr-phase gates re-judge the disclosure state at each write: a record appearing mid-publish
     // (seen at the recheck) refuses that write. Push phase: nothing written. Pr phase: the branch exists, no draft.

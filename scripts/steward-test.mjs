@@ -1653,7 +1653,7 @@ test('the private base ref is removed with hooks off, and a ref that stays is re
   assert.equal(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
 });
 
-test('an unattended publication leaves FETCH_HEAD alone, and a base branch that cannot be fetched is a wait', async () => {
+test('a publication leaves FETCH_HEAD and the clone alone, and a base branch that cannot be fetched is a wait', async () => {
   const f = materializeFixture({ mainHasShip: true });
   // The job's base commit is only on the remote: drop it from the clone so the publication has to fetch it.
   const forget = fixture => { git(fixture.clone, 'branch', '-D', 'ship'); git(fixture.clone, 'update-ref', '-d', 'refs/remotes/origin/ship'); git(fixture.clone, 'reflog', 'expire', '--expire=now', '--all'); git(fixture.clone, 'gc', '-q', '--prune=now'); };
@@ -1661,15 +1661,17 @@ test('an unattended publication leaves FETCH_HEAD alone, and a base branch that 
   assert.notEqual(spawnSync('git', ['-C', f.clone, 'cat-file', '-e', `${f.shipBase}^{commit}`]).status, 0);
   const fetchHead = path.join(f.clone, '.git', 'FETCH_HEAD');
   fs.writeFileSync(fetchHead, 'the owner\'s own fetch\n');
-  const result = await f.publish('job-quiet-1', f.shipBase, null, { quietFetch: true });
+  const result = await f.publish('job-quiet-1', f.shipBase, 'main', { quietFetch: true });
   assert.equal(result.published, true);
   assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'the owner\'s own fetch\n');
-  // Without the option the manual path is as it was: the fetch writes FETCH_HEAD.
+  // M-019: the manual path too. The base is fetched into Dalan's private repository, never into the clone, so the clone's FETCH_HEAD
+  // stays the owner's and the clone still lacks the commit.
   const g = materializeFixture({ mainHasShip: true });
   forget(g);
   fs.writeFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'the owner\'s own fetch\n');
-  await g.publish('job-loud-1', g.shipBase, null);
-  assert.notEqual(fs.readFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'utf8'), 'the owner\'s own fetch\n');
+  assert.equal((await g.publish('job-loud-1', g.shipBase, 'main')).published, true);
+  assert.equal(fs.readFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'utf8'), 'the owner\'s own fetch\n');
+  assert.notEqual(spawnSync('git', ['-C', g.clone, 'cat-file', '-e', `${g.shipBase}^{commit}`]).status, 0);
   // A transient failure fetching the base branch is not the job's fault: it can be tried again.
   const h = materializeFixture();
   fs.writeFileSync(path.join(h.dir, 'fail-base-fetch'), '');
@@ -1677,17 +1679,15 @@ test('an unattended publication leaves FETCH_HEAD alone, and a base branch that 
   assert.equal(git(h.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
 });
 
-test('materialize still targets the default branch when no base is named, and only for a job made on it', async () => {
+test('materialize never targets the default branch on its own: a job with no named base is refused before any write (M-048)', async () => {
   const f = materializeFixture({ mainHasShip: true });
   const result = await f.publish('job-default-1', f.shipBase, null);
-  assert.equal(result.published, true);
-  const args = JSON.parse(fs.readFileSync(f.trace, 'utf8').trim());
-  assert.equal(args[args.indexOf('--base') + 1], 'main');
-  // A job whose base is not on the default branch would put its unrelated history in the pull request: refused, not opened.
-  const g = materializeFixture();
-  await assert.rejects(() => g.publish('job-default-2', g.shipBase, null), error => error.local_code === 'base_not_on_pr_base' && /not part of the main branch/.test(error.message));
-  assert.equal(git(g.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
-  assert.equal(fs.existsSync(g.trace), false);
+  assert.equal(result.published, false); assert.equal(result.reason, 'publication_binding_unavailable');
+  assert.equal(result.outcome, 'refused_before_write'); assert.equal(result.patch_available, true);
+  assert.equal(git(f.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
+  assert.equal(fs.existsSync(f.trace), false);
+  // Named, the same job publishes there.
+  assert.equal((await f.publish('job-default-1', f.shipBase, 'main')).published, true);
 });
 
 // ---------------------------------------------------------------- adopt

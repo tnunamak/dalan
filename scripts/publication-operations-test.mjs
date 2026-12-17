@@ -61,10 +61,11 @@ function fixture(root) {
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   installFixturePublisher(grantFile);
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
+  // The job names its base branch at submit (frozen as pr_base, M-048); `prBase: null` makes a job that names none.
+  const makeRow = (id, { prBase = 'main' } = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
-      delegated_result: { requirements: { publication: 'draft' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'draft', ...(prBase ? { pr_base: prBase } : {}) }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
@@ -965,4 +966,101 @@ test('W3-45 the owner records the provider evidence with dalan publication nonap
     await new Promise(r => server.close(r)); store.db.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test('M-048 a job that names no base branch is refused before any write, and the repository default branch is never read', async () => {
+  const root = tmp('m-048-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock), ledger = ledgerOver(store, { trace: f.trace });
+    const row = f.makeRow('ledger_nobase_1', { prBase: null });
+    const result = await f.publish(row, { ledger });
+    assert.equal(result.published, false); assert.equal(result.reason, 'publication_binding_unavailable');
+    assert.equal(result.outcome, 'refused_before_write'); assert.equal(result.patch_available, true);
+    assert.equal(f.pushes(), 0); assert.equal(f.creates(), 0);
+    assert.equal(f.calls(/^\["gh","repo"/).length, 0, 'the default branch is never asked for');
+    assert.equal(store.publication.forRequest('ledger_nobase_1').length, 0, 'no intent');
+    // The owner (--base) or the steward (pr_base) names the branch: then it publishes there.
+    const named = await f.publish(row, { ledger, prBase: 'main' });
+    assert.equal(named.published, true); assert.equal(named.target_base, 'main'); assert.equal(f.pushes(), 1);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-019 a missing pinned base is fetched into the private repository, so the checkout .git/config never shapes a fetch made with the publisher login', async () => {
+  const root = tmp('m-019-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    // Another clone of the repository that lacks the job's base commit. Its own config rewrites the remote (as a proxy, sslVerify or an
+    // extra header would change the transport): a fetch that read it would go elsewhere.
+    const other = path.join(root, 'other');
+    gitIn(root, 'init', '-b', 'main', other); fs.writeFileSync(path.join(other, 'b.txt'), 'unrelated\n'); gitIn(other, 'add', '.'); gitIn(other, 'commit', '-m', 'unrelated');
+    gitIn(other, 'remote', 'add', 'origin', REMOTE);
+    gitIn(other, 'config', 'url.' + path.join(root, 'nowhere.git') + '.insteadOf', f.bare);
+    assert.notEqual(spawnSync('git', ['-C', other, 'cat-file', '-e', f.base + '^{commit}']).status, 0, 'the clone lacks the base');
+    const result = await f.publish(f.makeRow('ledger_fetch_1'), { ledger: ledgerOver(store, { trace: f.trace }), dir: other });
+    assert.equal(result.published, true); assert.equal(f.pushes(), 1);
+    // The fetch ran in the private repository: the owner's clone did not receive the base and has no FETCH_HEAD from Dalan.
+    assert.notEqual(spawnSync('git', ['-C', other, 'cat-file', '-e', f.base + '^{commit}']).status, 0);
+    assert.equal(fs.existsSync(path.join(other, '.git', 'FETCH_HEAD')), false);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-140 a changed commit for the same job, base and effect is never a silent second branch; --new-operation links one under the next ledger number', async () => {
+  const root = tmp('m-140-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock), ledger = ledgerOver(store, { trace: f.trace });
+    const row = f.makeRow('ledger_bytes_1');
+    const first = await f.publish(row, { ledger });
+    assert.equal(first.generation, 1); assert.equal(f.pushes(), 1);
+    // The publisher's commit email rotates: the same patch on the same base is now another commit.
+    installFixturePublisher(f.grantFile, [REPO], { commit_email: 'rotated@example.invalid' });
+    const refusal = await refused(f.publish(row, { ledger }));
+    assert.equal(refusal.refusal, 'earlier_publication_differs'); assert.match(refusal.message, /generation 1.*--new-operation/);
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1);
+    assert.equal(store.publication.forRequest('ledger_bytes_1').length, 1, 'no unlinked second intent');
+    // The generation is the ledger's, not a count in the local audit log: with that log gone the answer is the same.
+    fs.rmSync(path.join(path.dirname(f.grantFile), 'materialize-audit.jsonl'), { force: true });
+    const again = await refused(f.publish(row, { ledger }));
+    assert.equal(again.refusal, 'earlier_publication_differs'); assert.equal(f.pushes(), 1);
+    const chosen = await f.publish(row, { ledger, newOperation: true });
+    assert.equal(chosen.published, true); assert.equal(chosen.generation, 2); assert.equal(f.pushes(), 2);
+    assert.deepEqual(store.publication.show('ledger_bytes_1~2').linked_from, { from: 'ledger_bytes_1~1', reason: 'owner_new_target', declared: 'draft', selected: 'draft' });
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-218 after abandon_with_tombstone the owner can publish the same job again on the same base with --new-operation, and only then', async () => {
+  const root = tmp('m-218-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const inner = ledgerOver(store, { trace: f.trace }); let reserved = false;
+    const dying = { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+      settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
+    const row = f.makeRow('ledger_tomb_1');
+    await f.publish(row, { ledger: dying }).catch(() => {});
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    assert.equal(store.publication.show('ledger_tomb_1~1').stage, 'dispatch_uncertain');
+    // While generation 1 is unsettled, a new operation is refused by the caller and by the Store.
+    const early = await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }), newOperation: true }));
+    assert.equal(early.refusal, 'earlier_publication_unresolved');
+    const fields1 = store.publication.show('ledger_tomb_1~1').intent_fields;
+    const direct = store.publication.reserve({ stage: 'branch', request_id: 'ledger_tomb_1', repo: REPO, fields: [...fields1.slice(0, 9), 2, fields1[10]],
+      link: { from: 'ledger_tomb_1~1', reason: 'owner_new_target', declared: 'draft', selected: 'draft' } });
+    assert.equal(direct.code, 'earlier_publication_unresolved');
+    assert.equal(store.publication.resolve({ op_id: 'ledger_tomb_1~1', action: 'abandon_with_tombstone', reason: 'gave up on it' }).ok, true);
+    const pushes = f.pushes();
+    // Re-running adopts the tombstoned intent: refused, nothing sent.
+    await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.pushes(), pushes); assert.equal(store.publication.forRequest('ledger_tomb_1').length, 1);
+    // The owner's explicit choice: a new linked intent under generation 2, published on its own branch.
+    const again = await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }), newOperation: true });
+    assert.equal(again.published, true); assert.equal(again.generation, 2); assert.equal(f.pushes(), pushes + 1);
+    const op2 = store.publication.show('ledger_tomb_1~2');
+    assert.equal(op2.linked_from.reason, 'owner_new_target'); assert.equal(op2.linked_from.from, 'ledger_tomb_1~1');
+    assert.notEqual(op2.branch_ref, store.publication.show('ledger_tomb_1~1').branch_ref);
+    assert.equal(store.publication.show('ledger_tomb_1~1').tombstone, true, 'the abandoned intent stays fenced');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
