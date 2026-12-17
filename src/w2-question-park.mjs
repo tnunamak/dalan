@@ -1,8 +1,8 @@
 // v3 W2.3: park the need-input, not the worker. A worker's question on an ordinary job ends that run's grant at once:
 // the question is parked with its own deadline, the old epoch is fenced, and the lane stays charged until W1 has stop
-// proof (the worker releases, or the owner abandons). An answer makes the job input_ready; a new claim at a new epoch
-// consumes the answer exactly once. Expiry, decline and a job deadline that passes with an accepted but unconsumed
-// answer each end the job blocked with their own typed reason.
+// proof (the worker releases, or stop is proved; an owner abandon is only a stop request, never proof). An answer
+// makes the job input_ready; a new claim at a new epoch consumes the answer exactly once. Expiry, decline and a job
+// deadline that passes with an accepted but unconsumed answer each end the job blocked with their own typed reason.
 import { continuingEvent } from './continuing-events.mjs';
 
 // v3 W2.3 proposed default: a parked question waits at most 72 hours, and never past the job's own W4 deadline.
