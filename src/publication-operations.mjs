@@ -398,9 +398,10 @@ export function createPublicationOperations({ db, clock, transaction }) {
         // Only an effect that matches the stored intent exactly. A look-alike, an absence or a different head is refused. The branch ref is
         // derived from the intent, so an exact head on it is attributable; a draft read-back counts only if it came under the current draft
         // claim (its epoch), never one seen before that claim was granted.
-        // An observation recorded before attributable and epoch existed carries neither: it was accepted then, and a row still in flight across
-        // the upgrade keeps that, for a read-back recorded at the draft stage of this operation (R-016). Every new observation carries both.
-        const underClaim = data => data.attributable === undefined && data.epoch === undefined ? true : data.attributable === true && data.epoch === op.epoch;
+        // A row recorded before attributable and epoch existed carries neither, and row.stage is 'draft' for every draft observation
+        // (observe records it unconditionally), so nothing in such a row shows it was recorded under a draft claim rather than before
+        // one was granted. It therefore cannot be accepted; a fresh exact read-back under the current claim records both fields.
+        const underClaim = data => data.attributable === true && data.epoch === op.epoch;
         const match = stage === 'branch' ? seen.find(row => row.kind === 'branch_head' && row.data.exact === true)
           : seen.find(row => row.kind === 'draft' && row.stage === 'draft' && row.data.exact === true && underClaim(row.data));
         if (!match) return refuse('observation_does_not_match', { op: view(op) });
