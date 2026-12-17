@@ -10,7 +10,9 @@ import { Store } from './store.mjs';
 import { admissionConsumer, UNNAMED_LEGACY } from './consumer.mjs';
 import { withConsumer } from './test-support/fixture-consumer.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
-import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import * as chooser from './w1-chooser.mjs';
+import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1ClassCompare, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import { W1_LEGACY_CLAIMS_COUNT_AGAINST_K } from './w1-pool.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
@@ -56,6 +58,19 @@ const classOf = id => id.startsWith('L') ? 'L' : 'H';
 test('constants are the amendment names', () => {
   assert.deepEqual(W1_SERVICE_RING, ['H', 'H', 'H', 'L']);
   assert.deepEqual(W1_PRIORITY_CLASS, { normal: 'H', background: 'L' });
+  // M-403: one definition of the legacy-claims rule, in the pool module that counts against K.
+  assert.equal(W1_LEGACY_CLAIMS_COUNT_AGAINST_K, true);
+  assert.equal('W1_LEGACY_CLAIMS_COUNT_AGAINST_K' in chooser, false, 'the chooser does not redefine the pool constant');
+});
+
+test('a row with no service sequence lists after numbered rows, never first (M-403)', () => {
+  const rows = [
+    { request_id: 'A-null', service_sequence: null },
+    { request_id: 'B-two', service_sequence: 2 },
+    { request_id: 'C-one', service_sequence: 1 },
+    { request_id: 'D-null', service_sequence: null },
+  ];
+  assert.deepEqual(rows.sort(w1ClassCompare()).map(row => row.request_id), ['C-one', 'B-two', 'A-null', 'D-null']);
 });
 
 test('with both classes queued, grants follow H,H,H,L then H,H; listing and batch agree', t => {
@@ -167,6 +182,10 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   assert.equal(w1LegacyAdmissionClosed('0.9.83'), false);
   assert.equal(w1LegacyAdmissionClosed('0.9.84'), true);
   assert.equal(w1LegacyAdmissionClosed('0.10.0'), true);
+  // M-403: a prerelease of the cutover is before it; a prerelease past it, and build metadata, are not.
+  assert.equal(w1LegacyAdmissionClosed('0.9.84-rc1'), false);
+  assert.equal(w1LegacyAdmissionClosed('0.9.85-rc1'), true);
+  assert.equal(w1LegacyAdmissionClosed('0.9.84+build.1'), true);
   const { open, tick } = fixture(t);
   const before = open({ release: BEFORE_CUTOVER });
   // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
