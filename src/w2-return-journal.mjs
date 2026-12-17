@@ -22,7 +22,10 @@ export function migrateW2ReturnJournal(db) {
       seconds INTEGER NOT NULL CHECK(seconds BETWEEN 1 AND 2592000),
       minimum_seconds INTEGER NOT NULL CHECK(minimum_seconds>=seconds),
       mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed')),
-      explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1)));
+      explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1)),
+      metadata_seconds INTEGER NOT NULL DEFAULT 2592000 CHECK(metadata_seconds>=2592000),
+      owner_hash TEXT,
+      relationship TEXT NOT NULL DEFAULT 'owner_inbox');
     CREATE TABLE IF NOT EXISTS w2_return_terminal(
       request_id TEXT PRIMARY KEY REFERENCES w2_return_binding(request_id) ON DELETE CASCADE,
       receipt_id TEXT, outcome TEXT NOT NULL, occurred_ms INTEGER NOT NULL,
@@ -35,6 +38,22 @@ export function migrateW2ReturnJournal(db) {
   const have=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_return_binding')").all().map(c=>c.name));
   if(!have.has('mode'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed'))");
   if(!have.has('explicit'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1))');
+  // M-358: metadata floor stored apart from byte horizon; record carries owner + relationship.
+  if(!have.has('metadata_seconds'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN metadata_seconds INTEGER NOT NULL DEFAULT 2592000 CHECK(metadata_seconds>=2592000)');
+  if(!have.has('owner_hash'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN owner_hash TEXT');
+  if(!have.has('relationship'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN relationship TEXT NOT NULL DEFAULT 'owner_inbox'");
+  db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_update');
+  db.exec(`UPDATE w2_return_binding SET owner_hash=(SELECT owner_hash FROM assignments WHERE assignments.request_id=w2_return_binding.request_id)
+    WHERE owner_hash IS NULL AND EXISTS(SELECT 1 FROM assignments WHERE assignments.request_id=w2_return_binding.request_id AND assignments.owner_hash IS NOT NULL)`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w2_return_binding_owner_fill AFTER INSERT ON w2_return_binding
+    WHEN NEW.owner_hash IS NULL AND EXISTS(SELECT 1 FROM assignments WHERE request_id=NEW.request_id AND owner_hash IS NOT NULL)
+    BEGIN UPDATE w2_return_binding SET owner_hash=(SELECT owner_hash FROM assignments WHERE request_id=NEW.request_id)
+      WHERE request_id=NEW.request_id AND owner_hash IS NULL; END;
+    CREATE TRIGGER w2_return_binding_no_update BEFORE UPDATE ON w2_return_binding
+    WHEN NOT (OLD.owner_hash IS NULL AND NEW.owner_hash IS NOT NULL AND OLD.request_id=NEW.request_id
+      AND OLD.seconds=NEW.seconds AND OLD.minimum_seconds=NEW.minimum_seconds AND OLD.mode=NEW.mode
+      AND OLD.explicit=NEW.explicit AND OLD.metadata_seconds=NEW.metadata_seconds AND OLD.relationship=NEW.relationship)
+    BEGIN SELECT RAISE(ABORT,'w2_return_binding_immutable'); END;`);
   migrateW2ReturnImmutability(db);
 }
 
@@ -97,19 +116,24 @@ export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit
 export function w2ReturnStatement(record) {
   if(!record||!Number.isSafeInteger(record.retention_seconds))return null;
   const days=Math.round(record.retention_seconds/86400);
-  return `No wake is registered by this submit; the result waits in your inbox (dalan inbox, dalan get) for at least ${days} day${days===1?'':'s'} after the job finishes.`;
+  const meta=Number.isSafeInteger(record.metadata_retention_seconds)?Math.max(30,Math.round(record.metadata_retention_seconds/86400)):30;
+  return `No wake is registered by this submit; the result waits in your inbox (dalan inbox, dalan get) for at least ${days} day${days===1?'':'s'} after the job finishes; its metadata and receipt wait at least ${meta} days.`;
 }
 
-export const defaultW2Horizon=()=>({kind:'owner-report',seconds:W2_DEFAULT_RETENTION_SECONDS,minimum_seconds:W2_DEFAULT_RETENTION_SECONDS});
+export const defaultW2Horizon=()=>({kind:'owner-report',seconds:W2_DEFAULT_RETENTION_SECONDS,minimum_seconds:W2_DEFAULT_RETENTION_SECONDS,metadata_seconds:W2_DEFAULT_RETENTION_SECONDS});
 
 /** What a submit tells the requester about where the result waits and for how long. */
 export function w2ReturnRecord(db,id) {
-  const b=db.prepare('SELECT seconds,mode FROM w2_return_binding WHERE request_id=?').get(id);
-  return b?{mode:b.mode,retention_seconds:b.seconds,retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
+  const b=db.prepare(`SELECT b.seconds,b.mode,b.metadata_seconds,b.owner_hash,b.relationship,a.owner_hash AS assignment_owner_hash
+    FROM w2_return_binding b LEFT JOIN assignments a ON a.request_id=b.request_id WHERE b.request_id=?`).get(id);
+  return b?{mode:b.mode,retention_seconds:b.seconds,byte_retention_seconds:b.seconds,
+    metadata_retention_seconds:Math.max(W2_DEFAULT_RETENTION_SECONDS,b.metadata_seconds??W2_DEFAULT_RETENTION_SECONDS),
+    owner_hash:b.owner_hash??b.assignment_owner_hash??null,relationship:b.relationship??'owner_inbox',
+    retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
 }
 
 export function w2ReturnIntent(identity,horizon) {
-  return horizon?{assignment:identity,w2_return:horizon}:identity;
+  return horizon?{assignment:identity,w2_return:{metadata_seconds:W2_DEFAULT_RETENTION_SECONDS,relationship:'owner_inbox',...horizon}}:identity;
 }
 
 // The report's own pointer, for a promised archive whose bytes cannot be verified now.

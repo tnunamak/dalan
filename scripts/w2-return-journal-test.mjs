@@ -990,3 +990,18 @@ test('expiry-notice sweep is not starved by expired short-horizon rows (M-169)',
   assert.deepEqual(f.db.prepare("SELECT request_id,reason FROM continuing_events WHERE kind='result_expiring'").all()
     .map(r=>({request_id:r.request_id,reason:r.reason})),[{request_id:'normal-due',reason:'7d'}]);
 });
+
+test('short byte horizon keeps separate 30-day metadata floor and owner/relationship (M-358)',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind({kind:'owner-report',seconds:86400,minimum_seconds:30*86400});});
+  const row=f.db.prepare('SELECT seconds,metadata_seconds,owner_hash,relationship FROM w2_return_binding WHERE request_id=?').get(job);
+  assert.deepEqual({...row},{seconds:86400,metadata_seconds:30*86400,owner_hash:'fixture-journal-owner',relationship:'owner_inbox'});
+  const record=journal.w2ReturnRecord(f.db,job);
+  assert.equal(record.byte_retention_seconds,86400);
+  assert.equal(record.metadata_retention_seconds,30*86400);
+  assert.equal(record.owner_hash,'fixture-journal-owner');
+  assert.equal(record.relationship,'owner_inbox');
+  assert.match(journal.w2ReturnStatement(record),/at least 1 day/);
+  assert.match(journal.w2ReturnStatement(record),/metadata and receipt wait at least 30 days/);
+  assert.throws(()=>f.db.prepare('UPDATE w2_return_binding SET owner_hash=? WHERE request_id=?').run('other',job),/w2_return_binding_immutable/);
+});
