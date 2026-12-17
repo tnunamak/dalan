@@ -376,6 +376,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
           if (!id) return;
           if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
+          // The merged (or closed) head must be a head Dalan recorded: the published head, a head it pushed or the owner
+          // adopted, or a built fix. A pull request merged at some other head is manual/external work, not this job's
+          // result, so it records no integrated/applied decision for the job.
+          const recordedHeads = [parse(record.get(`publish:${id}`)?.detail).head,
+            ...record.byAction('apply_fix', obj).map(row => parse(row.detail).sha)];
+          if (!record.isPushed(name, pull.number, pull.headSha) && !recordedHeads.includes(pull.headSha)) return;
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
             ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);

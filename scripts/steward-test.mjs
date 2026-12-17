@@ -437,7 +437,7 @@ test('a merge records applied once for the patch job; a fix kept for the owner i
   w.finishFix(fixId, head);
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
-  w.pulls.set(REPO, [pull('job-merge-1', sha('final'), { merged: true, state: 'merged', mergeCommit: sha('merge-commit') })]);
+  w.pulls.set(REPO, [pull('job-merge-1', head, { merged: true, state: 'merged', mergeCommit: sha('merge-commit') })]);
   const merged = await w.pass();
   assert.deepEqual(w.calls.decide.map(call => call[0]), ['job-merge-1']);
   // H-06: the merge is recorded as a use of the result, with the merge commit and the pull request that shows it, once.
@@ -465,7 +465,7 @@ test('a close without a merge records applied only when the base already holds t
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
   // Closed, and its changes are not on the base (or git cannot tell): no decision, now or on a later pass.
-  w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
+  w.pulls.set(REPO, [pull('job-closed-1', head, { state: 'closed' })]);
   for (const answer of [null, false, false, false]) {
     w.onBase = answer;
     const closed = await w.pass();
@@ -510,7 +510,7 @@ test('a close without a merge records applied only when the base already holds t
   const dry = world({ repos: { [REPO]: repoEntry() } });
   dry.addJob(finishedJob('job-dry-close-1'));
   await dry.pass();
-  dry.pulls.set(REPO, [pull('job-dry-close-1', sha('q'), { state: 'closed' })]);
+  dry.pulls.set(REPO, [pull('job-dry-close-1', sha('head-job-dry-close-1'), { state: 'closed' })]);
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)']);
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)'], 'a dry run stores no check');
   dry.onBase = true;
@@ -522,7 +522,7 @@ test('a failed decision is tried again', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-decide-1'));
   await w.pass();
-  w.pulls.set(REPO, [pull('job-decide-1', sha('x'), { merged: true, state: 'merged' })]);
+  w.pulls.set(REPO, [pull('job-decide-1', sha('head-job-decide-1'), { merged: true, state: 'merged' })]);
   const original = w.ops.decide;
   w.ops.decide = async () => { throw new Error('bridge is not running'); };
   const failed = await w.pass();
@@ -1199,7 +1199,7 @@ const replies=${JSON.stringify(replies)};
 const hit=replies.find(r=>r.match.every(token=>args.includes(token)));
 if(!hit){ process.stderr.write('no reply for '+args.join(' ')); process.exit(9); }
 if(hit.stderr) process.stderr.write(hit.stderr);
-if(hit.stdout!==undefined) process.stdout.write(typeof hit.stdout==='string'?hit.stdout:JSON.stringify(hit.stdout));
+if(hit.stdout!==undefined) fs.writeSync(1,typeof hit.stdout==='string'?hit.stdout:JSON.stringify(hit.stdout));
 process.exit(hit.status??0);`, { mode: 0o700 });
   const calls = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   const use = async work => {
@@ -1211,9 +1211,10 @@ process.exit(hit.status??0);`, { mode: 0o700 });
 }
 
 test('every open pull request is listed, then the recently closed and merged ones', async () => {
-  const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [] });
+  const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false });
   const open = Array.from({ length: 450 }, (_, i) => row(i + 1));
   const gh = fakeGh([
+    { match: ['api', 'user'], stdout: 'acme\n' },
     { match: ['open'], stdout: [...open, { ...row(9999), headRefName: 'feature/not-ours' }] },
     { match: ['closed'], stdout: [row(500, 'CLOSED'), row(1, 'CLOSED')] },
     { match: ['merged'], stdout: [row(501, 'MERGED')] },
@@ -1223,16 +1224,18 @@ test('every open pull request is listed, then the recently closed and merged one
   assert.equal(pulls.length, 452, 'older open pull requests are not dropped; a number seen twice counts once');
   assert.deepEqual(pulls.filter(item => item.number > 450).map(item => [item.number, item.state, item.merged]), [[500, 'closed', false], [501, 'merged', true]]);
   assert.equal(pulls.find(item => item.number === 1).state, 'open');
-  const asked = gh.calls().map(args => [args[args.indexOf('--state') + 1], args[args.indexOf('--limit') + 1]]);
+  const asked = gh.calls().filter(args => args[0] === 'pr').map(args => [args[args.indexOf('--state') + 1], args[args.indexOf('--limit') + 1]]);
   assert.deepEqual(asked, [['open', '1000'], ['closed', '200'], ['merged', '200']]);
-  assert.ok(gh.calls().slice(1).every(args => !args.at(-1).includes('statusCheckRollup')), 'decisions need no checks');
+  assert.ok(gh.calls().filter(args => args[0] === 'pr').slice(1).every(args => !args.at(-1).includes('statusCheckRollup')), 'decisions need no checks');
+  assert.ok(gh.calls().filter(args => args[0] === 'pr').every(args => args.at(-1).includes('headRepositoryOwner,isCrossRepository,author')), 'identity fields are requested');
 });
 
 test('pull requests on the old name and on a content-addressed name are both found and repaired; the name is never parsed', async () => {
   const V1 = `dalan/v1/${'c3'.repeat(20)}`, V1_UNKNOWN = `dalan/v1/${'d4'.repeat(20)}`;
   // The listing keeps both shapes and drops a name that is neither.
-  const row = (number, name) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [] });
-  const gh = fakeGh([{ match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x')] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
+  const row = (number, name, extra = {}) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false, ...extra });
+  // A fork or another author can reuse a visible Dalan branch name: only same-repository publisher pull requests are listed.
+  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'acme\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
   assert.deepEqual((await gh.use(() => listDalanPulls(REPO))).map(item => item.number).sort(), [1, 2]);
 
@@ -1265,6 +1268,18 @@ test('pull requests on the old name and on a content-addressed name are both fou
   const l = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   await publishAndWatch(l, 'job-legacy-1', { checks: [check('unit')] });
   assert.equal((await l.pass()).counts.fix_submitted, 1);
+});
+
+test('a merged pull request at a head Dalan never recorded decides nothing (M-132)', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const head = await publishAndWatch(w, 'job-headcheck-1');
+  w.pulls.set(REPO, [pull('job-headcheck-1', sha('someone-elses-head'), { merged: true, state: 'merged', mergeCommit: sha('merge-1') })]);
+  await w.pass();
+  assert.deepEqual(w.calls.decide, []); assert.deepEqual(w.calls.integrated, []);
+  w.pulls.set(REPO, [pull('job-headcheck-1', head, { merged: true, state: 'merged', mergeCommit: sha('merge-1') })]);
+  await w.pass();
+  assert.deepEqual(w.calls.integrated.map(call => call[0]), ['job-headcheck-1']);
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1]]), [['job-headcheck-1', 'applied']]);
 });
 
 test('a grant that allows the branch and no draft publishes a branch the steward has nothing to watch on', async () => {
