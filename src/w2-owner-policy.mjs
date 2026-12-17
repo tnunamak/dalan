@@ -7,9 +7,13 @@ export const MAX_QUIET_INTERVALS=8;
 /** Lead-adopted v3-silent defaults (12-14): no quiet intervals and no presence requirement unless the owner sets them. */
 export const DEFAULT_QUIET_INTERVALS=Object.freeze([]);
 export const DEFAULT_PRESENCE_REQUIRED=false;
-/** The only qualified presence source: a human-typed prompt seen by an interactive client's prompt hook. A model, a scheduler
- *  tick or a CLI call by an agent is not consent. */
+/** Session presence, not human presence (v3 Amendment 5 item 2): the Claude Code prompt hook runs `dalan wake present`, a call
+ *  a model can also make. It is recorded and shown, and is unqualified for anything v3 gates on a human (v3:476). */
 export const PRESENCE_SURFACES=Object.freeze(['user-prompt-hook']);
+/** Presence sources qualified to satisfy `presence_required`. v1 has none, so that rule refuses wake on and every start. */
+export const QUALIFIED_PRESENCE_SURFACES=Object.freeze([]);
+/** False when the policy requires presence that no qualified source can give (v3:61, falsifier v3:64). */
+export const presenceSourceQualified=policy=>policy?.presenceRequired!==true||QUALIFIED_PRESENCE_SURFACES.length>0;
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const OWNER=/^[A-Za-z0-9_.:@-]{1,128}$/;
@@ -30,10 +34,11 @@ export function migrateW2OwnerPolicy(db) {
   `);
 }
 
-/** A canonical IANA zone under this runtime's tzdata, or null. Aliases that resolve to another name are refused. */
+/** The zone name as typed when this runtime's tzdata knows it, or null. Intl may report a current name under an older alias
+ *  (Asia/Kolkata as Asia/Calcutta), so the typed name is kept. A bare UTC offset is not an IANA zone and is refused. */
 export function canonicalTimeZone(timeZone) {
-  if(typeof timeZone!=='string'||timeZone.length===0||timeZone.length>64) return null;
-  try { return new Intl.DateTimeFormat('en-US',{timeZone}).resolvedOptions().timeZone===timeZone?timeZone:null; }
+  if(typeof timeZone!=='string'||timeZone.length===0||timeZone.length>64||/^[+-]/.test(timeZone)) return null;
+  try { new Intl.DateTimeFormat('en-US',{timeZone}); return timeZone; }
   catch { return null; }
 }
 
@@ -116,8 +121,9 @@ export function continuationPolicyGate(db,{owner,now}) {
     return {ok:false,reason:'inbox_only:policy_invalid',policyGeneration:policy.generation};
   if(isQuietAt(policy,now)) return {ok:false,reason:'inbox_only:quiet_hours',policyGeneration:policy.generation};
   if(policy.presenceRequired) {
-    const present=db.prepare(`SELECT 1 FROM w2_owner_presence WHERE owner_ref=? AND policy_generation=? AND surface=?
-      AND ?<expires_at_ms`).get(owner,policy.generation,PRESENCE_SURFACES[0],now);
+    if(!presenceSourceQualified(policy)) return {ok:false,reason:'inbox_only:presence_source_unqualified',policyGeneration:policy.generation};
+    const present=QUALIFIED_PRESENCE_SURFACES.some(surface=>db.prepare(`SELECT 1 FROM w2_owner_presence WHERE owner_ref=?
+      AND policy_generation=? AND surface=? AND ?<expires_at_ms`).get(owner,policy.generation,surface,now));
     if(!present) return {ok:false,reason:'inbox_only:presence_missing',policyGeneration:policy.generation};
   }
   return {ok:true,policyGeneration:policy.generation};

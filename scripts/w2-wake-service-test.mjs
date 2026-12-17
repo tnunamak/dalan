@@ -241,6 +241,47 @@ test('quiet hours in the owner\'s zone hold the start; the result stays in the i
   assert.equal(db.prepare('SELECT reason FROM w2_effects').get().reason,'inbox_only:quiet_hours');
 });
 
+// v3 Amendment 5 falsifier (v3:64): presence_required with only the session hook as presence must refuse wake on and every start.
+test('presence_required with only the session hook refuses wake on and live; nothing is bound', async t => {
+  const {wake,db}=bridge(t);
+  wake.policy({timeZone:'UTC',presenceRequired:true}); await wake.pair({isolation:'isolated-account'});
+  assert.equal(wake.present().ok,true,'the hook row is recorded as session presence');
+  const refused=wake.on();
+  assert.equal(refused.ok,false); assert.equal(refused.reason,'presence_source_unqualified');
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  assert.equal(wake.live().reason,'presence_source_unqualified');
+});
+
+test('presence_required sealed after wake on holds the start even with a fresh session-hook row', async t => {
+  const {wake,runner,deliver,db}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); assert.equal(wake.on().ok,true);
+  wake.policy({timeZone:'UTC',presenceRequired:true}); assert.equal(wake.present().ok,true);
+  const out=await deliver();
+  assert.equal(out.state,'held'); assert.equal(out.reason,'inbox_only:presence_source_unqualified'); assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+test('presence_required sealed between the claim and the host accept is refused at accept', async t => {
+  let wake;
+  const made=bridge(t,()=>({before:{accept:()=>{ wake.policy({timeZone:'UTC',presenceRequired:true}); wake.present(); }}}));
+  ({wake}=made);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const out=await made.deliver();
+  assert.equal(out.state,'held'); assert.equal(made.runner.calls.ownerTurns,0);
+  assert.equal(made.db.prepare('SELECT reason FROM w2_effects').get().reason,'preaccept_rejected:presence_source_unqualified');
+});
+
+test('a corrupt quiet rule refuses wake on and live as policy_invalid', async t => {
+  const {wake,db}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'});
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='not json'").run();
+  assert.equal(wake.on().reason,'policy_invalid');
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='[]'").run(); assert.equal(wake.on().ok,true);
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='[{\"start\":\"25:00\",\"end\":\"01:00\"}]'").run();
+  assert.equal(wake.live().reason,'policy_invalid'); assert.equal(wake.status().live,false);
+});
+
 test('a session someone resumed by hand between reservation and accept is not resumed again', async t => {
   const {wake,deliver,runner,db}=bridge(t,({transcript})=>({before:{accept:()=>
     fs.appendFileSync(transcript,JSON.stringify({type:'user',uuid:'typed-by-hand'})+'\n')}}));

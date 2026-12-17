@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {PRESENCE_TTL_MS,continuationPolicyGate,currentOwnerPolicy,isQuietAt,migrateW2OwnerPolicy,recordPresence,
+import {PRESENCE_TTL_MS,canonicalTimeZone,continuationPolicyGate,currentOwnerPolicy,isQuietAt,migrateW2OwnerPolicy,recordPresence,
   sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 
 function store(t) {
@@ -36,7 +36,7 @@ test('an overnight interval wraps midnight, half-open at its end', () => {
 
 test('sealing refuses invalid zones and intervals and writes nothing', t => {
   const {db,tx}=store(t);
-  for(const timeZone of ['Mars/Base','EST5EDT ','',undefined,'US/Central'.toLowerCase()])
+  for(const timeZone of ['Mars/Base','EST5EDT ','',undefined,'+05:30','-0600'])
     assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone,quiet:[],now:1})).reason,'invalid_time_zone',String(timeZone));
   const nine=Array.from({length:9},(_,i)=>({start:`0${i}:00`,end:`0${i}:30`}));
   for(const quiet of [[{start:'03:00',end:'03:00'}],[{start:'24:00',end:'01:00'}],nine,[{start:'01:00'}],'22:00-07:00'])
@@ -70,19 +70,29 @@ test('quiet hours refuse a start with a typed inbox reason', t => {
   assert.deepEqual(tx(()=>continuationPolicyGate(db,{owner:'o',now:at('2026-12-14T12:00:00Z')})),{ok:true,policyGeneration:1});
 });
 
-test('presence is scoped to surface and generation and expires at five minutes', t => {
+test('the session hook records presence scoped to generation, but presence_required refuses as unqualified', t => {
   const {db,tx}=store(t);
   tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:true,now:1}));
   const noon=at('2026-12-14T12:00:00Z');
-  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon})).reason,'inbox_only:presence_missing');
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon})).reason,'inbox_only:presence_source_unqualified');
   assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'model',now:noon})).reason,'presence_surface_unqualified');
   assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:7,surface:'user-prompt-hook',now:noon})).reason,'presence_policy_stale');
-  assert.equal(tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'user-prompt-hook',now:noon})).ok,true);
-  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+PRESENCE_TTL_MS-1})).ok,true);
-  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+PRESENCE_TTL_MS})).reason,'inbox_only:presence_missing');
-  tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'user-prompt-hook',now:noon}));
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:true,now:2}));
-  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+1})).reason,'inbox_only:presence_missing','old generation presence');
+  assert.deepEqual(tx(()=>recordPresence(db,{owner:'o',policyGeneration:1,surface:'user-prompt-hook',now:noon})),{ok:true,expiresAt:noon+PRESENCE_TTL_MS});
+  // v3:61, :64: the hook is session presence, not human presence, so a fresh hook row never satisfies presence_required.
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+1})).reason,'inbox_only:presence_source_unqualified');
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',presenceRequired:false,now:2}));
+  assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:noon+1})).ok,true,'presence off: the hook is not needed');
+});
+
+test('current IANA names are accepted and stored as typed', t => {
+  const {db,tx}=store(t);
+  for(const timeZone of ['Asia/Kolkata','Europe/Kyiv','Etc/UTC','UTC','America/Chicago']) {
+    assert.equal(canonicalTimeZone(timeZone),timeZone,timeZone);
+    assert.equal(tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone,now:1})).ok,true,timeZone);
+    assert.equal(currentOwnerPolicy(db,'o').timeZone,timeZone);
+    assert.equal(tx(()=>continuationPolicyGate(db,{owner:'o',now:1})).ok,true,timeZone);
+  }
+  assert.equal(isQuietAt(policy('Asia/Kolkata',[{start:'17:00',end:'18:00'}]),at('2026-12-14T12:00:00Z')),true,'17:30 IST');
 });
 
 test('the gate and seal require a transaction', t => {

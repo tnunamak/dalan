@@ -9,7 +9,7 @@ import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,ru
 import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,repairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
-import {canonicalTimeZone,currentOwnerPolicy,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
+import {canonicalTimeZone,currentOwnerPolicy,parseQuietIntervals,presenceSourceQualified,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
 import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
@@ -107,6 +107,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(!switchOn) return {ok:false,reason:AUTO_CONTINUATION_REFUSAL};
     const policy=currentOwnerPolicy(db,W2_OWNER);
     if(!policy||!canonicalTimeZone(policy.timeZone)) return {ok:false,reason:'policy_missing'};
+    if(!parseQuietIntervals(policy.quiet)) return {ok:false,reason:'policy_invalid'};
+    if(!presenceSourceQualified(policy)) return {ok:false,reason:'presence_source_unqualified'};
     const inst=installation();
     if(!inst) return {ok:false,reason:'installation_missing'};
     if(!enabled(MASTER_ROUTE)) return {ok:false,reason:'wake_off'};
@@ -160,6 +162,10 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       fix:'This release does not start a session by itself. Results and questions wait in the inbox: run dalan inbox.'};
     const p=currentOwnerPolicy(db,W2_OWNER);
     if(!p||!canonicalTimeZone(p.timeZone)) return {ok:false,reason:'policy_missing',fix:'dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
+    if(!parseQuietIntervals(p.quiet)) return {ok:false,reason:'policy_invalid',fix:'Seal the policy again: dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
+    // Amendment 5 item 2: the session hook is session presence, not human presence, and no qualified source exists yet.
+    if(!presenceSourceQualified(p)) return {ok:false,reason:'presence_source_unqualified',
+      fix:'Only the session hook reports presence, and it does not prove a human is there. Seal the policy without --presence-required to use wake.'};
     const inst=installation();
     if(!inst) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
     // A woken turn has no terminal, so its settings must already allow the read the wake prompt names. Each recorded Claude
