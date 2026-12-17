@@ -10,10 +10,12 @@ const issuerFor={
   recovered:'fixture-qualified-monitor',terminal:'fixture-w4',
 };
 
-export function createW1PickupObservationFixture({enabled=false,threshold=360_000}={}) {
+export function createW1PickupObservationFixture({enabled=false,threshold=180_000,rows:persistedRows=[]}={}) {
   if(enabled!==true) return {status:'disabled'};
   if(!int(threshold)||threshold===0) throw new Error('invalid fixture threshold');
-  const rows=[];
+  if(!Array.isArray(persistedRows)) throw new Error('invalid fixture rows');
+  // Caller-owned persisted rows survive fixture re-creation (restart).
+  const rows=persistedRows;
   const find=x=>rows.find(r=>scopes(r,x));
   function advance(r,at) {
     const end=Math.min(at,r.cutoff), full=Math.max(0,end-r.lastAt);
@@ -79,7 +81,7 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         case 'recovered':
           r.recoveredAt=e.at;
           r.armed=false;
-          r.ready=false;
+          // Recovery closes the episode, not eligibility: eligible wait (A) keeps accruing while ready.
           r.episodeWait=0;
           r.capacity=null;
           break;
@@ -106,12 +108,14 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         x.source==='fixture-monitor'&&x.monitor!==true) return out('unavailable');
       if(x.at>=r.cutoff||r.firstWorkAt!==null||!r.armed)return out('not-due');
       advance(r,x.at);
-      const existing=r.intents.find(n=>n.episode===r.episode);
+      // Two eligible-stage thresholds: threshold (default 180s) and twice it (360s).
+      const stage=r.episodeWait>=threshold*2?2:r.episodeWait>=threshold?1:0;
+      const existing=r.intents.find(n=>n.episode===r.episode&&n.stage===stage);
       if(existing)return out('intent',{notice:structuredClone(existing)});
-      if(!r.ready||r.episodeWait<threshold)return out('not-due');
+      if(!r.ready||stage===0)return out('not-due');
       // Stable outbox intent only. No transport operation or recipient change;
       // receipt/ack/use would be separate qualified W2 facts.
-      const notice={id:JSON.stringify([r.tenant,r.id,r.epoch,'pickup',r.episode]),episode:r.episode,
+      const notice={id:JSON.stringify([r.tenant,r.id,r.epoch,r.audience,'pickup',r.episode,stage]),episode:r.episode,stage,
         audience:r.audience,kind:'fixture-eligible-wait',transportUse:'unverified'};
       r.intents.push(notice);
       return out('intent',{notice:structuredClone(notice)});

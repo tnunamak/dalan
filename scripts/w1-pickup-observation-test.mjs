@@ -110,3 +110,31 @@ test('RecoveryTickCannotRearmPickupEpisode',()=>{
   assert.equal(notice.notice.episode,2);
   assert.equal(f.read(exact,27).intents.length,1);
 });
+
+test('TwoThresholdsAudienceStageKeyPersistedRowsAndWaitSurvivesRecovery',()=>{
+  const rows=[];
+  const f=createW1PickupObservationFixture({enabled:true,threshold:10,rows});
+  expect(f.begin(profile),'tracked');
+  expect(eligibility(f,1,true),'recorded');
+  const first=run(f,11);
+  expect(first,'intent');
+  assert.equal(first.notice.stage,1);
+  assert.ok(first.notice.id.includes(profile.audience));
+  assert.ok(first.notice.id.endsWith(',1]'));
+  const second=run(f,21);
+  expect(second,'intent');
+  assert.equal(second.notice.stage,2);
+  assert.notEqual(second.notice.id,first.notice.id);
+  assert.equal(f.read(exact,21).intents.length,2);
+  const revived=createW1PickupObservationFixture({enabled:true,threshold:10,rows});
+  assert.equal(revived.read(exact,21).intents.length,2);
+  assert.deepEqual(run(revived,21),second);
+  expect(recover(revived,22,second.notice.episode),'recorded');
+  assert.equal(revived.read(exact,25).eligibleWait,24);
+  const d=createW1PickupObservationFixture({enabled:true});
+  expect(d.begin({...profile,cutoff:400000}),'tracked');
+  expect(eligibility(d,0,true),'recorded');
+  expect(run(d,179999),'not-due');
+  assert.equal(run(d,180000).notice.stage,1);
+  assert.equal(run(d,360000).notice.stage,2);
+});
