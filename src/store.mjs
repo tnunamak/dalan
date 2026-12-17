@@ -2858,6 +2858,14 @@ export class Store {
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     // W4.3: typed inputs are checked and their manifest recorded before the envelope; a refused input leaves no job.
     this.inputs.admitInTransaction({id,payload,ownerHash});
+    // M-220: a supersede or withdrawing correction frees its own settlement slot in this
+    // same transaction, so cancel the prior before charging capacity for the new job;
+    // otherwise a bridge at full capacity refuses a replacement that leaves occupancy unchanged.
+    if(supersedes) this.cancelInTransaction(supersedes.target_id,'superseded');
+    else if(revises?.withdraw_prior) {
+      const prior=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(revises.prior_id);
+      if(prior.status==='queued'||prior.status==='claimed') this.cancelInTransaction(revises.prior_id,'revised');
+    }
     // W4: the job's settlement envelope commits with its admission, or the whole submit is refused.
     this.settlement.reserveInTransaction(id);
     // W4.3: pin named inputs through the deadline plus the readback horizon and bind their authority into the plan.
@@ -2889,7 +2897,7 @@ export class Store {
     if(supersedes) {
       // Source, immutable reference, cancellation facts and command receipt share this write transaction.
       this.db.prepare('INSERT INTO submit_supersedes(request_id,target_id,created_at) VALUES(?,?,?)').run(id,supersedes.target_id,this.stamp());
-      this.cancelInTransaction(supersedes.target_id,'superseded');
+      // The target was already cancelled above, before the settlement charge (M-220).
     }
     if(revises) {
       // The link and withdrawal or legacy note commit with the correction. Exact retries already returned.

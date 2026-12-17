@@ -3,10 +3,15 @@
 import assert from 'node:assert/strict';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 import { w1Live } from '../src/w1-chooser.mjs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
-const h=await harness('narrow-supersede-cap');
+const h=await harness('narrow-supersede-cap',{legacyHome:true});
 let passed=false;
 try {
+  // M-220: settlement capacity 2, so the two jobs left open below fill it exactly.
+  await mkdir(join(h.home,'.config/dot-bridge'),{recursive:true});
+  await writeFile(join(h.home,'.config/dot-bridge/limits.json'),JSON.stringify({settlement_capacity:2}),{mode:0o600});
   await h.start();
   const A=h.fixture(),P=h.fixture(),R=h.fixture(),R1=h.fixture(),R2=h.fixture();
   const submit=(f,extra={})=>h.admin('/submit',{delivery:'none',owner_token:f.owner,assignment:f.assignment,max_queued:1,...extra});
@@ -53,6 +58,30 @@ try {
     const invalid=await submit(over,{caller_waiting});
     assert.match(invalid.body.error,/invalid caller_waiting/);
   }
+  // M-220: at full settlement capacity a plain submit is refused, but a supersede or a
+  // withdrawing correction frees its own slot in the same transaction, so it is admitted.
+  const openEnvelopes=()=>h.inspect(s=>s.db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE state IN ('open','isolated')").get().n);
+  const plain=(f,extra={})=>h.admin('/submit',{delivery:'none',owner_token:f.owner,assignment:f.assignment,...extra});
+  assert.equal(openEnvelopes(),2,'winner and waiting job fill settlement capacity');
+  const plainFull=await plain(h.fixture());
+  assert.notEqual(plainFull.status,200,JSON.stringify(plainFull.body));
+  assert.match(plainFull.body.error,/settlement_capacity_full/,JSON.stringify(plainFull.body));
+  const superseding=h.fixture();
+  const superseded=await plain(superseding,{supersedes:{target_id:waiting.id,target_token:waiting.owner}});
+  assert.equal(superseded.status,200,JSON.stringify(superseded.body));
+  h.inspect(s=>{assert.equal(s.get(waiting.id).status,'cancelled');assert.equal(s.get(superseding.id).status,'queued');});
+  assert.equal(openEnvelopes(),2,'supersede at full capacity leaves occupancy unchanged');
+  const winner=[R1,R2].find(f=>h.inspect(s=>s.get(f.id).status)==='queued');
+  assert.ok(winner,'one concurrent replacement is still queued');
+  const correcting=h.fixture();
+  const corrected=await plain(correcting,{command_key:'m220-withdraw-prior',revises:{prior_id:winner.id,prior_token:winner.owner,withdraw_prior:true,require_active_prior:true}});
+  assert.equal(corrected.status,200,JSON.stringify(corrected.body));
+  h.inspect(s=>{assert.equal(s.get(winner.id).status,'cancelled');assert.equal(s.get(correcting.id).status,'queued');});
+  assert.equal(openEnvelopes(),2,'withdrawing correction at full capacity leaves occupancy unchanged');
+  const stillFull=await plain(h.fixture());
+  assert.notEqual(stillFull.status,200,JSON.stringify(stillFull.body));
+  assert.match(stillFull.body.error,/settlement_capacity_full/,JSON.stringify(stillFull.body));
+  console.log('PASS M-220 supersede and withdrawing correction admitted at full settlement capacity');
   console.log('PASS waiting caller HTTP preview, admission, cap and boolean validation');
   console.log('PASS H2 at-cap replacement over HTTP (refuse_defer, preview, defer_queued), forged target token, plain at-cap refusal, two concurrent replacements');
   passed=true;
