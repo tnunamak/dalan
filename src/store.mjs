@@ -3628,7 +3628,49 @@ export class Store {
     this.startHeldHandoff(id,claimId,claim.subject,worker,claim.connection_id);
     return this.recordSuccessfulClaimWork(id,claimId,claim.subject,worker,claim.connection_id);
   }); }
+  // M-513 (v3:147: service bounds and holds stay independent of capacity; Amendment 6: recovery is decided per job).
+  // A worker whose owner configured limits.json worker_post_start_hold_ms gets that long after a claim to show work on it.
+  // Work evidence names the claim: a progress note, a question, a checkpoint, a running check or lent command, or a
+  // workspace call made after that window. A workspace call inside the window is not evidence: the first one is what marks
+  // work_started, and a worker can open a job with one read and leave it (a hosted worker on the live bridge, 12-17). A worker with no
+  // configured window is not under this rule, as worker_claim_silence_ms works.
+  startWindowMs(worker) {
+    const holds=this.limits?.workerPostStartHoldMs;
+    return holds&&Object.hasOwn(holds,worker)?holds[worker]:null;
+  }
+  claimWorkEvidence(c,windowMs=this.startWindowMs(c.worker)??0) {
+    if(c.last_substantive_progress_at!=null)return true;
+    if(Date.parse(c.last_successful_work_at)>=Date.parse(c.claimed_at)+windowMs)return true;
+    if(this.db.prepare('SELECT 1 FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=? LIMIT 1').get(c.request_id,c.claim_id,c.epoch))return true;
+    if(this.db.prepare('SELECT 1 FROM work_checkpoints WHERE request_id=? AND epoch=? AND worker=? LIMIT 1').get(c.request_id,c.epoch,c.worker))return true;
+    return this.hasSupervisedCheck(c)||this.hasWorkingLentClaim(c);
+  }
+  // A claim past its start window with no work evidence. Exempt as the silence rule is: a pending handoff start (its own
+  // window), a protocol job, a claim with its own run timeout, a call still running and a declared expected end.
+  claimUnworked(c) {
+    const windowMs=this.startWindowMs(c.worker);
+    if(windowMs===null||c.state!=='active'||!c.claim_id||c.run_timeout_ms!=null||this.isProtocolJob(c.request_id)||this.handoffAwaitingStart(c))return false;
+    if(this.nowMs()<Date.parse(c.claimed_at)+windowMs||this.callsInFlight.get(c.claim_id)>0||Date.parse(c.declared_expected_end_at)>this.nowMs())return false;
+    return !this.claimWorkEvidence(c,windowMs);
+  }
+  // Cheap hand-back: an unworked claim goes back to the queue (reason unworked:, which spends no max_claim_expiries_per_job and
+  // waits for no silence limit) once the same worker is busy on another claim: that claim shows work, or had workspace work
+  // after this claim's window ended. A worker holding one quiet job is left to the silence rule; it may be thinking.
+  unworkedExpired(c) {
+    const windowMs=this.startWindowMs(c.worker);
+    if(windowMs===null) return false;
+    const row=c.claimed_at&&c.state?c:this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(c.request_id);
+    if(!row||(c.claim_id&&row.claim_id!==c.claim_id)||!this.claimUnworked(row)) return false;
+    const windowEnd=Date.parse(row.claimed_at)+windowMs;
+    return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.request_id<>?
+      AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(row.worker,row.subject,row.request_id)
+      .some(o=>Date.parse(o.last_successful_work_at)>windowEnd||this.claimWorkEvidence(o));
+  }
   ordinaryUnstartedClaimRoom(subject,worker,excludeId=null) {
+    // M-513: no new claim while this worker holds a claim past its start window with no work evidence (claimUnworked).
+    if(this.startWindowMs(worker)!==null&&this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      WHERE c.subject=? AND c.worker=? AND (? IS NULL OR c.request_id<>?) AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`)
+      .all(subject,worker,excludeId,excludeId).some(c=>this.claimUnworked(c)&&!this.deadlineExpired(c)&&!this.silenceExpired(c)&&!this.workerRunCapEnded(c)))return 0;
     const max=this.limits.maxUnstartedClaims??0;
     if(max===0)return null; // disabled, not exhausted
     const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
@@ -3639,10 +3681,10 @@ export class Store {
     return Math.max(0,max-used);
   }
   assertUnstartedClaimRoom(subject,worker,id) {
-    if((this.limits.maxUnstartedClaims??0)===0)return;
+    if((this.limits.maxUnstartedClaims??0)===0&&this.startWindowMs(worker)===null)return;
     if(!this.db.isTransaction)throw new Error('unstarted claim check requires a caller-owned transaction');
     if(this.ordinaryUnstartedClaimRoom(subject,worker,id)===0)
-      throw Object.assign(new Error('unstarted_claim_limit: unstarted claim allowance exhausted; start or finish one before claiming another'),{code:'unstarted_claim_limit'});
+      throw Object.assign(new Error('unstarted_claim_limit: you hold a job with no work on it yet; post progress on it, finish it or release it before claiming another'),{code:'unstarted_claim_limit'});
   }
   refreshClaimActivity(id,claimId) {
     const at=this.stamp(), claim=this.db.prepare('SELECT lease_ms,worker,acquisition_id,claimed_at,run_timeout_ms,run_cap_deadline_at FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
@@ -3829,7 +3871,7 @@ export class Store {
   // A malformed deadline, explicit run deadline, pending start, or protocol grant never inherits that exception.
   leaseExpired(claim) {
     if(this.workerRunCapEnded(claim))return true;
-    if(!this.deadlineExpired(claim))return this.silenceExpired(claim);
+    if(!this.deadlineExpired(claim))return this.silenceExpired(claim)||this.unworkedExpired(claim);
     if(claim.run_timeout_ms!=null||!Number.isFinite(Date.parse(claim.lease_deadline_at)))return true;
     return !(this.hasSupervisedCheck(claim)||this.hasWorkingLentClaim(claim));
   }
@@ -3878,6 +3920,7 @@ export class Store {
   }
   // The reason text of a lease or silence expiry (handoff-start expiry is separate).
   expiryReason(old,silent) {
+    if(silent&&this.unworkedExpired(old)) return Store.expirySummary(old,'unworked');
     return Store.expirySummary(old,silent?'silent':'lease_expired')+(!silent&&this.hardDeadlineReached(old)?RUN_DEADLINE_MARK:'');
   }
   // limits.json max_claim_expiries_per_job: the expiry just recorded is the job's last. Protocol jobs and work orders have their own
@@ -6415,7 +6458,7 @@ export class Store {
       this.recordFencedRecovery(old,why,`worker:${subject}`);
       this.laneFreed();
       // The job's last allowed lease expiry was this one: end it as a failure instead of granting it again.
-      const lost=!unstarted&&!capped&&!ownerHeld&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
+      const lost=!unstarted&&!capped&&!ownerHeld&&!why.startsWith('unworked:')&&!this.hardDeadlineReached(old)?this.repeatedExpiry(id):null;
       if(lost) {
         this.failRepeatedExpiry(id,old,lost);
         return {lease_expired_repeatedly:{request_id:id,count:lost.count}};
@@ -6604,7 +6647,7 @@ export class Store {
     this.lifecycle(id,'detach',actor,reason,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     this.lifecycle(id,'abandoned',actor,reason,old);
     this.db.prepare('DELETE FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?').run(id,old.claim_id,old.epoch);
-    if(expired&&!unstarted&&!capped&&!ownerHeld) {
+    if(expired&&!unstarted&&!capped&&!ownerHeld&&!reason.startsWith('unworked:')) {
       const lost=this.hardDeadlineReached(old)?null:this.repeatedExpiry(id);
       if(lost) {
         this.failRepeatedExpiry(id,old,lost);

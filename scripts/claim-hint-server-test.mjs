@@ -380,7 +380,7 @@ try {
     const claim=async id=>parse(await rpc('claim',{request_id:id,claimant:'fixture-worker'}));
     for(const id of ids)await submit(id);
     const first=await claim(ids[0]);
-    assert.match(first.guidance,/7 of your lanes are free and 2 jobs are waiting\. Claim again now/);
+    assert.match(first.guidance,/7 of your lanes are free and 2 jobs are waiting\. Start this job now\. Before you claim another job, post progress on this one, finish it or release it\./);
     const done=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
     assert.ok(done.guidance.includes(`Claim the oldest listed assignment you can start now (${ids[1]})`));
     assert.match(done.guidance,/8 lanes are free and 2 jobs are waiting/);

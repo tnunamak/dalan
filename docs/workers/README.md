@@ -61,7 +61,7 @@ Queuing a job does not start the worker. Something must start a run that checks 
 | A wake signal | A small script checks `dalan connect signal-token`'s URL and starts a run when there is work. | Workers you can start from a script |
 | A wake event | Dalan sends a signed `assignment.available` event to a worker that subscribed. | Clients that support MCP event subscriptions |
 
-Each run does the same loop: `list_pending`, `claim`, `get`, work, `progress`, `finish`. Print the standing instructions for a worker and paste them into its schedule or system prompt:
+Each run does the same loop: `list_pending`, `claim`, `get`, work, `progress`, `finish`. Claim only the job you start now. Before you claim another, post progress on it, finish it or `release` it: when the owner sets a start window for the worker, the bridge refuses a new claim while you hold one with no work on it past that window ([details](../pull-workers.md)). Print the standing instructions for a worker and paste them into its schedule or system prompt:
 
 ```sh
 dalan worker prompt NAME

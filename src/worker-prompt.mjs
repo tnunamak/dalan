@@ -11,7 +11,7 @@ export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
   return [
     "Call list_pending; stop when nothing is claimable and you have no valid continuation or message to handle.",
     "Read owner messages (dalan tell) using get and acknowledge them with ack_message.",
-    `Claim only work you can start now, at most ${maxConcurrent} concurrent jobs and no more than the bridge offers. Use claim with a stable claimant and a fresh acquisition ID; retry uncertain calls with identical arguments and ID.`,
+    `Claim only the job you start now. Before you claim another, post progress on it, finish it or release it. Run at most ${maxConcurrent} concurrent jobs and no more than the bridge offers. Use claim with a stable claimant and a fresh acquisition ID; retry uncertain calls with identical arguments and ID.`,
     "Use only live grants returned to this run or saved for its exact continuation. Call get with the grant, inspect owner notes and scope, and stop revoked, cancelled or expired work.",
     "Do only authorized scoped work. Use list_files and read_file for repository work, apply_patch only when edits are authorized, and workspace_result to check the workspace. Never broaden access, run offensive workflows, or start paid or external actions without required approval.",
     "Send progress after real work with the current claim ID; do not keep idle jobs alive.",
