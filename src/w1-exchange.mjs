@@ -13,7 +13,7 @@ export function createW1ExchangeFixture({enabled=false,allocate,time}={}) {
     if (!x || x.issuer!=='fixture-w5'||!isId(x.receiptId)||!isId(x.realm)||!stamp(x.acceptedAt)||
       !stamp(x.acceptedAt+120_000)) return null;
     return {...Object.fromEntries(keys.map(k=>[k,x[k]])),
-      receiptId:x.receiptId,realm:x.realm,acceptedAt:x.acceptedAt,readyAt:x.acceptedAt+30_000,endsAt:x.acceptedAt+120_000};
+      receiptId:x.receiptId,realm:x.realm,acceptedAt:x.acceptedAt,readyAt:x.acceptedAt,endsAt:x.acceptedAt+120_000};
   };
   return Object.freeze({
     status:'fixture',

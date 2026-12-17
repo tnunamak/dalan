@@ -36,9 +36,8 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   expect(x.exchange.offer({...x.finish,epoch:2}),'unreleased');
   expect(x.exchange.offer(x.finish),'offered');
   expect(x.exchange.offer(x.finish),'offered');
-  x.time.sample(sample(29_999));
-  expect(x.exchange.attempt(x.opts),'too-early');
-  x.time.sample(sample(30_000));
+  // M-325: a normal finish is ready at acceptedAt, with no 30 s delay.
+  assert.equal(x.exchange.observe()[0].readyAt,x.finish.acceptedAt);
   for(const unsafe of [{fixtureExecutor:false},{fixtureWaiter:false},{freshIntent:false},{fact:{...f,seat:'s2'}}]) {
     expect(x.exchange.attempt({...x.opts,...unsafe}),'continuity-unverified');
   }
