@@ -6664,7 +6664,7 @@ export class Store {
     // calls are refused and cannot revive it, and only stop proof (the lease sweep then requeues the job) or the owner's explicit
     // retirement (v3 line 120: dalan retire decide; M-348: a plain abandon never retires) frees the lane. With a basis, the basis is recorded below and the job requeues.
     // W1-46b: a native protocol job is covered too. Its grant ends now (its fixed deadline no longer gates the successor; the hold does,
-    // until stop proof, the run's own release, or retirement), and its fence is never a release basis (fenceRefusal native_protocol_job).
+    // until stop proof or retirement; the run's own release is refused, M-027), and its fence is never a release basis (fenceRefusal native_protocol_job).
     const ownerAbandon=!expired&&actor!=='system'&&!actor.startsWith('worker:')&&!this.leaseExpired(old)&&!this.stopUnprovedHold(id,old.claim_id);
     if(ownerAbandon&&!this.expiredEpochReleasable(old)) {
       const why=`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`;
@@ -6690,6 +6690,9 @@ export class Store {
     if(expired) this.recordFencedRecovery(old,reason,actor);
     else if(ownerAbandon) this.recordFencedRecovery(old,`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`,actor);
     else if(unproved) this.resolveStopUnprovedInTransaction(id,old.claim_id,'owner_released',`${actor}: ${reason}; ${retirement}`);
+    // M-097 (v3 line 69: every recovery records its basis): an expired, fence-releasable epoch requeued by any actor
+    // (an owner abandon before the sweep, say) records the fence basis, not just the system expiry path above.
+    else if(this.leaseExpired(old)&&this.expiredEpochReleasable(old)) this.recordFencedRecovery(old,`${actor}: ${reason}`,actor);
     else if(hold) this.resolveStopUnprovedInTransaction(id,old.claim_id,'worker_released',`${actor}: ${reason}`);
     this.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason=? WHERE request_id=?").run(at,reason,id);
     // A silence expiry ends the grant now, so every later check sees the same expired lease (as a voluntary release does).
@@ -7055,6 +7058,12 @@ export class Store {
     if(parkHold?.reason===PARK_HOLD_REASON&&!release) throw this.parkFenceRefusal(id,claimId);
     if(revive||release) this.holdExpiredForHolder(c);
     if(this.leaseExpired(c)&&this.stopUnprovedHold(id,claimId)) {
+      // M-027: under an owner-abandon hold the run's own release is not stop evidence (v3 line 70): the owner took
+      // the job back, so only qualified stop proof or the owner's retirement frees the lane, never the worker's word.
+      if(release&&this.stopUnprovedHold(id,claimId)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))
+        throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
+          message:`Request ${id}: the owner abandoned this run (epoch ${c.epoch}) and its release cannot free the held lane; the job is requeued when stop proof arrives or the owner retires the held run. This affects only ${id}.`,
+          request_id:id,epoch:c.epoch})),{code:'stop_unproved'});
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
       if(release) return c;
       // A finish precheck outside the finish transaction changes nothing; the finish transaction ends the epoch.

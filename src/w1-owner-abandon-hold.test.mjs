@@ -218,3 +218,32 @@ test('an owner abandon whose fence is a release basis records that basis and req
   assert.deepEqual([acct.safely_released, acct.owner_abandoned, acct.unaccounted], [['a@1'], [], []]);
   s.db.close();
 });
+
+test('M-027: the abandoned run\'s own release cannot free an owner-abandoned held lane', () => {
+  const { s, submit, claim, expose, status } = fixture('release-refused');
+  submit('a');
+  const a = claim('a');
+  expose('a');
+  assert.equal(s.abandon('a', { actor: 'operator', reason: 'stuck' }).lane, 'held');
+  assert.throws(() => s.releaseWorkerClaim('a', a.claim_id, a.epoch, 'giving it back'),
+    e => e.code === 'stop_unproved' && /release cannot free the held lane/.test(JSON.parse(e.message).message));
+  assert.equal(status('a'), 'claimed', 'still held: no requeue on the worker\'s word');
+  assert.ok(s.stopUnprovedHold('a', a.claim_id), 'hold unresolved');
+  assert.equal(s.db.prepare("SELECT count(*) n FROM voluntary_release_receipts WHERE request_id='a'").get().n, 0, 'no release receipt');
+  s.db.close();
+});
+
+test('M-097: an owner abandon of an expired, fence-releasable claim records the recovery basis', () => {
+  const { s, clock, submit, claim, status } = fixture('expired-fenced');
+  submit('a');
+  const a = claim('a');
+  clock.now += 2 * HOUR; // lease lapsed, sweep has not run: no hold row yet
+  const result = s.abandon('a', { actor: 'operator', reason: 'operator_abandon' });
+  assert.equal(result.status, 'queued');
+  assert.equal(status('a'), 'queued');
+  const row = s.db.prepare('SELECT resolution,resolved_by FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get('a', a.claim_id);
+  assert.deepEqual([row?.resolution, row?.resolved_by], ['epoch_fenced_no_outside_effect', 'operator'], 'basis row recorded');
+  const acct = s.chargeAccounting();
+  assert.deepEqual([acct.safely_released, acct.owner_abandoned, acct.unaccounted], [['a@1'], [], []]);
+  s.db.close();
+});
