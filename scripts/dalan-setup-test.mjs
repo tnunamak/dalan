@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { runSetup, SWITCH_NOTE } from '../src/setup.mjs';
+import { parseSetupArgs, runSetup, SWITCH_NOTE } from '../src/setup.mjs';
 import { inspectRouteSetting, readRouteSetting, routeSettingPath, validateSetting, writeRouteSetting } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 
@@ -90,4 +90,21 @@ test('the saved setting fails closed: unknown versions, unknown fields and corru
   assert.throws(() => validateSetting({ ...good, origin: 'http://x.example' }), /https origin/);
   writeRouteSetting(good, env);
   assert.equal(readRouteSetting(env).origin, 'https://x.example');
+});
+
+test('an empty --route= is refused like a bare --route', () => {
+  assert.throws(() => parseSetupArgs(['--route=']), /--route needs a name/);
+  assert.throws(() => parseSetupArgs(['--route']), /--route needs a name/);
+  assert.throws(() => parseSetupArgs(['--route', '']), /--route needs a name/);
+});
+
+test('without a terminal the terminal message comes before any Gozar resolution', async () => {
+  // No gozar is injected: if setup resolved Gozar first, a missing Gozar package
+  // would throw instead of returning the terminal message.
+  const env = { XDG_CONFIG_HOME: path.join(tmp, `c${n++}`), HOME: tmp };
+  let out = '';
+  const result = await runSetup({ env, out: { write: text => { out += text; } }, input: new PassThrough(), interactive: false, gozarHome: GOZAR_HOME, argv: [] });
+  assert.equal(result.changed, false);
+  assert.match(out, /Run `dalan setup` in a terminal/);
+  assert.equal(readRouteSetting(env), null);
 });
