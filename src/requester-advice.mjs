@@ -28,6 +28,7 @@ const facts = new Map(Object.entries({
   instructions_too_large:['admission','The combined instructions exceed their size limit.','Shorten instructions or reduce repeated scope material.'],
   missing_test_scope:['admission','The requested test work has no matching test scope.','Include the permitted test path or remove the test request.'],
   invalid_valid_until:['admission','The requested deadline is invalid.','Supply a future RFC 3339 deadline or use the configured default.'],
+  publication_binding_unavailable:['admission','The job asks to be published as a branch or draft but names no target branch, and the owner bound none for this repository.','No job was created. Name a target branch with --base <branch>.'],
   head_sha_unsupported:['admission','The execution mode does not accept that pin shape.','Pin the exact base revision or choose an appropriate existing review mode.'],
   validity_expired:['activation','The preparation deadline has passed.','Refresh and verify the inputs before a new authorized offer.'],
   expired:['activation','The job expired.','Recover the original status and refresh its inputs before any replacement.'],

@@ -641,7 +641,7 @@ try {
   ]);
   assert.ok(listed[0].created_at > listed[1].created_at, 'newest submission first');
   for (const row of listed) {
-    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'request_id', 'status', 'summary', 'worker']);
+    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'request_id', 'status', 'summary', 'target_branch', 'worker']);
     assert.equal(row.status, 'queued');
   }
   const other = await adminRequest(recentSocket, '/owner-recent-jobs', { method: 'POST',

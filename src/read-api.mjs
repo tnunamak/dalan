@@ -115,6 +115,7 @@ export function readPage(file, command, options) {
       a.created_at,c.claimed_at,r.created_at AS finished_at,r.outcome,r.summary,r.result,a.payload,
       a.cancelled_at,a.valid_until,a.skipped_at,c.worker AS claim_worker,c.state AS claim_state,
       c.abandoned_at,c.last_claim_activity_at,c.acquisition_id,r.worker AS report_worker,
+      __TARGET_BRANCH__ AS target_branch,
       (SELECT n.state FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_state,
       (SELECT n.uncertain_reason FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_uncertain_reason,
       (SELECT e.at FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='work_started' AND e.source='live' ORDER BY e.id LIMIT 1) AS work_started_at,
@@ -134,6 +135,10 @@ export function readPage(file, command, options) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec(command === 'jobs' ? 'PRAGMA busy_timeout=5000; BEGIN' : 'PRAGMA busy_timeout=5000');
+    // The branch the requester selected for publication, frozen at admission (M-509), or null: none named, or a database from
+    // before frozen_publication existed.
+    if (command === 'jobs') select = select.replace('__TARGET_BRANCH__', db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='frozen_publication'").get()
+      ? "(SELECT json_extract(f.fields,'$.base_ref') FROM frozen_publication f WHERE f.request_id=a.request_id)" : 'NULL');
     if (command === 'jobs' && options.kind !== undefined) {
       // Unlike the other vocabularies, task_kind is open submission metadata.
       const present = db.prepare('SELECT DISTINCT task_kind FROM assignments WHERE task_kind IS NOT NULL').all();

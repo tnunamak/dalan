@@ -14,6 +14,7 @@ import { acceptabilityOf } from './refusal-acceptability.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
 import { HOST_CHECK_SCOPE_FIX, safeExcludedScopePath } from './requester-advice.mjs';
 import { admitInputKinds } from './w4-route.mjs';
+import { PUBLICATION_TARGET_FIX } from './delegated-frozen-requirements.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 
 export const VERDICTS = Object.freeze(['admissible', 'clarify', 'reject', 'defer']);
@@ -117,6 +118,9 @@ export function reasonsFromError(error) {
   if(error?.code==='invalid_publication')
     return [{verdict:'reject',code:error.code,field:'publication',message,
       fix:'Set publication to patch_only, branch or draft (dalan submit --publication VALUE, or assignment.publication).'}];
+  // M-509 (v3:577): a branch or a draft needs a target someone selected; the job is refused at admission, not at publication.
+  if(error?.code==='publication_binding_unavailable')
+    return [{verdict:'reject',code:error.code,field:'base_ref',message,fix:error.fix??PUBLICATION_TARGET_FIX}];
   if(['return_mode_unsupported','return_mode_invalid','return_mode_requires_native_tasks','return_mode_conflict'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'return_mode',message,
       fix:'Leave the return mode unset: every job returns to the inbox (inbox_only). native_followed is only for the MCP Tasks route.'}];
