@@ -99,13 +99,26 @@ export function parseResumeAddress(address) {
 registerDestination('resume',{
   version:'1', qualification:'compatibility', readback:'transport',form:'resume:<harness>:<session-id>',
   // The legacy resume runner only proves the message was sent. The W2 host receipt (src/w2-host-receipt.mjs) verifies a signed
-  // turn_started for the exact effect, so once the CURRENT paired installation (active, same incarnation) holds a verified
-  // turn_started receipt in the bridge db the caller names, this route reads back a turn, not merely a notification (M-241).
-  // A receipt of a depaired or superseded installation does not count, and a caller's own assertion is not evidence.
+  // turn_started for the exact effect, so this route reads back a turn, not merely a notification (M-241), only when the
+  // caller that owns the wake service supplies `evidence.resumeQualification`: the qualification() answer (a value, or a
+  // function returning it) for the CURRENT paired (owner,harness) installation, including its hold/release and route
+  // certificate state for the serving release. Receipt existence alone is not evidence: another owner/harness's receipt,
+  // or this installation's old receipt after it is held or its certificate stops qualifying, must not upgrade readback.
+  // Without that answer the route keeps its static 'transport' readback (fail closed, never silently upgraded).
   readbackFor:evidence=>{
     try {
-      return evidence?.db?.prepare(`SELECT 1 AS one FROM w2_host_receipts r JOIN w2_installations i ON i.installation_id=r.installation_id
-        AND i.incarnation=r.incarnation AND i.state='active' WHERE r.stage='turn_started' LIMIT 1`).get()?'turn':'transport';
+      const answer=typeof evidence?.resumeQualification==='function'?evidence.resumeQualification():evidence?.resumeQualification;
+      if(answer?.ok!==true) return 'transport';
+      const certificate=answer.certificate??answer.installation??answer;
+      const installationId=certificate?.installation_id??certificate?.installationId;
+      const incarnation=certificate?.incarnation;
+      if(typeof installationId!=='string'||!installationId||!Number.isSafeInteger(incarnation)) return 'transport';
+      // The qualified installation itself (still active, same incarnation, not held) must hold the verified receipt.
+      return evidence?.db?.prepare(`SELECT 1 AS one FROM w2_host_receipts r
+        JOIN w2_installations i ON i.installation_id=r.installation_id AND i.incarnation=r.incarnation AND i.state='active'
+        WHERE r.stage='turn_started' AND r.installation_id=? AND r.incarnation=?
+          AND NOT EXISTS (SELECT 1 FROM w2_installation_holds h WHERE h.installation_id=i.installation_id)
+        LIMIT 1`).get(installationId,incarnation)?'turn':'transport';
     } catch { return 'transport'; }
   },
   // Store routes use the bare mode for loading and retain the complete address as thread_id.
