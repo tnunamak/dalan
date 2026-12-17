@@ -54,7 +54,7 @@ const EVIDENCE_WORDS = {
   observed_cases: 'test cases observed independently',
   none: 'none (no check ran)'
 };
-const checkWords = check => check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? (check.reason === 'no_tests_ran' ? 'exited 0 but ran no tests' : 'exited with an error') : `not run${check.reason ? ` (${check.reason})` : ''}`;
+const checkWords = check => check.reason === 'no_tests_ran' ? 'exited 0 but ran no tests' : check.state === 'passed' ? 'exited 0' : check.state === 'failed' ? 'exited with an error' : `not run${check.reason ? ` (${check.reason})` : ''}`;
 const testWords = count => count ? `${count.tests} tests, ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped` : 'test count unavailable (no test summary printed)';
 function runFactLine(check) {
   if (!check.selector) return null;

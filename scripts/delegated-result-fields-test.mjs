@@ -339,7 +339,8 @@ test('dalan get shows the test count, toolchain and candidate of each check', as
   const { verification } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(2, 2, 0)), integration: exitWith(NODE_SUMMARY(0, 0, 0)) } });
   const text = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(verification) } } }, { id: 'req_x', cli: 'dalan' });
   assert.match(text, /plan frozen v2; 2 tests, 2 passed, 0 failed, 0 skipped; node v22\.1\.0; environment lock e{64}; candidate c{64}/);
-  assert.match(text, /integration: not run \(no_tests_ran\)/);
+  assert.match(text, /integration: exited 0 but ran no tests/);
+  assert.doesNotMatch(text, /not run \(no_tests_ran\)/);
   const bare = await verifyFixture();
   assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /test count unavailable \(no test summary printed\)/);
 });
