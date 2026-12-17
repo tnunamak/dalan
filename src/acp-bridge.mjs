@@ -319,17 +319,10 @@ export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) 
   const name = ref.out.slice('refs/heads/'.length);
   const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref.out}^{commit}`]);
   if (!(tip.ok && tip.out === input.base_sha && validPrBase(name))) return null;
-  // The publication targets this branch on the remote: origin must hold it at the same commit right now, not merely at
-  // the last fetch — a remote-tracking ref can still equal base_sha after origin's branch was moved or deleted, and
-  // sending it as base_ref would only fail publication after the build cost. Ask origin for this one branch
-  // (ls-remote fetches nothing and changes no local ref). A branch origin no longer holds at base_sha — or an
-  // origin that cannot be asked — selects nothing, so the build is refused at submit with its one-line fix.
-  const remote = await git(cwd, ['ls-remote', 'origin', `refs/heads/${name}`]);
-  const held = remote.ok && remote.out.split('\n').some(line => {
-    const [sha, ref] = line.split('\t');
-    return sha === input.base_sha && ref === `refs/heads/${name}`;
-  });
-  return held ? name : null;
+  // The publication targets this branch on the remote: origin must hold it at the same commit (read from the remote-tracking ref, no fetch).
+  // A branch that exists only locally selects nothing, so the build is refused at submit with its one-line fix, not after the build cost.
+  const remote = await git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
+  return remote.ok && remote.out === input.base_sha ? name : null;
 }
 
 // This is requester-side evidence only. Report counts without putting local paths into the assignment.
