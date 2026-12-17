@@ -200,3 +200,31 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
   assert.equal(positions(),0,'cursor metadata is removed with its original W2 binding');
   assert.throws(()=>read(),/w2_inbox_unavailable/u);
 });
+
+test('settled carryovers and newly offered events share one page', t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  migrateW2ReturnJournal(db);
+  migrateW2InboxPositions(db);
+  const scope={owner:'owner-a',installation:'installation-1',stream:'fixture-stream'};
+  const event=sequence=>({sequence,kind:'notice',eventId:'e_'+sequence});
+  let events=[{...event(1),visible:false,held:'verification_pending'}];
+  const api=createW2InboxPositions({db,authorize:s=>s===scope,
+    readRows:(_,{after,limit})=>events.filter(e=>e.sequence>after).slice(0,limit),
+    recheck:(_,{sequence})=>events.find(e=>e.sequence===sequence)});
+  const ack=page=>{
+    db.exec('BEGIN');
+    try { api.acknowledge(scope,page);db.exec('COMMIT'); }
+    catch(error) { db.exec('ROLLBACK');throw error; }
+  };
+  ack(api.read(scope,{limit:1}));
+  events=[event(1),event(2)];
+  const carry=api.read(scope,{limit:1});
+  assert.deepEqual(carry.events.map(e=>e.sequence),[1]);
+  assert.equal(carry.through,1);
+  assert.equal(carry.hasMore,true);
+  ack(carry);
+  const fresh=api.read(scope,{limit:1});
+  assert.deepEqual(fresh.events.map(e=>e.sequence),[2]);
+  assert.equal(fresh.through,2);
+});

@@ -81,17 +81,23 @@ export function ownerInboxStream(store,caller={}) {
     readRows:(_,{after,limit})=>store.db.prepare(sql).all(after,limit).map(row=>classify(store,row))});
   // Failed or held effects of this owner, oldest first, listed on every page until the ledger settles them (v3 W2.4 P2-4).
   // They are not events: they have no position and an acknowledgement cannot accept them.
-  const parkedEffects=()=>{
+  const parkedEffects=limit=>{
     const marks=OWNER_INBOX_PARKED_EFFECT_STATES.map(()=>'?').join(',');
+    const args=[W2_OWNER,...OWNER_INBOX_PARKED_EFFECT_STATES];
+    const total=store.db.prepare(`SELECT count(*) AS n FROM w2_effects WHERE owner_ref=? AND state IN (${marks})`).get(...args).n;
     const rows=store.db.prepare(`SELECT effect_key,request_id,event_id,action_kind,state,reason,reserved_ms FROM w2_effects
-      WHERE owner_ref=? AND state IN (${marks}) ORDER BY reserved_ms,rowid LIMIT ?`).all(W2_OWNER,...OWNER_INBOX_PARKED_EFFECT_STATES,PARKED_LIST_LIMIT+1);
-    return {list:rows.slice(0,PARKED_LIST_LIMIT).map(r=>({effectKey:r.effect_key,...(r.request_id?{requestId:r.request_id}:{}),eventId:r.event_id,kind:r.action_kind,state:r.state,reason:r.reason??'unrecorded',since:r.reserved_ms})),more:rows.length>PARKED_LIST_LIMIT};
+      WHERE owner_ref=? AND state IN (${marks}) ORDER BY reserved_ms,rowid LIMIT ?`).all(...args,limit);
+    return {list:rows.map(r=>({effectKey:r.effect_key,...(r.request_id?{requestId:r.request_id}:{}),eventId:r.event_id,kind:r.action_kind,state:r.state,reason:r.reason??'unrecorded',since:r.reserved_ms})),total,more:total>rows.length};
   };
   return {
     scope:{installation,generation},
     read:({limit=OWNER_INBOX_PAGE_LIMIT}={})=>{
-      const page=positions.read(scope,{limit}), parked=parkedEffects();
-      return {...page,installation,scope_generation:generation,...(parked.list.length?{parked_effects:parked.list}:{}),...(parked.more?{parked_effects_truncated:true}:{})};
+      const page=positions.read(scope,{limit});
+      const standing=(page.gaps??[]).filter(gap=>gap.standing).length;
+      const parked=parkedEffects(PARKED_LIST_LIMIT-standing);
+      return {...page,installation,scope_generation:generation,parked_total:(page.parked_total??0)+parked.total,
+        ...(parked.list.length?{parked_effects:parked.list}:{}),
+        ...(parked.more?{parked_truncated:true,parked_effects_truncated:true}:{})};
     },
     // A receipt made under another installation or an earlier generation is refused before it touches any position.
     acknowledge:receipt=>{

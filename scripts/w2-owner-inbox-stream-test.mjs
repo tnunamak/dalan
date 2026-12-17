@@ -89,5 +89,18 @@ try {
   const dispositions=store.db.prepare('SELECT disposition,reason FROM w2_inbox_dispositions').all();
   assert.deepEqual(dispositions.filter(d=>d.disposition==='parked').map(d=>d.reason).sort(),['job_expired','malformed_event'],'gaps are parked with their reason');
   assert.ok(dispositions.some(d=>d.disposition==='accepted')&&dispositions.some(d=>d.disposition==='suppressed'),'read items are accepted, audience-filtered ones suppressed');
+  // Populate only the local fixture DB. An inbox read must not claim or dispatch effects.
+  store.db.prepare(`INSERT INTO w2_bindings(binding_id,owner_ref,kind,route,generation,enabled,max_unit_cost,created_ms,updated_ms)
+    VALUES('fixture-binding','owner','continue','fixture-only',1,0,0,1,1)`).run();
+  const park=store.db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
+    body_digest,root_ref,caller,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
+    VALUES(?,'owner','req_oi_a',1,?,'continue','fixture-binding',1,'fixture','req_oi_a','native',0,'held','fixture',1,1000,?,1)`);
+  for(let i=0;i<64;i++)park.run('fixture-'+i,'event-'+i,i+1);
+  const mixed=store.readOwnerInboxPage();
+  const standing=(mixed.gaps??[]).filter(gap=>gap.standing);
+  assert.equal(standing.length,2);
+  assert.equal(standing.length+mixed.parked_effects.length,64);
+  assert.equal(mixed.parked_total,66);
+  assert.equal(mixed.parked_truncated,true);
   console.log('PASS owner inbox stream');
 } finally { rmSync(dir,{recursive:true,force:true}); }
