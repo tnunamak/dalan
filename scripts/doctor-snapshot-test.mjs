@@ -10,6 +10,8 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
+import { schemaRefusalFix } from '../src/db-backup.mjs';
+import { historyState, homeIdOf, writeWitness } from '../src/restore-witness.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const sqliteGuard=new URL('./lib/sqlite-open-guard.mjs',import.meta.url).href;
@@ -425,4 +427,25 @@ test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marke
   for(const remedy of [clock.remedy,tokens[0].remedy]) assert.ok(text.includes(`    fix (owner): ${remedy}`),`missing fix line for ${remedy}`);
   assert.ok(text.some(line=>/^ {4}fix \(owner\): .*(Linux|by hand)/.test(line)),'an unknown finding also prints its fix');
   assert.equal(formatDoctorLayers(healthy).some(line=>line.includes('fix (')),false,'ok findings print no fix');
+});
+
+// M-290: the newer-schema refusal must not recommend an in-place restore the witness check would refuse.
+test('schema refusal fix witness-checks the copy before recommending restore',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-fix-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const make=(file,schema,rows)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    for(const id of rows) db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run(id,'h','2026-01-01T00:00:00Z');
+    db.close(); };
+  const live=path.join(dir,'bridge.db'), copy=path.join(dir,'bridge.db.backup-20260101T000000Z.bak');
+  make(copy,1,['a']); make(live,2,['a','b']); // work committed after the copy
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(copy),issuer:null,copy:path.basename(copy)});
+  const refused=schemaRefusalFix(live,1);
+  assert.doesNotMatch(refused,new RegExp('dalan restore '+copy.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'`'),'must not recommend a restore the witness refuses');
+  assert.match(refused,/--archive/); assert.match(refused,/install the Dalan version/);
+  // Same history in live and copy: the witness passes, so the copy is recommended.
+  fs.rmSync(live); make(live,2,['a']);
+  assert.match(schemaRefusalFix(live,1),/dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak/);
 });

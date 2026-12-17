@@ -123,8 +123,26 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
 // The fix sentence for a database that is newer than this Dalan, used by the refusal in store.mjs. Never throws.
 export function schemaRefusalFix(dbFile, supported) {
   try {
-    const copy = dbFile ? listCopies(dbFile, supported).find(entry => entry.openable) : null;
-    if (copy) return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${copy.schema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
+    const copies = dbFile ? listCopies(dbFile, supported).filter(entry => entry.openable) : [];
+    // Recommend a copy only when the plan-mode witness check `dalan restore` runs would pass for it: work committed
+    // after the copy (or a copy the newest checkpoint does not record) makes that restore refuse, so naming it
+    // would send the owner to a dead end.
+    const dir = path.dirname(path.resolve(dbFile)), share = path.dirname(dir);
+    const inHome = ['dalan', 'dot-bridge'].includes(path.basename(dir)) && path.basename(share) === 'share' && path.basename(path.dirname(share)) === '.local';
+    const issuer = issuerGeneration(inHome ? path.join(path.dirname(path.dirname(path.dirname(share))), '.config', 'dalan') : null);
+    for (const copy of copies) {
+      let stage = null;
+      try {
+        const file = isSealed(copy.path) ? (stage = stageCopy(copy.path, dbFile)).staged : copy.path;
+        const candidate = historyState(file), header = readSealedHeader(copy.path)?.header;
+        if (header && header.history_digest !== candidate.history_digest) continue;
+        let live = null;
+        try { live = historyState(dbFile, { shape: candidate.fact_shape }); } catch { /* checkRestore refuses an unreadable live database */ }
+        checkRestore({ witnessRoot: defaultWitnessRoot(dbFile), homeId: homeIdOf(dbFile), candidate, issuer, live });
+        return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${copy.schema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
+      } catch { /* not restorable in place; try the next copy */ } finally { stage?.discard(); }
+    }
+    if (copies.length) return `Fix: no copy this Dalan can open can be restored in place (the restore witness check would refuse it, e.g. work was committed after the copy was made). Read one read-only with \`dalan restore ${copies[0].path} --archive OUT\`, or install the Dalan version that upgraded this database, or a newer one. \`dalan restore --list\` shows every copy.`;
   } catch { /* fall through to the general fix */ }
   return 'Fix: stop the service, then run `dalan restore --list` to see the copies this Dalan can open, or install the Dalan version that upgraded this database, or a newer one.';
 }
