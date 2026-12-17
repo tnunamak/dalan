@@ -10,7 +10,8 @@ import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { materialize, publicationFailureText as publicationFailure } from '../src/patch-apply.mjs';
+import { materialize, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { bindingMismatch } from '../src/publication-binding.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { continuingPage } from '../src/continuing-events.mjs';
@@ -1164,4 +1165,138 @@ test('M-218 after abandon_with_tombstone the owner can publish the same job agai
     assert.equal(store.publication.show('ledger_tomb_1~1').tombstone, true, 'the abandoned intent stays fenced');
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// fb-publication: review findings on the earlier-intent scan, the new-target gate and the sweep.
+test('R-001 a later different commit on a base an earlier link already moved to is refused as a second branch, not linked again', async () => {
+  const root = tmp('r001-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock), ledger = ledgerOver(store, { trace: f.trace });
+    gitIn(f.bare, 'branch', 'release', f.base);
+    const row = f.makeRow('r001_base_move_1');
+    assert.equal((await f.publish(row, { ledger })).generation, 1);                                   // base main, commit X
+    const moved = await f.publish(row, { ledger, prBase: 'release', branchOnly: true });                                 // owner_base: release, commit Y
+    assert.equal(moved.generation, 2); assert.equal(store.publication.show('r001_base_move_1~2').linked_from.reason, 'owner_base');
+    installFixturePublisher(f.grantFile, [REPO], { commit_email: 'rotated@example.invalid' });         // the same effect is now another commit Z
+    const pushes = f.pushes();
+    const refusal = await refused(f.publish(row, { ledger, prBase: 'release', branchOnly: true }));
+    assert.equal(refusal.refusal, 'earlier_publication_differs'); assert.match(refusal.message, /generation 2\).*--new-operation/);
+    assert.equal(f.pushes(), pushes, 'nothing sent'); assert.equal(store.publication.forRequest('r001_base_move_1').length, 2, 'no third intent');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-002 the scan for earlier intents reaches past sixteen generations, so the next number is never one that already exists', async () => {
+  const root = tmp('r002-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), row = f.makeRow('r002_many_1');
+    const peeked = [];
+    const op = n => ({ op_id: 'r002_many_1~' + n, generation: n, intent_sha256: 'e'.repeat(64), binding: null, terminal: 'published', resolution: null,
+      intent_fields: ['example-owner', 'github.com', 'example-owner', 'example-repo', 'example-owner', 'example-repo', 'refs/heads/main', f.base, 'r002_many_1', n, sha(3)] });
+    const ledger = { peek: async ({ op_id }) => { peeked.push(op_id); const n = Number(op_id.split('~')[1]); return { ok: true, op: n <= 20 ? op(n) : null }; } };
+    const refusal = await refused(f.publish(row, { ledger }));
+    assert.equal(refusal.refusal, 'earlier_publication_differs'); assert.match(refusal.message, /generation 20\)/);
+    assert.equal(peeked.length, 21, 'twenty present generations and the first absent number');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-003 a dry run on a job with no named base names the same blocker the real run refuses with', async () => {
+  const root = tmp('r003-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), row = f.makeRow('r003_nobase_1', { prBase: null });
+    const preview = await f.publish(row, { dryRun: true });
+    assert.equal(preview.refusal, 'publication_binding_unavailable'); assert.equal(preview.decision.push, false);
+    const store = openStore(root, clock);
+    const real = await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(real.refusal, 'publication_binding_unavailable'); assert.equal(f.pushes(), 0);
+    // With a base named, the preview is no longer refused for it.
+    assert.equal((await f.publish(row, { dryRun: true, prBase: 'main' })).refusal, undefined);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-012/R-013/R-014 a new target follows a conflict, ends a row already past its bound first, and ignores another repository', async () => {
+  const root = tmp('r012-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const link = id => ({ from: id + '~1', reason: 'owner_new_target', declared: 'draft', selected: 'draft' });
+    const second = (id, extra) => store.publication.reserve({ stage: 'branch', ...intent(id, { generation: 2, head: sha(4), ...extra }), link: link(id) });
+    // R-012: an earlier generation that ended in a conflict is settled for the owner's explicit new target.
+    const one = reserveBranch(store, 'r012_conflict_1'); store.publication.settle({ op_id: one.op.op_id, claim: one.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: one.op.op_id, kind: 'branch_head', head: sha(9) });
+    assert.equal(store.publication.show(one.op.op_id).terminal, 'observed_conflict');
+    const next = second('r012_conflict_1'); assert.equal(next.ok, true, JSON.stringify(next));
+    // An in-flight or unresolved one still blocks, and says what it is.
+    const open = reserveBranch(store, 'r012_open_1');
+    const blocked = second('r012_open_1'); assert.equal(blocked.code, 'earlier_publication_unresolved'); assert.match(blocked.message, /generation 1 .*still in flight/);
+    // R-013: a row past its reconcile bound that nothing has touched ends in the same transaction, so it does not block.
+    const seen = reserveBranch(store, 'r013_due_1'); store.publication.settle({ op_id: seen.op.op_id, claim: seen.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: seen.op.op_id, kind: 'branch_head', head: seen.op.commit_oid });
+    clock.t += PUBLICATION_RECONCILE_MS + 1;
+    assert.equal(store.db.prepare('SELECT terminal FROM publication_operations WHERE op_id=?').get(seen.op.op_id).terminal, null, 'nothing touched it');
+    const after = second('r013_due_1'); assert.equal(after.ok, true, JSON.stringify(after));
+    assert.equal(store.publication.show(seen.op.op_id).terminal, 'published');
+    // R-014: an open generation of another repository of the same job is not this repository's to wait for.
+    clock.t += 1000;
+    const other = { request_id: 'r014_repo_1', repo: 'example-owner/other-repo' };
+    const fieldsFor = (name, generation, head) => ['example-owner', 'github.com', 'example-owner', name, 'example-owner', name, 'refs/heads/main', sha(1), 'r014_repo_1', generation, head];
+    const a1 = store.publication.reserve({ stage: 'branch', request_id: 'r014_repo_1', repo: REPO, fields: fieldsFor('example-repo', 1, sha(2)) });
+    store.publication.observe({ op_id: a1.op.op_id, kind: 'branch_head', head: sha(9) });                                  // conflict: settled
+    const b2 = store.publication.reserve({ stage: 'branch', ...other, fields: fieldsFor('other-repo', 2, sha(2)) });       // another repository, in flight
+    assert.equal(b2.ok, true, JSON.stringify(b2));
+    const a3 = store.publication.reserve({ stage: 'branch', request_id: 'r014_repo_1', repo: REPO, fields: fieldsFor('example-repo', 3, sha(4)), link: link('r014_repo_1') });
+    assert.equal(a3.ok, true, JSON.stringify(a3));
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-015 a changed qualification state is a changed binding even when its receipt id is the same', () => {
+  const stored = { forge: 'github.com', qualification: { state: 'qualified', receipt_id: 'r1' }, audience: { visibility: 'private' } };
+  assert.deepEqual(bindingMismatch(stored, { ...stored, qualification: { state: 'revoked', receipt_id: 'r1' } }), ['qualification.state']);
+  assert.deepEqual(bindingMismatch(stored, structuredClone(stored)), []);
+});
+
+test('R-016 a draft read-back recorded before attributable and epoch existed can still be accepted by the owner', async () => {
+  const root = tmp('r016-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const one = reserveBranch(store, 'r016_legacy_1'); store.publication.settle({ op_id: one.op.op_id, claim: one.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: one.op.op_id, kind: 'branch_head', head: one.op.commit_oid });
+    const d = store.publication.reserve({ stage: 'draft', request_id: 'r016_legacy_1', repo: REPO, fields: one.op.intent_fields });
+    store.publication.settle({ op_id: one.op.op_id, claim: d.claim, outcome: 'unknown' });
+    // A read-back as the earlier version wrote it: no attributable, no epoch.
+    store.db.prepare('INSERT INTO publication_observations(op_id,revision,at_ms,kind,stage,data) VALUES(?,?,?,?,?,?)')
+      .run(one.op.op_id, 99, clock.t, 'draft', 'draft', JSON.stringify({ pr_url: 'https://github.com/example-owner/example-repo/pull/7', exact: true, state: 'open' }));
+    const resolved = store.publication.resolve({ op_id: one.op.op_id, action: 'accept_observed', reason: 'the draft is the one we sent' });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved)); assert.equal(resolved.op.stage, 'observed_draft'); assert.equal(resolved.op.pr_url, 'https://github.com/example-owner/example-repo/pull/7');
+    // A current read-back that was not made under the claim is still refused: only the legacy shape is taken on trust.
+    const two = reserveBranch(store, 'r016_new_1'); store.publication.settle({ op_id: two.op.op_id, claim: two.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: two.op.op_id, kind: 'branch_head', head: two.op.commit_oid });
+    store.publication.observe({ op_id: two.op.op_id, kind: 'draft', exact: true, pr_url: 'https://github.com/example-owner/example-repo/pull/8', state: 'open' });   // before any draft claim
+    const d2 = store.publication.reserve({ stage: 'draft', request_id: 'r016_new_1', repo: REPO, fields: two.op.intent_fields });
+    store.publication.settle({ op_id: two.op.op_id, claim: d2.claim, outcome: 'unknown' });
+    assert.equal(store.publication.resolve({ op_id: two.op.op_id, action: 'accept_observed', reason: 'x' }).code, 'observation_does_not_match');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-018 the sweep takes the oldest bound first and is not starved by rows it cannot end', async () => {
+  const root = tmp('r018-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock), now = clock.t, created = now - 20 * 60000;
+    const insert = store.db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,stage,claim_id,claim_stage,claim_expires_ms,
+      issue_deadline_ms,reconcile_deadline_ms,created_ms) VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    const row = (n, stage, claim) => insert.run('r018_row_' + n + '~1', 'r018_row_' + n, REPO, 'a'.repeat(64), '[]', 'refs/heads/dalan/v1/' + String(n).padStart(40, '0'), sha(2), stage,
+      claim ? 'claim-' + n : null, claim ? 'branch' : null, claim ? now + 3600000 : null, created + 10 * 60000, created + 15 * 60000, created);
+    for (let n = 1; n <= 200; n++) row(n, 'reserved_branch', true);                          // live claim past the bound: sweep cannot end these
+    row(201, 'dispatched_branch', false);
+    assert.equal(store.sweepPublications(), 1, 'the one row sweep can end is reached');
+    assert.equal(store.db.prepare("SELECT terminal FROM publication_operations WHERE op_id='r018_row_201~1'").get().terminal, 'publication_indeterminate');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('R-007 the two earlier-publication refusals each name a fix', () => {
+  assert.match(publicationReasonHelp('earlier_publication_differs', 'job_1'), /--new-operation/);
+  assert.match(publicationReasonHelp('earlier_publication_unresolved', 'job_1'), /dalan publication resolve job_1~N.*--new-operation/);
 });

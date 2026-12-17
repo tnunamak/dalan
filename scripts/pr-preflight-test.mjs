@@ -15,6 +15,10 @@ assert.equal((await preflightPR(assignment, options(async () => ({ ...remote, dr
 for (const observation of [{}, { ...remote, state: 'closed' }, { ...remote, head: { ...remote.head, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, sha: 'c'.repeat(40) } }, { ...remote, base: { ...remote.base, repo: { full_name: 'other/repo' } } }, { ...remote, head: { ...remote.head, repo: { full_name: 'other/repo' } } }, { ...remote, base: undefined }, { ...remote, head: { sha } }]) {
   await assert.rejects(preflightPR(assignment, options(async () => observation)), /unknown|open|mismatch/);
 }
+// R-004: a pull request from a fork is named as one (its head repository is not the pinned one), not reported as a pin that moved.
+const fork = { ...remote, head: { ...remote.head, repo: { full_name: 'contributor/repo' } } };
+await assert.rejects(preflightPR(assignment, options(async () => fork)), error => /pr_head_repo_mismatch/.test(error.message) && /contributor\/repo/.test(error.message) && /fork/.test(error.message) && error.prHeadMismatch.observed === 'contributor/repo');
+await assert.rejects(preflightPR(assignment, options(async () => ({ ...remote, base: { ...remote.base, repo: { full_name: 'other/repo' } } }))), /pr_base_repo_mismatch: pinned repository moved/);
 await assert.rejects(preflightPR(assignment, options(async () => { throw new Error('fixture auth failure'); })), /auth failure/);
 for (const primitive of ['primitive failure', 42, null, undefined]) {
   let caught; try { await preflightPR(assignment, options(async () => { throw primitive; })); } catch (error) { caught = error; }

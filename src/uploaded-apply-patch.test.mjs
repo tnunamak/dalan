@@ -70,6 +70,22 @@ test('a gzip upload the bridge would adopt is unpacked for the owner too, and it
   assert.deepEqual(result.patch,patch);
   assert.equal(result.artifact.sha256,createHash('sha256').update(patch).digest('hex'),'applyPatch checks this digest against the unpacked body');
   assert.equal(result.artifact.upload_sha256,row.sha256);
+  // R-032: size and digest name the same bytes (the unpacked patch); the sealed upload's own size is kept apart.
+  assert.equal(result.artifact.size,patch.length); assert.equal(result.artifact.size,result.patch.length);
+  assert.equal(result.artifact.upload_size,packed.length); assert.equal(row.size,packed.length);
+});
+
+test('the shared decoder holds the 8 MiB bound for a plain diff and a gzip upload alike, and a refusal names its reason', async()=>{
+  const { gzipSync } = await import('node:zlib');
+  const { decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } = await import('./uploaded-apply-patch.mjs');
+  const big=Buffer.concat([patch,Buffer.alloc(UPLOADED_PATCH_MAX_BYTES,0x20)]);                 // a plain diff over the bound
+  assert.match(decodeUploadedPatch(big).reason,/over 8 MiB/);
+  assert.match(decodeUploadedPatch(Buffer.concat([gzipSync(patch),Buffer.alloc(UPLOADED_PATCH_MAX_BYTES,1)])).reason,/over 8 MiB/);   // far over as sent
+  assert.match(decodeUploadedPatch(gzipSync(big)).reason,/does not unpack within 8 MiB/);          // unpacks over the bound
+  assert.ok(decodeUploadedPatch(patch).patch,'an ordinary diff is untouched');
+  // R-034: the thrown error carries why each named upload was unusable.
+  await assert.rejects(selectUploadedPatch(got([first],[mockRow(first,notes)]),opts({[first]:notes})),
+    error => /no named sealed upload is a usable unified diff/.test(error.message)&&error.message.includes(first+': not a unified diff'));
 });
 
 // adoptUploadedPatch against a stub of the Workspace state it reads, so each refusal reason is checked without a bridge.

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
-import { QUERIES } from '../src/patch-join.mjs';
+import { QUERIES, LINKS, AUXILIARY_LINKS } from '../src/patch-join.mjs';
 
 const T = n => new Date(Date.parse('2026-12-15T17:00:00Z') + n * 60000).toISOString();
 function fixture() {
@@ -18,7 +18,14 @@ function fixture() {
   };
   const artifact = (id, at) => d.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at) VALUES(?,?,?,'patch',?,1,1,?)").run(`art-${id}`, id, `c-${id}`, `/p/${id}`, T(at));
   const claim = (id, at) => d.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'w', `c-${id}`, T(at));
-  const report = (id, at, verification = 'passed') => {
+  // verified is reserved for a receipt-backed host verification (M-270): a passed report state alone is verification_state_passed.
+  const report = (id, at, verification = 'passed', { host = true } = {}) => {
+    if (verification === 'passed' && host) {
+      d.prepare("INSERT INTO integration_candidates(candidate_id,request_id,kind,patch,patch_digest,patch_base_sha,target_sha,created_at) VALUES(?,?,'patch',x'00',?,?,?,?)")
+        .run(`cand-${id}`, id, 'd'.repeat(64), 'a'.repeat(40), 'b'.repeat(40), T(at));
+      d.prepare("INSERT INTO integration_verifications(verification_id,candidate_id,patch_digest,patch_base_sha,target_sha,target_ref,status,checks_json,recorded_at) VALUES(?,?,?,?,?,?,'verified','[]',?)")
+        .run(`ver-${id}`, `cand-${id}`, 'd'.repeat(64), 'a'.repeat(40), 'b'.repeat(40), 'refs/heads/main', T(at));
+    }
     d.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,worker) VALUES(?,?,'completed','s','r',?,?,0,'w')").run(id, `c-${id}`, `rcpt-${id}`, T(at));
     d.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(`rcpt-${id}`, id,
       JSON.stringify({ verification: { state: verification, checks: [{ check_run_id: `chk-${id}` }] }, landing: { state: 'not_requested' } }));
@@ -37,9 +44,20 @@ test('a job with every link is a complete chain and is counted as verified then 
   assert.equal(j.complete, true); assert.equal(j.first_missing, null);
   for (const l of ['request', 'artifact', 'selector', 'run', 'verified', 'push', 'use']) assert.equal(j.links[l].state, 'present', l);
   assert.equal(j.links.run.evidence.id, 'c-full'); assert.equal(j.links.run.evidence.at, T(1));
-  assert.deepEqual(j.links.verified.check_run_ids, ['chk-full']);
+  assert.equal(j.links.verified.evidence.kind, 'host_verification'); assert.deepEqual(j.links.verification_state_passed.check_run_ids, ['chk-full']);
   assert.equal(j.links.use.evidence.kind, 'integrated_event');
-  assert.deepEqual(out.summary, { jobs: 1, complete_chains: 1, verified: 1, verified_then_used: 1, first_missing: {} });
+  assert.deepEqual(out.summary, { jobs: 1, complete_chains: 1, verified: 1, verified_then_used: 1, verification_state_passed: 1, first_missing: {} });
+});
+
+test('a report that passed its own checks without a host receipt is labelled verification_state_passed beside the chain, never as verified', t => {
+  const f = fixture(); t.after(() => f.d.close());
+  f.job('weak'); f.artifact('weak', 1); f.claim('weak', 1); f.report('weak', 2, 'passed', { host: false }); f.push('weak', 3); f.integrated('weak', 4);
+  const out = f.s.patchJoin({ requestIds: ['weak'] }), j = out.jobs[0];
+  assert.equal(j.links.verified.state, 'missing'); assert.equal(j.first_missing, 'verified');
+  assert.equal(j.links.verification_state_passed.state, 'present'); assert.deepEqual(j.links.verification_state_passed.check_run_ids, ['chk-weak']);
+  assert.equal(LINKS.includes('verification_state_passed'), false, 'not a step of the chain');
+  assert.deepEqual(AUXILIARY_LINKS, ['verification_state_passed'], 'a consumer of LINKS prints these after the chain');
+  assert.equal(out.summary.verified, 0); assert.equal(out.summary.verification_state_passed, 1);
 });
 
 test('a verified patch nobody used reports use as the first missing link', t => {
@@ -57,7 +75,7 @@ test('summary counts chains, verified, verified then used, and the first missing
   f.job('d'); f.integrated('d', 4);                                                                            // used with no artifact
   f.job('ro', { scope: 'read-only' }); f.claim('ro', 1); f.integrated('ro', 2);                               // read-only: no patch links
   const out = f.s.patchJoin({ since: T(0), limit: 10 });
-  assert.deepEqual(out.summary, { jobs: 5, complete_chains: 2, verified: 2, verified_then_used: 1, first_missing: { use: 1, verified: 1, artifact: 1 } });
+  assert.deepEqual(out.summary, { jobs: 5, complete_chains: 2, verified: 2, verified_then_used: 1, verification_state_passed: 2, first_missing: { use: 1, verified: 1, artifact: 1 } });
   const byId = Object.fromEntries(out.jobs.map(x => [x.request_id, x]));
   assert.equal(byId.ro.links.verified.state, 'not_applicable'); assert.equal(byId.ro.complete, true);
   assert.equal(byId.c.first_missing, 'verified'); assert.equal(byId.d.first_missing, 'artifact');

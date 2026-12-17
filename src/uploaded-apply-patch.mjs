@@ -37,10 +37,11 @@ function reportedUploads(got) {
 export const UPLOADED_PATCH_MAX_BYTES=8*1024*1024;
 
 // One decoder for an uploaded patch, shared by the bridge's adoption at finish and the owner's apply, so both accept the same
-// files: a gzip upload is unpacked (capped at 8 MiB), then it must be UTF-8 text shaped like a unified diff.
-// Returns {patch,text} for a usable diff, else {reason}.
+// files: the upload is at most 8 MiB as sent, a gzip upload is unpacked (also capped at 8 MiB), then it must be UTF-8 text shaped like
+// a unified diff. Returns {patch,text} for a usable diff, else {reason}.
 export function decodeUploadedPatch(bytes) {
   let patch=Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes);
+  if(patch.length>UPLOADED_PATCH_MAX_BYTES) return {reason:'upload is over 8 MiB'};
   if(patch[0]===0x1f&&patch[1]===0x8b) {
     try { patch=gunzipSync(patch,{maxOutputLength:UPLOADED_PATCH_MAX_BYTES}); }
     catch { return {reason:'gzip upload does not unpack within 8 MiB'}; }
@@ -54,24 +55,25 @@ export function decodeUploadedPatch(bytes) {
 
 // Owner-initiated apply only. This never reserves, writes the checkout or publishes.
 export async function selectUploadedPatch(got,{fetch,parseFiles,allowsPath}) {
-  const candidates=reportedUploads(got), valid=[];
+  const candidates=reportedUploads(got), valid=[], whyNot=[];
   for(const artifact of candidates) {
     const patch=Buffer.from(await fetch(artifact));
     if(patch.length!==artifact.size||sha(patch)!==artifact.sha256)
       throw new Error(`upload ${artifact.name} does not match the sealed report digest or size; not applied`);
     const decoded=decodeUploadedPatch(patch);
-    if(!decoded.patch) continue;
+    if(!decoded.patch) { whyNot.push(`${artifact.name}: ${decoded.reason}`); continue; }
     const {text}=decoded;
     let files;
     try { files=parseFiles(decoded.patch); }
-    catch { continue; }
-    if(!Array.isArray(files)||!files.length) continue;
+    catch { whyNot.push(`${artifact.name}: git cannot read it as a patch`); continue; }
+    if(!Array.isArray(files)||!files.length) { whyNot.push(`${artifact.name}: it changes no files`); continue; }
     if(allowsPath&&files.some(file=>!allowsPath(file,text)))
       throw new Error(`upload ${artifact.name} touches paths outside the assignment; not applied`);
-    // A gzip upload is applied unpacked: sha256 names the bytes applied (applyPatch checks it); upload_sha256 keeps the sealed digest.
-    valid.push(decoded.patch===patch?{artifact,patch}:{artifact:{...artifact,sha256:sha(decoded.patch),upload_sha256:artifact.sha256},patch:decoded.patch});
+    // A gzip upload is applied unpacked: sha256 and size name the bytes applied (applyPatch checks them together); upload_sha256 and
+    // upload_size keep the sealed upload's own identity.
+    valid.push(decoded.patch===patch?{artifact,patch}:{artifact:{...artifact,sha256:sha(decoded.patch),size:decoded.patch.length,upload_sha256:artifact.sha256,upload_size:artifact.size},patch:decoded.patch});
   }
   if(valid.length>1) throw new Error('more than one uploaded patch; not applied: '+valid.map(({artifact})=>artifact.name).join(', '));
-  if(!valid.length&&candidates.length) throw new Error('no named sealed upload is a usable unified diff; inspect '+candidates.map(a=>a.name).join(', '));
+  if(!valid.length&&candidates.length) throw new Error('no named sealed upload is a usable unified diff; inspect '+candidates.map(a=>a.name).join(', ')+' ('+whyNot.join('; ')+')');
   return valid[0]??null;
 }

@@ -18,6 +18,9 @@
 // A job whose payload is not an implementation has no patch: artifact, verified and push are not_applicable for it.
 
 export const LINKS = Object.freeze(['request', 'artifact', 'selector', 'run', 'verified', 'push', 'use']);
+// Not a step of the chain: the weaker proof beside `verified` (a report's own passed state, without a host receipt). It never changes
+// first_missing or complete; a consumer that prints the chain prints these after it so the weaker proof is never mistaken for `verified`.
+export const AUXILIARY_LINKS = Object.freeze(['verification_state_passed']);
 export const DEFAULT_LIMIT = 500;
 export const MAX_LIMIT = 5000;
 
@@ -139,6 +142,7 @@ export function summarize(jobs) {
     complete_chains: jobs.filter(j => j.complete).length,
     verified: jobs.filter(j => j.links.verified?.state === 'present').length,
     verified_then_used: jobs.filter(verifiedThenUsed).length,
+    verification_state_passed: jobs.filter(j => j.links.verification_state_passed?.state === 'present').length,
     first_missing
   };
 }

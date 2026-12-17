@@ -38,11 +38,27 @@ export function remoteForRepo(clone, repo) {
   return matching[0];
 }
 
+// A refusal that is the owner's configuration, not the job's: it names what is wrong and the repair, and carries a closed local_code the
+// steward treats as terminal (it does not spend its automatic retry budget on a setting only the owner can change).
+const CONFIG_REFUSALS = {
+  publisher_credential_missing: repo => ['no dedicated publisher login is installed, so no fix commit was built for ' + repo,
+    'install the publisher login in the publisher-gh folder beside materialize.json and record it in publisher.json'],
+  publisher_credential_scope: repo => ['the dedicated publisher login does not cover ' + repo + ', so no fix commit was built',
+    'add the repository to the publisher token and to the repositories in publisher.json'],
+  publisher_identity_unusable: repo => ['the publisher login for ' + repo + ' names no usable commit identity (principal or commit_email in publisher.json), so no fix commit was built',
+    'correct principal or commit_email in publisher.json'],
+};
+export function publisherRefusal(code, repo) {
+  const [message, fix] = CONFIG_REFUSALS[code](repo);
+  return Object.assign(new Error('steward: ' + message + '. Fix: ' + fix), { local_code: code });
+}
+
 // The bridge steward identity: the dedicated publisher login's author and committer, as on every publication commit. The clone
 // owner's own git identity is never read, so a kept fix is never attributed to the owner. No usable publisher identity, no commit.
-function commitIdentity(publisher, commitDate) {
+function commitIdentity(publisher, commitDate, repo) {
+  if (!publisher) throw publisherRefusal('publisher_credential_missing', repo);
   const identity = publisherCommitIdentity(publisher, commitDate ?? undefined);
-  if (!identity) throw new Error('steward: the publisher attestation names no usable commit identity (principal or commit_email); no fix commit was built');
+  if (!identity) throw publisherRefusal('publisher_identity_unusable', repo);
   return { ...gitEnv(), GIT_TERMINAL_PROMPT: '0', ...identity };
 }
 
@@ -57,9 +73,11 @@ function remoteTip(clone, remote, ref, env) {
 // Returns {sha, ready:true} when the commit was built (and is held under refs/dalan/fix-ready/ in the clone), {sha, already:true}
 // when it was built before, or {stale:true} when the branch no longer points at the commit the patch was made against. The only
 // remote calls are reads: ls-remote and fetch.
-export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, timeoutMs = 120000, publisher = null }) {
+export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, timeoutMs = 120000, publisher = null, repo = 'this repository' }) {
   if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
+  // The publisher and its commit identity are judged before any local preparation, so a configuration refusal costs nothing else.
+  const commitEnv = commitIdentity(publisher, commitDate, repo);
   const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
   const ref = `refs/heads/${branch}`;
   const budget = publicationBudget(timeoutMs);
@@ -90,7 +108,6 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     for (const name of prepared.paths) scanPublicationText(Buffer.from(name), budget);
     scanPublicationText(Buffer.from(message), budget);
     verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);
-    const commitEnv = commitIdentity(publisher, commitDate);
     const sha = must(clone, ['commit-tree', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
     if (!sha40.test(sha)) throw new Error('steward: git did not return a commit');
     // A read, not a write: has the branch moved since the patch was made?

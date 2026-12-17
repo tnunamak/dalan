@@ -781,7 +781,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs, ledger});
+      download:async()=>patch, standingOnly:true, timeoutMs, ledger});
     publication=result;
   } catch(error) {
     publication={published:false,reason:publicationFailureText(error),
