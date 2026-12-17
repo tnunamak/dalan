@@ -10,7 +10,7 @@ import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntr
 import { autoUpdateUnits } from './service-auto-update.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
-import { historyState } from './restore-witness.mjs';
+import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -352,7 +352,16 @@ function restoreFiles(home, tx) {
   refuseRollbackPastNewRows(home, tx);
   select(home, tx.oldRepo);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
-  for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item));
+  // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
+  // own home, puts them inside `.local`, putting back the saved `.local` would delete every checkpoint written since the snapshot: the tail deletion the
+  // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
+  const witness = witnessRootFor(home), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
+  const leftover = fs.existsSync(parked), keep = witnessInsideHome(witness, path.join(home, '.local')) && (leftover || fs.existsSync(witness));
+  if (keep && !leftover) fs.renameSync(witness, parked);
+  try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
+  finally {
+    if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
+  }
 }
 function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });

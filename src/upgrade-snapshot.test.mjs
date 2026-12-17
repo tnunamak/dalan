@@ -5,7 +5,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openSealed, readOwnerKey, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
-import { checkRestore, historyState, homeIdOf, latestWitness, writeWitness } from './restore-witness.mjs';
+import os from 'node:os';
+import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, latestWitness, witnessInsideHome, witnessRootFor, writeWitness } from './restore-witness.mjs';
 
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
@@ -115,7 +116,7 @@ test('witness checkpoints are signed and chained, and a restore must match the n
   assert.throws(check(state(), state(), 'g2'), error => error.code === 'restore_unverified' && error.reason === 'restore_issuer_mismatch');
   db.exec("INSERT INTO assignments (request_id,payload_hash,created_at,cancelled_at,target_worker) VALUES ('d','h4','2026-12-04T00:00:00Z',NULL,'dot')");
   assert.throws(check(stale, state()), error => error.code === 'restore_unverified' && error.reason === 'restore_witness_mismatch');
-  assert.throws(check({ ...state(), history_digest: two.history_digest }, state()), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit');
+  assert.throws(check({ ...state(), history_digest: two.history_digest, fact_digest: two.fact_digest }, state()), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit');
   // Removing the newest checkpoint to expose an older one breaks the chain only when the older one was pruned; here it makes generation 1 the newest and valid,
   // which the docs name as a limit of a witness kept on the same account. A checkpoint that is edited is not trusted.
   const folder = path.join(root, home), name = path.join(folder, 'checkpoint-0000000002.json'), text = fs.readFileSync(name, 'utf8');
@@ -130,4 +131,102 @@ test('witness checkpoints are signed and chained, and a restore must match the n
   assert.throws(() => writeWitness(path.join(file, 'not-a-folder'), home, { kind: 'backup', state: state(), issuer: 'g1', copy: 'x' }), error => error.code === 'witness_unavailable');
   db.close();
   fs.rmSync(dir, { recursive: true });
+});
+
+// Tables the version 1 digest leaves out: an authority row, an append-only decision, a deletion tombstone, an effect record, a report's text; and a cache.
+const factTables = db => db.exec(`CREATE TABLE relationships (relationship_id TEXT PRIMARY KEY, ended_at TEXT, publish_grant TEXT);
+  CREATE TABLE decisions (id INTEGER PRIMARY KEY, request_id TEXT, decision TEXT); CREATE TABLE job_deletions (request_id TEXT PRIMARY KEY, deleted_at TEXT);
+  CREATE TABLE w2_effects (effect_key TEXT PRIMARY KEY, state TEXT, body BLOB); CREATE TABLE worker_calls (subject TEXT, minute INTEGER, count INTEGER, PRIMARY KEY(subject,minute));
+  INSERT INTO relationships VALUES ('rel', NULL, '{"repos":["a/b"]}'); INSERT INTO reports VALUES ('r1','a','done');
+  ALTER TABLE reports ADD COLUMN summary TEXT; UPDATE reports SET summary='the result text';`);
+
+test('the version 2 digest covers every table but the named caches, full rows included, and the version 1 digest stays as it was', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db'), db = database(file);
+  factTables(db);
+  const base = historyState(file);
+  assert.equal(base.digest_version, 2);
+  for (const [change, undo] of [
+    ["UPDATE relationships SET ended_at='2026-12-16T00:00:00Z'", "UPDATE relationships SET ended_at=NULL"],
+    ["UPDATE relationships SET publish_grant=NULL", `UPDATE relationships SET publish_grant='{"repos":["a/b"]}'`],
+    ["INSERT INTO decisions VALUES (1,'a','applied')", 'DELETE FROM decisions'],
+    ["INSERT INTO job_deletions VALUES ('a','2026-12-16T00:00:00Z')", 'DELETE FROM job_deletions'],
+    ["INSERT INTO w2_effects VALUES ('e1','used',x'00ff')", 'DELETE FROM w2_effects'],
+    ["UPDATE reports SET summary=''", "UPDATE reports SET summary='the result text'"],
+  ]) {
+    db.exec(change);
+    const now = historyState(file);
+    assert.notEqual(now.fact_digest, base.fact_digest, change);
+    assert.equal(now.history_digest, base.history_digest, `version 1 is unchanged by ${change}`);
+    db.exec(undo);
+    assert.equal(historyState(file).fact_digest, base.fact_digest, `undone: ${undo}`);
+  }
+  // A blob is hashed by its bytes: two different blobs differ.
+  db.exec("INSERT INTO w2_effects VALUES ('e1','used',x'00ff')"); const one = historyState(file).fact_digest;
+  db.exec("UPDATE w2_effects SET body=x'00fe'"); assert.notEqual(historyState(file).fact_digest, one, 'a changed blob changes the digest');
+  db.exec('DELETE FROM w2_effects');
+  db.exec("INSERT INTO worker_calls VALUES ('s', 1, 3)");
+  assert.equal(historyState(file).fact_digest, base.fact_digest, 'a cache table is not a fact');
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('a restore is refused when the live database holds a fact the copy lacks, also under a version 1 checkpoint, and an upgrade alone is no difference', () => {
+  const dir = tmp(), file = path.join(dir, 'data', 'bridge.db'), copyFile = path.join(dir, 'copy.db'), root = path.join(dir, 'witness');
+  fs.mkdirSync(path.dirname(file));
+  const db = database(file), home = homeIdOf(file);
+  factTables(db);
+  db.prepare('VACUUM INTO ?').run(copyFile);
+  const candidate = historyState(copyFile);
+  const liveOver = () => historyState(file, { shape: candidate.fact_shape });
+  const check = live => () => checkRestore({ witnessRoot: root, homeId: home, candidate, issuer: 'g1', live });
+  const refused = table => error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit' && error.message.includes(table);
+  // A version 1 checkpoint, as 0.9.83 and later wrote it: no digest_version and no fact digest.
+  const { digest_version, fact_digest, ...v1 } = candidate;
+  writeWitness(root, home, { kind: 'backup', state: v1, issuer: 'g1', copy: 'v1' });
+  assert.equal(latestWitness(root, home).digest_version, undefined);
+  assert.equal(check(liveOver())().witness_generation, 1, 'nothing changed: the restore may go ahead');
+  db.exec("UPDATE relationships SET ended_at='2026-12-16T00:00:00Z'");
+  assert.throws(check(liveOver()), refused('relationships'), 'a revocation after the copy, under a version 1 checkpoint');
+  db.exec('UPDATE relationships SET ended_at=NULL');
+  // A version 2 checkpoint of the same copy.
+  writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'v2' });
+  assert.equal(latestWitness(root, home).digest_version, 2);
+  assert.equal(check(liveOver())().witness_generation, 2);
+  db.exec("INSERT INTO decisions VALUES (1,'a','applied')");
+  assert.throws(check(liveOver()), refused('decisions'));
+  db.exec('DELETE FROM decisions');
+  // An upgrade adds a table and a column: not a difference. A value it does not own changing is one.
+  db.exec("CREATE TABLE added_later (id TEXT PRIMARY KEY); INSERT INTO added_later VALUES ('x'); ALTER TABLE relationships ADD COLUMN note TEXT DEFAULT 'n'; PRAGMA user_version=84");
+  assert.equal(check(liveOver())().witness_generation, 2, 'new tables and columns of an upgrade are not newer facts');
+  db.exec("UPDATE reports SET summary=''");
+  assert.throws(check(liveOver()), refused('reports'), 'a blanked result text');
+  // A copy whose covered rows were changed no longer matches its version 2 checkpoint.
+  const edited = new DatabaseSync(copyFile); edited.exec("UPDATE relationships SET publish_grant=NULL"); edited.close();
+  assert.throws(() => checkRestore({ witnessRoot: root, homeId: home, candidate: historyState(copyFile), issuer: 'g1', live: liveOver() }), error => error.reason === 'restore_witness_mismatch');
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('every writer and restore use one default witness folder, beside the bridge home and never inside it', () => {
+  const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
+  delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
+  const dir = tmp(), home = path.join(dir, 'bridge-home');
+  try {
+    const root = witnessRootFor(home);
+    assert.equal(root, path.join(dir, 'dalan-witness'));
+    assert.equal(witnessInsideHome(root, home), false);
+    // A Store opened without upgradeSnapshot finds the same folder from its database path, in either data folder name.
+    assert.equal(defaultWitnessRoot(path.join(home, '.local/share/dot-bridge/bridge.db')), root);
+    assert.equal(defaultWitnessRoot(path.join(home, '.local/share/dalan/bridge.db')), root);
+    // The account's own home (an old hand-run bridge) keeps it beside the data folder.
+    const own = os.userInfo().homedir;
+    assert.equal(witnessRootFor(own), path.join(own, '.local/share/dalan-witness'));
+    assert.equal(witnessInsideHome(path.join(home, '.local/share/dalan-witness'), home), true);
+    process.env.DALAN_WITNESS_DIR = path.join(dir, 'chosen');
+    assert.equal(witnessRootFor(home), path.join(dir, 'chosen'));
+    assert.equal(defaultWitnessRoot(path.join(home, '.local/share/dot-bridge/bridge.db')), path.join(dir, 'chosen'));
+  } finally {
+    for (const [name, value] of [['DALAN_WITNESS_DIR', saved.dalan], ['DOT_BRIDGE_WITNESS_DIR', saved.legacy]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    fs.rmSync(dir, { recursive: true });
+  }
 });
