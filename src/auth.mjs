@@ -11,7 +11,7 @@ export function authConfig(file=readEnv('DALAN_OAUTH_FILE')||defaultPath(os.home
   if(requireMode && readEnv('DALAN_AUTH_MODE')!=='oauth') return null;
   if(!requireMode && !fs.existsSync(file)) return null;
   if(!fs.existsSync(file)||(fs.statSync(file).mode&0o777)!==0o600) throw new Error('OAuth config missing or not mode 0600');
-  const values=Object.fromEntries(fs.readFileSync(file,'utf8').split('\n').filter(x=>x.includes('=')).map(line=>{const n=line.indexOf('=');return [line.slice(0,n),line.slice(n+1)];}));
+  const values=Object.fromEntries(fs.readFileSync(file,'utf8').split('\n').map(line=>line.trim()).filter(x=>x.includes('=')).map(line=>{const n=line.indexOf('=');return [line.slice(0,n).trim(),line.slice(n+1).trim()];}));
   for(const key of ['OAUTH_ISSUER','OAUTH_AUDIENCE','OAUTH_JWKS_URI','OAUTH_ALLOWED_SUBJECTS']) if(!values[key]) throw new Error(`OAuth ${key} missing`);
   // A misspelled value must not silently keep the legacy scope names the operator meant to leave.
   if(values.OAUTH_SCOPE_NAMES!==undefined&&!['legacy','neutral'].includes(values.OAUTH_SCOPE_NAMES)) throw new Error('OAuth OAUTH_SCOPE_NAMES must be legacy or neutral');
@@ -99,10 +99,14 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
             throw new Error('signing key unavailable');
           }
           entry.lastKidRefreshAt=now();
+        } else if(now()-(entry.lastFailureAt??-Infinity)<kidRefreshCooldownMs) {
+          trace.jwks_outcome='refresh_throttled';
+          throw new Error('JWKS unavailable');
         }
         outcome=await refresh(uri,entry);
         trace.jwks_outcome=outcome.outcome;
       }
+      if(!outcome.keys) entry.lastFailureAt=now();
       if(outcome.status!==undefined) trace.jwks_http_status=outcome.status;
       if(!outcome.keys) throw new Error('JWKS unavailable');
       const key=signingKey(outcome.keys,kid);
@@ -148,7 +152,7 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
       if(!Number.isInteger(claims.exp)) refuse('malformed_claims');
       if(claims.exp<=seconds) refuse('expired');
       if(claims.nbf>seconds) refuse('not_yet_valid');
-      if(!claims.sub||!config.OAUTH_ALLOWED_SUBJECTS.split(',').includes(claims.sub)) refuse('unknown_subject');
+      if(!claims.sub||!config.OAUTH_ALLOWED_SUBJECTS.split(',').map(subject=>subject.trim()).filter(Boolean).includes(claims.sub)) refuse('unknown_subject');
       reason='invalid_scope';
       const scopes=canonicalScopes(String(claims.scope||'').split(' '));
       if(!ADVERTISED_SCOPES.some(scope=>scopes.has(scope))) throw new Error('invalid bearer scope');
