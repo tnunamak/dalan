@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
-import { workerCheckPin } from '../src/worker-check-pin.mjs';
+import { boundWorkerPinChecks, workerCheckPin } from '../src/worker-check-pin.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 import { requesterErrorFields } from '../src/requester-advice.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
@@ -33,6 +33,21 @@ test('worker pin requires the tracked blobs in a clean checkout', t => {
   assert.deepEqual(workerCheckPin(checkout,pin,binding),{
     state:'worker_checkout_incomplete',source:'worker_local_observation',
   });
+});
+
+test('finish intake does not refuse a pin receipt when the bridge mirror is unavailable', () => {
+  const commit='a'.repeat(40);
+  const run={command:'node fixture.mjs',exit_code:0,output_tail:'',source_pin:{
+    request_id:'fixture_pin_intake',claim_id:'claim_fixture',repository:'example/pin',
+    commit,tree:'b'.repeat(40),selector_sha256:'c'.repeat(64)}};
+  const request={execution:'worker',assignment:{schema_version:1,request_id:'fixture_pin_intake',
+    brief:'Run the pinned check.',expected_output:'Check receipt',execution_scope:'read-only',
+    scope_paths:['.'],inputs:[{github_repo:'example/pin',base_sha:commit}]}};
+  // No bridge mirror exists for this fixture; intake must still accept the
+  // receipt as worker-reported and unverified, settling the tree later.
+  assert.deepEqual(boundWorkerPinChecks([run],{request,requestId:'fixture_pin_intake',
+    claimId:'claim_fixture',worker:'dot'}),
+    [{...run.source_pin,run_index:0,exit_code:0,source:'worker_reported',bridge_verified:false}]);
 });
 
 test('ideal Dalan group c: run receipts, publication grant, session length', async t => {
@@ -215,7 +230,6 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     };
     await denied({...run,source_pin:{...run.source_pin,claim_id:'foreign_claim'}},'worker_pin_claim_mismatch');
     await denied({...run,source_pin:{...run.source_pin,commit:'a'.repeat(40)}},'worker_pin_input_mismatch');
-    await denied({...run,source_pin:{...run.source_pin,tree:'a'.repeat(40)}},'worker_pin_tree_mismatch');
     await denied({...run,command:'node different.mjs'},'worker_pin_selector_mismatch');
     assert.equal((await admin(`/get?id=${request_id}&peek=1`)).value.report,null);
     const first=receipt(await finish());

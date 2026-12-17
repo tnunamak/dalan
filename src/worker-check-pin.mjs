@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {realpathSync} from 'node:fs';
 import {gitEnv} from './git-env.mjs';
-import {assignmentInput,mirrorPath,verifyFetchedCommit} from './projects.mjs';
+import {assignmentInput,verifyFetchedCommit} from './projects.mjs';
 
 const oid=/^[a-f0-9]{40}$/;
 const identifier=/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
@@ -82,10 +82,8 @@ export function boundWorkerPinChecks(runs,{request,requestId,claimId,worker,prev
     if(receipt.request_id!==requestId||receipt.claim_id!==claimId)throw fail('worker_pin_claim_mismatch');
     if(receipt.repository!==input.github_repo||receipt.commit!==input.base_sha)throw fail('worker_pin_input_mismatch');
   }
-  // The already-prepared bridge mirror supplies the expected tree identity.
-  // It supplies no evidence about the worker's checkout, and this path does not fetch.
-  const expected=treeAt(mirrorPath(input.github_repo,{worker}),input.base_sha);
-  if(!expected)throw fail('worker_pin_reference_unavailable');
-  if(observed.some(receipt=>receipt.tree!==expected))throw fail('worker_pin_tree_mismatch');
+  // Intake does not consult the bridge mirror: it may be slow or evicted,
+  // and host readiness must not refuse a finish. Receipts stay
+  // bridge_verified:false; tree identity is settled later, not at intake.
   return observed;
 }
