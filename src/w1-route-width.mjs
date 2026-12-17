@@ -1,7 +1,7 @@
 // W1-03 route reservation width (v3 W1.1 line 104, Amendment 6 W1-03; audit ruling 12-14 option (b)).
 // One authenticated poll (a batch claim, or list_pending's claim advice) reserves at most the route's width in fresh
 // seats. A route with no record is unqualified and has width W1_UNQUALIFIED_RESERVATION_WIDTH (1). The owner may record
-// a wider route for one worker, with an evidence note; the record never exceeds the worker's live job limit or declared max_jobs, and
+// a wider route for one worker, with an evidence note; the record never exceeds the worker's live job limit, and
 // removing it returns the route to width 1 at the next poll. Reached through the admin socket (dalan pool set-width).
 import { W1_UNQUALIFIED_RESERVATION_WIDTH } from './w1-chooser.mjs';
 import { W1_PENDING_START_POLICY, W1_LEGACY_START_POLICY } from './w1-exchange-ledger.mjs';
@@ -40,20 +40,13 @@ export function migrateW1RouteWidths(db) {
 
 const record = (store, worker) => store.db.prepare('SELECT * FROM w1_route_widths WHERE worker=?').get(worker) ?? null;
 
-// Declared max_jobs (workers.json finish_handoff.max_jobs, parsed to finishHandoff.maxJobs; 1-8, default 1 when
-// undeclared). Amendment 6 W1-03: a route width record must not exceed it, however high the live claim limit is.
-const declaredMaxJobs = (store, worker) => {
-  const maxJobs = store.workers.workers.get(worker)?.finishHandoff?.maxJobs;
-  return Number.isSafeInteger(maxJobs) && maxJobs >= 1 ? Math.min(maxJobs, 8) : 1;
-};
-
 // The width one poll of this worker's route may reserve now, and where it comes from. A record is clamped to the
-// worker's current live job limit and declared max_jobs, so a later lower limit or declaration also narrows the route.
+// worker's current live job limit, so a later lower limit also narrows the route.
 export function routeWidth(store, worker) {
-  const row = record(store, worker), limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker);
+  const row = record(store, worker), limit = store.workerClaimLimit(worker);
   if (row?.width == null) return { worker, width: W1_UNQUALIFIED_RESERVATION_WIDTH, source: 'default', generation: row?.generation ?? 0 };
-  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, limit, declared)), source: 'record', recorded_width: row.width,
-    job_limit: limit, declared_max_jobs: declared, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
+  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, limit)), source: 'record', recorded_width: row.width,
+    job_limit: limit, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
 }
 
 // R3 (audit ruling 12-15, W1-17): with no pending_start_ms the route reports pending-start unqualified and today's start_deadlines
@@ -82,9 +75,9 @@ export function setRouteWidth(store, worker, width, { evidence, expectedGenerati
     const current = record(store, worker), generation = current?.generation ?? 0;
     if (generation !== expectedGeneration) throw refusal('generation_conflict', `The route width of ${worker} is at generation ${generation}, not ${expectedGeneration}; read it again with dalan pool show.`,
       { worker, generation, expected_generation: expectedGeneration });
-    const limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker), bound = Math.min(limit, declared);
-    if (width !== null && width > bound) throw refusal('route_width_above_limit', `Width ${width} is above ${worker}'s bound of ${bound} (job limit ${limit}, declared max_jobs ${declared}); a route width can never exceed the jobs the worker may hold or declared it can take.`,
-      { worker, width, job_limit: limit, declared_max_jobs: declared });
+    const limit = store.workerClaimLimit(worker);
+    if (width !== null && width > limit) throw refusal('route_width_above_limit', `Width ${width} is above ${worker}'s job limit of ${limit}; a route width can never exceed the jobs the worker may hold.`,
+      { worker, width, job_limit: limit });
     const at = store.stamp(), next = generation + 1, note = width === null ? null : evidence.trim();
     if (current) store.db.prepare('UPDATE w1_route_widths SET width=?,generation=?,evidence=?,set_by=?,set_at=? WHERE worker=?').run(width, next, note, actor, at, worker);
     else store.db.prepare('INSERT INTO w1_route_widths(worker,width,generation,evidence,set_by,set_at) VALUES(?,?,?,?,?,?)').run(worker, width, next, note, actor, at);
