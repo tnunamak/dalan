@@ -7346,7 +7346,8 @@ export class Store {
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
-    // A bound job finishes only through the bridge-built envelope below (localAttachmentResults is wired by the server).
+    // A bound job finishes only through the bridge-built envelope below. Nothing wires
+    // localAttachmentResults in production yet, so bound jobs are refused here until it is wired.
     if(!this.localAttachmentResults)assertOrdinaryLocalAttachmentBoundary(this.db,id);
     const submittedOutcome=outcome,submittedSummary=summary;
     ({outcome,summary}=this.finishPatchOutcome(id,claimId,outcome,summary));
