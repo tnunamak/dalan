@@ -72,6 +72,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   if (!yes) lines.push(...(plan.witness.ok ? [`Nothing was changed. The service must be stopped first. ${cmds.stop}`, 'To go ahead, run the same command with --yes.'] : ['Nothing was changed, and --yes would refuse the same way.']));
   else {
     lines.push(plan.moved_aside ? `The database it replaced is kept at ${plan.moved_aside} (and its -wal/-shm files). Delete it yourself when you no longer need it.` : 'There was no database to move aside.');
+    if (plan.restore_qualification) lines.push(`restore qualification: ${plan.restore_qualification.status} (witness generation ${plan.restore_qualification.witness_generation})`);
     if (plan.restore_check) lines.push(`restore-check (run on the copy before it replaced anything): ok ${plan.restore_check.output}`);
     lines.push(cmds.start);
   }

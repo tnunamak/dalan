@@ -231,6 +231,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       const seen = verdict(liveState(dbFile));
       if (!seen.ok) throw seen.error;
       plan.witness = { ok: true, generation: seen.generation, at: seen.at };
+      // The standalone restore check cannot verify the witness, so its own report stays archive-only
+      // (v3 Slice 3 MissingOrStaleWitnessIsArchiveOnly); this in-place restore did verify it.
+      plan.restore_qualification = { status: 'verified_in_place', witness_generation: seen.generation, witness_at: seen.at };
       // The copy keeps the live sequence high-water and gets a new Store incarnation before it is checked and swapped in (v3 W4.2).
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
@@ -241,7 +244,14 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
         const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8' });
         const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim();
         if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
-        plan.restore_check = { ok: true, output };
+        // Embed the check report with this restore's qualification, not the standalone check's
+        // archive-only label: the witness verdict above is what qualifies the restored home.
+        let reportOutput = output;
+        try {
+          const report = JSON.parse(output);
+          if (report && typeof report === 'object') { report.restore_qualification = plan.restore_qualification; reportOutput = JSON.stringify(report); }
+        } catch { /* a non-JSON check output is embedded verbatim */ }
+        plan.restore_check = { ok: true, output: reportOutput };
         fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
       }
       let aside = path.join(dir, `${base}.replaced-${stamp}`);

@@ -263,12 +263,19 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   const noWitness = fs.mkdtempSync(path.join(scratch, 'no-witness-'));
   fs.cpSync(homeWitness(home), path.join(noWitness, 'w'), { recursive: true });
   fs.rmSync(homeWitness(home), { recursive: true });
-  await restoreFail(home, second, 'restore_witness_missing');
+  const missing = await restoreFail(home, second, 'restore_witness_missing');
+  assert.match(missing.stderr, /archive-only/, 'a missing witness keeps the archive-only qualification');
+  assert.doesNotMatch(missing.stderr, /verified_in_place/);
   assert.equal(jobIds(db).length, 2, 'the live database was never touched');
   fs.cpSync(path.join(noWitness, 'w'), homeWitness(home), { recursive: true });
   const ok = await cli(home, 'restore', second, '--yes');
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(ok.stdout, /witness: checkpoint generation 2 .* matches this copy and the covered live history\./);
+  // The witness verified this restore, so its success output must not carry the standalone
+  // restore check's archive-only label; it reports the restore's own qualification instead.
+  assert.match(ok.stdout, /verified_in_place/);
+  assert.match(ok.stdout, /"restore_qualification":\{"status":"verified_in_place","witness_generation":2/);
+  assert.doesNotMatch(ok.stdout, /archive-only/);
   assert.deepEqual(jobIds(db), ['w-1', 'w-2']);
   void data;
 });
