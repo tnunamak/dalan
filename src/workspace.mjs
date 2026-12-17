@@ -513,7 +513,8 @@ const GENERATED_EXCLUDES=[...GENERATED_DIRS].map(name=>`:(exclude,glob)**/${name
 // `scratch`, a throw-away directory, never into the mirror. Returns the tree id, or null with a reason when git could not read everything
 // (an unreadable tracked file, an unreadable untracked directory, a timeout, a skip-worktree or assume-unchanged index entry, a missing
 // index): then the receipt says the observation is unavailable instead of hashing a placeholder. Explicitly withheld, absent
-// skip-worktree entries are omitted from the private digest index. The whole call has a 120 s deadline.
+// skip-worktree entries are omitted from the private digest index and returned as `omitted`, so a caller compares the digest with a
+// base tree that lacks the same paths. The whole call has a 120 s deadline.
 export async function treeDigest(dir,scratch,withheldPaths=[]) {
   const deadline=performance.now()+DIGEST_DEADLINE_MS;
   const deadlineExceeded=new Error('git_timeout_or_error');
@@ -573,7 +574,7 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
       if(r.status!==0) return {sha256:null,reason:r.status===null?`git_timeout_or_error: ${r.stderr.split('\n')[0].slice(0,160)}`:`git_could_not_read_a_file: ${r.stderr.split('\n')[0].slice(0,160)}`};
     }
     const tree=await run(['write-tree'],env);
-    return tree.status===0?{sha256:tree.stdout.trim(),reason:null,scratch}:{sha256:null,reason:'git_write_tree_failed'};
+    return tree.status===0?{sha256:tree.stdout.trim(),reason:null,scratch,omitted}:{sha256:null,reason:'git_write_tree_failed'};
   } catch(error) {
     if(error===deadlineExceeded) return {sha256:null,reason:deadlineExceeded.message};
     throw error;
@@ -1164,7 +1165,7 @@ export class Workspace {
   diff(dir,base='HEAD',only=null,scope=null) {
     if(only) {
       base='HEAD';
-      const tracked=splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base],{encoding:'buffer'}));
+      const tracked=splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'}));
       const untracked=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
       if(untracked.status!==0) throw new Error('cannot enumerate untracked files');
       const outside=[...new Set([...tracked,...splitNames(untracked.stdout)])].filter(file=>!only.has(file));
@@ -1172,8 +1173,9 @@ export class Workspace {
       if(outside.length) throw Object.assign(new Error(`output_paths_violation: the workspace changed files outside output_paths (${[...only].join(', ')}): ${[...new Set(outside)].sort().slice(0,10).join(', ')}. A read-only job may change only its declared output files, as regular files; remove the others.`),{outputViolation:true});
     }
     base=this.deltaBase(dir,base);
-    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base]);
-    const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base],{encoding:'buffer'})));
+    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
+    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base,'--']);
+    const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
     if(others.status!==0) throw new Error('cannot enumerate untracked files');
     const files=splitNames(others.stdout).filter(file=>!isGenerated(file));
@@ -1692,14 +1694,17 @@ export class Workspace {
   // What the bridge itself observed about one host check, and nothing more. The receipt identifies the candidate source: git's view of
   // the workspace (tracked files plus untracked files that are not ignored) for the install input, the check input and the tree after
   // the run, the diff against base, the changed paths and the definition source. `not_identified` states what it does not identify.
-  buildEvidence({input,spec,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,rawPost,postDiff,postDiffError,receipt,phase,output,outputTruncated,stops,detailArtifact,workerIgnored,evidenceMs,detailTruncated,blocker,restoredPaths=[],restoreError=null,writeScope='unrestricted',masked={paths:[],policyError:null}}) {
+  buildEvidence({input,spec,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,rawPost,postDiff,postDiffError,receipt,phase,output,outputTruncated,stops,detailArtifact,workerIgnored,evidenceMs,detailTruncated,blocker,restoredPaths=[],restoreError=null,writeScope='unrestricted',masked={paths:[],policyError:null},comparedBaseTree=baseTree,trust=TRUST.bridge}) {
     const inputSnap=checkInput||installInput||candidateInput,diffPaths=changed??inputDiff?.paths??[];
-    const differs=inputSnap.sha256&&baseTree?inputSnap.sha256!==baseTree:diffPaths.length>0?true:'unknown';
+    // A withheld file the checkout lacks is not a change: the candidate is compared with the base tree minus those paths.
+    const withheldLeftOut=comparedBaseTree!==baseTree?candidateInput?.omitted?.length??0:0;
+    const differs=inputSnap.sha256&&comparedBaseTree?inputSnap.sha256!==comparedBaseTree:diffPaths.length>0?true:'unknown';
     const mutated=inputSnap.sha256&&(rawPost??post).sha256?inputSnap.sha256!==(rawPost??post).sha256:null;
     const source=origin.from==='owner_config'?'owner_config':origin.from==='requester_declared'?'requester_declared':baseSpec&&JSON.stringify(baseSpec)===JSON.stringify(spec)?'base':'modified';
     const omissionsIn=inputDiff?.omissions??[],omissionsPost=postDiff?.omissions??[];
     const unverified=Object.entries(stops||{}).filter(([,x])=>!x?.verified).map(([phaseName,x])=>`${phaseName} (${x?.reason??'no stop record'})`);
-    const evidence={schema:3,output_redaction_version:1,execution:'host',trust:TRUST.bridge,repo:input.github_repo,base_sha:input.base_sha,base_tree_sha256:baseTree,
+    const evidence={schema:3,output_redaction_version:1,execution:'host',trust,repo:input.github_repo,base_sha:input.base_sha,base_tree_sha256:baseTree,
+      ...(comparedBaseTree!==baseTree?{compared_base_tree_sha256:comparedBaseTree,withheld_paths_left_out:withheldLeftOut}:{}),
       input_patch_sha256:input.input_patch?sha(input.input_patch):null,
       phase,input_phase:checkInput?'check':installInput?'install':'not_started',...(blocker?{blocker}:{}),
       input_tree_sha256:inputSnap.sha256,...(inputSnap.reason?{input_tree_unavailable:inputSnap.reason}:{}),
@@ -1718,18 +1723,20 @@ export class Workspace {
       source_observation:inputSnap.sha256&&post.sha256&&(!installInput||checkInput)?'observed':'unavailable',
       evidence_ms:evidenceMs,detail_artifact_id:detailArtifact?.artifact_id??null,...(detailTruncated?{detail_artifact_truncated:detailTruncated}:{}),worker_written_ignored_paths:preview(workerIgnored?.paths??[],PREVIEW_SHOWN),...(workerIgnored?.unavailable?{worker_written_ignored_paths_unavailable:workerIgnored.unavailable}:{}),runtime:runtimeVersions(),not_identified:NOT_IDENTIFIED};
     const short=h=>h?h.slice(0,12):'unavailable';
+    // Path names are worker-chosen data: quoted and cut, so a name never reads as part of the bridge's own sentence.
+    const names=list=>list.slice(0,10).map(name=>JSON.stringify(String(name).length>120?`${String(name).slice(0,120)}...`:String(name))).join(', ');
     evidence.observed=[
       phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='build'?spec.first_party_build?.argv:phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
-      installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${installChanged?.slice(0,10).join(', ')}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
+      installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${names(installChanged??[])}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
       `The envelope ended with exit code ${receipt.exit.code}${receipt.timedOut?' after the time limit':''}${receipt.cancelled?' after a cancel':''}. The output has sha256 ${short(evidence.output_sha256)}${outputTruncated?' and was cut at the output cap':''}.`,
       `The check definition (sha256 ${short(evidence.definition.sha256)}) came from ${source==='base'?'the base commit and is unchanged':source==='modified'?'the candidate source and differs from the base commit':'the owner configuration'}.`,
       masked.outputNote||'',
-      differs===true?`The candidate source differs from base${diffPaths.length?` in ${diffPaths.length} path(s): ${diffPaths.slice(0,10).join(', ')}`:''}.`:differs===false?'The candidate source has the same git tree as base.':'Whether the candidate source differs from base is unknown.',
+      differs===true?`The candidate source differs from base${diffPaths.length?` in ${diffPaths.length} path(s): ${names(diffPaths)}`:''}.`:differs===false?`The candidate source has the same git tree as base${withheldLeftOut?` without its ${withheldLeftOut} withheld file(s)`:''}.`:'Whether the candidate source differs from base is unknown.',
       omissionsIn.length||omissionsPost.length?`${omissionsIn.length+omissionsPost.length} untracked file(s) were left out of the diff${detailArtifact?(detailTruncated?`; artifact ${detailArtifact.artifact_id} holds a partial list`:`; the complete list is in artifact ${detailArtifact.artifact_id}`):''}.`:'',
       mutated?`The command changed the candidate source (git tree after the run ${short((rawPost??post).sha256)}).`:'',
-      restoredPaths.length?`The bridge restored ${restoredPaths.length} path(s) outside the job's writable scope (${writeScope==='output_paths'?'output_paths':'scope_paths and output_paths'}) to their pre-run state: ${restoredPaths.slice(0,10).join(', ')}.`:'',
+      restoredPaths.length?`The bridge restored ${restoredPaths.length} path(s) outside the job's writable scope (${writeScope==='output_paths'?'output_paths':'scope_paths and output_paths'}) to their pre-run state: ${names(restoredPaths)}.`:'',
       restoreError?`Restoring paths outside the writable scope reported: ${restoreError}. workspace_result and finish refuse (scope_violation) while such paths remain changed; the job is then stuck and the owner must cancel and resubmit it.`:'',
-      masked.paths.length?`${masked.paths.length} sensitive path(s) were masked (read as empty, not writable) inside the sandbox: ${masked.paths.slice(0,10).join(', ')}. A check that needs one of them fails.`:'',
+      masked.paths.length?`${masked.paths.length} sensitive path(s) were masked (read as empty, not writable) inside the sandbox: ${names(masked.paths)}. A check that needs one of them fails.`:'',
       `Not identified: ${NOT_IDENTIFIED}`,
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
@@ -1910,6 +1917,9 @@ export class Workspace {
       const preparationStarted=Date.now();
       let environment={state:'none',toolchain:null,preparedEnv:null};
       try {
+        // The companion refusal comes before any setup (v3 Amendment 3 item 2), and host dependency preparation is setup too.
+        // prepareEnvironment verifies it again and builds the receipt.
+        verifyCompanionBinding({approved:ownerAuthorization.spec?.companion??null,baseSha:input.base_sha,readBlob:name=>baseBlob(dir,input.base_sha,name)});
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
         environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
@@ -1965,18 +1975,29 @@ export class Workspace {
       // The host worktree did not receive the execution copy's writes. Do not
       // label host hashes as observations of that copy's phase/post-run tree.
       const post={sha256:null,reason:'private_execution_copy_not_exported'},rawPost=null;
-      const postDiff=preDiff,postDiffError=preDiffError;
-      const checkedDiff=postDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
-      let changed=null,installChanged=null,mutatedPaths=null;
+      // No post-run diff either: the post_run_* fields stay empty instead of repeating pre-run data. The check covers the pre-run diff.
+      const postDiff=null,postDiffError='private_execution_copy_not_exported';
+      const checkedDiff=preDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
+      let changed=null,installChanged=null,mutatedPaths=null,comparedBaseTree=baseTree;
       await timed(async()=>{
-        changed=await treePathsChanged(dir,scratch,commonDir,baseTree,inputSnap.sha256);
+        // The digest left out withheld files the checkout lacks: compare it with the base tree minus the same paths, so they are
+        // neither a change nor named in evidence the worker reads. Unknown (null) when git cannot build that tree.
+        if(baseTree&&firstSnap.omitted?.length) {
+          const env={...gitEnv(),GIT_INDEX_FILE:path.join(scratch,`base-index-${randomUUID()}`),GIT_OBJECT_DIRECTORY:path.join(scratch,'objects'),GIT_ALTERNATE_OBJECT_DIRECTORIES:path.join(commonDir,'objects')};
+          const read=await gitAsync2(dir,['read-tree',baseTree],env,60000);
+          const removed=read.status===0?await gitAsyncInput(dir,['update-index','--force-remove','-z','--stdin'],env,Buffer.from(firstSnap.omitted.join('\0')+'\0')):read;
+          const written=removed.status===0?await gitAsync2(dir,['write-tree'],env,60000):removed;
+          comparedBaseTree=written.status===0?written.stdout.trim():null;
+        }
+        changed=await treePathsChanged(dir,scratch,commonDir,comparedBaseTree,inputSnap.sha256);
         installChanged=installInput&&checkInput?await treePathsChanged(dir,scratch,commonDir,installInput.sha256,checkInput.sha256):null;
         mutatedPaths=await treePathsChanged(dir,scratch,commonDir,inputSnap.sha256,(rawPost??post).sha256);
       });
       assertCurrentAuthority();
       const artifact=this.saveArtifact(requestId,claimId,'check-output',output);
       const workerIgnored=this.readIgnoredWritten(requestId);
-      const restoredPaths=[],evidenceArgs={rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
+      // A worker's own run_check is observed by the bridge on the worker's tree; bridge_verified stays the token of the bridge's finish check.
+      const restoredPaths=[],evidenceArgs={comparedBaseTree,trust:initiatedByFinish?TRUST.bridge:'bridge_observed',rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
       const detail=boundedDetail({changed_paths:changed??inputDiff?.paths??[],input_diff_omissions:inputDiff?.omissions??[],post_run_diff_omissions:postDiff?.omissions??[],install_changed_paths:installChanged??[],tree_mutated_paths:mutatedPaths??[],restored_out_of_scope_paths:restoredPaths,masked_sensitive_paths:masked.paths});
       const detailArtifact=detail?this.saveArtifact(requestId,claimId,'check-evidence-detail',detail):null;
       const detailParsed=detail?JSON.parse(detail.toString('utf8')):null,detailTruncated=detailParsed&&!detailParsed.complete?detailParsed.truncated:null;
@@ -2345,7 +2366,9 @@ export class Workspace {
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
-      const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
+      // The diff the check started from is the diff_sha256 column, the one finish's covered() reads. A check with an install or build
+      // phase has no input_diff_sha256 in its evidence (its check phase began on the private copy), so the evidence only vetoes a match.
+      const matches=check.status!=='busy'&&diff.sha256!==null&&check.diff_sha256===diff.sha256&&(check.evidence?.input_diff_sha256??diff.sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^(?:diff_sha256=[a-f0-9]{64};)?(?:check_id=[^;]*;)?/,'')).slice(0,200),at}));
@@ -2358,7 +2381,7 @@ export class Workspace {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
-        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha)]);
+        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha),'--']);
         // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
         const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
         if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
