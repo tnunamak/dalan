@@ -37,6 +37,13 @@ try {
   assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['cargo', 'test', '--offline'], ['cargo', 'fetch', '--locked'], ['Cargo.toml', 'Cargo.lock']]);
   assert.deepEqual(detect({ 'Cargo.toml': '' }).setup.argv, ['cargo', 'fetch']);
 
+  c = detect({ 'Cargo.toml': '[workspace]\nmembers = ["crates/*", "tools/cli"]\n', 'crates/a/Cargo.toml': '', 'crates/b/Cargo.toml': '', 'tools/cli/Cargo.toml': '' });
+  assert.deepEqual(c.inputs, ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/b/Cargo.toml', 'tools/cli/Cargo.toml'], 'cargo workspace member manifests are inputs');
+  c = detect({ 'pom.xml': '<project><modules><module>api</module><module>web</module></modules></project>', 'api/pom.xml': '<project><modules><module>inner</module></modules></project>', 'api/inner/pom.xml': '', 'web/pom.xml': '' });
+  assert.deepEqual(c.inputs, ['pom.xml', 'api/pom.xml', 'api/inner/pom.xml', 'web/pom.xml'], 'maven module poms are inputs');
+  c = detect({ 'build.gradle': '', gradlew: '' });
+  assert.ok(c.setup.inputs.includes('gradlew'), 'relative setup argv[0] is an input');
+
   c = detect({ 'go.mod': '', 'go.sum': '' });
   assert.deepEqual([c.argv, c.setup, c.inputs], [['go', 'test', './...'], null, ['go.mod', 'go.sum']]);
 

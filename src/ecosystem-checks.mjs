@@ -10,8 +10,75 @@ const isDir = (dir, name) => { try { return fs.lstatSync(path.join(dir, name)).i
 const text = (dir, name) => { try { return isFile(dir, name) ? fs.readFileSync(path.join(dir, name), 'utf8').slice(0, 1048576) : ''; } catch { return ''; } };
 const present = (dir, names) => names.filter(name => isFile(dir, name));
 const rootFiles = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
-const result = (ecosystem, argv, setupArgv, inputs, note) =>
-  ({ ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs } : null, inputs, note });
+const MAX_INPUTS = 16; // the owner-check normalizer rejects more setup inputs than this
+const safeRel = rel => {
+  const clean = String(rel || '').trim().replace(/^\.\//, '').replace(/\/$/, '');
+  return clean && !clean.startsWith('/') && !clean.split('/').includes('..') ? clean : null;
+};
+// A repository-relative setup argv[0] (e.g. ./gradlew, ./scripts/bootstrap.sh) is itself an
+// input: editing it must not reuse a stale prepared environment.
+const result = (ecosystem, argv, setupArgv, inputs, note) => {
+  const declared = [...inputs];
+  const argv0 = setupArgv?.[0];
+  if (argv0 && argv0.includes('/') && !argv0.startsWith('/')) {
+    const rel = safeRel(argv0);
+    if (rel && !declared.includes(rel)) declared.push(rel);
+  }
+  const capped = declared.slice(0, MAX_INPUTS);
+  return { ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs: capped } : null, inputs: capped, note };
+};
+
+// Expand one workspace-member pattern (literal path or single-segment * / ? globs) to
+// existing member directories, sorted.
+function expandMember(dir, pattern) {
+  const rel = safeRel(pattern);
+  if (!rel) return [];
+  let dirs = [''];
+  for (const segment of rel.split('/')) {
+    const next = [];
+    for (const base of dirs) {
+      if (!/[*?]/.test(segment)) { next.push(base ? `${base}/${segment}` : segment); continue; }
+      const re = new RegExp(`^${segment.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')}$`);
+      for (const name of rootFiles(path.join(dir, base)).sort())
+        if (re.test(name) && isDir(dir, base ? `${base}/${name}` : name)) next.push(base ? `${base}/${name}` : name);
+    }
+    dirs = next;
+  }
+  return dirs;
+}
+
+function cargoMemberManifests(dir) {
+  const toml = text(dir, 'Cargo.toml');
+  const workspace = toml.match(/^\s*\[workspace\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m)?.[1] || '';
+  const list = key => {
+    const body = workspace.match(new RegExp(`^\\s*${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, 'm'))?.[1] || '';
+    return [...body.matchAll(/"([^"]+)"|'([^']+)'/g)].map(m => m[1] ?? m[2]);
+  };
+  const excluded = new Set(list('exclude').flatMap(pattern => expandMember(dir, pattern)));
+  const manifests = [];
+  for (const pattern of list('members'))
+    for (const member of expandMember(dir, pattern)) {
+      if (excluded.has(member)) continue;
+      const manifest = `${member}/Cargo.toml`;
+      if (isFile(dir, manifest) && !manifests.includes(manifest)) manifests.push(manifest);
+    }
+  return manifests;
+}
+
+function mavenModulePoms(dir) {
+  const poms = [];
+  const visit = rel => {
+    if (poms.includes(rel) || poms.length >= MAX_INPUTS || !isFile(dir, rel)) return;
+    poms.push(rel);
+    const base = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel);
+    for (const match of text(dir, rel).matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
+      const module = safeRel(match[1]);
+      if (module) visit(base ? `${base}/${module}/pom.xml` : `${module}/pom.xml`);
+    }
+  };
+  visit('pom.xml');
+  return poms;
+}
 
 function node(dir) {
   const spec = isFile(dir, 'package.json') ? detectFromFiles(dir, 'default') : null;
@@ -39,11 +106,12 @@ function python(dir) {
 
 function cargo(dir) {
   if (!isFile(dir, 'Cargo.toml')) return null;
-  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(isFile(dir, 'Cargo.lock') ? ['--locked'] : [])], present(dir, ['Cargo.toml', 'Cargo.lock']), null);
+  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(isFile(dir, 'Cargo.lock') ? ['--locked'] : [])],
+    ['Cargo.toml', ...cargoMemberManifests(dir), ...present(dir, ['Cargo.lock'])], null);
 }
 
 const golang = dir => isFile(dir, 'go.mod') ? result('go', ['go', 'test', './...'], null, present(dir, ['go.mod', 'go.sum']), 'the existing Go preparer downloads modules') : null;
-const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], ['pom.xml'], null) : null;
+const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], mavenModulePoms(dir), null) : null;
 
 function gradle(dir) {
   if (!(isFile(dir, 'build.gradle') || isFile(dir, 'build.gradle.kts')) || !isFile(dir, 'gradlew')) return null;
