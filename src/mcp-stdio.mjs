@@ -682,11 +682,20 @@ const handlers = {
     const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     if (value === undefined) return asResult(cliError(run, 'materialize', id));
-    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: value.decision?.push ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
-      : value.decision?.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
-      : publicationReasonHelp(value.decision?.reason, id, shellWord(args.dir)) } });
-    if (value.pr_url) return asResult({ value });
     const decision = value.decision ?? {};
+    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: decision.push
+      ? (decision.draft_pr && value.publication !== 'branch'
+        ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
+        : 'Call dalan_publish again with dry_run false to publish the branch' + ((value.branch ?? decision.branch) ? ' ' + (value.branch ?? decision.branch) : '') + '.')
+      : decision.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
+      : publicationReasonHelp(decision.reason, id, shellWord(args.dir)) } });
+    // A branch-only publication has no PR: the CLI deletes `published` and keeps the
+    // verified head, so that (or a kept `published`) is success, not "Not published".
+    if (value.pr_url || value.verified_head_sha || value.published) return asResult({ value: { ...value,
+      ...((value.branch ?? decision.branch) ? { branch: value.branch ?? decision.branch } : {}),
+      ...('draft_refused' in value ? { draft_refused: value.draft_refused } : {}),
+      ...('stale' in value ? { stale: value.stale } : {}),
+      ...('owner_narrowing' in value ? { owner_narrowing: value.owner_narrowing } : {}) } });
     const command = 'dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve';
     if (decision.needs_approval) return asResult({ isError: true, value: { code: 'owner_approval_required', request_id: id,
       error: 'The owner approves each pull request for ' + value.repo + '. Nothing was pushed.', fix: [command] } });
