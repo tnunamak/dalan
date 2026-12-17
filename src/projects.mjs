@@ -516,9 +516,10 @@ export function ownerCheck(repo, checkId) {
 // Network setup is owner-only authority: a repository's own check file never carries it, so normalizeCheck ignores the key.
 const SETUP_KEYS=['argv','inputs'];
 function normalizeSetup(setup,id) {
-  if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
-      !setupInputsOk(setup.inputs))
-    throw new Error(`invalid setup ${id}`);
+  if(!setup||typeof setup!=='object'||Array.isArray(setup)) throw new Error(`invalid setup ${id}`);
+  if(Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))) throw new Error(`invalid setup keys ${id}`);
+  if(!argvOk(setup.argv)) throw new Error(`invalid setup argv ${id}`);
+  if(!setupInputsOk(setup.inputs)) throw new Error(`invalid setup inputs ${id}`);
   return {argv:[...setup.argv],inputs:[...setup.inputs]};
 }
 
@@ -539,10 +540,17 @@ export function normalizeOwnerCheck(check, id) {
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['invalid no_tests_exit_code ', 'no_tests_exit_code'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
+      ['invalid setup argv ', 'setup.argv'], ['invalid setup keys ', 'setup keys'], ['invalid setup inputs ', 'setup.inputs'],
       ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
     // M-250: the setup inputs follow one strict rule (prepared-env setupInputsOk), so the error says the form it takes.
-    const detail = budget ? `${budget[1]}: ${budget[2]}` : setting === 'setup' ? 'review setup (inputs must be 1 to 16 distinct repository-relative paths written plainly, such as package-lock.json: no ./ prefix, no //, no . or .. segment)' : setting ? `review ${setting}` : 'review its command and limits';
+    // Split by cause so a bad argv or unknown key is not sent to fix valid inputs, and name every input rejection.
+    const detail = budget ? `${budget[1]}: ${budget[2]}` :
+      setting === 'setup.argv' ? 'review setup.argv (it must be a valid command argv)' :
+      setting === 'setup keys' ? 'review setup (only the argv and inputs keys are allowed)' :
+      setting === 'setup.inputs' ? 'review setup.inputs (inputs must be 1 to 16 distinct repository-relative paths written plainly, such as package-lock.json: no leading -, no backslash, no trailing /, no absolute path, no ./ prefix, no //, no . or .. segment)' :
+      setting === 'setup' ? 'review setup (it must be an object with only argv and inputs keys)' :
+      setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
     throw Object.assign(new Error(`owner_check_invalid: check ${name} is invalid; ${detail} in owner configuration`), {code:'owner_check_invalid'});
   }
