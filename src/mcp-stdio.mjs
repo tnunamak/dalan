@@ -101,7 +101,8 @@ export const TOOLS = [
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
-      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
+      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' },
+      worker_push: { type: 'boolean', description: 'Ask for worker push for this implementation job (the same as dalan submit --worker-push). If the worker\'s push setting is on and the repository is on its allowlist, the worker may also push its own branch and open a draft pull request under its own access; Dalan labels it worker_published. Left out, the job returns a sealed patch only.' } } },
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
@@ -562,7 +563,8 @@ const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
-    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])]);
+    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
+    ...(args.worker_push === true ? ['--worker-push'] : [])]);
 };
 
 const handlers = {

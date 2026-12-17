@@ -4,7 +4,7 @@ import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
-import { resolveRequesterRoute } from './requester-route.mjs';
+import { resolveRequesterRoute, ROUTE_UNLABELLED } from './requester-route.mjs';
 import { publicationRequestOf } from './publication-operations.mjs';
 import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
@@ -3113,8 +3113,11 @@ const adminServer=http.createServer(async(req,res)=>{
       // workers.json has no standing scope yet, so its deny-by-default repository policy stays a refusal.
       const operatorPresented=(()=>{try{adminOperator(req);return true;}catch{return false;}})();
       // v3 Amendment 12 item 3a: the ask for worker push is checked here, before any guidance exists and before anything is stored.
+      // The owner asks for an owner job with the operator key or with this home's owner proof: a signed CLI or MCP stdio entry
+      // header, or an owner token derived from the home secret. Anyone else asks as the requester of its own job.
       const workerPushWanted=parseWorkerPushAsk(body.worker_push);
-      const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented),
+      const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerPresented(body.assignment.request_id,owner,body.subagent_id);
+      const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
         stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       if(requesterScope) {
@@ -3745,6 +3748,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
       return json(res,200,{relationship:store.setPublishGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
+    }
+    // v3 Amendment 12 item 2: the owner's grant that lets this requester's jobs ask a worker to push under its own access.
+    if(url.pathname==='/relationships/worker-push'&&req.method==='POST') {
+      adminOperator(req);
+      return json(res,200,{relationship:store.setWorkerPushGrant(str(body.relationship_id,'relationship_id',128),parsePublishGrant(body.grant===undefined?null:body.grant))});
     }
     if(url.pathname==='/relationships/end'&&req.method==='POST') {
       adminOperator(req);
