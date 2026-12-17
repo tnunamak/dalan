@@ -5994,15 +5994,17 @@ export class Store {
   w1WithOrderAdmit(admit,run) { const before=this.w1OrderAdmit; this.w1OrderAdmit=admit; try { return run(); } finally { this.w1OrderAdmit=before; } }
   w1PullGateInTransaction(a,worker,route={}) {
     const execution=a.execution, key=this.w1PullDomain(worker,execution), takeover=route.requeuedId===a.request_id;
-    const admit=this.w1OrderAdmit??(takeover?this.policyAdmit:null);
+    // M-107 (v3 line 210): a queued child whose order was already acquired (its lease ended and it was
+    // requeued at the tail) is a fresh grant, chosen like a takeover; policyAdmit is its admission check.
+    const requeued=!takeover&&a.status==='queued'&&this.pullQueue.row(a.request_id)?.child_request_id===a.request_id;
+    const admit=this.w1OrderAdmit??(takeover||requeued?this.policyAdmit:null);
     const one=id=>{ const c=this.pullQueue.w1Order(id,worker); return c&&c.execution===execution?c:null; };
     const selectable=c=>this.pullQueue.w1OrderSelectable(c,worker,admit);
     // W1-08 (v3 W1.1 lines 191, 193; Muse f4d3f1e2 P3-3): a takeover or rotation of a child whose order was already acquired is a new
     // authorized attempt. W1 v3-silent ruling: it is chosen in the pull domain its order was acquired through, as a new tail entrant
     // (its row is requeued by w1RequeuedChoice, which gave it the tail sequence), so it never jumps an older queued order.
-    const self=takeover&&admit?{request_id:a.request_id,priority:a.priority,service_sequence:a.service_sequence,target_worker:worker,execution,required_capabilities:null,work_order:true}:null;
-    // Outside an order acquisition (no admission check in hand), or for a child whose order was already acquired, the
-    // order's own rules decide, as before.
+    const self=(takeover||requeued)&&admit?{request_id:a.request_id,priority:a.priority,service_sequence:a.service_sequence,target_worker:worker,execution,required_capabilities:null,work_order:true}:null;
+    // Outside an order acquisition with no admission check in hand, the order's own rules decide, as before.
     const requested=self??(admit&&one(a.request_id));
     if(!requested||(!self&&!selectable(requested)))return null;
     const pointer=this.w1Pointer(key);
@@ -6168,7 +6170,9 @@ export class Store {
       }
       return domains.get(key);
     };
-    for(const row of this.db.prepare("SELECT target_worker,execution,required_capabilities,count(*) n,min(service_sequence) head FROM assignments WHERE status='queued' AND cancelled_at IS NULL GROUP BY target_worker,execution,required_capabilities").all()) {
+    // M-237 (Amendment 6 item 2): protocol jobs count in their own domain; a pull child is chosen among
+    // its orders, so it is not queued work of the ordinary domain.
+    for(const row of this.db.prepare("SELECT target_worker,execution,required_capabilities,EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id) protocol_job,count(*) n,min(service_sequence) head FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND NOT EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=assignments.request_id) GROUP BY target_worker,execution,required_capabilities,protocol_job").all()) {
       const d=this.w1DomainOf(row), entry=add(d.key);
       entry.execution=d.execution; entry.queued+=row.n;
       entry.head_service_sequence=entry.head_service_sequence===null?row.head:Math.min(entry.head_service_sequence,row.head);

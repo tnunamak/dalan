@@ -463,3 +463,24 @@ test('M-492: during a discovery pass the offer lists the row whose claim continu
   assert.equal(claim(store, 'T').request_id, 'T');
   assert.deepEqual(offered(store), ['U']);
 });
+
+// M-237: protocol jobs have their own profile, FIFO and ring (Amendment 6 item 2), so allocation
+// status must count them in the protocol domain, not the ordinary one.
+test('allocation status counts protocol jobs in their own domain', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick();
+  for (const id of ['P1', 'P2']) {
+    store.submit({ schema_version: 1, request_id: id, brief: `Protocol ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only',
+      protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } },
+      { mode: 'none' }, null, 'owner', false, null, 'normal');
+    tick();
+  }
+  const base = store.db.prepare("SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id='H1'").get();
+  const domains = store.w1AllocationStatus().domains;
+  const ordinary = domains.find(d => d.profile === w1Domain({ ...base, protocol_job: 0 }).profile);
+  const protocol = domains.find(d => d.profile === w1Domain({ ...base, protocol_job: 1 }).profile);
+  assert.equal(ordinary?.queued, 1, 'the ordinary domain counts only the ordinary job');
+  assert.equal(protocol?.queued, 2, 'the protocol domain counts both protocol jobs');
+  assert.equal(protocol?.discovery.queued ?? protocol?.queued, 2);
+});

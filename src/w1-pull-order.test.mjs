@@ -28,7 +28,7 @@ function fixture(t, more = {}) {
   const file = path.join(root, 'store.db');
   let now = start;
   const workers = profile();
-  const store = new Store(file, { workers, destinationProfile: () => workers, now: () => now, capacity: 10, ...more });
+  const store = new Store(file, { workers, destinationProfile: () => workers, now: () => now, capacity: 10, admitPolicyWorker: admit, ...more });
   t.after(() => { if (store.db.isOpen) store.db.close(); rmSync(root, { recursive: true, force: true }); });
   // An order names its reader as a product order does (v3 lines 35, 178); a test of a reader-less order passes null.
   const order = (id, priority = 'normal', allowed = ['alpha', 'beta'], consumer = 'owner-digest') => {
@@ -292,4 +292,41 @@ test('M-501: page one lists the chooser\'s next order even when it lies beyond t
   const take = id => { const granted = f.acquire(id); f.store.transaction(() => f.store.cancelInTransaction(id, 'fixture frees the lane')); return granted; };
   for (const [i, id] of ids.entries()) assert.ok(take(id).claim_id, `listed ${id} is granted after ${i} earlier grants`);
   assert.deepEqual(ids.slice(0, 4), ['req_bg_turn', 'req_h001', 'req_h002', 'req_h003'], 'the following orders are in chooser order');
+});
+
+// M-107: a child whose lease ended and was requeued is a fresh grant: it passes the pull-domain
+// chooser as a tail entrant, so it cannot jump an older queued order, and its grant commits the pointer.
+test('a requeued acquired child does not jump an older queued order', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  f.order('req_child_requeued');
+  assert.ok(f.store.pullQueue.acquire('req_child_requeued', { worker: 'alpha', subject: 'alpha', connectionId: null, claimant: 'alpha', acquisitionId: 'acq-child-first', capacity: 10, preflight: null, admit, leaseMs: 1000 }).claim_id);
+  f.order('req_order_waiting'); // queued before the child is requeued, so older than its tail sequence
+  f.tick(2000); // the child's short lease ends; the fence requeues it at the tail
+  f.store.abandon('req_child_requeued', { actor: 'system', reason: 'lease_expired' });
+  assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='req_child_requeued'").get().status, 'queued');
+  assert.ok(f.childSequence('req_child_requeued') > f.sequence('req_order_waiting'), 'requeue gave the child a tail sequence');
+  const pointer = () => f.store.db.prepare('SELECT next_index,generation FROM w1_domain_pointer WHERE domain=?').get(f.store.w1PullDomain('alpha', 'worker'));
+  const before = pointer();
+  const refused = f.refusal(() => f.store.claim('req_child_requeued', 'alpha', 'alpha', 10, null, 'alpha', 'acq-requeued-child'));
+  assert.equal(refused.error, 'allocation_order');
+  assert.equal(refused.head_request_id, 'req_order_waiting');
+  assert.equal(f.store.db.prepare("SELECT status FROM assignments WHERE request_id='req_child_requeued'").get().status, 'queued', 'a refused regrant changes nothing');
+  assert.deepEqual(pointer(), before, 'a refusal does not move the pointer');
+  assert.ok(f.acquire('req_order_waiting').claim_id, 'the older order is served first');
+  const granted = f.store.claim('req_child_requeued', 'alpha', 'alpha', 10, null, 'alpha', 'acq-requeued-child-2');
+  assert.ok(granted.claim_id, 'once nothing older waits, the requeued child is granted');
+  assert.equal(pointer().generation, before.generation + 2, 'both grants commit the pull-domain pointer');
+});
+
+// M-237 (pull half): allocation status must not count a queued pull child in the ordinary domain.
+test('allocation status excludes a queued pull child from the ordinary domain', t => {
+  withW1(t, true);
+  const f = fixture(t);
+  f.order('req_child_status');
+  assert.ok(f.acquire('req_child_status').claim_id);
+  f.store.abandon('req_child_status', { actor: 'system', reason: 'lease_expired' });
+  f.job('req_ordinary_status');
+  const domains = f.store.w1AllocationStatus().domains.filter(d => d.pool === 'alpha');
+  assert.equal(domains.reduce((n, d) => n + d.queued, 0), 1, 'only the ordinary job is counted as queued');
 });
