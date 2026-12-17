@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { assignmentInput, validRepo } from './assignment-input.mjs';
 import { normalizeCompanion } from './check-companions.mjs';
+import { setupInputsOk } from './prepared-env.mjs';
 
 export { assignmentInput };
 
@@ -473,10 +474,10 @@ export function ownerCheck(repo, checkId) {
 }
 
 // Network setup is owner-only authority: a repository's own check file never carries it, so normalizeCheck ignores the key.
-const SETUP_KEYS=['argv','inputs'], MAX_SETUP_INPUTS=16;
+const SETUP_KEYS=['argv','inputs'];
 function normalizeSetup(setup,id) {
   if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
-      !Array.isArray(setup.inputs)||!setup.inputs.length||setup.inputs.length>MAX_SETUP_INPUTS||!setup.inputs.every(p=>relPath(p)&&!p.startsWith('-'))||new Set(setup.inputs).size!==setup.inputs.length)
+      !setupInputsOk(setup.inputs))
     throw new Error(`invalid setup ${id}`);
   return {argv:setup.argv,inputs:[...setup.inputs]};
 }
@@ -484,6 +485,8 @@ function normalizeSetup(setup,id) {
 export function normalizeOwnerCheck(check, id) {
   try {
     const companion=normalizeCompanion(check.companion);
+    // A setup prepares the environment; the obsolete install command beside it would run as well, and owner verification refuses it.
+    if(check.setup!==undefined&&check.install_argv!=null) throw new Error(`invalid install ${id}`);
     const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};

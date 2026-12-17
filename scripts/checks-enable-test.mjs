@@ -165,5 +165,47 @@ try {
   r = run(['checks', 'disable', 'o/cli']);
   assert.match(r.stdout, /disabled o\/cli: default; removed check entries: default/);
   assert.deepEqual(JSON.parse(fs.readFileSync(files.checks, 'utf8')), {});
+
+  // M-051: a Node repository's enabled check carries no install command, so the owner plan can run it; the prepared npm or
+  // pnpm tree supplies the dependencies. A Node layout the preparer cannot supply is refused, not written as a dead check.
+  const nodeRepo = fs.mkdtempSync(path.join(home, 'node-'));
+  fs.writeFileSync(path.join(nodeRepo, 'package.json'), JSON.stringify({ name: 'x', scripts: { test: 'node --test' }, dependencies: { left: '1.0.0' } }));
+  fs.writeFileSync(path.join(nodeRepo, 'package-lock.json'), JSON.stringify({ name: 'x', lockfileVersion: 3, packages: {} }));
+  const nodePlan = planEnable({ repo: 'o/node', dir: nodeRepo });
+  assert.equal(nodePlan.ecosystem, 'node');
+  assert.equal('install_argv' in nodePlan.entry, false);
+  assert.equal(nodePlan.spec.install_argv ?? null, null);
+  const yarnRepo = fs.mkdtempSync(path.join(home, 'yarn-'));
+  fs.writeFileSync(path.join(yarnRepo, 'package.json'), JSON.stringify({ name: 'y', packageManager: 'yarn@1.22.0', scripts: { test: 'node --test' }, dependencies: { left: '1.0.0' } }));
+  fs.writeFileSync(path.join(yarnRepo, 'yarn.lock'), '');
+  assert.throws(() => planEnable({ repo: 'o/yarn', dir: yarnRepo }), error => error.code === 'no_default_check' && /package-lock\.json or pnpm-lock\.yaml/.test(error.message));
+  // An owner entry may not carry both a setup and the obsolete install command.
+  assert.throws(() => normalizeOwnerCheck({ argv: ['pytest'], install_argv: ['npm', 'ci'], setup: { argv: ['uv', 'sync'], inputs: ['uv.lock'] } }, 'default'),
+    /owner_check_invalid: .*review install_argv/);
+
+  // M-250: the owner-config reader and the run-time setup reader accept and refuse the same setup inputs.
+  const { normalizeSetup: runtimeSetup } = await import('../src/prepared-env.mjs');
+  const loads = inputs => { try { normalizeOwnerCheck({ argv: ['pytest'], setup: { argv: ['uv', 'sync'], inputs } }, 'default'); return true; } catch { return false; } };
+  const runs = inputs => { try { runtimeSetup({ argv: ['uv', 'sync'], inputs }); return true; } catch { return false; } };
+  for (const inputs of [['./uv.lock'], ['a//uv.lock'], ['a/./uv.lock'], ['a/../uv.lock'], ['-uv.lock'], ['a\\uv.lock'], ['uv.lock', 'uv.lock'], ['/uv.lock'], ['../uv.lock']])
+    assert.deepEqual([loads(inputs), runs(inputs)], [false, false], JSON.stringify(inputs));
+  for (const inputs of [['uv.lock'], ['sub/uv.lock', 'pyproject.toml']]) assert.deepEqual([loads(inputs), runs(inputs)], [true, true], JSON.stringify(inputs));
+
+  // M-251: the allowlist is written before checks.json, so a failed allowlist write leaves no plan naming a refused check.
+  const lockedDir = fs.mkdtempSync(path.join(home, 'locked-'));
+  fs.chmodSync(lockedDir, 0o500);
+  const before = fs.readFileSync(files.checks, 'utf8');
+  assert.throws(() => applyEnable(planEnable({ repo: 'o/half', checkId: 'unit', argv: ['make', 'test'] }), { checks: files.checks, allowlist: path.join(lockedDir, 'allowlist.json') }));
+  assert.equal(fs.readFileSync(files.checks, 'utf8'), before);
+  fs.chmodSync(lockedDir, 0o700);
+
+  // M-067: disable refuses to drop a check an owner-written plan still names; the plan would then freeze nothing on every job.
+  applyEnable(planEnable({ repo: 'o/owned', checkId: 'unit', argv: ['make', 'test'] }), files);
+  const owned = JSON.parse(fs.readFileSync(files.checks, 'utf8'));
+  owned['o/owned'].verification_plan = { id: 'mine', version: 1, checks: ['unit'] };
+  fs.writeFileSync(files.checks, JSON.stringify(owned), { mode: 0o600 });
+  const allowBefore = fs.readFileSync(files.allowlist, 'utf8'), checksBefore = fs.readFileSync(files.checks, 'utf8');
+  assert.throws(() => applyDisable({ repo: 'o/owned', checkId: 'unit' }, files), error => error.code === 'check_in_owner_plan' && /verification_plan "mine"/.test(error.message));
+  assert.deepEqual([fs.readFileSync(files.allowlist, 'utf8'), fs.readFileSync(files.checks, 'utf8')], [allowBefore, checksBefore]);
   console.log('checks-enable: ok');
 } finally { fs.rmSync(home, { recursive: true, force: true }); }

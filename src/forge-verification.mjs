@@ -136,6 +136,7 @@ const FIXES = {
   bridge_verification_not_recorded: [publish, hostPlan],
   owner_plan_empty: ['The owner verification_plan for {repo} lists no checks; add check IDs to it.', publish],
   owner_plan_invalid: ['The owner verification_plan for {repo} is invalid; fix it in checks.json.', publish],
+  owner_verification_config_unavailable: ['The owner\'s checks.json could not be read when this job was submitted, so no check plan was frozen for it; make the file readable (owner-only, mode 0600), then resubmit.', publish],
   grant_ended_before_finish: ['This result arrived after the job\'s deadline. The bridge kept the report and its change as a sealed patch, but applied and checked nothing.', publish],
   host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
   worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],

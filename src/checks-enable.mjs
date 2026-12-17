@@ -72,9 +72,12 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
   const setupInputs = inputs ?? (setup && !Array.isArray(setup) ? setup.inputs : undefined) ?? (argv ? detected?.inputs : base?.inputs) ?? [];
   // A prepared environment is keyed by the files setup reads; with none, any change to them would reuse a stale environment.
   if (setupArgv && !setupInputs.length) throw refuse('invalid_check', 'setup needs --inputs: the manifest and lock files it reads, comma separated (for example pyproject.toml,uv.lock)');
+  // A Node check gets its dependencies from the prepared npm or pnpm tree, never an install command: owner verification refuses
+  // any check with install_argv (v3:646). Only package-lock.json and pnpm-lock.yaml have a preparer, so other layouts are refused.
+  if (base?.install_argv && !(base.install_argv.includes('ci') || base.install_argv[0] === 'pnpm'))
+    throw refuse('no_default_check', 'Dalan prepares Node dependencies only from package-lock.json or pnpm-lock.yaml; commit one, or pass --argv JSON (and --setup JSON) to name the command');
   const entry = {
     argv: argv ?? base.argv,
-    ...(base?.install_argv ? { install_argv: base.install_argv } : {}),
     ...(setupArgv ? { setup: { argv: setupArgv, inputs: setupInputs } } : {}),
     ...(companion ? { companion } : {}),
     timeout_ms: 1200000, output_bytes: 262144, host_budget: { ...DEFAULT_HOST_BUDGET },
@@ -153,8 +156,9 @@ export function applyEnable(plan, files) {
   const next = { ...current, [plan.repo]: withPlan({ ...repoEntry, checks: { ...(repoEntry.checks ?? {}), [plan.check_id]: plan.entry } }, verification) };
   const pairs = readAllowlistPairs(files.allowlist);
   const pairsNext = pairs.some(p => p.repo === plan.repo && p.check_id === plan.check_id) ? pairs : [...pairs, { repo: plan.repo, check_id: plan.check_id }];
-  const checks = backupThenWrite(files.checks, json(next));
+  // The allowlist first: a pair with no entry is inert, but a plan naming a check the host refuses fails every job (check_not_allowlisted).
   const allowlist = writeAllowlist(files.allowlist, pairsNext);
+  const checks = backupThenWrite(files.checks, json(next));
   return { checks, allowlist, already_enabled: !checks.changed && !allowlist.changed,
     verification_plan: verification?.id === ENABLE_PLAN_ID ? 'written' : 'owner_plan_kept' };
 }
@@ -171,6 +175,13 @@ export function applyDisable({ repo, checkId }, files) {
     if (check_id === 'default' && kept.some(p => p.repo === repo && p.check_id === 'named')) continue;
     if (Object.hasOwn(entries, check_id)) { delete entries[check_id]; dropped.push(check_id); }
   }
+  // A plan the owner wrote is never changed here; dropping a check it names would leave every later job with no frozen plan.
+  const ownerPlan = current[repo]?.verification_plan;
+  if (ownerPlan && ownerPlan.id !== ENABLE_PLAN_ID) {
+    const named = [...(Array.isArray(ownerPlan.checks) ? ownerPlan.checks : []), ...(Array.isArray(ownerPlan.acceptance_checks) ? ownerPlan.acceptance_checks : [])];
+    const still = dropped.filter(id => named.includes(id));
+    if (still.length) throw refuse('check_in_owner_plan', `the verification_plan ${JSON.stringify(String(ownerPlan.id))} for ${repo} still names ${still.join(', ')}; remove it from that plan in ${files.checks} first`);
+  }
   const next = { ...current };
   if (dropped.length) {
     const { checks: _gone, ...rest } = next[repo];
@@ -180,8 +191,9 @@ export function applyDisable({ repo, checkId }, files) {
     else if (Object.keys(remaining).length) next[repo] = remaining;
     else delete next[repo];
   }
-  if (removed.length) writeAllowlist(files.allowlist, kept);
+  // checks.json first, so the plan stops naming a check before its pair is removed (the reverse of enable).
   if (dropped.length) backupThenWrite(files.checks, json(next));
+  if (removed.length) writeAllowlist(files.allowlist, kept);
   return { repo, removed_pairs: removed.map(p => p.check_id), removed_entries: dropped };
 }
 

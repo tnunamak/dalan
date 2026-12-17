@@ -143,6 +143,9 @@ function resultOutcome({ legacyOutcome, hasCandidate, noChange }) {
 
 function normalizePlan(plan) {
   if (plan == null) return { reason: 'owner_plan_not_recorded', plan: null, checks: [] };
+  // Admission could not read or validate the owner's plan and froze only that reason: name it, never "no plan" (v3:48).
+  if (Object.hasOwn(plan, 'plan_unavailable')) return { reason: plan.plan_unavailable === 'owner_verification_config_unavailable'
+    ? 'owner_verification_config_unavailable' : 'owner_plan_invalid', plan: null, checks: [] };
   if (!id(plan.id) || !version(plan.version) || !Array.isArray(plan.checks) ||
       !Array.from(plan.checks).every(id) || new Set(plan.checks).size !== plan.checks.length) {
     return { reason: 'owner_plan_invalid', plan: null, checks: [] };

@@ -338,3 +338,19 @@ test('dalan get shows the test count, toolchain and candidate of each check', as
   const bare = await verifyFixture();
   assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /test count unavailable \(no test summary printed\)/);
 });
+
+test('an owner plan admission could not read or validate is named in the result, never reported as absent', async () => {
+  const { evaluateFrozenAdmission } = await import('../src/delegated-frozen-requirements.mjs');
+  const job = { schema_version: 1, request_id: 'r', brief: 'b', execution_scope: 'implementation', expected_output: 'x',
+    inputs: [{ github_repo: 'o/r', base_sha: 'b'.repeat(40) }] };
+  const unreadable = evaluateFrozenAdmission(job, { execution: 'host', readConfig: () => { throw new Error('EACCES'); } });
+  assert.deepEqual(unreadable, { repo: 'o/r', plan_unavailable: 'owner_verification_config_unavailable' });
+  // A plan that names a check checks.json no longer has (a disabled check) is invalid, not missing.
+  const invalid = evaluateFrozenAdmission(job, { execution: 'host', readConfig: () => ({ 'o/r': { verification_plan: { id: 'mine', version: 1, checks: ['gone'] } } }) });
+  assert.deepEqual(invalid, { repo: 'o/r', plan_unavailable: 'owner_plan_invalid' });
+  for (const marker of [unreadable, invalid]) {
+    const { verification } = deriveResultFields({ ...input, plan: marker, bridgeChecks: [] });
+    assert.deepEqual(verification, { state: 'not_run', reason: marker.plan_unavailable, plan: null, checks: [], acceptance: [] });
+  }
+  assert.equal(deriveResultFields({ ...input, plan: null, bridgeChecks: [] }).verification.reason, 'owner_plan_not_recorded');
+});
