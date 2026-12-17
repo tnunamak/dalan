@@ -729,6 +729,17 @@ test('prune leaves the empty lock directory of a preparation that is still fetch
   assert(fs.existsSync(fetching), 'a lock directory the publisher just created survives, so its rename can still land');
   assert(!fs.existsSync(idle), 'one that stayed empty for two days is removed');
 });
+test('prune leaves an old empty lock directory while a live stage may publish into it', () => {
+  const now = Date.now(), { base } = fakeStore('prune-live-stage', [10 * D], now);
+  const target = path.join(base, 'a'.repeat(64)); fs.mkdirSync(target, { mode: 0o700 });
+  fs.utimesSync(target, new Date(now - 2 * D), new Date(now - 2 * D)); // predates the preparation; its recursive mkdir does not refresh mtime
+  const stage = path.join(base, '.stage-123-live'); fs.mkdirSync(stage, { mode: 0o700 });
+  pruneNodeStore({ cacheDir: base, keep: 4, now });
+  assert(fs.existsSync(target), 'a live stage may publish into the old empty lock directory, so prune leaves it');
+  fs.rmSync(stage, { recursive: true, force: true });
+  pruneNodeStore({ cacheDir: base, keep: 4, now });
+  assert(!fs.existsSync(target), 'with no live stage the stale empty lock directory is removed');
+});
 test('prune ranks by last use: an entry a check resolved lately outlives newer idle ones', () => {
   const now = Date.now(), { base, entries } = fakeStore('prune-last-use', [20 * D, 15 * D, 14 * D, 13 * D], now); // entries 1..3 are newer than 0
   markUsed(entries[0], now); // a check resolved the oldest entry just now
