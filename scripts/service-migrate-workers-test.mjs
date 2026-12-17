@@ -251,7 +251,7 @@ try {
   }
   const invalidJson = capacitySource('invalidjson', {});
   fs.writeFileSync(path.join(path.dirname(invalidJson), 'limits.json'), '{');
-  assert.throws(() => migrateWorkers({ home: path.join(root, 'invalid-json-new'), sources: [invalidJson] }), SyntaxError);
+  assert.throws(() => migrateWorkers({ home: path.join(root, 'invalid-json-new'), sources: [invalidJson] }), /invalid limits policy JSON/);
   const invalidMode = capacitySource('invalidmode', { max_claimed_outer_assignments: 8 });
   fs.chmodSync(path.join(path.dirname(invalidMode), 'limits.json'), 0o644);
   assert.throws(() => migrateWorkers({ home: path.join(root, 'invalid-mode-new'), sources: [invalidMode] }), /mode 0600/);
@@ -341,5 +341,24 @@ try {
   assert.deepEqual(loadOwnerWorkers(imported.workers_file).repoPolicy('dot').repos, ['acme/legacy']);
   assert.deepEqual(fs.readFileSync(path.join(root, 'workers-repos.json')), legacyBefore);
   assert.equal(fs.existsSync(legacy), false);
+  // R-096: a source that declared no max_jobs declares no route-width bound; the migrated worker must not gain max_jobs: 1.
+  {
+    const handoff = (name, finish_handoff) => {
+      const source = path.join(root, 'handoff-' + name + '.json');
+      save(source, { workers: { dot: { repos: [], finish_handoff } } });
+      const migrated = migrateWorkers({ home: path.join(root, 'handoff-' + name + '-new'), sources: [source] });
+      const written = JSON.parse(fs.readFileSync(migrated.workers_file, 'utf8')).workers.dot.finish_handoff;
+      const parsed = loadWorkers(migrated.workers_file, { builtin: true, auditGrants: true }).workers.get('dot').finishHandoff;
+      return { written, parsed };
+    };
+    for (const [name, value] of [['true', true], ['wait-only', { wait_ms: 5000 }]]) {
+      const { written, parsed } = handoff(name, value);
+      assert.equal(Object.hasOwn(written, 'max_jobs'), false, name + ': no max_jobs is written when the source declared none');
+      assert.equal(parsed.declaredMaxJobs, undefined, name + ': the new home declares no route-width bound');
+    }
+    const explicit = handoff('explicit', { wait_ms: 0, max_jobs: 4, lease: 'working' });
+    assert.equal(explicit.written.max_jobs, 4);
+    assert.equal(explicit.parsed.declaredMaxJobs, 4, 'an explicit max_jobs still migrates as a declared bound');
+  }
   console.log('PASS migration preserves worker policy and audited workspace flags; re-enrolment manifest omits credentials, encrypted records and old approval authority; sources unchanged');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

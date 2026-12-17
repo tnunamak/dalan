@@ -289,6 +289,9 @@ try {
     const cli = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'dalan.mjs'), 'materialize', 'refuse_cli_flags_1', '--require-draft', '--branch-only'], { encoding: 'utf8', env: { ...process.env, DALAN_URL: 'http://127.0.0.1:9' } });
     assert.notEqual(cli.status, 0); assert.match(cli.stderr + cli.stdout, /\[--require-draft \| --branch-only\]/, 'the two flags are one choice');
   }
+  // R-089: the two earlier-publication refusals name their fix in the CLI "Not published:" line, as publish-pr.md promises.
+  assert.match(publicationReasonHelp('earlier_publication_unresolved', 'refuse_earlier_1'), /Fix: .*dalan publication resolve.*--new-operation/);
+  assert.match(publicationReasonHelp('earlier_publication_differs', 'refuse_earlier_1'), /Fix: .*--new-operation/);
   // W3-09: publish only what the requester declared at admission.
   await returned(makeRow('refuse_intent_1', regular, { publication: null }), regular, 'publication_intent_not_declared');
   assert.match(publicationReasonHelp('publication_intent_not_declared', 'refuse_intent_1'), /dalan submit --publication branch \(or draft\), or with "publication": "branch" \(or "draft"\) in the assignment or the dalan_submit tool/);

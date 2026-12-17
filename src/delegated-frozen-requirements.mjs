@@ -91,9 +91,12 @@ export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
 }
 // pure: {publication?, base_ref?, base_advance}. `baseAdvance` is the owner's choice for this repository at this moment
 // (steward.json), or undefined when the owner chose nothing; then v3:595's displayed default applies.
-export function freezePublication(assignment,{baseAdvance}={}) {
+// `ownerPrBase` (R-084, v3:577): a branch/draft job that named no branch was admitted on the owner's enrolled binding, so that
+// binding is frozen with the job as its target; materialize and dalan_publish read it from the job, never from steward.json later.
+export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const publication=publicationIntent(assignment);
-  const baseRef=pinnedBaseRef(assignment);
+  const owned=(publication==='branch'||publication==='draft')&&typeof ownerPrBase==='string'&&validPrBase(ownerPrBase)?ownerPrBase:undefined;
+  const baseRef=pinnedBaseRef(assignment)??owned;
   const advance=baseAdvance??DEFAULT_BASE_ADVANCE;
   if(!BASE_ADVANCE.includes(advance)) throw refuse('invalid_base_advance','base_advance must be allow_same_ref, archive_only or refuse.');
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),base_advance:advance};

@@ -17,11 +17,20 @@ export function setupAdmissionAccuracy(db) {
   const existing = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
   if (!existing) { db.exec(EVIDENCE_TABLE('submit_admission_evidence')); return; }
   if (!/REFERENCES|CHECK\s*\(\s*start/i.test(existing.sql ?? '')) return;
-  // Migrate a pre-fix table in place, keeping every recorded forecast.
-  db.exec(`${EVIDENCE_TABLE('submit_admission_evidence_next')};
-    INSERT INTO submit_admission_evidence_next SELECT request_id,at,start,queued_start_p50_ms FROM submit_admission_evidence;
-    DROP TABLE submit_admission_evidence;
-    ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence;`);
+  // Migrate a pre-fix table in place, keeping every recorded forecast. One savepoint (R-099): a crash or error between the steps leaves
+  // the old table untouched, and a leftover _next table from an earlier attempt is dropped first, so the bridge always starts.
+  db.exec('SAVEPOINT admission_evidence_rebuild');
+  try {
+    db.exec(`DROP TABLE IF EXISTS submit_admission_evidence_next;
+      ${EVIDENCE_TABLE('submit_admission_evidence_next')};
+      INSERT INTO submit_admission_evidence_next SELECT request_id,at,start,queued_start_p50_ms FROM submit_admission_evidence;
+      DROP TABLE submit_admission_evidence;
+      ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence;`);
+  } catch (error) {
+    db.exec('ROLLBACK TO admission_evidence_rebuild; RELEASE admission_evidence_rebuild');
+    throw error;
+  }
+  db.exec('RELEASE admission_evidence_rebuild');
 }
 
 export function recordSubmitAdmission(db, requestId, forecast) {

@@ -119,7 +119,9 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
         ...(worker.autoImplementation ? { auto_implementation: true } : {}),
         ...(worker.adapter !== undefined ? { adapter: worker.adapter } : {}),
         ...(worker.finishHandoff ? { finish_handoff: {
-          wait_ms: worker.finishHandoff.waitMs, max_jobs: worker.finishHandoff.maxJobs,
+          wait_ms: worker.finishHandoff.waitMs,
+          // R-096: max_jobs is a declared route-width bound only when the source wrote it (workers.mjs parseFinishHandoff).
+          ...(worker.finishHandoff.declaredMaxJobs !== undefined ? { max_jobs: worker.finishHandoff.declaredMaxJobs } : {}),
           ...(worker.finishHandoff.lease ? { lease: worker.finishHandoff.lease } : { idle_lease_ms: worker.finishHandoff.idleLeaseMs }),
           ...(worker.finishHandoff.onlyWhenEmpty ? { only_when_empty: true } : {}),
           ...(worker.finishHandoff.onPoll ? { on_poll: true } : {}),
