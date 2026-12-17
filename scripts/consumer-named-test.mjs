@@ -58,7 +58,7 @@ async function standIn(home) {
   await new Promise(resolve => server.listen(path.join(root, 'admin.sock'), resolve));
   return { seen, reads, close: () => new Promise(resolve => server.close(resolve)) };
 }
-const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', ...more];
+const submitArgs = (...more) => ['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', '--action', 'read the result', ...more];
 
 // The CLI as installed at another release: the same files, with package.json naming that version. Symlinks are preserved so
 // the release is read from the copy (src/contract-versions.mjs reads ../package.json).
@@ -142,7 +142,7 @@ test('reads send the names they speak as', async () => {
   try {
     const id = `req_${randomUUID()}`, file = path.join(fresh('jobfile'), 'job.json');
     fs.writeFileSync(file, JSON.stringify(job(id)));
-    assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], fresh('real'), { DALAN_HOME: home })).code, 0);
+    assert.equal((await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest', '--action', 'read the result'], fresh('real'), { DALAN_HOME: home })).code, 0);
     const got = await run(['get', id, '--json', '--consumer', 'owner-digest'], fresh('real'), { DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: 'sess-r-1' });
     assert.equal(got.code, 0, got.stderr);
     const url = new URL('http://x' + b.reads.at(-1).url);
@@ -344,7 +344,7 @@ async function bridgeUp(name, prepare) {
   const stop = () => new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });
   return { home, call, stop, db: () => new Store(path.join(home, '.local/share/dalan/bridge.db')) };
 }
-const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', ...extra });
+const submitBody = (assignment, extra = {}) => ({ assignment, owner_token: 'owner-x', delivery: 'none', execution: 'none', ...('action' in extra ? {} : { action: 'read the result' }), ...extra });
 
 test('the bridge refuses a current-version submit with no consumer, and an older one from the cutover release; the fix says to update the plugin', async () => {
   const bridge = await bridgeUp('http-admit');
@@ -635,18 +635,18 @@ test('the bridge status carries the unread counts per reader', async () => {
   } finally { await bridge.stop(); }
 });
 
-test('the bridge refuses a version 2 job with no action, stores a given one, and keeps version 1 without one', async () => {
+test('the bridge refuses a job with no action at any contract version after the cutover, and stores a given one', async () => {
   const bridge = await bridgeUp('http-action');
   try {
     const count = async () => { const s = bridge.db(); try { return s.db.prepare('SELECT count(*) n FROM assignments').get().n; } finally { s.db.close(); } };
     const named = { consumer: 'owner-digest' };
-    const none = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), named));
+    const none = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, action: undefined }));
     assert.equal(none.status, 400, JSON.stringify(none.body));
     assert.equal(none.body.code, ACTION_REQUIRED);
     assert.match(none.body.fix.join(' '), /--action TEXT/);
     assert.equal(none.body.request_certainty, 'declined');
     assert.equal(await count(), 0, 'a refusal stores nothing');
-    const held = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, after: { prior_id: 'req_unknown_prior', prior_token: 'x' } }));
+    const held = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, action: undefined, after: { prior_id: 'req_unknown_prior', prior_token: 'x' } }));
     assert.equal(held.body.code, ACTION_REQUIRED, 'a held chain job is refused now');
     for (const bad of ['', '   ', 'x'.repeat(ACTION_MAX_CHARS + 1), 'merge\u0007it', 'two\nlines', 7]) {
       const refused = await bridge.call('/submit', 'POST', submitBody(job(undefined, 2), { ...named, action: bad }));
@@ -658,12 +658,15 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     const withAction = job(undefined, 2);
     const ok = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: `  ${'y'.repeat(ACTION_MAX_CHARS)}  ` }));
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const v1NoAction = await bridge.call('/submit', 'POST', submitBody(job(undefined, 1), { ...named, action: undefined }));
+    assert.equal(v1NoAction.status, 400, 'M-471: after the cutover a version 1 job with no action is refused too');
+    assert.equal(v1NoAction.body.code, ACTION_REQUIRED);
     const v1 = job(undefined, 1);
-    assert.equal((await bridge.call('/submit', 'POST', submitBody(v1, named))).status, 200);
+    assert.equal((await bridge.call('/submit', 'POST', submitBody(v1, { ...named, action: 'read the version 1 result' }))).status, 200);
     const stored = bridge.db();
     try {
       assert.equal(stored.get(withAction.request_id).action, 'y'.repeat(ACTION_MAX_CHARS), 'stored trimmed, 280 characters is allowed');
-      assert.equal(stored.get(v1.request_id).action, null, 'version 1 stores no action');
+      assert.equal(stored.get(v1.request_id).action, 'read the version 1 result', 'version 1 stores its given action');
       assert.equal(stored.get(v1.request_id).consumer, 'owner-digest');
     } finally { stored.db.close(); }
 
@@ -672,7 +675,7 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.equal(again.body.duplicate, true);
     assert.equal(again.body.request_id, withAction.request_id);
-    const omitted = await bridge.call('/submit', 'POST', submitBody(withAction, named));
+    const omitted = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: undefined }));
     assert.equal(omitted.status, 200, JSON.stringify(omitted.body));
     assert.equal(omitted.body.duplicate, true, 'a retry that omits the action keeps the admitted one and returns the original receipt');
     const changed = await bridge.call('/submit', 'POST', submitBody(withAction, { ...named, action: 'something else' }));
@@ -689,7 +692,7 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
     const first = await routed({ action: 'merge the fix' });
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal((await routed({ action: 'merge the fix' })).status, 200, 'an exact policy retry is accepted');
-    const policyOmitted = await routed({});
+    const policyOmitted = await routed({ action: undefined });
     assert.equal(policyOmitted.status, 200, JSON.stringify(policyOmitted.body));
     const policyChanged = await routed({ action: 'something else' });
     assert.equal(policyChanged.status, 400, JSON.stringify(policyChanged.body));
@@ -697,15 +700,16 @@ test('the bridge refuses a version 2 job with no action, stores a given one, and
   } finally { await bridge.stop(); }
 });
 
-test('the CLI sends --action, and refuses a version 2 job with none before anything is sent', async () => {
+test('the CLI sends --action, and refuses a job with none at any contract version before anything is sent', async () => {
   const home = fresh('cli-action'), b = await standIn(home);
   try {
-    const sent = await run(submitArgs('--consumer', 'owner-digest', '--action', 'answer the owner\'s question', '--json'), home);
+    const sent = await run(submitArgs('--consumer', 'owner-digest', '--json'), home);
     assert.equal(sent.code, 0, sent.stderr);
-    assert.equal(b.seen.at(-1).sent.action, 'answer the owner\'s question');
-    const v1 = await run(submitArgs('--consumer', 'owner-digest', '--json'), home);
-    assert.equal(v1.code, 0, v1.stderr);
-    assert.equal('action' in b.seen.at(-1).sent, false, 'version 1 sends none');
+    assert.equal(b.seen.at(-1).sent.action, 'read the result');
+    const v1 = await run(['submit', '--brief', 'Say hi.', '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest', '--json'], home);
+    assert.notEqual(v1.code, 0, 'M-471: after the cutover a version 1 job with no --action is refused by the CLI');
+    assert.match(v1.stderr, /action_required/);
+    assert.equal(b.seen.length, 1, 'nothing was sent for the action-less version 1 job');
     const file = path.join(home, 'v2.json'); fs.writeFileSync(file, JSON.stringify(job(undefined, 2)));
     const before = b.seen.length;
     const refused = await run(['submit', '--file', file, '--worker', 'local', '--execution', 'none', '--consumer', 'owner-digest'], home);

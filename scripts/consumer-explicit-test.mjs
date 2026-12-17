@@ -2,7 +2,7 @@
 // must never be stored as the reader of a job. Real work route with a recording bridge stub; no process is spawned.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer} from '../src/consumer.mjs';
+import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer,admissionAction} from '../src/consumer.mjs';
 import {createRequesterWorkRoute,callTool,handleFrame} from '../src/mcp-stdio.mjs';
 
 const SESSION='11111111-2222-4333-8444-555555555555', OTHER='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -30,7 +30,7 @@ const invoke=(r,name,args)=>handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',
 const offer=(r,id,consumer)=>invoke(r,'dalan_work_offer',{assignment:brief(id),...(consumer===undefined?{}:{consumer}),action:'read the result',return_to:'none'});
 
 test('a placeholder consumer with a detected session stores the real session',async()=>{
-  for(const placeholder of ['session:claude:current','session:claude:ID','session:claude:id','session:claude:self','session:claude:this','session:claude:me','session:claude:<session id>','session:claude:','session:codex:current']) {
+  for(const placeholder of ['session:claude:current','session:claude:ID','session:claude:id','session:claude:self','session:claude:this','session:claude:me','session:claude:<session id>','session:claude:']) {
     await withEnv({CLAUDE_CODE_SESSION_ID:SESSION},async()=>{
       const r=recorder(), id='req_acc07_'+Math.abs([...placeholder].reduce((h,c)=>h*31+c.charCodeAt(0)|0,7));
       await offer(r.route,id,placeholder);
@@ -59,6 +59,22 @@ test('another session of the same kind is replaced by the detected one; a differ
     assert.equal(r.submitted()?.consumer,DETECTED);
     assert.equal(resolveExplicitConsumer(`session:codex:${OTHER}`,{CLAUDE_CODE_SESSION_ID:SESSION}),`session:codex:${OTHER}`);
   });
+});
+
+test('M-471 a placeholder of another kind never becomes the detected session',()=>{
+  // t3:/subagent: placeholders, and a session placeholder of the other harness, name a different kind of
+  // reader: refused as invalid_consumer instead of silently storing this process's session.
+  for(const p of ['t3:THREAD','t3:<thread>','subagent:HANDLE','session:codex:current','session:codex:id'])
+    assert.throws(()=>resolveExplicitConsumer(p,{CLAUDE_CODE_SESSION_ID:SESSION}),{code:'invalid_consumer'},p);
+  assert.equal(resolveExplicitConsumer('session:claude:current',{CLAUDE_CODE_SESSION_ID:SESSION}),DETECTED,'same kind still stands in');
+});
+
+test('M-471 action is required for a contract-version-1 submit after the cutover',()=>{
+  assert.throws(()=>admissionAction(undefined,1),{code:'action_required'},'after the cutover (default) v1 must name an action');
+  assert.throws(()=>admissionAction(null,1,false),{code:'action_required'});
+  assert.equal(admissionAction(undefined,1,true),null,'before the cutover v1 may omit it');
+  assert.throws(()=>admissionAction(undefined,2,true),{code:'action_required'},'v2 always requires it');
+  assert.equal(admissionAction('  read it  ',1),'read it','a given v1 action is stored trimmed');
 });
 
 test('real explicit consumers are kept unchanged',async()=>{

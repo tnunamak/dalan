@@ -48,10 +48,12 @@ export function consumerPlaceholder(value) {
   const id = value.slice(value.lastIndexOf(':') + 1).trim();
   return /[<>{}[\]]/.test(value) || id === '' || PLACEHOLDER_IDS.has(id.toLowerCase());
 }
-// The agent session this process runs in: the one name it may speak for. Same kind first, else the first detected.
+// The agent session this process runs in: the one name it may speak for. Only a placeholder of that same kind
+// (session:<kind>:...) may stand in for it; a t3:/subagent: placeholder, or one of another harness, names a
+// different kind of reader and must be refused rather than silently becoming this session (M-471).
 const detectedSession = (kind, env) => {
-  const found = consumerCandidates({ env }).filter(name => name.startsWith('session:'));
-  return found.find(name => kind && name.startsWith(`session:${kind}:`)) ?? found[0];
+  if (!kind) return undefined;
+  return consumerCandidates({ env }).find(name => name.startsWith(`session:${kind}:`));
 };
 export const invalidConsumerError = () => Object.assign(
   new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
@@ -185,8 +187,11 @@ export const actionRequiredError = () => Object.assign(
   new Error(`${ACTION_REQUIRED}: this job says nothing about what will be done with its result`),
   { code: ACTION_REQUIRED, fix: [ACTION_FIX] });
 
-// The action a request on the wire stores (trimmed text, or null for contract version 1 when none is sent), or a refusal.
-export function admissionAction(sent, version) {
+// The action a request on the wire stores (trimmed text), or a refusal. Like admissionConsumer, `legacyOpen`
+// says the running release is before the cutover: only then may a contract-version-1 submit omit the action
+// (stored null); from the cutover every submit must say what will be done with its result (M-471). The
+// default refuses, matching admissionConsumer; jobs admitted before keep their stored action.
+export function admissionAction(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
     const text = typeof sent === 'string' ? sent.trim() : '';
     // eslint-disable-next-line no-control-regex
@@ -195,6 +200,6 @@ export function admissionAction(sent, version) {
     }
     return text;
   }
-  if (!(version >= CONSUMER_CONTRACT_VERSION)) return null;
+  if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return null;
   throw actionRequiredError();
 }
