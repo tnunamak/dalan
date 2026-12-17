@@ -126,6 +126,7 @@ import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-r
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
 const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1LegacyAdmissionClosed());
 // The names a read says it speaks as (comma separated). A caller's claim counts only against the job's stored consumer.
@@ -290,7 +291,9 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
   deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
-  ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret')
+  ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
+  // M-347: a W1 retirement decision carries the owner issuer derived from the operator key (the one-owner bridge's owner proof).
+  ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
 ensureRecentOwnerInboxIndexes(store.db);
 const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clock:{
@@ -3911,7 +3914,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/retire/decide'&&req.method==='POST') {
       adminOperator(req);
-      const result=store.retire(str(body.review_id,'review_id',64),{actor:'operator',generation:body.generation});
+      const result=store.retire(str(body.review_id,'review_id',64),{actor:'operator',generation:body.generation,issuer:ownerIssuerFingerprint(req.headers['x-operator-key'])});
       log({kind:'charge_retired',review_id:result.review.review_id,request_id:result.review.request_id,replay:result.replay});
       if(!result.replay) runDrain();
       return json(res,200,result);

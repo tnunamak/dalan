@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -14,10 +15,12 @@ const MIN = 60000, HOUR = 3600000;
 const limits = { intervalMs: 10 * MIN, maxCount: 3, silenceMs: 20 * MIN, leaseMs: HOUR, laneCapacity: 6, rewakeMs: 90000, rewakeWindowMs: 2 * HOUR,
   breakSilenceMs: 20 * MIN, breakProbeMs: 30 * MIN, maxClaimsPerHour: 30, maxToolCallsPerHour: 330, maxResponseBytesPerHour: 2500000 };
 
+// The owner issuer the server derives from the operator key it verified (src/server.mjs /retire/decide).
+const ISSUER = ownerIssuerFingerprint('fixture-operator-key');
 function fixture(name, extraLimits = {}, record = { unmediatedEffects: false }) {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), ...record }]]) };
-  const s = new Store(join(home, `${name}.db`), { now: () => clock.now, capacity: 6, limits: { ...limits, ...extraLimits }, workers });
+  const s = new Store(join(home, `${name}.db`), { now: () => clock.now, capacity: 6, limits: { ...limits, ...extraLimits }, workers, ownerIssuer: ISSUER });
   s.startedMs = clock.now - HOUR;
   const submit = id => s.submit({ schema_version: 1, request_id: id, brief: id, inputs: [], expected_output: 'r', execution_scope: 'read-only' }, { mode: 'none' }, '', 'owner');
   const claim = (id, capacity = 6) => s.claim(id, 'dot', 'local-principal', capacity, null, 'dot', `acq-${id}-${clock.now}`);
@@ -99,7 +102,9 @@ test('abandoning the held claim again is refused while retirement is off; the re
   s.db.close();
 });
 
-test('with retirement on, a second abandon passes through the same checks: the cooling floor refuses it, then retirement frees the lane', () => {
+// M-348: a plain abandon names no policy generation, so after the cooling floor it is still refused (generation_required);
+// the named decision retires the charge. M-087: retirement ends the job instead of requeueing it.
+test('with retirement on, a second abandon passes through the same checks: the cooling floor refuses it, then only the named decision frees the lane', () => {
   // With the W1 switch on, retirement also needs the owner's recorded provider ceiling (audit ruling R4).
   const { s, clock, submit, claim, expose, status } = fixture('again-on', { providerPhysicalCeiling: { [worker]: 10 } });
   s.setRetirementPolicy('dot', { generation: s.retirementPolicy('dot').generation, actor: 'operator', enabled: true });
@@ -114,12 +119,16 @@ test('with retirement on, a second abandon passes through the same checks: the c
   const review = s.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id='a' AND state='open'").get();
   assert.match(first.note, new RegExp(`dalan retire decide ${review.review_id} --generation ${s.retirementPolicy('dot').generation}`));
   assert.match(first.note, /cooling floor ends at/);
+  assert.match(first.note, /ends the job/);
+  assert.doesNotMatch(first.note, /abandoning it again does the same/);
   assert.equal(typed(() => s.abandon('a', { actor: 'operator', reason: 'second' })), 'cooling', 'no shortcut around the cooling floor');
   assert.equal(status('a'), 'claimed');
   clock.now = Date.parse(review.cooling_until) + MIN;
-  const retired = s.abandon('a', { actor: 'operator', reason: 'third' });
-  assert.equal(status('a'), 'queued', 'retirement requeues the job');
-  assert.equal(retired.abandoned.epoch, a.epoch);
+  assert.equal(typed(() => s.abandon('a', { actor: 'operator', reason: 'third' })), 'generation_required', 'a plain abandon never retires');
+  assert.equal(status('a'), 'claimed');
+  const retired = s.retire(review.review_id, { actor: 'operator', generation: s.retirementPolicy('dot').generation, issuer: ISSUER }).released;
+  assert.equal(status('a'), 'cancelled', 'retirement ends the job; it is never requeued');
+  assert.equal(retired.released.epoch, a.epoch);
   assert.equal(s.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=? AND claim_id=?').get('a', a.claim_id).resolution, 'owner_released');
   const acct = s.chargeAccounting();
   assert.deepEqual([acct.safely_released, acct.owner_abandoned, acct.unaccounted], [['a@1'], [], []]);
