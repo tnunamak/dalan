@@ -2,6 +2,24 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.89
+
+Results go back only to the session that really asked for them, a worker the owner removed can be paired again, and turning worker push on or off works at once. Opening a session no longer times out on a long-lived bridge, and applying a result never edits a local file the repository does not track.
+
+- **Getting results back.** A finished job wakes a Claude Code session only when that session is proven to have started at the terminal; anything unproven stays in the inbox. When another agent harness was started from a Claude Code terminal, its jobs stay in the inbox instead of resuming the parent session, and the receipt says why. A file left behind by a process that has exited no longer decides which harness a later process is. A dry-run retry previews the same outcome the real retry keeps.
+- **Wake after the computer sleeps.** A result no longer misses a delivery window that is still open, and the daily wake count is right. Quiet hours and installation credentials are judged by the real time of day, and a missing time is refused rather than guessed. Wake status shows bridge-clock times as bridge-clock times, not as wall-clock times. `dalan status` no longer stalls for thirty seconds on the wake check, and reports a missing or unreadable operator key as its own problem instead of as a bridge failure.
+- **Opening a session.** The inbox check no longer reads old results and progress to find new work, so it answers in time on a bridge with a long history. It says when it was slow and found nothing new, and when it timed out even if a slow read then failed.
+- **Workers.** `dalan worker push NAME on|off` takes effect on the running bridge; no restart is needed. Other hand edits to `workers.json` and `limits.json` still load only at start. An owner who removed a worker can pair it again: the new pairing starts a fresh relationship and the old one stays ended, so nothing refused or revoked comes back, and a restart alone never revives a removed worker. The refusal for a removed worker says when it was removed and how to pair it again.
+- **Applying results.** If your checkout has a file the repository does not track at a path the result changes, the apply, and its preview, stop before anything is written and name the file, so you can move it aside or add it first.
+- **Publishing.** A job with no disclosure record is published only to the repository its work came from. Before anything is pushed, and again before the push and before the draft pull request, Dalan checks every repository it is about to write to, including those of an earlier publication this one continues. If any is another repository, nothing is written and the result says why.
+- **Sending work again.** Text you wrote is no longer dropped because it looks like the note or file lists the bridge adds to a job; the bridge removes only its own parts and checks the rest.
+- **Owner alerts and status.** The alert about old jobs that can never run reaches every stuck job, skips work orders past their deadline, and no longer reads every queued job each time status is shown. Queue counts leave out old jobs that can no longer be granted. An unnamed send says so when the bridge cannot read whether a worker picked up work. The owner status page reads each worker's lane charges once per request.
+- **Setup.** Setup refuses a client config nested deeper than 512 levels instead of crashing, and refuses an `opencode.json` that has the dalan entry twice unless you pass `--replace-existing`.
+- **Checks.** The repository's own test check runs tests with the same setup CI uses, through `scripts/verify-check.mjs`, so a test that passes in CI also passes the worker check. The check also finds the bridge's own node where it is not on the usual search path, instead of failing with "node: not found". A native 30-minute hold that ran past its declared budget is graded ambiguous, not qualified.
+- **W1 fair claim order** still ships switched off (`DALAN_W1_LIVE`); the test suite now passes with it switched on.
+- The database stays at schema 88. The first start of 0.9.89 builds eight indexes for the inbox read (about 5 seconds on a 1.9 GB database). 0.9.88 ignores them, so going back to 0.9.88 needs no restore.
+- **Owner step for checks.** An owner check in `checks.json` overrides the repository's check with the same id, so it keeps running the old way. To run it with CI's test setup, put `["/runtime/node", "scripts/verify-check.mjs", "--exec"]` in front of its command. Owners with no check of their own for the repository need do nothing.
+
 ## 0.9.88
 
 A worker's slot is freed when a job stops doing real work, so a silent job no longer blocks new work for hours. `dalan status` and `dalan wake status` now agree about wake, and unnamed work always prefers a worker that is listening.

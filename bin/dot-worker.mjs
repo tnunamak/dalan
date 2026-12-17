@@ -27,7 +27,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -697,11 +697,12 @@ async function inboxNotice() {
     if(beforeRead==='timeout') return timeoutNotice();
     if(beforeRead==='empty') return {notice:null,items:[]};
     const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
-    if(read.error&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error})==='timeout') return timeoutNotice();
+    if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
-    return {notice:formatNotice(fresh),items:fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}))};
-  } catch(error) { return {notice:null,items:[],error:String(error?.message??error)}; }
+    // A read that ran past the cap and found nothing new says so instead of staying silent.
+    return noticeAfterRead(fresh,{nowMs:performance.now()});
+  } catch(error) { return inboxNoticeOutcome({nowMs:performance.now(),ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -889,7 +890,9 @@ async function main() {
         // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
         if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
         const set=setWorkerSelfPush(file,name,repo==='on');
-        result=json?set:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; restart the service for it to apply':' (already so)'}`;
+        // R-25: the running bridge re-reads workers.json for the push decision (the same
+        // reload repository allow/deny use), so this takes effect without a restart.
+        result=json?{...set,restart_required:false}:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; takes effect on the running bridge, no restart needed':' (already so)'}`;
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
@@ -1006,7 +1009,7 @@ async function main() {
       // No destination given: the result belongs to the calling session (the session its consumer names), recorded whether or not
       // wake is on. A retry keeps the route its receipt recorded. An explicit --deliver none is the caller's own opt-out.
       let bindingReason=null, keptReceipt=null, wakeIntent=null;
-      try { if(!dryRun) keptReceipt=receipt(id); } catch {}
+      try { keptReceipt=receipt(id); } catch {} // W2cont-R15: a dry-run retry previews the sealed disposition it would keep; reading writes nothing
       if(delivery===null) {
         const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
@@ -1289,9 +1292,12 @@ async function main() {
       // Wake has one source, the bridge's /w2/wake/status, the same answer `dalan wake status` prints (R-26). If only
       // that request fails, say so in the wake block instead of a silent null set that reads as off and unpaired.
       const {wakeStatus}=await import('../src/wake-cli.mjs'), wakeDirs={configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root};
-      let wake;
-      try { wake=wakeStatus(wakeDirs,await request('/w2/wake/status','GET',null,{'x-operator-key':operator()})); }
-      catch { wake={...wakeStatus(wakeDirs),reason:'bridge_status_unavailable'}; }
+      let wake, operatorKey=null;
+      try { operatorKey=operator(); } catch { wake={...wakeStatus(wakeDirs),reason:'operator_key_unavailable'}; }
+      if(operatorKey!==null) {
+        try { wake=wakeStatus(wakeDirs,await request('/w2/wake/status','GET',null,{'x-operator-key':operatorKey},2000,true)); }
+        catch { wake={...wakeStatus(wakeDirs),reason:'bridge_status_unavailable'}; }
+      }
       result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake,trust:readTrustForHome(home)};
       let recoveryLine='';
       const native=nativeInboxReceipts(producerId());

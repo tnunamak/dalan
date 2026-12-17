@@ -145,7 +145,9 @@ if(process.argv[2]==='--stale-holder') {
     // F35: PullQueue submit 78-94 inserts only policy_work_orders; list 104-116.
     // Store queueEvent 1544-1554 requires an actual assignment/mayAct.
     const q=new PullQueue(s),order=payload('pool');
-    q.submit(order,order,{delivery:{mode:'none'},environmentId:null,execution:'worker',
+    // W1 (v3:216 legacy sunset, W1-19 v3:69): name a consumer; an unnamed-legacy
+    // order past the cutover is correctly hidden, its child refused consumer_required.
+    q.submit(order,order,{consumer:'owner-digest',delivery:{mode:'none'},environmentId:null,execution:'worker',
       priority:'normal',review:false,meta:null},
       {version:1,allowed_workers:['dot'],fan_out:1,deadline_at:new Date(now+86400000).toISOString()},
       {},'synthetic-owner-capability');

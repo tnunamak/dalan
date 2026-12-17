@@ -127,7 +127,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         return {op:'refused',reason:(result={ok:false,reason:'isolation_not_a_separate_account'}).reason};
       try {
         result=tx(()=>repairInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS,receiptPublicKeyPem:message.receipt_public_key_pem,
-          isolation,osUid:message.os_uid,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:clock()})}));
+          isolation,osUid:message.os_uid,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})}));
       } catch(error) { result={ok:false,reason:error.code??error.message}; }
       return result.ok?{op:'paired',installation_id:result.installationId,incarnation:result.incarnation,kid:result.kid}
         :{op:'refused',reason:result.reason};
@@ -140,7 +140,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   function depair() {
     const inst=installation();
     if(!inst) return {ok:true,already:true};
-    return tx(()=>depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:clock()})}));
+    return tx(()=>depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})}));
   }
 
   function policy({timeZone,quiet,presenceRequired}) {
@@ -195,7 +195,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
       ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
       policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired}:null,
-      ledger:effects.status(W2_OWNER,clock())};
+      ledger:effects.status(W2_OWNER)};
   }
 
   /** The resume destination's runner (it passes `runnerClaims`). `effectId` is the destination's [request_id, item id];
@@ -236,7 +236,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;
     const expectedKey=effectKeyOf(W2_OWNER,requestId,revision,eventId,'continue',generation);
     return deliverContinuation({store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
-      expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:clock,talk,
+      expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
@@ -256,12 +256,12 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   /** At bridge start: release starts no runner can still accept, then read back accepted starts that have no receipt. */
   async function reconcile() {
-    const pending=tx(()=>reconcileAfterRestart(db,effects,{now:clock()}));
+    const pending=tx(()=>reconcileAfterRestart(db,effects));
     const inst=installation();
     for(const key of pending) {
       const row=effects.get(key);
       if(inst&&row) await readBack({store:{db,transaction:tx},effects,command:command(inst.isolation),row,
-        queryId:sha(`${key}:${clock()}`).slice(0,32),talk,now:clock});
+        queryId:sha(`${key}:${clock()}`).slice(0,32),talk,now:()=>store.nowMs(),wallNow:clock});
     }
     return pending.length;
   }

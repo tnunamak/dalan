@@ -34,13 +34,104 @@ export function parseClientSetupArgs(argv) {
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// JSON.parse keeps only the last of duplicate keys, so a hand-edited first `dalan` entry would be
+// silently dropped by a rewrite that looks unchanged. Scan the raw text (already known to parse)
+// for a duplicate of any key setup edits: the next key along the holder/stale path, and `dalan`
+// in the holder or stale object itself. Duplicates elsewhere are not setup's to refuse.
+// The scan only descends along the edited path (where `dalan` keys can sit); every other subtree
+// is skipped iteratively, so unrelated nesting depth cannot overflow the stack here.
+function hasDuplicateEditedKey(text, profile) {
+  const paths = [profile.config.key, profile.config.staleKey].filter(Boolean);
+  let i = 0;
+  const skipSpace = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
+  const readString = () => {
+    const start = i;
+    for (i++; i < text.length; i++) {
+      if (text[i] === '\\') i++;
+      else if (text[i] === '"') { i++; break; }
+    }
+    return JSON.parse(text.slice(start, i));
+  };
+  // Consume one value without recursing: bracket counting that ignores brackets inside strings.
+  const skipValue = () => {
+    skipSpace();
+    if (text[i] === '"') { readString(); return; }
+    if (text[i] !== '{' && text[i] !== '[') {
+      while (i < text.length && !',}] \t\n\r'.includes(text[i])) i++;
+      return;
+    }
+    let depth = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '"') { readString(); continue; }
+      i++;
+      if (ch === '{' || ch === '[') depth++;
+      else if ((ch === '}' || ch === ']') && --depth === 0) return;
+    }
+  };
+  const scanObject = path => {
+    const relevant = new Set();
+    const descend = new Set();
+    for (const edited of paths) {
+      if (edited.slice(0, path.length).join('\0') !== path.join('\0')) continue;
+      if (edited.length === path.length) relevant.add('dalan');
+      else { relevant.add(edited[path.length]); descend.add(edited[path.length]); }
+    }
+    const seen = new Set();
+    let duplicate = false;
+    i++; // '{'
+    skipSpace();
+    if (text[i] === '}') { i++; return false; }
+    for (;;) {
+      skipSpace();
+      const key = readString();
+      if (relevant.has(key)) {
+        if (seen.has(key)) duplicate = true;
+        seen.add(key);
+      }
+      skipSpace(); i++; // ':'
+      skipSpace();
+      if (descend.has(key) && text[i] === '{') {
+        if (scanObject([...path, key])) duplicate = true;
+      } else skipValue();
+      skipSpace();
+      if (text[i++] === '}') return duplicate;
+    }
+  };
+  skipSpace();
+  return text[i] === '{' ? scanObject([]) : false;
+}
+
+// Rewriting a config re-serializes the whole document, and JSON.stringify overflows the stack on
+// very deep nesting (a 10,000-deep unrelated array crashes it). Refuse past a generous limit with
+// the limit named, before parsing or writing anything, so no hand-edited entry is ever dropped.
+const MAX_CONFIG_DEPTH = 512;
+function assertConfigDepth(text, file) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      for (i++; i < text.length; i++) {
+        if (text[i] === '\\') i++;
+        else if (text[i] === '"') break;
+      }
+    } else if (ch === '{' || ch === '[') {
+      if (++depth > MAX_CONFIG_DEPTH) {
+        throw new Error(`${file} is nested deeper than the ${MAX_CONFIG_DEPTH}-level limit setup can rewrite safely; add the entry by hand`);
+      }
+    } else if (ch === '}' || ch === ']') depth--;
+  }
+}
+
 // Merge only the `dalan` key under the client's server key. A conflicting entry carries no file contents.
 export function mergeClientConfig(text, profile, entry, file = 'the settings file', { replaceExisting = false } = {}) {
   let document = {};
   if (String(text ?? '').trim()) {
+    assertConfigDepth(text, file);
     try { document = JSON.parse(text); }
     catch { throw new Error(`${file} is not plain JSON; add the entry by hand`); }
     if (!isRecord(document)) throw new Error(`${file} is not a JSON object; add the entry by hand`);
+    if (!replaceExisting && hasDuplicateEditedKey(text, profile)) return { action: 'conflict' };
   }
   let holder = document;
   const trail = [];

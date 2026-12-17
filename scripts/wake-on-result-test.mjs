@@ -87,6 +87,9 @@ test('only the first transcript entrypoint can arm a Claude wake',()=>{
     ['0a88d798-dc7b-45dd-a5c3-430c59760012','sdk-cli','cli',true,'non-terminal'],
     // Changed expectation (P2-3): no entrypoint on the first conversation record is unknown, not native-followed.
     ['0a88d798-dc7b-45dd-a5c3-430c59760013',undefined,'cli',undefined,'unknown'],
+    // W2cont-R14: a present-but-null or non-string entrypoint is unknown, not non-terminal.
+    ['0a88d798-dc7b-45dd-a5c3-430c59760014',null,'cli',undefined,'unknown'],
+    ['0a88d798-dc7b-45dd-a5c3-430c59760015',42,'cli',undefined,'unknown'],
   ];
   for(const [i,[sessionId,first,latest,nativeFollower,sessionClass]] of cases.entries()){
     const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
@@ -125,6 +128,125 @@ test('metadata records before the first entrypoint do not decide the class',()=>
 
 test('no inspector means an inbox-only return even for an explicit route',()=>{
   assert.equal(wake.returnRoute({dataDir,returnTo:'resume:codex:unknown-session'}),'none');
+});
+
+// R-16: the ancestor walk stops at the nearest requester host. A Codex process started from a Claude Code terminal is the
+// session that asked, so the Claude session above it must not take the result; a plain Claude ancestor still does.
+test('the nearest host decides: a Codex-like process between the server and a Claude ancestor yields no claude route',async()=>{
+  const hostScript=path.join(root,'nested-host.mjs');
+  fs.writeFileSync(hostScript,[
+    "import fs from 'node:fs'; import path from 'node:path';",
+    "import {spawn,spawnSync} from 'node:child_process';",
+    "if(!process.env.NESTED_IS_MIDDLE){",
+    "  const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj'); fs.mkdirSync(dir,{recursive:true});",
+    "  fs.writeFileSync(path.join(dir,process.env.CLAUDE_CODE_SESSION_ID+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\\n');",
+    "}",
+    "if(process.env.NESTED_MIDDLE&&!process.env.NESTED_IS_MIDDLE){",
+    "  const child=spawn(process.execPath,[process.argv[1]],{argv0:process.env.NESTED_MIDDLE,stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
+    "  child.stdout.pipe(process.stdout); child.on('exit',code=>process.exit(code??1));",
+    "} else {",
+    "  const probe=spawnSync(process.execPath,['--input-type=module','-e',`import {callerWakeDecision,currentSession} from ${JSON.stringify(process.env.WAKE_MODULE)}; const dataDir=process.env.WAKE_DATA; const decision=callerWakeDecision({dataDir}); const session=currentSession({dataDir}); process.stdout.write(JSON.stringify({decision,session:session?.session_id??null}));`],{encoding:'utf8',env:process.env});",
+    "  process.stdout.write(probe.stdout||JSON.stringify({error:probe.stderr}));",
+    "}",
+  ].join('\n'));
+  const nested=(name,middle,sessionId)=>new Promise((resolve,reject)=>{
+    const data=path.join(root,name); fs.mkdirSync(data,{recursive:true});
+    const child=spawn(process.execPath,[hostScript],{argv0:'claude',stdio:['ignore','pipe','inherit'],
+      env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId,WAKE_DATA:data,WAKE_MODULE:path.join(repo,'src/wake.mjs'),...(middle?{NESTED_MIDDLE:middle}:{}),...(middle?{}:{NESTED_MIDDLE:''})}});
+    sessions.push(child);
+    let text=''; child.stdout.on('data',b=>{text+=b;}); child.on('error',reject);
+    child.on('exit',()=>{ try { resolve({out:JSON.parse(text),data}); } catch { reject(new Error(text)); } });
+  });
+  const plainId='5b8e2f10-3a4c-4d5e-8f60-1a2b3c4d5e6f';
+  const plain=await nested('nearest-plain',null,plainId);
+  assert.equal(plain.out.decision.route,`resume:claude:${plainId}`,'a plain Claude ancestor still yields its route');
+  assert.equal(plain.out.session,plainId);
+  const nestedId='6c9f3011-4b5d-4e6f-9071-2b3c4d5e6f70';
+  const under=await nested('nearest-codex','codex',nestedId);
+  assert.equal(under.out.decision.route,'none','the nearest host is not Claude Code, so no claude route');
+  assert.equal(under.out.decision.reason,'session_not_resumable','the receipt can say why there is no route');
+  assert.equal(under.out.session,null,'no Claude session is recorded for a job another host asked for');
+  assert.deepEqual(wake.readRecords(under.data),[],'the parent Claude session gets no record from this job');
+});
+
+
+// R-16 review fixes: stale per-pid files must not class a reused pid as Claude, a runtime-wrapped harness entry still
+// counts as that harness, and the nearest Claude process's own hook record beats an inherited session id.
+async function nestedFix(name,mode,sessionId,extra={}) {
+  const hostScript=path.join(root,'nested-host-fix.mjs');
+  const body=[
+    "import fs from 'node:fs'; import path from 'node:path';",
+    "import {spawn,spawnSync} from 'node:child_process';",
+    "const mode=process.env.NESTED_MODE, middle=process.env.NESTED_IS_MIDDLE;",
+    "if(!middle){",
+    "  const dir=path.join(process.env.CLAUDE_CONFIG_DIR,'projects','proj'); fs.mkdirSync(dir,{recursive:true});",
+    "  for(const id of [process.env.CLAUDE_CODE_SESSION_ID,process.env.HOOK_SESSION_ID].filter(Boolean))",
+    "    fs.writeFileSync(path.join(dir,id+'.jsonl'),JSON.stringify({type:'user',entrypoint:'cli',timestamp:'2026-01-01T00:00:00.000Z',message:{role:'user',content:'hi'}})+'\\n');",
+    "  if(mode==='hook'){ const {recordSession}=await import(process.env.WAKE_MODULE);",
+    "    recordSession(process.env.WAKE_DATA,{pid:process.pid,sessionId:process.env.HOOK_SESSION_ID}); }",
+    "}",
+    "if(middle&&mode==='stale'){",
+    "  const rec=path.join(process.env.WAKE_DATA,'wake','sessions'); fs.mkdirSync(rec,{recursive:true});",
+    "  fs.writeFileSync(path.join(rec,process.pid+'.json'),JSON.stringify({harness:'claude',session_id:process.env.CLAUDE_CODE_SESSION_ID,pid:process.pid,proc_start:'stale-start'}));",
+    "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
+    "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,session_id:process.env.CLAUDE_CODE_SESSION_ID,proc_start:'stale-start'}));",
+    "}",
+    "if(middle&&mode==='stale-unnamed'){",
+    "  const own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions'); fs.mkdirSync(own,{recursive:true});",
+    "  fs.writeFileSync(path.join(own,process.pid+'.json'),JSON.stringify({pid:process.pid,sessionId:process.env.CLAUDE_CODE_SESSION_ID,procStart:'1'}));",
+    "}",
+    "if(mode!=='hook'&&!middle){",
+    "  const wrapped=mode==='node-codex';",
+    "  const child=spawn(process.execPath,[wrapped?process.env.CODEX_ENTRY:process.argv[1]],",
+    "    {argv0:wrapped?'node':mode==='stale-unnamed'?'sh':'codex',stdio:['ignore','pipe','inherit'],env:{...process.env,NESTED_IS_MIDDLE:'1'}});",
+    "  child.stdout.pipe(process.stdout); child.on('exit',code=>process.exit(code??1));",
+    "} else {",
+    "  const probe=spawnSync(process.execPath,['--input-type=module','-e',`import {callerWakeDecision,currentSession} from ${JSON.stringify(process.env.WAKE_MODULE)}; const dataDir=process.env.WAKE_DATA; const decision=callerWakeDecision({dataDir}); const session=currentSession({dataDir}); process.stdout.write(JSON.stringify({decision,session:session?.session_id??null}));`],{encoding:'utf8',env:process.env});",
+    "  process.stdout.write(probe.stdout||JSON.stringify({error:probe.stderr}));",
+    "}",
+  ].join('\n');
+  fs.writeFileSync(hostScript,body);
+  const codexEntry=path.join(root,'codex.js'); fs.writeFileSync(codexEntry,body);
+  return new Promise((resolve,reject)=>{
+    const data=path.join(root,name); fs.mkdirSync(data,{recursive:true});
+    const child=spawn(process.execPath,[hostScript],{argv0:'claude',stdio:['ignore','pipe','inherit'],
+      env:{...process.env,CLAUDE_CODE_SESSION_ID:sessionId,WAKE_DATA:data,WAKE_MODULE:path.join(repo,'src/wake.mjs'),
+        NESTED_MODE:mode,CODEX_ENTRY:codexEntry,...extra}});
+    sessions.push(child);
+    let text=''; child.stdout.on('data',b=>{text+=b;}); child.on('error',reject);
+    child.on('exit',()=>{ try { resolve({out:JSON.parse(text),data,pid:child.pid}); } catch { reject(new Error(text)); } });
+  });
+}
+const parentSessionId='7d0a4112-5c6e-4f70-8a82-3c4d5e6f7081';
+test('stale record and sessions files on a reused Codex pid give no claude route',async()=>{
+  const stale=await nestedFix('nearest-stale','stale',parentSessionId);
+  assert.equal(stale.out.decision.route,'none','stale files on a Codex pid give no claude route');
+  assert.equal(stale.out.decision.mode,'inbox_only');
+  assert.equal(stale.out.decision.reason,'session_not_resumable');
+  assert.equal(stale.out.session,null);
+  const staleRecords=wake.readRecords(stale.data);
+  assert.equal(staleRecords.length,1,'only the stale record remains; none was written for the parent');
+  assert.equal(staleRecords[0].proc_start,'stale-start','the stale record was not refreshed');
+});
+test("a stale Claude sessions file (procStart) on a reused pid of a plain process does not make it the Claude host",async()=>{
+  // Real Claude Code session files carry camelCase pid/procStart. The middle process (a shell) reused a pid whose file
+  // is left over from an exited Claude process: the walk must pass it and reach the real Claude ancestor above.
+  const r=await nestedFix('nearest-stale-unnamed','stale-unnamed',parentSessionId);
+  assert.equal(r.out.session,parentSessionId,'the real Claude ancestor is the session');
+  assert.deepEqual(wake.readRecords(r.data).map(x=>x.pid),[r.pid],'the record is written for the real Claude process, not the shell with the stale file');
+});
+test('a node-wrapped Codex entry between the caller and a Claude ancestor gets no session',async()=>{
+  const wrapped=await nestedFix('nearest-node-codex','node-codex',parentSessionId);
+  assert.equal(wrapped.out.decision.route,'none','node .../codex.js is the nearest host, so no claude route');
+  assert.equal(wrapped.out.decision.reason,'session_not_resumable');
+  assert.equal(wrapped.out.session,null);
+  assert.deepEqual(wake.readRecords(wrapped.data),[]);
+});
+test("the nearest Claude process's hook record beats an inherited session id",async()=>{
+  const innerId='8e1b5223-6d7f-4081-9b93-4d5e6f708192';
+  const hook=await nestedFix('nearest-hook-wins','hook',parentSessionId,{HOOK_SESSION_ID:innerId});
+  assert.equal(hook.out.session,innerId,"the nearest process's hook record beats the inherited session id");
+  assert.equal(hook.out.decision.route,`resume:claude:${innerId}`);
 });
 
 test('an automatic wake tells the caller what it can read and that shell commands are unavailable',async()=>{
@@ -321,7 +443,7 @@ test('(d) a native follow takes no turn: the native route is marked none; if a n
 test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refusal is typed, replays count once, the window lets them go',async()=>{
   wakeOn(true);
   let now=Date.parse('2026-06-01T00:00:00Z'); const clock=()=>now;
-  const active=async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:1});
+  const active=async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:1,sessionClass:'terminal',nativeFollower:false});
   const b=bridge({now:clock,inspect:active,run:async()=>({state:'delivered'})});
   const go=async(id,session,follows)=>{
     const job=await b.submit(id,`resume:claude:${session}`,follows?{follows:{request_id:follows}}:{});
@@ -392,11 +514,15 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
   const bridgeWake={live:true,on:true,clarify:false,
     installation:{paired:true,isolation:'isolated-account',qualified:true},
     policy:{time_zone:'America/Chicago'},ledger:{wakes_24h:1}};
-  let wakeFails=false;
+  let wakeFails=false, wakeHangs=false;
   const server=http.createServer((req,res)=>{
     const send=(code,value)=>{ const body=JSON.stringify(value);
       res.writeHead(code,{'content-type':'application/json','content-length':Buffer.byteLength(body)}); res.end(body); };
-    if(req.method==='GET'&&req.url==='/w2/wake/status') return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
+    if(req.method==='GET'&&req.url==='/w2/wake/status') {
+      if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key required'});
+      if(wakeHangs) return; // never answers: status must time out short, not after 30 s (R-31i)
+      return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
+    }
     if(req.method==='GET'&&req.url==='/status') return send(200,{configured_workers:{},by_worker:{},effects:null});
     res.writeHead(404).end();
   });
@@ -420,6 +546,17 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
     const downWake=JSON.parse(down.stdout).wake;
     assert.equal(downWake.enabled,false); assert.equal(downWake.qualified,false);
     assert.equal(downWake.reason,'bridge_status_unavailable','a failed wake request names its reason, not a silent unpaired null set');
+    wakeFails=false;
+    // A local operator-key failure names the key, not the bridge, and status still succeeds (R-31g).
+    fs.chmodSync(path.join(r26Home,'.config/dot-bridge/operator.key'),0o644);
+    const badKey=await run(['status','--json']); assert.equal(badKey.code,0,badKey.stderr);
+    assert.equal(JSON.parse(badKey.stdout).wake.reason,'operator_key_unavailable');
+    fs.chmodSync(path.join(r26Home,'.config/dot-bridge/operator.key'),0o600);
+    wakeHangs=true;
+    const started=Date.now(), hung=await run(['status','--json']);
+    assert.equal(hung.code,0,hung.stderr);
+    assert.equal(JSON.parse(hung.stdout).wake.reason,'bridge_status_unavailable');
+    assert.ok(Date.now()-started<10000,'a hung wake-status request delays status by seconds, not 30 s');
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });
 

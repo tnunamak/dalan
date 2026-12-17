@@ -35,7 +35,7 @@ function fixture() {
   const entries=new Set();
   const resume=createResumeDestination({store,ackLedger:{key:(...a)=>JSON.stringify(a),has:k=>entries.has(k),record:k=>entries.add(k)},
     resumeBridgeHome:home,resumeCommands:{claude:['/fixture/never-start','{session_id}','{prompt}','{effect_id}']},now:()=>offeredAt,
-    inspectResumeSession:async()=>({state:'active',harness:'claude',sessionId:'d6b995f1-24c6-4acc-bdb3-3de17a247d37',bridgeHome:home,createdAt:900}),
+    inspectResumeSession:async()=>({state:'active',harness:'claude',sessionId:'d6b995f1-24c6-4acc-bdb3-3de17a247d37',bridgeHome:home,createdAt:900,sessionClass:'terminal',nativeFollower:false}),
     runResume:async a=>{runs.push(a);return {state:'delivered'};}});
   return {db,row,store,t3,resume,sends,runs,held};
 }

@@ -32,6 +32,9 @@ try {
   const queued = h.fixture(); await h.submit(queued);
   const notYet = await h.admin('/delete', { id: queued.id }, auth(queued));
   assert.equal(notYet.status, 400, JSON.stringify(notYet)); assert.match(notYet.body.error, /cancel it first/);
+  // W1 (v3:210): cancel it as the refusal says; left queued, this older job
+  // correctly blocks every later exact-ID claim with allocation_order.
+  assert.equal((await h.cancel(queued)).status, 200);
 
   // A caller that is not the owner is refused, and nothing is removed.
   const other = h.fixture();

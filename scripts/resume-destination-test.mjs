@@ -19,7 +19,7 @@ function effectLedger(gates={check:()=>null}) {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
-  const w2Effects=createW2Effects({db,clock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
+  const w2Effects=createW2Effects({db,clock:()=>offeredAt,wallClock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
   // The owner turned wake on (v3:434: only a job submitted after that derives a session binding).
   w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
@@ -32,7 +32,7 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
     environment_id:null,target_worker:'fixture-worker',parent_generation:recordedParent,
     report:{outcome:'completed',summary:'Test result.'}};
   let reads=0;
-  const active=()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900});
+  const active=()=>({state:'active',harness:'fixture',sessionId:'session-100',bridgeHome:home,createdAt:900,sessionClass:'terminal',nativeFollower:false});
   const store={
     get:()=>row,paused:()=>false,deliveryAttemptIsCurrent:(_id,id)=>id===started.attempt_id,
     holdDelivery:(id,reason)=>held.set(id,{...terminal,held_kind:terminal.kind,created_at:'1',reason}),

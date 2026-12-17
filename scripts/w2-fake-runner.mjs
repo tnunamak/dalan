@@ -41,7 +41,7 @@ export function fakeRunner(w,{owner='delivered',before={},dieAt=null,receiptKeys
     const receipt=stage=>{
       before.receipt?.();
       const r=handle({op:'receipt',...signed(receiptKeys??keys,inst.kid,{v:1,installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
-        effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage,session_id:a.session,observed_at_ms:w.clock.now,
+        effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage,session_id:a.session,observed_at_ms:w.clock.now+(w.wallOffset??0),
         receipt_id:randomBytes(16).toString('base64url')})});
       return {final:{op:'done',stage,receipt_result:r},code:stage==='turn_started'?0:2};
     };

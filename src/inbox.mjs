@@ -88,9 +88,11 @@ export const INBOX_READ_HARD_CAP_MS = 6000;
 // caller re-checks here after building its owned set: past the cap it prints the timeout notice even when
 // nothing is owned, instead of staying silent. A page error is the wall timer only when the cap is exhausted
 // or it carries the dalan.admin_timed_out mark; a bare ETIMEDOUT (a connect timeout) is an ordinary error.
-export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null}) {
+// The same check guards the legacy return and the catch-all, so a slow local walk that then throws, or a
+// legacy answer that lands past the cap, still prints the timeout notice instead of staying silent.
+export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null, legacy = false}) {
   if (nowMs >= capMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
-  if (error) return 'error';
+  if (legacy || error) return legacy ? 'legacy' : 'error';
   return ownedSize === 0 ? 'empty' : 'read';
 }
 export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrency=3,hardCapMs=INBOX_READ_HARD_CAP_MS,originMs}={}) {
@@ -185,6 +187,15 @@ export function claimNotices(dir,items,{now=Date.now()}={}) {
     catch(error) { if(error.code!=='EEXIST') throw error; }
   }
   return fresh;
+}
+// The session-start notice after a read that succeeded. A read that ends past the hard cap with nothing new is not
+// silent: the session is told the check was slow and found nothing new, in the same voice as the timeout notice. Within
+// the cap an empty read stays quiet; a slow read that found jobs announces them as usual.
+export const INBOX_SLOW_EMPTY_NOTICE='The inbox check was slow and found nothing new. Run `dalan inbox` to see everything.';
+export function noticeAfterRead(fresh,{nowMs,capMs=INBOX_READ_HARD_CAP_MS}={}) {
+  const items=fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}));
+  if(!fresh.length&&nowMs>=capMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
+  return {notice:formatNotice(fresh),items};
 }
 // One line for every job announced at this session start.
 export function formatNotice(items,{shown=5}={}) {

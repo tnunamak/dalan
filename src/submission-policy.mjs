@@ -386,10 +386,105 @@ const allowListBlock=(list,more=0)=>{
 // appended text and what a read-back strips cannot drift apart.
 const scopeNoteWithheld='withheld from the workspace', scopeNoteOutside='outside scope_paths';
 export const bridgeScopeNote=(dropped,withheld)=>`\n\nBridge scope note: ${dropped.length} sensitive file(s) are ${withheld?scopeNoteWithheld:scopeNoteOutside}; do not read them: ${dropped.slice(0,20).map(d=>d.path).join(', ')}${dropped.length>20?`, and ${dropped.length-20} more`:''}.`;
-const escapeRegExp=text=>text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-const bridgeSuffix=new RegExp(`(?:\\n\\nBridge scope note: \\d+ sensitive file\\(s\\) are (?:${escapeRegExp(scopeNoteWithheld)}|${escapeRegExp(scopeNoteOutside)}); do not read them: [^\\n]+\\.)?(?:\\n\\n${escapeRegExp(allowListHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?(?:\\n\\n${escapeRegExp(outputPathsHeading)}\\n[^\\n]+(?:\\n[^\\n]+)*)?$`);
+// A path as the builders above can emit it in a suffix block: repository-relative, no whitespace or
+// separator characters, no empty, '.' or '..' segment. A listed path outside this shape (a space or
+// comma in a tree name, say) simply does not strip on read-back; admission then scans it as requester
+// text, which fails closed rather than silently deleting it.
+const suffixPath=p=>typeof p==='string'&&p.length>0&&!p.startsWith('/')&&!p.startsWith('./')&&!p.endsWith('/')&&!p.endsWith('.')&&
+  !/[\s\\*?:,"'`\x00-\x1f\x7f]/.test(p)&&p.split('/').every(segment=>segment&&segment!=='.'&&segment!=='..')&&
+  (!hasRouterSyntax(p)||readablePath(p));
+// Home prefixes and .git segments are never repository paths the builders list. The note names
+// dropped sensitive files, so its entries may be sensitive; allow-list and output lines may not:
+// scope handling refuses a sensitive scope entry and validateOutputPaths plus the same sensitive
+// check guard output_paths, so a builder never emits one there.
+const suffixRepoPath=p=>suffixPath(p)&&!/^(?:~|\$HOME)(?:\/|$)/.test(p)&&!p.split('/').some(segment=>segment.toLowerCase()==='.git');
+const suffixAllowPath=p=>suffixRepoPath(p)&&isLiteralScopePath(p)&&!hardSensitiveRepoPath(p);
+const suffixCount=text=>/^\d+$/.test(text)&&String(Number(text))===text?Number(text):null;
+// One suffix block, exactly as its builder writes it, or null. The note's count equals its listed
+// paths plus any ", and M more" remainder (listed capped at 20, as bridgeScopeNote slices), with no
+// duplicate entries. Allow-list lines are scope paths with no duplicates and an optional exact
+// "...and N more" trailer: N unlisted paths still count in scope_paths, whose joined bytes the
+// instruction limit caps, so a larger N cannot come from withAllowList. Output lines must pass
+// validateOutputPaths (count, length, duplicates, overlaps) and the sensitive check. The listed
+// allow-list bytes are capped at the room withAllowList fits them into: the brief limit less the
+// heading and its 80-byte trailer reserve.
+function parseSuffixBlock(text) {
+  if(text.startsWith('Bridge scope note: ')) {
+    const note=new RegExp(`^Bridge scope note: (\\d+) sensitive file\\(s\\) are (${scopeNoteWithheld}|${scopeNoteOutside}); do not read them: ([^\\n]+)\\.$`).exec(text);
+    if(!note) return null;
+    const count=suffixCount(note[1]);let listed=note[3],more=0;
+    const remainder=/^(.*), and (\d+) more$/.exec(listed);
+    if(remainder) { listed=remainder[1];more=suffixCount(remainder[2]); }
+    const entries=listed.split(', ');
+    const shape=count!==null&&more!==null&&entries.length<=20&&entries.every(suffixRepoPath)&&
+      new Set(entries).size===entries.length&&
+      (remainder?more>=1&&entries.length===20&&count===entries.length+more:count===entries.length);
+    return shape?{kind:'note',entries,count,withheld:note[2]===scopeNoteWithheld}:null;
+  }
+  if(text.startsWith(`${allowListHeading}\n`)) {
+    const lines=text.slice(allowListHeading.length+1).split('\n');let more=0;
+    const trailer=/^\.\.\.and (\d+) more paths in scope_paths, all readable$/.exec(lines[lines.length-1]);
+    if(trailer) { more=suffixCount(trailer[1]);lines.pop(); }
+    const room=submissionLimits.brief-bytes(`\n\n${allowListHeading}\n`)-80;
+    const shape=more!==null&&(!trailer||more>=1)&&lines.length&&lines.every(suffixAllowPath)&&
+      new Set(lines).size===lines.length&&
+      lines.reduce((used,p)=>used+bytes(p)+1,0)<=room&&
+      bytes(lines.join('\n'))+2*more<=submissionLimits.instructions;
+    return shape?{kind:'allow',lines,more}:null;
+  }
+  if(text.startsWith(`${outputPathsHeading}\n`)) {
+    const lines=text.slice(outputPathsHeading.length+1).split('\n');
+    let valid=true;
+    try { validateOutputPaths(lines); } catch { valid=false; }
+    return valid&&lines.every(p=>suffixRepoPath(p)&&!hardSensitiveRepoPath(p))?{kind:'output',lines}:null;
+  }
+  return null;
+}
+// Parse a trailing suffix strictly in builder order (note, allow-list, output_paths): the tail
+// from the first heading of the contiguous block sequence at the end of the brief must be exactly
+// those blocks, each preceded by a blank line, in that order with no repeats, and no longer than
+// the brief limit a stored brief is capped at. Anything else -- prose lines, a wrong count, a
+// trailing newline or CRLF, out-of-order or doubled blocks -- is not a suffix and stays in the
+// brief to be scanned as requester text. A heading earlier in the brief, separated from the tail
+// by prose, is requester text and does not block stripping the real tail.
+function parseBridgeSuffix(brief) {
+  if(typeof brief!=='string') return null;
+  const markers=[`\n\nBridge scope note: `,`\n\n${allowListHeading}\n`,`\n\n${outputPathsHeading}\n`];
+  const starts=new Set();
+  for(const marker of markers)
+    for(let at=brief.indexOf(marker);at>=0;at=brief.indexOf(marker,at+1))
+      if(brief.length-at<=submissionLimits.brief) starts.add(at);
+  for(const start of [...starts].sort((a,b)=>a-b)) {
+    const blocks=[];let pos=start,whole=true;
+    while(pos<brief.length) {
+      const next=brief.indexOf('\n\n',pos+2);
+      const text=next<0?brief.slice(pos+2):brief.slice(pos+2,next);
+      const block=parseSuffixBlock(text);
+      if(!block) { whole=false;break; }
+      blocks.push({...block,text:brief.slice(pos,next<0?brief.length:next)});
+      pos=next<0?brief.length:next;
+    }
+    if(!whole||!blocks.length) continue;
+    // The earliest contiguous block sequence is the tail candidate: if it is out of builder
+    // order, strip nothing rather than a later block inside it.
+    const order={note:0,allow:1,output:2};
+    if(blocks.some((block,i)=>i&&order[block.kind]<=order[blocks[i-1].kind])) return null;
+    const suffix=brief.slice(start);
+    if(bytes(suffix)>submissionLimits.brief) return null;
+    const parsed={stripped:brief.slice(0,start),suffix};
+    for(const {kind,...block} of blocks) parsed[kind]=block;
+    return parsed;
+  }
+  return null;
+}
 // The requester's brief without the exact suffix the bridge appends at its end; prose before it is untouched.
-export const withoutBridgeSuffix=brief=>typeof brief==='string'?brief.replace(bridgeSuffix,''):brief;
+export const withoutBridgeSuffix=brief=>typeof brief==='string'?parseBridgeSuffix(brief)?.stripped??brief:brief;
+// Admission keeps a brief that would strip to empty and scans it as written, never admitting it
+// empty; both admission sites that strip a suffix share this guard.
+const briefWithoutBridgeSuffix=brief=>{
+  const stripped=withoutBridgeSuffix(brief);
+  return stripped!==brief&&!stripped.trim()?brief:stripped;
+};
 const vagueExclusion=/\[excluded (?:file|path)\]|\b(?:omitted|excluded) by policy\b/i;
 function withAllowList(result,warn) {
   if(vagueExclusion.test(result.brief)) warn('the brief mentions an excluded file without naming it; the worker\'s reviewer then refuses in-scope reads that look like it. Name the path, or drop the sentence: the bridge scope note names dropped sensitive files');
@@ -518,7 +613,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) passes through admission
   // here, so strip the bridge's own appended suffix before scanning; admission re-appends a fresh suffix below
   // when files are still dropped. Requester prose before that exact suffix is scanned exactly as before.
-  const strippedBrief=withoutBridgeSuffix(rendered.brief);
+  const strippedBrief=briefWithoutBridgeSuffix(rendered.brief);
   if(strippedBrief!==rendered.brief) rendered={...rendered,brief:strippedBrief};
   const denyTerms=rendered.deny_path_terms===undefined?[]:rendered.deny_path_terms;
   if(Object.hasOwn(rendered,'deny_path_terms')&&(rendered.execution_scope!=='implementation'||
@@ -931,7 +1026,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const rebuilt=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
-  const final={...rebuilt,brief:withoutBridgeSuffix(rebuilt.brief)};
+  const final={...rebuilt,brief:briefWithoutBridgeSuffix(rebuilt.brief)};
   const note=bridgeScopeNote(dropped,withholdImplementation);
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};

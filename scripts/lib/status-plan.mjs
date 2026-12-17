@@ -7,6 +7,7 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import * as unseen from '../../src/owner-unseen.mjs';
+import * as chooser from '../../src/w1-chooser.mjs';
 import { KNOWN_READS } from './status-known-reads.mjs';
 
 // Every table in the bridge schema is a history table unless BOUNDED_TABLES names it with a reason: a table nobody listed is
@@ -20,6 +21,8 @@ export const BOUNDED_TABLES = new Map([
   ['worker_activity', 'one row per worker (primary key worker), 7 rows live 2026-12-15'],
   ['w1_domain_pointer', 'one row per chooser domain (primary key domain, next_index 0 to 3), 0 rows live 2026-12-15'],
   ['w1_scan', 'one row per chooser domain (primary key domain), 0 rows live 2026-12-15'],
+  ['w1_pools', 'one row per pool (primary key pool, src/w1-pool.mjs), set by pool configuration, not by jobs run'],
+  ['w1_tenants', 'one row per (pool, tenant) pair (primary key pool,tenant, src/w1-pool.mjs; a second tenant is refused, src/w1-tenants.mjs), set by configuration'],
   ['w2_bindings', 'one row per owner route binding, set by configuration, 1 row live 2026-12-15'],
   ['pickup_digest', 'one row per (worker, stage) pair (primary key worker,stage; two pickup stages), new 2026-12-15, 0 rows live'],
 ]);
@@ -84,6 +87,10 @@ export const ALLOWED = [
     cache: null, reason: 'uncertain deliveries (Store.status): a transient state that settles to uncertain_terminal; 0 rows live' },
   { table: 'notifications', sql: "SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20",
     cache: null, reason: 'released deliveries (Store.status): only deliveries that ended unconfirmed reach this state, 37 rows live' },
+  // W1 pool charges (src/w1-pool.mjs): status reads open stop-unproved holds per worker only with the W1 chooser on
+  // (DALAN_W1_LIVE=1), so the entry exists only then; otherwise the unused-entry check would refuse it.
+  ...(chooser.w1Live?.() ? [{ table: 'stop_unproved_holds', sql: 'SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL',
+    cache: null, reason: 'open stop-unproved holds per pool (W1-46): the partial index stop_unproved_holds_open holds only unresolved holds; each keeps one seat charged, so a worker has at most its pool cap K of them' }] : []),
   ...UNSEEN,
   ...KNOWN_READS,
 ];

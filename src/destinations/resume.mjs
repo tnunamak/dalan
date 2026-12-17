@@ -155,12 +155,15 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(target.state==='deleted') return {...held('resume session deleted'),retire:true};
     // v3:395/404: a session a host-native child (Tasks or another opaque follower) follows is that follower's alone. While the
     // follower runs the wake never dispatches; when its process has exited nothing guarantees a resume, so the result stays in the inbox.
-    if(target.nativeFollower===true&&['running','active'].includes(target.state))
-      return target.state==='running'?held(NATIVE_FOLLOWER_EXCLUSIVE):{...held(NO_GUARANTEED_RESUME),retire:true};
-    // Three-state class: unknown (no entrypoint proof) is not native-followed, but it is not resumable either.
-    // While it runs a transcript may still appear; once exited with no proof, the result stays in the inbox.
-    if(target.sessionClass==='unknown'&&target.state==='active')
-      return {...held(NO_GUARANTEED_RESUME),retire:true};
+    // Fail closed (W2cont-R13): only a positively terminal session may dispatch. An inspector result with neither
+    // sessionClass nor nativeFollower proves nothing, so it holds while running and retires to the inbox once exited,
+    // matching the native-followed/unknown choices. Contradictory proofs (terminal class but a follower) also hold.
+    const terminal=(target.sessionClass==='terminal'||target.nativeFollower===false)&&
+      target.nativeFollower!==true&&target.sessionClass!=='non-terminal'&&target.sessionClass!=='unknown';
+    if(!terminal&&['running','active'].includes(target.state))
+      return target.state==='running'
+        ?held(target.nativeFollower===true||target.sessionClass==='non-terminal'?NATIVE_FOLLOWER_EXCLUSIVE:'resume session not ready')
+        :{...held(NO_GUARANTEED_RESUME),retire:true};
     if(target.state!=='active') return held(target.state==='unknown'?'resume session unknown':'resume session not ready');
     if(!time(target.createdAt)) return held('resume generation unavailable');
     return target.createdAt>saved.offered_at?held('resume binding changed'):{...bound,createdAt:target.createdAt};

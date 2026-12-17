@@ -24,7 +24,7 @@ function fixture() {
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   const row={request_id:item.request_id,status:'finished',delivery_mode:route,thread_id:null,created_at:new Date(offeredAt+1).toISOString(),
     environment_id:null,target_worker:'fixture-worker',parent_generation:parent,report:{outcome:'completed',summary:'Test result.'}};
-  const held=new Map(), retired=[], calls=[], entries=new Set(), session={state:'active'};
+  const held=new Map(), retired=[], calls=[], entries=new Set(), session={state:'active',sessionClass:'terminal',nativeFollower:false};
   const store={get:()=>row,paused:()=>false,deliveryAttemptIsCurrent:()=>true,
     holdDelivery:(id,reason)=>held.set(id,{...item,held_kind:item.kind,created_at:'1',reason}),quietDelivery(){},
     heldDeliveries:()=>[...held.values()],retireHeld:(id,reason)=>{ retired.push([id,reason]); held.delete(id); },

@@ -62,7 +62,9 @@ export function migrateW1Pools(db,witness) {
 // proof) all come from rows read here: a held claim stays a live claim; a cancelled job with an open stop_unproved hold
 // and a check run without stop proof come from Store.chargesWithoutStopProof; an open hold row is read directly. There is
 // no other retained-charge source, so K needs no separate count. Request id -> claim subject.
-function poolCharges(store,pool) {
+// `stops` is a caller-supplied chargesWithoutStopProof(pool) snapshot (R-20): when given, it is used as-is and
+// the lane-charges read is not repeated; callers that pass nothing read as before.
+function poolCharges(store,pool,stops=null) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
   // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
@@ -70,7 +72,7 @@ function poolCharges(store,pool) {
   for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND a.target_worker=?").all(pool))
     if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
-  for(const {request_id} of store.chargesWithoutStopProof(pool))
+  for(const {request_id} of stops??store.chargesWithoutStopProof(pool))
     if(!charged.has(request_id)) charged.set(request_id,subjectOf.get(request_id)?.subject??null);
   // An open stop_unproved hold keeps its claim live, so it is normally already counted above; never count it twice.
   for(const {request_id,subject} of store.db.prepare('SELECT request_id,subject FROM stop_unproved_holds WHERE worker=? AND resolved_at IS NULL').all(pool))
@@ -113,10 +115,10 @@ export function recordDefaultPools(store) {
 
 // Free charges in a pool, read only. Keeps worker lane advice (Store.freeLanes) within K.
 // With one tenant enrolled, K is the only cap (Amendment 1): a recorded C_t partitions nothing.
-export function poolRoom(store,pool) {
+export function poolRoom(store,pool,stops=null) {
   // Audit ruling 12-15 R1: with two or more enrolled tenants no fresh seat is granted, so the advice offers none.
   if(tenantPartitionsUnbuilt(store))return 0;
-  return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool).size);
+  return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool,stops).size);
 }
 
 // The K gate for a new charge. A request that already holds a charge (an exact retry, a held resume or a takeover of a

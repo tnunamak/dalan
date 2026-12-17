@@ -68,7 +68,8 @@ export class PullQueue {
   constructor(store) {
     this.store=store;this.db=store.db;
     // The secondary index orders a single rank by rowid, so paging need not sort all queued rows.
-    this.db.exec(`CREATE INDEX IF NOT EXISTS policy_work_scan ON policy_work_orders(state,(${priorityRank}))`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS policy_work_scan ON policy_work_orders(state,(${priorityRank}));
+      CREATE INDEX IF NOT EXISTS policy_work_stranded_legacy ON policy_work_orders(state,created_at,request_id) WHERE child_request_id IS NULL;`);
     this.db.prepare("INSERT OR IGNORE INTO bridge_state(key,value) VALUES('pull_cursor_key',?)").run(randomBytes(32).toString('hex'));
     this.cursorKey=Buffer.from(this.db.prepare("SELECT value FROM bridge_state WHERE key='pull_cursor_key'").get().value,'hex');
   }

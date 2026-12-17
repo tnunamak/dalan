@@ -258,7 +258,9 @@ async function checkAlertsNow(store,log,ownerAttention) {
   }
   // R-13b: a queued legacy job stranded by the cutover will never be granted; tell the owner once per job (ids only).
   // The alert_episodes row remembers delivery; a declined send defers the retry, as held_stop_unproved does.
-  for(const job of store.strandedLegacyJobs()) {
+  store.deleteStaleStrandedRetryRows();
+  const strandedJobs=store.strandedLegacyJobs(100,{unalertedOnly:true});
+  for(const job of strandedJobs) {
     const condition=`legacy_stranded:${job.request_id}`;
     if(store.db.prepare('SELECT attention_sent_at FROM alert_episodes WHERE condition=?').get(condition)?.attention_sent_at)continue;
     const retryKey=`legacy_stranded_alert_retry:${job.request_id}`;

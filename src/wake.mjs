@@ -40,10 +40,11 @@ export function processStart(pid) {
   const fields=statFields(pid);
   return fields?fields[19]:ps(pid,'lstart')||null;
 }
-function commandName(pid) {
-  try { return path.basename(fs.readFileSync(`/proc/${pid}/cmdline`,'utf8').split('\0')[0]); }
-  catch { return path.basename(ps(pid,'comm')); }
+function commandArgs(pid) {
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`,'utf8').split('\0').filter(Boolean); }
+  catch { const comm=ps(pid,'comm'); return comm?[comm]:[]; }
 }
+function commandName(pid) { return path.basename(commandArgs(pid)[0]??''); }
 /** True while the process that was recorded is still the same process (a reused pid has a different start time). */
 export function processAlive(pid,start) {
   if(!Number.isSafeInteger(pid)||pid<=0) return false;
@@ -81,15 +82,62 @@ export function readRecords(dataDir) {
 }
 function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid),JSON.stringify(record)+'\n'); return record; }
 
-/** The nearest ancestor that is a Claude Code process: one that has a record, else one named claude. */
-export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
-  let named=null;
+// The requester hosts the bridge knows by command name: the CLI harnesses in the client table
+// (src/requester-client-profile.mjs), by the name their process runs under. Desktop apps are not named here.
+const CLI_HOSTS=new Set(['claude','codex','gemini','opencode']);
+const RUNTIMES=new Set(['node','bun','deno']);
+const normaliseName=value=>path.basename(value??'').toLowerCase().replace(/\.(exe|cmd|bat|js|mjs|cjs)$/,'');
+/** The host a process runs as, by command name. A harness shipped as a JS entry runs under a runtime
+ *  (`node .../codex.js`), so when argv[0] is a runtime, argv[1]'s basename is classified the same way. */
+function hostName(pid) {
+  const args=commandArgs(pid), name=normaliseName(args[0]);
+  if(RUNTIMES.has(name)&&args[1]) { const entry=normaliseName(args[1]); if(CLI_HOSTS.has(entry)) return entry; }
+  return name;
+}
+/** A bridge record marks this process only when it was written for this incarnation of the pid: a record left by an
+ *  exited Claude Code process must not class the process that reused its pid. */
+function bridgeRecordMatches(dataDir,pid) {
+  const record=readJson(recordFile(dataDir,pid));
+  return !!record&&record.harness==='claude'&&record.pid===pid&&claudeSession(record.session_id)
+    &&String(record.proc_start??'')===String(processStart(pid)??'');
+}
+/** Claude Code's own per-process session file, trusted only as far as it can be checked: a pid or process-start it
+ *  carries must agree with this process. Callers check the command name first, so a file left on a reused pid never
+ *  overrides a recognised non-Claude host. */
+function claudeSessionFileMatches(env,pid) {
+  const file=path.join(claudeHome(env),'sessions',`${pid}.json`);
+  if(!fs.existsSync(file)) return false;
+  const record=readJson(file);
+  if(!record||typeof record!=='object') return true;
+  if(record.pid!==undefined&&record.pid!==pid) return false;
+  // Claude Code writes procStart (the /proc start time, the same value processStart reads); older names are accepted too.
+  const start=record.procStart??record.proc_start??record.process_start;
+  if(start!==undefined&&start!==null&&String(start)!==String(processStart(pid)??'')) return false;
+  return true;
+}
+
+/** The nearest ancestor that is a requester host, of any kind, or null. The walk stops there: a host started from
+ *  another host's terminal is the session that asked, so a Claude Code session above it must not take its results.
+ *  A Claude Code process is marked by a bridge record, by Claude Code's own per-process session file, or by name;
+ *  another CLI harness is marked by name. Shells and other processes between are walked through. */
+function nearestHost(dataDir,start=process.pid,env=process.env) {
   for(let pid=parentOf(start),depth=0;pid&&pid>1&&depth<16;pid=parentOf(pid),depth++) {
-    if(fs.existsSync(recordFile(dataDir,pid))) return pid;
-    // Claude Code keeps its own record per process; either that or the name marks the process.
-    if(!named&&(commandName(pid)==='claude'||fs.existsSync(path.join(claudeHome(env),'sessions',`${pid}.json`)))) named=pid;
+    // The command name decides first: a recognised non-Claude host wins over any per-pid file, which may be stale
+    // from an exited Claude Code process whose pid this process reused.
+    const name=hostName(pid);
+    if(CLI_HOSTS.has(name)) return {pid,harness:name};
+    if(bridgeRecordMatches(dataDir,pid)) return {pid,harness:'claude'};
+    // Claude Code keeps its own record per process; checked as far as its contents allow.
+    if(claudeSessionFileMatches(env,pid)) return {pid,harness:'claude'};
   }
-  return named;
+  return null;
+}
+
+/** The nearest host ancestor when it is a Claude Code process, else null: when another host asked, there is no
+ *  Claude session to record or resume, however far up a Claude Code process sits. */
+export function claudeAncestor(dataDir,start=process.pid,env=process.env) {
+  const host=nearestHost(dataDir,start,env);
+  return host?.harness==='claude'?host.pid:null;
 }
 
 /** Called by the SessionStart hook (through `dalan wake record`): the session this Claude Code process now runs. */
@@ -109,14 +157,17 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
 }
 
 /** The session this MCP server runs under, or null. CLAUDE_CODE_SESSION_ID comes first (the sibling consumer uses the same
- *  order); the hook record is the fallback when the variable is absent. Either way the record is refreshed so the bridge can read it. */
+ *  order) and the hook record is the fallback when the variable is absent — except that a valid hook record for the
+ *  nearest Claude process naming a different session wins: a nested Claude Code process can inherit an outer
+ *  session's variable, and its own record is the session that asked. Either way the record is refreshed. */
 export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Date.now(),start=process.pid}) {
-  const pid=claudeAncestor(dataDir,start);
+  const pid=claudeAncestor(dataDir,start,env);
   if(!pid) return null;
   const saved=readJson(recordFile(dataDir,pid));
   const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
   const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
-  const sessionId=fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
+  const sessionId=hook&&fromEnv&&hook.session_id!==env.CLAUDE_CODE_SESSION_ID?hook.session_id
+    :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
   const same=hook&&hook.session_id===sessionId?hook:null;
   // A config folder named by CLAUDE_CONFIG_DIR, here or in the hook's record, wins. Otherwise it is the caller's ~/.claude, which
@@ -187,6 +238,12 @@ export function callerWakeDecision({returnTo,dataDir,env=process.env,cwd,start})
   if(returnTo!==undefined&&returnTo!=='none'&&!(returnTo.startsWith('resume:')&&parseResumeAddress(returnTo.slice(7))))throw new Error('invalid return_to');
   // Refresh a record only using the actual calling session, never an explicit target supplied by the caller.
   const session=returnTo==='none'?null:currentSession({dataDir,env,cwd,start});
+  if(returnTo===undefined&&!session) {
+    // No session of our own: when the nearest host is another harness, the job is inbox-only and the receipt says
+    // why, the same reason an uninspectable route gets. No host at all keeps the caller's no-session reason.
+    const host=nearestHost(dataDir,start,env);
+    if(host&&host.harness!=='claude') return {route:'none',mode:'inbox_only',reason:RETURN_BINDING_NOT_RESUMABLE};
+  }
   const route=returnTo??(session?`resume:claude:${session.session_id}`:'none');
   return wakeRouteDecision(route,{dataDir});
 }
@@ -214,7 +271,7 @@ function sessionClassOf(file,configDir,sessionId) {
     for(const line of lines) {
       let row; try { row=JSON.parse(line); } catch { continue; }
       if(!row||typeof row!=='object') continue;
-      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli'?'terminal':'non-terminal';
+      if(Object.hasOwn(row,'entrypoint')) return row.entrypoint==='cli'?'terminal':typeof row.entrypoint==='string'?'non-terminal':'unknown'; // W2cont-R14: a null/non-string entrypoint proves nothing
       // A conversation record without an entrypoint has no launch declaration: cannot tell, fail closed as unknown.
       if(row.type==='user'||row.type==='assistant') return 'unknown';
     }

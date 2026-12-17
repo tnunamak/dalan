@@ -162,9 +162,11 @@ test('A12-4 only a job that asked AND was given push guidance has outside effect
   implementation(s, 'a12_pushed_job', { ask: 'owner' });           // asked, allowed, guidance given
   implementation(s, 'a12_no_ask_job');                              // setting on, did not ask
   implementation(s, 'a12_denied_job', { ask: 'owner', repo: 'owner/other' }); // asked, but the repository is off the allowlist
+  // Claim in submission order: with W1 live an exact-ID call cannot bypass the chosen
+  // order (docs/design/target-architecture-v3.md:210), so the head job goes first.
+  const pushedClaim = claimFor(s, 'a12_pushed_job');
   const noAskClaim = claimFor(s, 'a12_no_ask_job');
   const deniedClaim = claimFor(s, 'a12_denied_job');
-  const pushedClaim = claimFor(s, 'a12_pushed_job');
   assert.ok(noAskClaim.claim_id && deniedClaim.claim_id && pushedClaim.claim_id);
   assert.equal(s.workerPushGuided('a12_pushed_job'), true);
   assert.equal(s.workerPushGuided('a12_no_ask_job'), false, 'a worker with the setting on that was not asked has no mark');
@@ -231,4 +233,48 @@ test('A12-4 a held push lane cancelled while held stays listed in status while i
   assert.deepEqual(lanes.held_worker_push_lanes.map(l => l.request_id), ['a12_cancel_held_job'], 'status lists every open held push lane, cancelled or not');
   clock.now += 31 * MIN;
   assert.equal(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes[0].alert, 'worker_push_held_lane_past_cooling');
+  // The W4 deadline ending a held job as execution_unknown lists the same way.
+  implementation(s, 'a12_unknown_held_job', { ask: 'owner' });
+  claimFor(s, 'a12_unknown_held_job');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['a12_unknown_held_job']);
+  const deadline = s.heldJobDeadline({ request_id: 'a12_unknown_held_job', due_ms: clock.now });
+  assert.ok(deadline, 'the held job has a deadline settlement');
+  s.transaction(() => deadline.end()); // the W4 settlement ends a held job inside its transaction
+  const unknown = s.db.prepare("SELECT status,cancelled_reason FROM assignments WHERE request_id='a12_unknown_held_job'").get();
+  assert.deepEqual({ ...unknown }, { status: 'cancelled', cancelled_reason: 'execution_unknown' });
+  assert.deepEqual(s.leaseRecoveryStatus().by_worker['dot'].held_worker_push_lanes.map(l => l.request_id),
+    ['a12_cancel_held_job', 'a12_unknown_held_job'], 'owner-cancelled and execution_unknown held lanes each listed once');
+});
+
+test('R-20 one status call runs the lane-charges read once per worker and skips check-job ids', () => {
+  const { s, clock } = pushFixture();
+  implementation(s, 'r20_cancel_held_job', { ask: 'owner' });
+  claimFor(s, 'r20_cancel_held_job');
+  implementation(s, 'r20_check_job');
+  const checkClaim = claimFor(s, 'r20_check_job');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['r20_cancel_held_job']);
+  s.cancel('r20_cancel_held_job', 'owner cancel');
+  s.db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at)
+    VALUES('r20_check','r20_check_job',?,'tests','','completed',?)`).run(checkClaim.claim_id, s.stamp());
+  s.signalPollSubject = () => 'local-principal';
+  const charges = new Map(), perId = [];
+  const origCharges = s.chargesWithoutStopProof.bind(s);
+  s.chargesWithoutStopProof = worker => { charges.set(worker, (charges.get(worker) ?? 0) + 1); return origCharges(worker); };
+  const origHeld = s.heldWorkerPushLanes.bind(s);
+  s.heldWorkerPushLanes = opts => { if (opts?.requestId) perId.push(opts.requestId); return origHeld(opts); };
+  // R-20 P1: with W1 live, freeLanes also consults poolRoom, which must reuse the same stops snapshot
+  // instead of re-reading chargesWithoutStopProof. Restore the ambient env after.
+  const beforeW1Live = process.env.DALAN_W1_LIVE;
+  process.env.DALAN_W1_LIVE = '1';
+  let status;
+  try { status = s.status(); } finally {
+    if (beforeW1Live === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = beforeW1Live;
+  }
+  for (const [worker, n] of charges) assert.equal(n, 1, `chargesWithoutStopProof ran ${n} times for ${worker} in one status call`);
+  assert.ok(charges.size > 0, 'the charges read ran');
+  assert.deepEqual(perId, ['r20_cancel_held_job'], 'per-id held-lane read only for the cancelled-with-open-hold branch');
+  assert.deepEqual(status.lease_recovery.by_worker['dot'].held_worker_push_lanes.map(l => l.request_id),
+    ['r20_cancel_held_job'], 'cancelled held lane listed exactly once');
 });

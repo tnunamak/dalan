@@ -62,6 +62,11 @@ test('one real-length queued wait qualifies; short, ambiguous and interrupted ob
     assert.equal(codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,at_ms:timing,observation}:
       r.event==='native_terminal'?{...r,status}:r))).disposition,want);
   }
+  for(const [endAt,want] of [[1830020,'qualified_queued_hold'],[1830021,'ambiguous']]){
+    const receipt=codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,at_ms:endAt}:
+      r.event==='native_terminal'?{...r,at_ms:endAt+1}:r)));
+    assert.equal(receipt.disposition,want);assert.equal(receipt.qualified,want==='qualified_queued_hold');
+  }
   assert.throws(()=>codexHoldReceipt(exportRows([...rows,rows[0]])),/one native_launch/);
   assert.throws(()=>codexHoldReceipt(exportRows(rows.map(r=>r.event==='mcp_wait_ended'?{...r,request_id:'foreign'}:r))),/original job/);
 });

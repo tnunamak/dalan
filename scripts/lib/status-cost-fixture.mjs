@@ -67,6 +67,23 @@ export function buildStatusCostFixture(file, { shape = LIVE_SHAPE, now = Date.no
       }
       ins.decision.run(id, 'accepted', iso(at + 6000)); counts.decisions++;
     }
+    // R-20: one job cancelled while held with worker push, and one unverified check job, so the status
+    // guard tests run the cancelled-held branch of the lane-charges read and its per-id held-lane read.
+    const heldId = 'req_fixture_cancelled_held_push', heldClaim = 'claim_fixture_cancelled_held_push';
+    ins.assignment.run(heldId, payload(heldId), 'sha256:held', 'thread', 'env', 'cancelled',
+      iso(now - 7200000), iso(now - 3600000), 'dot', 'none', 'unnamed-legacy');
+    ins.claim.run(heldId, 'dot', heldClaim, iso(now - 7200000), 'owner', 'dot', 'dot', 'worker', 'active');
+    db.prepare(`INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,fence_refused,held_at)
+      VALUES(?,?,1,'dot','owner','lease_expired','worker_push_outside_effect',?)`).run(heldId, heldClaim, iso(now - 3600000));
+    db.prepare(`INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch)
+      VALUES(?,'owner',?,?, 'dot','dalan/fixture')`).run(heldId, iso(now - 7200000), iso(now - 7200000));
+    const checkId = 'req_fixture_unverified_check', checkClaim = 'claim_fixture_unverified_check';
+    ins.assignment.run(checkId, payload(checkId), 'sha256:check', 'thread', 'env', 'claimed',
+      iso(now - 7200000), null, 'dot', 'none', 'unnamed-legacy');
+    ins.claim.run(checkId, 'dot', checkClaim, iso(now - 7200000), 'owner', 'dot', 'dot', 'worker', 'active');
+    db.prepare(`INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at)
+      VALUES('check_fixture_unverified',?,?,'tests','','completed',?)`).run(checkId, checkClaim, iso(now - 3600000));
+    counts.assignments += 2; counts.claims += 2;
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
   // The alert scan reads notes and reports past its cursors; a running bridge keeps them at the newest row.

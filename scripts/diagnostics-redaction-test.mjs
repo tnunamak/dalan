@@ -205,7 +205,9 @@ await rows('5 support status', {
       syncBuiltinESMExports();
       process.on('exit',()=>fs.writeSync(3, JSON.stringify({statusReads,extra,startup})));
     `);
-    const ago = minutes => new Date(Date.now()-minutes*60_000).toISOString();
+    // The CLI child buckets these against its own Date.now(); base them on the filesystem clock both
+    // processes share, not this process's Date.now() (a shifted-clock probe moves only the latter).
+    const ago = minutes => { const probe=path.join(tmp,'clock-probe'); fs.writeFileSync(probe,''); return new Date(fs.statSync(probe).mtimeMs-minutes*60_000).toISOString(); };
     const payload={version:'2.3.4',paused:false,default_worker:null,dispatch:{scope:'none',state:'full',free_lanes:0},
       owner_alert_channel:'t3',owner_attention:{state:'written',items:[{path:'/private/fixture'}]},subscription:{state:'active',principal:'fixture-private-principal'},
       priority_counts_scope:'global',priority_counts:{normal:{queued:7},background:{queued:2}},claimed_outer_count:2,max_claimed_outer_assignments:8,

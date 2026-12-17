@@ -10,11 +10,37 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 
-const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepare-kill-scope-'));
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepare-kill-scope-')));
 process.env.HOME = home;
 const { prepareNodeModulesInChild } = await import('../src/prepared-node-modules.mjs');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const stat = pid => { const text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); const rest = text.slice(text.lastIndexOf(')') + 2).split(' '); return { ppid: Number(rest[1]), pgid: Number(rest[2]) }; };
+const stat = pid => {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const rest = text.slice(text.lastIndexOf(')') + 2).split(' ');
+    return { pid, state: rest[0], pgid: Number(rest[2]), start: rest[19] };
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ESRCH') return null;
+    throw error;
+  }
+};
+const running = process => process && process.state !== 'Z' && process.state !== 'X';
+// Observing that a child no longer has a cwd isn't the same as observing its exit.
+// Wait for an actual process-state predicate, not for one fixed scheduling delay.
+async function until(read, done, deadlineMs = 5000) {
+  const deadline = performance.now() + deadlineMs;
+  for (let delay = 10; ; delay = Math.min(delay * 2, 100)) {
+    const state = read();
+    if (done(state) || performance.now() >= deadline) return state;
+    await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
+  }
+}
+const pids = () => fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).map(Number);
+const groupMembers = pgid => pids().map(stat).filter(process => running(process) && process.pgid === pgid);
+const sameProcessRunning = prior => {
+  const current = stat(prior.pid);
+  return running(current) && current.start === prior.start;
+};
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const inStore = () => fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).map(Number).filter(pid => { try { return fs.readlinkSync(`/proc/${pid}/cwd`).startsWith(home); } catch { return false; } });
 
@@ -33,10 +59,11 @@ try {
 
   const result = prepareNodeModulesInChild(slow, { timeoutMs: 4000, env: { ...process.env, npm_config_registry: `http://127.0.0.1:${stalled.address().port}/` } }).then(() => 'resolved', error => error);
   // While it stalls: every process the preparation started is in one group, and that group is not ours.
-  let running = [];
-  for (let i = 0; i < 60 && !running.length; i++) { await sleep(100); running = inStore(); }
-  assert(running.length > 0, 'the preparation is running');
-  const groups = new Set(running.map(pid => stat(pid).pgid));
+  let early;
+  void result.then(outcome => { early = outcome; });
+  const observed = await until(() => inStore().map(stat).filter(running), rows => rows.length > 0 || early !== undefined, 3900);
+  assert(observed.length > 0, early === undefined ? 'the preparation is running' : `preparation ended before its group was seen: ${early.message ?? early}`);
+  const groups = new Set(observed.map(process => process.pgid));
   assert.equal(groups.size, 1, `one process group, saw ${[...groups]}`);
   const [group] = groups;
   assert.notEqual(group, self.pgid, 'the preparation is not in this process\'s group');
@@ -45,9 +72,11 @@ try {
 
   const outcome = await result;
   assert.equal(outcome.code, 'dependencies_install_failed'); assert.match(outcome.message, /timed out/);
-  for (let i = 0; i < 30 && inStore().length; i++) await sleep(100);
-  assert.deepEqual(inStore(), [], 'the whole preparation group is gone');
-  for (const pid of running) assert.equal(alive(pid), false, `preparation process ${pid} is gone`);
+  const remaining = await until(() => ({ group: groupMembers(group).map(process => process.pid),
+    observed: observed.filter(sameProcessRunning).map(process => process.pid) }),
+  state => state.group.length === 0 && state.observed.length === 0);
+  assert.deepEqual(remaining, { group: [], observed: [] }, 'no runnable process remains in the preparation group');
+  assert.deepEqual(inStore(), [], 'no process still has a working directory inside the preparation store');
   // And nothing else was touched.
   assert.equal(alive(process.pid), true);
   assert.equal(alive(sibling.pid), true, 'a child of this process in this process\'s group survives');

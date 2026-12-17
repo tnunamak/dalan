@@ -12,7 +12,7 @@ import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
-import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit } from '../src/submission-policy.mjs';
+import { isSensitiveRepoPath, matchesCredentialPathTerm, narrowScope, validateSubmission, scanGit, withoutBridgeSuffix } from '../src/submission-policy.mjs';
 import { excludedPathsAccountedAtBase, excludedPathsAbsent, pinnedScopedSource, withholdExcludedPaths } from '../src/workspace.mjs';
 import { hostCheckRefusal } from '../src/host-execution-policy.mjs';
 
@@ -468,6 +468,80 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.equal(validateSubmission(manyResubmit, { scanInput: manyScan }).brief, storedMany.brief, '", and N more" note resubmits unchanged');
   assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read .env.example first.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/);
   assert.throws(() => validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: `Read codex-rs/core/.env first.${storedImpl.brief.slice(storedImpl.brief.indexOf('\n\nBridge scope note:'))}` }), { scanInput: scan }), /hard sensitive path exclusion/, 'requester prose before the bridge suffix still refuses'); }
+// A suffix look-alike that is not builder-shaped is requester text: it is kept and scanned, never
+// silently stripped. A look-alike that exactly matches the builder output still strips (accepted).
+{
+  const allowHeading = 'Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
+  const outputHeading = 'Output paths (output_paths; may create):';
+  const fakeNote = wording => `\n\nBridge scope note: 1 sensitive file(s) are ${wording}; do not read them: codex-rs/core/.env.`;
+  // A fake note with a wrong count is kept and scanned, so naming a sensitive path refuses.
+  assert.throws(() => validateSubmission(task(['docs'], { brief: 'Do docs.\n\nBridge scope note: 2 sensitive file(s) are outside scope_paths; do not read them: codex-rs/core/.env.' }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'fake note with wrong count');
+  // An ordinary brief ending in the allow-list heading plus prose keeps those lines.
+  const prose = validateSubmission(task(['docs'], { brief: `Summarize.\n\n${allowHeading}\ncheck the thing\n- item` }), { scanInput: scan, excludeSensitive: true });
+  assert.ok(prose.brief.includes('check the thing\n- item'), 'prose under a fake allow-list heading is kept');
+  const proseOutput = validateSubmission(task(['docs'], { brief: `Summarize.\n\n${outputHeading}\nwrite the summary here` }), { scanInput: scan, excludeSensitive: true });
+  assert.ok(proseOutput.brief.includes('write the summary here'), 'prose under a fake output heading is kept');
+  // Round trip: note plus allow-list plus output_paths together, and scope '.' with a note only.
+  const together = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: 'Update codex-rs.', output_paths: ['notes/out.md'] }), { scanInput: scan });
+  assert.ok(together.brief.indexOf('Bridge scope note') < together.brief.indexOf(allowHeading) && together.brief.indexOf(allowHeading) < together.brief.indexOf(outputHeading), 'note, allow-list, output order');
+  const { scope_excluded: _togetherExcluded, ...togetherResubmit } = together;
+  assert.equal(validateSubmission(togetherResubmit, { scanInput: scan }).brief, together.brief, 'note+allow+output resubmits unchanged');
+  const dotScope = validateSubmission(task(['.'], { execution_scope: 'implementation', brief: 'Update the app.' }), { scanInput: scan });
+  assert.ok(dotScope.brief.includes('Bridge scope note') && !dotScope.brief.includes(allowHeading), "scope '.' gets a note only");
+  const { scope_excluded: _dotExcluded, ...dotResubmit } = dotScope;
+  assert.equal(validateSubmission(dotResubmit, { scanInput: scan }).brief, dotScope.brief, "scope '.' note-only resubmits unchanged");
+  // Trailing newline, CRLF and a doubled suffix stay fail-closed: the stored note is scanned and refuses.
+  const suffix = together.brief.slice(together.brief.indexOf('\n\nBridge scope note:'));
+  for (const [label, brief] of [['trailing newline', `${together.brief}\n`], ['CRLF', `${together.brief}\r\n`], ['doubled suffix', `${together.brief}${suffix}`]]) {
+    assert.throws(() => validateSubmission({ ...togetherResubmit, brief }, { scanInput: scan }), /hard sensitive path exclusion/, label);
+  }
+  // A brief that is only a suffix is never admitted empty.
+  const onlyAllow = validateSubmission(task(['docs'], { brief: `\n\n${allowHeading}\ndocs` }), { scanInput: scan, excludeSensitive: true });
+  assert.ok(onlyAllow.brief.trim().length > 0 && onlyAllow.brief.includes('docs'), 'suffix-only brief is not admitted empty');
+  assert.throws(() => validateSubmission(task(['docs'], { brief: fakeNote('outside scope_paths') }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'note-only brief is scanned, not admitted empty');
+}
+// Strict suffix shape: blocks strip only in builder order (note, allow-list, output_paths) as one
+// contiguous tail, with only paths the builders can emit, within the size the builders can emit.
+// Anything else stays in the brief and is scanned.
+{
+  const allowHeading = 'Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
+  const outputHeading = 'Output paths (output_paths; may create):';
+  const note = '\n\nBridge scope note: 1 sensitive file(s) are outside scope_paths; do not read them: codex-rs/core/.env.';
+  // Out-of-order blocks strip nothing: a note after the allow-list, and output before the allow-list.
+  const noteAfterAllow = `Do docs.\n\n${allowHeading}\ndocs${note}`;
+  assert.equal(withoutBridgeSuffix(noteAfterAllow), noteAfterAllow, 'note after allow-list is not stripped');
+  assert.throws(() => validateSubmission(task(['docs'], { brief: noteAfterAllow }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'out-of-order note is scanned');
+  const outputBeforeAllow = `Do docs.\n\n${outputHeading}\nnotes/out.md\n\n${allowHeading}\ndocs`;
+  assert.equal(withoutBridgeSuffix(outputBeforeAllow), outputBeforeAllow, 'output before allow-list is not stripped');
+  // In-order note, allow-list and output still strip together.
+  assert.equal(withoutBridgeSuffix(`Do docs.${note}\n\n${allowHeading}\ndocs\n\n${outputHeading}\nnotes/out.md`), 'Do docs.', 'in-order suffix strips');
+  // A suffix-only brief at the rebuild site keeps its text when a sensitive file is dropped:
+  // the stored brief is not reduced to bridge text only.
+  const onlySuffix = `\n\n${allowHeading}\ncodex-rs`;
+  const rebuilt = validateSubmission(task(['codex-rs'], { execution_scope: 'implementation', brief: onlySuffix }), { scanInput: scan });
+  assert.ok(rebuilt.brief.startsWith(`${onlySuffix}\n\nBridge scope note:`), `suffix-only brief kept at rebuild: ${JSON.stringify(rebuilt.brief)}`);
+  assert.deepEqual(rebuilt.scope_excluded.map(d => d.path), ['codex-rs/core/.env']);
+  // Allow-list and output lines the builders never emit: sensitive names, .git, home prefixes, duplicates.
+  for (const bad of ['.env', 'docs/.env', 'credentials.json', '.git/config', '$HOME/.env', '~/.env']) {
+    const fakeAllow = `Do docs.\n\n${allowHeading}\n${bad}`;
+    assert.equal(withoutBridgeSuffix(fakeAllow), fakeAllow, `allow-list line ${bad} is not stripped`);
+    const fakeOutput = `Do docs.\n\n${outputHeading}\n${bad}`;
+    assert.equal(withoutBridgeSuffix(fakeOutput), fakeOutput, `output line ${bad} is not stripped`);
+  }
+  assert.throws(() => validateSubmission(task(['docs'], { brief: `Do docs.\n\n${allowHeading}\n.env` }), { scanInput: scan, excludeSensitive: true }), /hard sensitive path exclusion/, 'sensitive allow-list line is scanned');
+  const dupAllow = `Do docs.\n\n${allowHeading}\ndocs\ndocs`;
+  assert.equal(withoutBridgeSuffix(dupAllow), dupAllow, 'duplicate allow-list lines are not stripped');
+  const dupOutput = `Do docs.\n\n${outputHeading}\nnotes/out.md\nnotes/out.md`;
+  assert.equal(withoutBridgeSuffix(dupOutput), dupOutput, 'duplicate output lines are not stripped');
+  // A trailer count no scope list within the instruction limit can produce is not stripped.
+  const badTrailer = `Do docs.\n\n${allowHeading}\ndocs\n...and 99999 more paths in scope_paths, all readable`;
+  assert.equal(withoutBridgeSuffix(badTrailer), badTrailer, 'mismatched trailer count is not stripped');
+  // An allow-list longer than the brief limit the builder fits it into is not stripped,
+  // so the brief cap still applies to the whole text.
+  const longAllow = `Do docs.\n\n${allowHeading}\n${Array.from({ length: 1000 }, (_, i) => `docs/f${i}-${'x'.repeat(20)}.md`).join('\n')}`;
+  assert.equal(withoutBridgeSuffix(longAllow), longAllow, 'over-long allow-list is not stripped');
+  assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 16384/, 'over-long allow-list still hits the brief cap');
+}
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];

@@ -36,7 +36,8 @@ export function codexHoldReceipt(ndjson){
   if(terminal.status==='deadline'&&end.observation==='host_deadline')disposition='host_deadline';
   if(terminal.status==='interrupted'&&end.observation==='interrupted')disposition='interrupted';
   if(terminal.status==='returned_pending'&&end.observation==='bridge_timeout'&&end.job_state==='queued')
-    disposition=elapsed>=requesterWaitMaxSec*1000?'qualified_queued_hold':'short_hold';
+    disposition=elapsed<requesterWaitMaxSec*1000?'short_hold':
+      elapsed<=begin.child_budget_seconds*1000?'qualified_queued_hold':'ambiguous';
   const usage=actor=>{
     const evidence=rows.filter(x=>x.actor_id===actor&&x.event==='usage_total');
     const record=evidence.length===1?evidence[0]:null;

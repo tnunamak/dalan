@@ -185,6 +185,23 @@ export async function readW2ReportViaOwner(request,requestArchive,requestId,owne
   return bytes;
 }
 
+// Built once at service startup, after Store has migrated its tables. The notice
+// otherwise scans terminal history and progress payloads on every session start.
+export function ensureRecentOwnerInboxIndexes(db) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS recent_owner_reports ON reports(created_at,request_id);
+    CREATE INDEX IF NOT EXISTS recent_owner_progress ON progress(created_at,request_id);
+    CREATE INDEX IF NOT EXISTS recent_owner_cancellations ON assignments(cancelled_at,request_id) WHERE cancelled_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS recent_owner_open ON assignments(request_id,created_at) WHERE status NOT IN ('finished','cancelled');
+  `);
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get()){
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS recent_owner_policy_created ON policy_work_orders(created_at,request_id);
+      CREATE INDEX IF NOT EXISTS recent_owner_policy_cancelled ON policy_work_orders(cancelled_at,request_id) WHERE cancelled_at IS NOT NULL;
+    `);
+  }
+}
+
 /** Most request ids one recent-results answer names (v3 sets no number; the start-of-session inbox needs a bound). */
 export const RECENT_INBOX_ID_LIMIT=1000;
 const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];

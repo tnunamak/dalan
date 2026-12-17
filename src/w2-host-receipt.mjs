@@ -113,7 +113,8 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
  *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
  *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
-  currentStopGeneration,protectedWork=false,now}) {
+  currentStopGeneration,protectedWork=false,now,wallNow}) {
+  if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
   if(!row) return {ok:false,stage:'preaccept_rejected',reason:'effect_unknown'};
@@ -122,7 +123,7 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
     effects.transition(effectKey,'sending','rejected_before_accept',`preaccept_rejected:${reason}`);
     return {ok:false,stage:'preaccept_rejected',reason};
   };
-  const installation=verifyInstallation(db,{installationId,incarnation,credential,now});
+  const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow});
   if(!installation.ok) return refuse(installation.reason);
   if(row.installation_id!==installationId||row.incarnation!==incarnation) return refuse('installation_mismatch');
   if(installation.owner!==row.owner_ref) return refuse('installation_owner_mismatch');
@@ -136,7 +137,7 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
   if(sessionId!==row.session_id) return refuse('session_mismatch');
   if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return refuse('stop_generation_mismatch');
   if(currentStopGeneration!==row.stop_generation) return refuse('session_moved_on');
-  const policy=continuationPolicyGate(db,{owner:row.owner_ref,now});
+  const policy=continuationPolicyGate(db,{owner:row.owner_ref,now:wallNow});
   if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
   if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
   const seq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
@@ -165,7 +166,8 @@ function applyStage(effects,row,stage,reason) {
 
 /** Store a signed receipt from the installation and promote the effect. Verified against the current-incarnation key, and
  *  bound to the exact effect, generation and body: a receipt for anything else is refused and changes nothing. */
-export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=null}) {
+export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null}) {
+  if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const decoded=decodeSigned(signed??{});
   if(!decoded) return {ok:false,reason:'receipt_malformed'};
@@ -175,7 +177,7 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
   const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
   if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};
   const proof=verifyReceiptSignature(db,{installationId:payload.installation_id,incarnation:payload.incarnation,kid:payload.kid,
-    payload:bytes,signature:signed.signature,now});
+    payload:bytes,signature:signed.signature,now:wallNow});
   if(!proof.ok) return proof;
   const row=effectRow(db,payload.effect_key);
   if(!row) return {ok:false,reason:'effect_unknown'};
@@ -198,7 +200,7 @@ export function recordReceipt(db,effects,signed,{now,source='receipt',queryId=nu
 
 /** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
  *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
-export function reconcileAfterRestart(db,effects,{now}) {
+export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
   const sending=db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue'").all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
@@ -210,7 +212,7 @@ export const USED_OWNER_INTEGRATED='used:owner_integrated';
 // turn_started -> used. A turn that never read its request keeps that fact next to the use.
 function markUsed(effects,row) {
   return effects.transition(row.effect_key,'turn_started','used',
-    row.reason===RESUME_NO_FETCH?`${USED_OWNER_INTEGRATED};${RESUME_NO_FETCH}`:USED_OWNER_INTEGRATED);
+    row.reason&&row.reason!=='turn_started'?`${USED_OWNER_INTEGRATED};${row.reason}`:USED_OWNER_INTEGRATED);
 }
 
 /** The owner recorded its use of the continued result: a started turn is now used (v3:358 `used`, v3:476). */
@@ -283,7 +285,8 @@ export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=1200
  *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
  *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
 export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
-  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now=Date.now,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
   for(;;) {
@@ -304,7 +307,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
         try {
           return tx(()=>{
             const auth=authenticateInstallation(db,{installationId:installation.installationId,incarnation:installation.incarnation,
-              kid:installation.kid,nonce:used,signature:message.signature,now:now()});
+              kid:installation.kid,nonce:used,signature:message.signature,now:wallNow()});
             if(!auth.ok) return {op:'refused',reason:auth.reason};
             const r=claim({installationId:installation.installationId,incarnation:installation.incarnation,credential:auth.credential,
               sessionId,stopGeneration});
@@ -323,10 +326,10 @@ export async function deliverContinuation({store,effects,command,installation,ex
         return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
           incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
           bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
-          protectedWork,now:now()}))};
+          protectedWork,now:now(),wallNow:wallNow()}))};
       }
       if(message.op==='receipt') {
-        const r=tx(()=>recordReceipt(db,effects,message,{now:now()}));
+        const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));
         return {op:'receipt_result',ok:r.ok,...(r.ok?{}:{reason:r.reason})};
       }
       if(message.op==='bye') return null;
@@ -345,18 +348,19 @@ export async function deliverContinuation({store,effects,command,installation,ex
       tx(()=>effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
       return outcome(effectRow(db,expectedKey));
     }
-    if(row.state==='host_accepted') await readBack({store,effects,command,row,queryId:queryId(),talk,now});
+    if(row.state==='host_accepted') await readBack({store,effects,command,row,queryId:queryId(),talk,now,wallNow});
     return outcome(effectRow(db,expectedKey));
   }
 }
 
 /** v3:373 query(effect_key, generation, body_digest): ask the installation, read-only, what it observed, and settle a missing
  *  receipt from its signed answer. No answer, or not_observed after an acceptance, leaves the effect uncertain: never resent. */
-export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now=Date.now}) {
+export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now,wallNow}) {
+  if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
     '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
   return store.transaction(()=>{
-    const answer=final&&final.payload_b64?recordReceipt(store.db,effects,final,{now:now(),source:'query',queryId}):{ok:false,reason:'no_answer'};
+    const answer=final&&final.payload_b64?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):{ok:false,reason:'no_answer'};
     if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
       effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);
     return answer;

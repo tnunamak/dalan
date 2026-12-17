@@ -10,7 +10,7 @@ import { killIfAlive } from '../src/test-support/process.mjs';
 
 const scratch = path.join(os.homedir(), '.tmp');
 await fs.mkdir(scratch, { recursive: true });
-const root = await fs.mkdtemp(path.join(scratch, 'segment-runner-'));
+const root = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'segment-runner-')));
 const source = await fs.readFile(new URL('./test-segments.mjs', import.meta.url), 'utf8');
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const node = quote(process.execPath);
@@ -591,7 +591,9 @@ child.stdout.once('data', () => { child.removeAllListeners('exit'); child.stdout
     }
   });
 
-  if (process.platform === 'linux') for (const mode of ['late-negative', 'stalled']) {
+  // The deadline cases use distinct private roots and process groups. Run them
+  // concurrently without shortening either real settlement deadline.
+  if (process.platform === 'linux') await Promise.all(['late-negative', 'stalled'].map(async mode => {
     await check(`${mode} group probe cannot succeed past the settlement deadline`, async () => {
       const dir=path.join(root,`deadline-${mode}`);
       await fs.mkdir(dir,{recursive:true});
@@ -629,10 +631,10 @@ child.stdout.once('data', () => { child.removeAllListeners('exit'); child.stdout
         if(owned) for(const dir of [owned.home,owned.tmp]) await fs.rm(dir,{recursive:true,force:true});
       }
     });
-  }
+  }));
 
   if(process.platform!=='linux')console.log('SKIP runner delayed /proc probes: Linux /proc is required');
-  if (process.platform !== 'win32') for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  if (process.platform !== 'win32') await Promise.all(['SIGINT', 'SIGTERM', 'SIGHUP'].map(async signal => {
     await check(`${signal} cleans descendants after their shell and parent exit, and starts no later segment`, async () => {
       const dir = path.join(root, `signal-${signal}`);
       await fs.mkdir(dir, { recursive: true });
@@ -667,7 +669,7 @@ child.stdout.once('data', () => { child.removeAllListeners('exit'); child.stdout
         await f.ended;
       }
     });
-  }
+  }));
 } finally { await fs.rm(root, { recursive: true, force: true }); }
 
 assert.equal(failures.length, 0, `${failures.length} runner fixture(s) failed: ${failures.join('; ')}`);

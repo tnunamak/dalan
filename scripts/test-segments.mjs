@@ -26,21 +26,12 @@ if (invoked && (!Number.isSafeInteger(segmentTimeoutMs) || segmentTimeoutMs < 1 
 const timingTool = '/usr/bin/time';
 const canProfileCpu = profilePath && process.platform === 'linux' && existsSync(timingTool);
 const digest = value => createHash('sha256').update(value).digest('hex');
-// Node 24 tags SQLite's startup warning as ExperimentalWarning. This suppresses
-// that warning class in test subprocesses that assert clean JSON or diagnostics.
-const sqliteWarningFlag = '--disable-warning=ExperimentalWarning';
-if (invoked && !process.env.NODE_OPTIONS?.includes(sqliteWarningFlag)) {
-  process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, sqliteWarningFlag].filter(Boolean).join(' ');
-}
-// Test fixtures name a consumer for the jobs they submit (src/test-support/fixture-consumer.mjs): a product submit always
-// does, and from the W1 legacy cutover release a job with none gets no claim.
-const fixtureConsumerPath = path.join(root, 'src/test-support/fixture-consumer-preload.mjs');
-// Quoted so a checkout path with a space survives NODE_OPTIONS parsing.
-const fixtureConsumerFlag = `--import=${JSON.stringify(fixtureConsumerPath)}`;
-// A fixture checkout made by a runner test may not carry the preload; its runner then adds nothing.
-if (invoked && existsSync(fixtureConsumerPath) && !process.env.NODE_OPTIONS?.includes(fixtureConsumerFlag)) {
-  process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, fixtureConsumerFlag].filter(Boolean).join(' ');
-}
+// The test environment (SQLite warning, fixture-consumer preload, named consumer) comes from
+// the one shared definition in scripts/test-runner-env.mjs, which the bridge verify check also
+// reads through scripts/verify-check.mjs, so CI and the verify check run tests the same way
+// (R-21). Loaded dynamically: runner tests copy this file alone into a fixture checkout, which
+// may not carry the shared module; its runner then adds nothing, as it did for the preload.
+if (invoked) await import('./test-runner-env.mjs').then(m => m.applyTestRunnerEnv(root), () => {});
 // A suite started from a git hook or `git rebase --exec` inherits GIT_DIR (with GIT_INDEX_FILE, GIT_PREFIX, GIT_CONFIG_PARAMETERS)
 // naming the caller's checkout. Git obeys GIT_DIR over a command's own directory, so each `git init --bare` or `git config user.name`
 // a test runs for its fixture repository then lands in the caller's shared config instead: 31 tests set core.bare=true or a fixture
@@ -67,9 +58,6 @@ export function callerGitChanges(before, after) {
 // Tests make their own commits. A developer's global git config (commit signing with a key that this machine lacks, for
 // example) must not decide whether they pass. A caller can still set GIT_CONFIG_GLOBAL to use another file.
 if (invoked) process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
-// Tests are scripts, not agent sessions: a submit must name its consumer, and the suite names one for all of them. A test that
-// checks the refusal clears this variable itself.
-if (invoked) process.env.DALAN_CONSUMER ??= 'owner-digest';
 // One host-check reservation per suite, inherited by every segment and bridge.
 if (invoked) process.env.DALAN_HOST_CHECK_UNIT_SUFFIX = `suite-${process.pid}-${randomUUID()}`;
 let suiteRoot = null, suiteHome = null;
