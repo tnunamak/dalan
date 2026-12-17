@@ -43,3 +43,15 @@ test('all covered checks pass only if no witnessed check fails', () => {
   assert.deepEqual(failed.coverage, { covered: ['unit'], omitted: ['integration'] });
   assert.equal(observe({ allow_partial: true }, []).state, 'not_run');
 });
+
+test('a below-minimum check is not covered and its reason is kept', () => {
+  const below = observe({ allow_partial: true, min_evidence: { unit: 'observed_cases' } }, [record('unit')]);
+  assert.deepEqual(below.coverage, { covered: [], omitted: ['integration'] });
+  assert.equal(below.state, 'not_run');
+  assert.equal(below.reason, 'evidence_below_minimum');
+  const mixed = observe({ allow_partial: true, checks: ['unit', 'integration', 'lint'], min_evidence: { unit: 'observed_cases' } },
+    [record('unit'), record('integration')]);
+  assert.deepEqual(mixed.coverage, { covered: ['integration'], omitted: ['lint'] });
+  assert.equal(mixed.state, 'partial');
+  assert.equal(mixed.reason, 'evidence_below_minimum');
+});
