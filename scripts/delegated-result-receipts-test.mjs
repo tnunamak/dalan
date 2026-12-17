@@ -345,7 +345,7 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
       const saved=readPrivateMaterializedCandidate(store.db,id);
       assert.equal(saved.artifact_id,ready.artifact_id);
       assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
-      const obligation=()=>store.db.prepare("SELECT state FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(report_id);
+      const obligation=()=>store.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(report_id);
       const current=scenario==='planned-withdrawn'?{}:ownerConfig;
       const frozen=readFrozenRequirements(store.db,id);
       let calls=0;
@@ -371,18 +371,22 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
         await pending;
         const savedResult=store.get(id).report.delegated_result;
         const passed=scenario==='planned-pass';
-        assert.equal(obligation().state,passed?'done':'failed');
-        assert.equal(savedResult.verification.state,passed?'passed':'not_run');
+        // Owner leg settles by reason, not as a failed worker, and is recorded
+        // on the obligation row without rewriting the intake result/receipts.
+        assert.equal(obligation().state,passed?'done':scenario==='planned-withdrawn'?'refused':'indeterminate');
+        const leg=JSON.parse(obligation().receipt);
+        assert.equal(leg.verification.state,passed?'passed':'not_run');
+        assert.equal(savedResult.verification.state,'not_run','intake verification is not rewritten');
         assert.equal(calls,scenario==='planned-withdrawn'?0:1);
-        assert.equal(savedResult.receipts.e5_check_runs.length,calls);
+        assert.equal(leg.receipts.length,calls);
         if(calls) {
-          assert.equal(savedResult.receipts.e5_check_runs[0].candidate_tree_digest,saved.tree_digest);
+          assert.equal(leg.receipts[0].candidate_tree_digest,saved.tree_digest);
           if(passed) {
-            assert.equal(savedResult.receipts.e5_check_runs[0].execution_input_sha256,saved.execution_input_sha256);
-            assert.equal(savedResult.receipts.e5_check_runs[0].immutable_input_snapshot,'verified');
+            assert.equal(leg.receipts[0].execution_input_sha256,saved.execution_input_sha256);
+            assert.equal(leg.receipts[0].immutable_input_snapshot,'verified');
           }
-          assert.equal(savedResult.receipts.e5_check_runs[0].state,passed?'passed':'not_run');
-        } else assert.equal(savedResult.verification.checks[0].reason,'permission_withdrawn');
+          assert.equal(leg.receipts[0].state,passed?'passed':'not_run');
+        } else assert.equal(leg.verification.checks[0].reason,'permission_withdrawn');
       }
       if(scenario==='exact') {
         const crashed=join(root,'candidate-crash'), active=join(root,'candidate-active');

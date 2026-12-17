@@ -1,4 +1,4 @@
-import { readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs';
 
 // The frozen owner requirements are deliberately not commonly persisted on
@@ -30,7 +30,6 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const pending=()=>db.prepare(`SELECT 1 FROM delegated_result_obligations o
       JOIN delegated_results dr ON dr.report_id=o.report_id
       JOIN reports r ON r.receipt_id=dr.report_id AND r.request_id=dr.request_id
-      JOIN delegated_result_receipts receipts ON receipts.report_id=r.receipt_id
       WHERE o.report_id=? AND o.request_id=? AND o.operation_id=? AND o.kind='verification'
         AND o.state='open' AND r.late=0 AND json_extract(dr.fields,'$.candidate.tree_digest')=?`)
       .get(reportId,requestId,operationId,candidate.tree_digest);
@@ -48,7 +47,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const {verification,receipts}=result;
     if(verification.state==='not_run'&&absent.size&&
         !['candidate_changed','candidate_digest_unavailable'].includes(verification.reason)) {
-      verification.reason=absent.values().next().value;
+      // Keep the overall reason (evidence_below_minimum, permission_withdrawn, ...); only per-check reasons are typed below.
       for(const check of [...verification.checks,...verification.acceptance])
         if(check?.state==='not_run'&&absent.has(check.check_id)) check.reason=absent.get(check.check_id);
     }
@@ -81,19 +80,34 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
         // commit remains historical, and no new host effect is started.
         if(!pending()) return null;
         const reason=authorized===false?'verification_permission_changed':'verification_permission_unavailable';
-        return settleVerificationWithoutRun(db,requestId,reportId,reason,now(),'unresolved')
-          ? {verification:{state:'not_run',reason},receipts:[]} : null;
+        const leg={...verification,state:'not_run',reason};
+        // Record the owner leg on its own obligation row; never rewrite the
+        // intake result/receipts, and keep the real receipts observed.
+        const settled=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
+          WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
+          .run(authorized===false?'refused':'unresolved',
+            JSON.stringify({state:'not_run',reason,verification:leg,receipts}),now(),reportId,requestId,operationId).changes;
+        return settled?{verification:leg,receipts}:null;
       }
+      // A busy/unavailable host is not a failed worker: map by state, then reason.
+      const reasons=[verification.reason,...verification.checks,...verification.acceptance]
+        .map(entry=>typeof entry==='string'?entry:entry?.reason).filter(Boolean);
+      const refused=new Set(['permission_withdrawn','verification_permission_changed','check_not_allowlisted',
+        'host_execution_not_admitted','owner_plan_not_recorded','owner_plan_empty','owner_requirements_invalid',
+        'owner_plan_invalid','owner_verification_sensitive_paths_present','sensitive_policy_unavailable']);
+      const indeterminate=new Set(['host_stop_unverified','candidate_changed','candidate_digest_unavailable',
+        'host_execution_input_mismatch','candidate_identity_not_recorded']);
+      const disposition=verification.state==='passed'?'done':verification.state==='failed'?'failed'
+        :reasons.some(reason=>refused.has(reason))?'refused'
+        :reasons.some(reason=>indeterminate.has(reason))?'indeterminate':'unresolved';
+      // Settle as a separately keyed leg record on the obligation row. The
+      // intake fields/receipts are not rewritten, and a missing receipts row
+      // (old reports) cannot roll the settlement back.
       const settled=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
         WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
-        .run(verification.state==='passed'?'done':'failed',JSON.stringify({state:verification.state,reason:verification.reason}),
+        .run(disposition,JSON.stringify({state:verification.state,reason:verification.reason,verification,receipts}),
           now(),reportId,requestId,operationId).changes;
       if(!settled) return null;
-      if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification',json(?))
-        WHERE report_id=? AND request_id=?`).run(JSON.stringify(verification),reportId,requestId).changes!==1||
-        db.prepare(`UPDATE delegated_result_receipts SET body=json_set(body,'$.e5_check_runs',json(?))
-        WHERE report_id=? AND request_id=?`).run(JSON.stringify(receipts),reportId,requestId).changes!==1)
-        throw new Error('verification receipt transaction was not bound to the report');
       return result;
     });
   }).finally(()=>active.delete(reportId));
