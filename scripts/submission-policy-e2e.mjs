@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
-import { awaitSubmissionScanner,validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
+import { awaitSubmissionScanner,renderAssignment,validateSubmission,validateOwnerNote,validateOutputPaths,within } from '../src/submission-policy.mjs';
 // BEGIN clean scanner exit check
 {
   const scanner = new EventEmitter();
@@ -204,7 +204,7 @@ try {
   }
   await denied(scoped({brief:'Read auth-config.json'}),/sensitive scope/);
   // A bare filename that predicts a broken job is refused with the fix: one the tree lacks, or one that names several files.
-  await denied(scoped({brief:'Read other.txt'}),/unknown bare filename "other\.txt": it is not in the repository tree\. Write the full repository path/);
+  await denied(scoped({brief:'Read other.txt'}),/unknown bare filename "other\.txt": it is not in the repository tree\. Write the full repository path.*attach.*external:other\.txt/);
   await denied(scoped({brief:'Read dup.txt'}),/ambiguous bare filename "dup\.txt": it matches 2 repository paths outside scope_paths \(.*dup\.txt.*dup\.txt\)\. Write the full path of the one you mean, for example \S+dup\.txt instead of dup\.txt/);
   // Real admission (no tool call): an owner-attached snapshot carries already redacted uploaded bytes.
   {
@@ -273,6 +273,16 @@ try {
     assert.doesNotThrow(()=>validateSubmission(scoped({brief}),{scanInput:plainScan}),brief);
     assert.doesNotThrow(()=>validateSubmission(assignment({brief})),brief);
   }
+  // M-467: a filtered read physically withholds sensitive files, so its scope note must not call them outside scope_paths.
+  {const filtered=validateSubmission(scoped({scope_paths:['.'],brief:'Inspect bounded input'}),{privateOwnerProse:true,filteredHostRead:true,excludeSensitive:true,scanInput:()=>({files:['safe.txt','.env.fixture'],diffFiles:[],diff:'',symlinks:[]})});
+   assert.deepEqual(filtered.scope_paths,['.']);assert.equal(filtered.filtered_host_read,true);
+   assert.match(filtered.brief,/Bridge scope note: 1 sensitive file\(s\) are withheld from the workspace/);
+   assert.doesNotMatch(filtered.brief,/outside scope_paths/);}
+  // M-467: omitted pinned read scope uses the shared lowercase-SHA rule for base and head alike.
+  {const structured=sha=>({objective:'Inspect the pinned repository',stop_rule:'Return findings',expected_output:'findings',execution_scope:'read-only',inputs:[{github_repo:'test/fixture',...sha}]});
+   assert.match(renderAssignment(structured({base_sha:base})).brief,/Requested scope: pinned repository/);
+   assert.throws(()=>renderAssignment(structured({base_sha:'A'.repeat(40)})),/requires scope_paths/,'uppercase base_sha is not a commit sha');
+   assert.throws(()=>renderAssignment(structured({base_sha:base,head_sha:'B'.repeat(40)})),/requires scope_paths/,'uppercase head_sha is not a commit sha');}
   await denied(scoped({brief:'Inspect credentials'}),/hard sensitive/);
   const referenceContexts=file=>[file,`\`${file}\``,`"${file}"`,`'${file}'`,`(${file})`,`${file}.`,`${file}?`,`${file}!`,`${file},`,`**${file}**`,`*${file}*`,`_${file}_`,`[${file}]`,`<${file}>`,`{${file}}`,`=${file}`,`/${file}`,`${file}/`,`${file}…`,`${file}—`,`first,${file}`,`@${file}`,`(@${file})`,`\`@${file}\``,`**@${file}**`,`[@${file}]`,`_@${file}_`,`<@${file}>`,`{@${file}}`,`=@${file}`,`@${file}/`,`@${file}…`,`@${file}—`,`first,@${file}`];
   for(const filename of ['credentials','id_rsa','id_dsa','kubeconfig','Makefile']) {

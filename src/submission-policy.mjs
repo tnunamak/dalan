@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
+import { isCommitSha } from './assignment-input.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
 import { assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
@@ -101,8 +102,8 @@ function omittedPinnedReadScope(assignment) {
   return assignment.execution_scope==='read-only'&&assignment.scope_paths===undefined&&assignment.read_paths===undefined&&
     assignment.read_list===undefined&&assignment.scope_text===undefined&&assignment.protocol===undefined&&
     (assignment.output_paths===undefined||assignment.output_paths.length===0)&&
-    typeof input?.github_repo==='string'&&typeof input.base_sha==='string'&&/^[a-f0-9]{40}$/i.test(input.base_sha)&&
-    (input.head_sha===undefined||typeof input.head_sha==='string'&&/^[a-f0-9]{40}$/.test(input.head_sha))&&input.input_patch===undefined;
+    typeof input?.github_repo==='string'&&isCommitSha(input.base_sha)&&
+    (input.head_sha===undefined||isCommitSha(input.head_sha))&&input.input_patch===undefined;
 }
 // Exact spellings of one repository: github.com/o/r, https://github.com/o/r, a trailing .git or a trailing slash all mean o/r.
 // Anything else stays as written, so the repository policy still sees and refuses what the caller sent.
@@ -856,7 +857,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
         // (input.privateKey) is not file-shaped and passes.
         if(fileShaped(file)) inspectPath(file);
         // Both outcomes predict a broken job: the worker looks for a file it cannot pick out, or cannot find. Refused with the fix.
-        ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), or remove the mention`);
+        ambiguous.push(matches.length?`ambiguous bare filename "${file}": it matches ${matches.length} repository paths outside scope_paths (${matches.slice(0,5).join(', ')}${matches.length>5?', ...':''}). Write the full path of the one you mean, for example ${matches[0]===file?'./':''}${matches[0]} instead of ${file}`:`unknown bare filename "${file}": it is not in the repository tree. Write the full repository path of the file (a new file needs its full path too; ./${file} names a file at the repository root), attach the input explicitly if it is outside the repository, mark the mention external:${file} if it is context only, or remove the mention`);
         continue;
       }
       if(!hostPath.test(file)) {
@@ -1027,7 +1028,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const rebuilt=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
   const final={...rebuilt,brief:briefWithoutBridgeSuffix(rebuilt.brief)};
-  const note=bridgeScopeNote(dropped,withholdImplementation);
+  const note=bridgeScopeNote(dropped,physicalWithholding);
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};
   const finalBriefBytes=bytes(brief);
