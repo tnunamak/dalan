@@ -46,7 +46,8 @@ function main() {
   let terminated = false;
   // Written in place: under a hidden home exit.json is its own mount in a read-only run directory, so it cannot be renamed over.
   // The bridge reads it only once the unit is inactive, after this write.
-  // A record that cannot be written (the command replaced exit.json with a link) is skipped: the exit status still reaches the manager.
+  // A record that cannot be written (the command replaced exit.json with a link) is skipped. A failure still reaches the manager as the unit's
+  // result; a success does not, so the bridge marks that run lost with cause exit_record_unusable instead of calling it succeeded.
   const writeExit = record => {
     const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fs.constants;
     try {

@@ -77,22 +77,13 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const signalHelper = fileURLToPath(new URL('./signal-sandbox-processes.py', import.meta.url));
 export function signalSandboxProcesses(processes, scope) {
   if (!processes.length) return [];
-  // The helper only prints its signalled pids once, at the end, so one batch
-  // call that fails or times out loses every kill it already made. Signal one
-  // process per helper call under the same overall deadline and collect each
-  // result as it lands, so a later failure still reports the partial kills.
-  const signalled=[], deadline=Date.now()+2000;
-  for (const entry of processes) {
-    const timeout=deadline-Date.now();
-    if (timeout<=0) break;
-    const result=spawnSync('/usr/bin/python3',[signalHelper],{input:JSON.stringify({processes:[entry],scope}),encoding:'utf8',timeout,maxBuffer:65536,env:{PATH:'/usr/bin:/bin'}});
-    const stdout=typeof result.stdout==='string'?result.stdout:'';
-    let pids=null;
-    try { const parsed=JSON.parse(stdout); if (Array.isArray(parsed)) pids=parsed; } catch {}
-    if (!pids && stdout.trimStart().startsWith('[')) pids=[...stdout.matchAll(/\d+/g)].map(match=>Number(match[0]));
-    if (pids?.includes(entry.pid)) signalled.push(entry.pid);
-  }
-  return signalled;
+  // One helper call signals the whole list, so python starts once however many processes the sandbox holds. The helper
+  // prints each pid on its own line the moment it is signalled; spawnSync keeps the stdout captured before a timeout,
+  // so a late deadline still reports the kills already made.
+  const result=spawnSync('/usr/bin/python3',[signalHelper],{input:JSON.stringify({processes,scope}),encoding:'utf8',timeout:2000,maxBuffer:1048576,env:{PATH:'/usr/bin:/bin'}});
+  const stdout=typeof result.stdout==='string'?result.stdout:'';
+  const wanted=new Set(processes.map(entry=>entry.pid));
+  return stdout.split('\n').filter(line=>/^\d+$/.test(line)).map(Number).filter(pid=>wanted.has(pid));
 }
 // Waits for the sandbox to be empty. After `graceMs` it SIGKILLs what is left, then waits again. Before each kill the process is
 // classified again. The signal helper opens a pidfd, checks the same identity and scope, then signals that pidfd so a later PID reuse

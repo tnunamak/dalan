@@ -430,9 +430,31 @@ test('a catastrophic grep pattern is cut off at the grep budget instead of stall
     const stuck = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$' });
     assert.ok(Date.now() - before < 15000, 'the catastrophic pattern returned instead of hanging');
     assert.deepEqual(stuck.matches, []);
-    assert.equal(stuck.next_cursor, 0, 'the unscanned line is offered again as the cursor');
+    assert.equal(stuck.next_cursor, 1, 'the line that used the whole budget is skipped, not offered again (R-174)');
+    assert.deepEqual(stuck.skipped_lines, [1]); assert.match(stuck.note, /not scanned/);
+    const next = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$|needle', cursor: stuck.next_cursor });
+    assert.equal(next.matches.length, 1, 'following next_cursor makes progress past the pathological line'); assert.equal(next.matches[0].line, 2);
     const found = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: 'needle' });
     assert.equal(found.matches.length, 1); assert.equal(found.matches[0].line, 2); assert.equal(found.next_cursor, null);
+  } finally { f.cleanup(); }
+});
+
+test('an optional-repeat grep pattern runs under the kill budget, not on the bridge event loop (R-169)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'ab_line', handler: { kind: 'command', environment: 'live', wall_ms: 60000,
+      argv: [node, '-e', 'require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/ab.txt", "ab".repeat(30)+"!\\nneedle\\n")'] } }));
+    const started = await f.call('dot', 'ab_line', { text: 'x' }, 'write');
+    await finished(f, 'dot', started.run_id);
+    // 26 optional classes then c$ over "abab...!" backtracks exponentially (23 s measured when run synchronously).
+    const pattern = `${'[ab]?'.repeat(26)}c$`;
+    const before = Date.now();
+    let ticks = 0; const timer = setInterval(() => { ticks++; }, 50);
+    const reply = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'ab.txt', grep: pattern });
+    clearInterval(timer);
+    assert.ok(Date.now() - before < 10000, 'the pattern returned at the grep budget');
+    assert.deepEqual(reply.skipped_lines, [1]);
+    assert.equal(reply.next_cursor, 1);
   } finally { f.cleanup(); }
 });
 

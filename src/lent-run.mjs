@@ -8,7 +8,7 @@ import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { LentError, DEFAULT_ISOLATION } from './lent-env.mjs';
+import { LentError, DEFAULT_ISOLATION, reservedEnvName } from './lent-env.mjs';
 import { publisherCredentialDirs } from './publisher-credential.mjs';
 
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
@@ -73,6 +73,8 @@ const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolv
 // so the rest of the bridge environment in systemd-run's own env does not leak into the run.
 export function systemdRunInvocation({ unit, properties, env, cwd, argv }, baseEnv = process.env) {
   const entries = Object.entries(env ?? {});
+  const reserved = entries.find(([k]) => reservedEnvName(k));
+  if (reserved) throw new LentError('launch_failed', `variable ${reserved[0].slice(0, 40)} is reserved for the service manager and cannot be lent`);
   return {
     args: ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
       ...properties.map(p => `--property=${p}`), ...entries.map(([k]) => `--setenv=${k}`), '--', ...argv],
@@ -357,7 +359,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       // Readers check the file against manifest_sha256, so a manifest the bridge did not write is never served.
       const file = path.join(done.dir, 'manifest.json'), tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
       fs.writeFileSync(tmp, text, { mode: 0o400, flag: 'wx' });
-      try { fs.renameSync(tmp, file); } catch (error) { fs.rmSync(tmp, { force: true }); throw error; }
+      try { fs.renameSync(tmp, file); } catch (error) {
+        // A rename cannot replace a non-empty directory the command planted at manifest.json: remove the planted entry (rm -rf
+        // never follows a link) and place the manifest once more.
+        try { fs.rmSync(file, { recursive: true, force: true }); fs.renameSync(tmp, file); } catch { fs.rmSync(tmp, { force: true }); throw error; }
+      }
       db.prepare('UPDATE lent_runs SET manifest_sha256=? WHERE id=?').run(sha256(text), id);
     } catch (error) { log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
     // The checkout is not evidence; the manifest records what it measured.
@@ -377,18 +383,27 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       const exit = JSON.parse(bytes.subarray(0, fs.readSync(fd, bytes, 0, stat.size, 0)).toString('utf8'));
       const valid = exit && typeof exit === 'object' && (exit.code === null || Number.isInteger(exit.code))
         && (exit.signal === null || exit.signal === undefined || (typeof exit.signal === 'string' && /^SIG[A-Z0-9]{1,12}$/.test(exit.signal)));
-      return valid ? exit : null;
+      if (!valid) return null;
+      // Only these fields are taken from a file the command can also write. ended_at must be a real ISO time that is not in the
+      // future, else the bridge's own time is used where the record is stored.
+      const at = typeof exit.ended_at === 'string' && exit.ended_at.length <= 40 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(exit.ended_at) ? Date.parse(exit.ended_at) : NaN;
+      return { code: exit.code, signal: exit.signal ?? null, ...(Number.isFinite(at) && at <= now() + 60_000 ? { ended_at: exit.ended_at } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
     } catch { return null; } finally { fs.closeSync(fd); }
+  };
+  // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
+  // pre-creates it empty, and only the wrapper writes it). Success is then unprovable, which is said, not guessed.
+  const exitRecordTampered = dir => {
+    try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
   async function reconcile(id) {
     const r = row(id);
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
-    const recorded = readExit(r.dir);
+    const recordedRaw = readExit(r.dir);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
-      if (recorded) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
+      if (recordedRaw) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
       else recordClaimWork(row(id));
       return row(id);
     }
@@ -396,6 +411,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const activeNow = loaded && ['active', 'activating', 'deactivating', 'reloading'].includes(shown.ActiveState);
     const managerResult = loaded && shown.Result && shown.Result !== 'success' ? shown.Result : r.manager_result;
     if (managerResult && managerResult !== r.manager_result) db.prepare('UPDATE lent_runs SET manager_result=? WHERE id=?').run(managerResult, id);
+    // wrapper_terminated says the manager stopped the unit; the command can write that field too, so it counts only where the bridge
+    // knows of a stop: its own recorded cancel, or the manager's timeout.
+    const recorded = recordedRaw?.wrapper_terminated && !(r.cancel_requested_at || managerResult === 'timeout')
+      ? (({ wrapper_terminated, ...rest }) => rest)(recordedRaw) : recordedRaw;
     // A failed unit whose exit.json names another status than the manager saw: the record is not the wrapper's, so it is set aside.
     const refused = recorded && loaded && !activeNow && shown.Result && shown.Result !== 'success' && !recorded.wrapper_terminated && !exitMatchesManager(recorded, shown);
     if (refused) log({ kind: 'lent_exit_record_refused', run_id: id, manager_result: shown.Result, manager_status: shown.ExecMainStatus ?? null });
@@ -424,7 +443,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
       ...(loaded && managerResult === 'exit-code' && Number(shown.ExecMainCode) === 1 ? { exit_code: Number(shown.ExecMainStatus) } : {}) });
     else if (r.state === 'starting' && !loaded) finish(id, 'lost', { cause: 'launch_unconfirmed', ended_at: ended });
-    else finish(id, 'lost', { cause: 'no_evidence', ended_at: ended });
+    else finish(id, 'lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }

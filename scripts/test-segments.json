@@ -470,6 +470,7 @@
   "node scripts/finish-keeps-result-test.mjs",
   "node scripts/finish-workspace-cleanup-test.mjs",
   "node scripts/finish-handoff-test.mjs",
+  "node scripts/status-resume-readback-test.mjs",
   "node scripts/successor-gate-test.mjs",
   "node scripts/caller-route-test.mjs",
   "node scripts/route-decision-test.mjs",

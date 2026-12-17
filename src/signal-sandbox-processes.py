@@ -30,7 +30,6 @@ def in_scope(pid, start, group, scope):
 
 def main():
     request = json.load(sys.stdin)
-    signalled = []
     for candidate in request['processes']:
         pid = candidate['pid']
         if pid == os.getpid():
@@ -44,12 +43,11 @@ def main():
             if state in ('Z', 'X') or start != candidate['start'] or not in_scope(pid, start, group, request['scope']):
                 continue
             signal.pidfd_send_signal(fd, signal.SIGKILL)
-            signalled.append(pid)
+            print(pid, flush=True)
         except (AttributeError, FileNotFoundError, ProcessLookupError, PermissionError):
             pass
         finally:
             os.close(fd)
-    json.dump(signalled, sys.stdout)
 
 
 if __name__ == '__main__':

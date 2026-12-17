@@ -96,8 +96,12 @@ const terminal = row => ['finished', 'cancelled'].includes(row.status);
 // so the bridge arms no receiver continuation for the same events (v3:434, exclusive native compatibility).
 export function createTaskRoute({ submit, readJob, readQuestions, answer, decline, withdraw, asResult }) {
   // liveClaimQuestions applies the claim rule; a parked question (v3 W2.3) is live after its asking claim has ended.
-  const questionsFor = async row => row.claim
-    ? liveClaimQuestions(row, checkRead(await readQuestions(row.request_id)).questions) : [];
+  // The lease and park deadlines are bridge timestamps: compare them with the bridge_time of the same reply, never this process's clock.
+  const questionsFor = async row => {
+    if (!row.claim) return [];
+    const read = checkRead(await readQuestions(row.request_id));
+    return liveClaimQuestions(row, read.questions, read.bridge_time);
+  };
 
   return {
     async delegate(args) {
@@ -190,8 +194,9 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
         throw new TaskError(-32602, 'inputResponses must be an object');
       }
       if (terminal(row)) return complete;
-      const all = row.claim ? checkRead(await readQuestions(requestId)).questions : [];
-      const live = new Set(liveClaimQuestions(row, all).map(question => question.question_id));
+      const read = row.claim ? checkRead(await readQuestions(requestId)) : { questions: [] };
+      const all = read.questions;
+      const live = new Set(liveClaimQuestions(row, all, read.bridge_time).map(question => question.question_id));
       // Check every response before any write, so a refused update applies nothing.
       const plan = Object.entries(responses).map(([questionId, response]) => {
         const question = all.find(item => item.question_id === questionId);

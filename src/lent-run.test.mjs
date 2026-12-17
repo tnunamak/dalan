@@ -494,6 +494,11 @@ test('M-042: a real lent command sees none of the manager\'s environment beyond 
   } finally { f.cleanup(); }
 });
 
+test('a launch refuses a lent variable that would change where systemd-run connects (R-179)', () => {
+  assert.throws(() => systemdRunInvocation({ unit: 'dalan-run-x.service', properties: [], cwd: '/tmp', env: { XDG_RUNTIME_DIR: '/tmp/other' }, argv: ['/bin/true'] }, { PATH: '/usr/bin' }),
+    error => error.code === 'launch_failed' && /XDG_RUNTIME_DIR/.test(error.message));
+});
+
 // M-030: env values (env_files secrets included) must not ride in systemd-run's argv, where other local users can read
 // /proc/<pid>/cmdline. Only the names go in argv (--setenv=K); systemd-run takes each value from its own environment,
 // which is owner-only in /proc/<pid>/environ.
@@ -508,4 +513,70 @@ test('launch argv carries env names only, never values; values travel in systemd
   assert.equal(env.MY_SECRET, secret, 'systemd-run own environment must carry the value for --setenv=K to pick up');
   assert.equal(env.PLAIN, 'visible-value');
   assert.equal(env.PATH, '/usr/bin', 'the bridge environment systemd-run itself needs is preserved');
+});
+
+// ---- exit.json and manifest.json are files the command can write (R-175, R-176, R-177, R-178) -------------------------------
+test('R-175: wrapper_terminated in exit.json counts only for a recorded cancel or the manager timeout', async () => {
+  const s = scripted();
+  try {
+    // The command exits 3, then a leftover process writes a record that claims success and a manager stop.
+    const forged = await working(s);
+    writeExit(forged.dir, { code: 0, wrapper_terminated: true });
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'failed', Result: 'exit-code', ExecMainCode: '1', ExecMainStatus: '3' };
+    const a = await terminal(s.lent, forged.id);
+    assert.equal(a.state, 'failed'); assert.equal(a.exit_code, 3, 'the manager\'s status is the record'); assert.equal(a.cause, 'exit_code');
+    // A real manager timeout still reads as one.
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+    const slow = await working(s);
+    writeExit(slow.dir, { code: null, signal: 'SIGTERM', wrapper_terminated: true });
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'failed', Result: 'timeout', ExecMainCode: '1', ExecMainStatus: '143' };
+    const b = await terminal(s.lent, slow.id);
+    assert.equal(b.state, 'timed_out'); assert.equal(b.cause, 'wall_limit');
+  } finally { s.cleanup(); }
+});
+
+test('R-176: an ended_at the command wrote is not stored unless it is a real, current ISO time', async () => {
+  const s = scripted();
+  try {
+    for (const bad of ['x', '2999-01-01T00:00:00Z', 5, '2020-01-01']) {
+      s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+      const live = await working(s);
+      writeExit(live.dir, { code: 0, ended_at: bad });
+      s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+      const done = await terminal(s.lent, live.id);
+      assert.equal(done.state, 'succeeded');
+      assert.ok(Number.isFinite(Date.parse(done.ended_at)) && Date.parse(done.ended_at) <= Date.now() + 1000, `bridge time used for ${JSON.stringify(bad)}: ${done.ended_at}`);
+    }
+    s.manager.shown = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
+    const honest = await working(s);
+    const at = new Date(Date.now() - 5000).toISOString();
+    writeExit(honest.dir, { code: 0, ended_at: at });
+    s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+    assert.equal((await terminal(s.lent, honest.id)).ended_at, at, 'a valid record keeps its own time');
+  } finally { s.cleanup(); }
+});
+
+test('R-177: a success whose exit.json the command replaced is lost with its own cause, not succeeded', async () => {
+  const s = scripted();
+  try {
+    const live = await working(s);
+    fs.rmSync(path.join(live.dir, 'exit.json')); fs.mkdirSync(path.join(live.dir, 'exit.json'));
+    s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+    const done = await terminal(s.lent, live.id);
+    assert.equal(done.state, 'lost'); assert.equal(done.cause, 'exit_record_unusable');
+  } finally { s.cleanup(); }
+});
+
+test('R-178: a directory planted at manifest.json does not stop the manifest being written', async () => {
+  const s = scripted();
+  try {
+    const live = await working(s);
+    fs.mkdirSync(path.join(live.dir, 'manifest.json')); fs.writeFileSync(path.join(live.dir, 'manifest.json', 'x'), 'planted');
+    writeExit(live.dir, { code: 0 }); s.manager.shown = { LoadState: 'not-found', ActiveState: 'inactive' };
+    const done = await terminal(s.lent, live.id);
+    const file = path.join(done.dir, 'manifest.json');
+    assert.ok(fs.lstatSync(file).isFile(), 'the manifest is a regular file the bridge wrote');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).run_id, live.id);
+    assert.equal(s.lent.row(live.id).manifest_sha256, createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+  } finally { s.cleanup(); }
 });
