@@ -20,7 +20,7 @@ const streamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v1:g${ge
 /** Effect states parked on the inbox page (v3 sets no list): refused before the host accepted, held for a stated reason, or
  *  accepted-unknown. Each stays in the effects ledger; the inbox only shows it, with its durable reason. */
 export const OWNER_INBOX_PARKED_EFFECT_STATES=Object.freeze(['held','rejected_before_accept','uncertain']);
-const INBOX_KINDS=['completed','cancelled','blocked','question_open'];
+const INBOX_KINDS=['completed','cancelled','blocked','question_open','result_expiring'];
 
 /** How a scanned event maps to a stored disposition (the ledger written in the acknowledging transaction). */
 export const OWNER_INBOX_DISPOSITION_MAP=INBOX_DISPOSITION_MAP;
@@ -70,12 +70,14 @@ export function ownerInboxStream(store,caller={}) {
   const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
   const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
   const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
-      WHERE seq>? AND (kind IN ('completed','cancelled','blocked') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
+      WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
   const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound.owner===scope.owner&&bound.installation===scope.installation&&bound.stream===scope.stream&&bound.filter===scope.filter,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
-    recheck:(_,{sequence})=>{
+    recheck:(_,{sequence,eventId,requestId})=>{
       const row=store.db.prepare(sql).get(sequence-1,1);
-      if(row?.seq!==sequence) return {sequence,kind:'unknown',eventId:'event_'+createHash('sha256').update(JSON.stringify(['gone',sequence])).digest('hex'),visible:false,gap:'job_expired'};
+      // The held row was pruned: keep its stored event id so the caller can park it as a job_expired
+      // gap instead of refusing the whole page for an id mismatch.
+      if(row?.seq!==sequence) return {sequence,kind:'unknown',eventId:eventId??'event_'+createHash('sha256').update(JSON.stringify([requestId,sequence])).digest('hex'),...(requestId?{requestId}:{}),visible:false,gap:'job_expired'};
       return classify(store,row);
     },
     readRows:(_,{after,limit})=>store.db.prepare(sql).all(after,limit).map(row=>classify(store,row))});

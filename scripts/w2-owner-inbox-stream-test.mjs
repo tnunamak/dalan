@@ -102,5 +102,22 @@ try {
   assert.equal(standing.length+mixed.parked_effects.length,64);
   assert.equal(mixed.parked_total,66);
   assert.equal(mixed.parked_truncated,true);
+  // M-357: a result_expiring notice reaches the owner inbox, not only the per-job feed.
+  store.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source,reason) VALUES('req_oi_h','result_expiring','2032-01-01T00:00:00.000Z','live','7d')").run();
+  const expiryPage=store.readOwnerInboxPage();
+  assert.ok(expiryPage.events.some(e=>e.requestId==='req_oi_h'&&e.kind==='result_expiring'),'expiry notice is projected into the owner inbox');
+  store.acknowledgeOwnerInboxPage(receipt(expiryPage));
+  // M-355: a held event whose lifecycle row was pruned reads as a job_expired gap under its stored
+  // event id, instead of throwing w2_inbox_bad_source on every read and acknowledgement.
+  const scopeRow=store.db.prepare('SELECT owner_ref,installation_ref,stream_ref,filter,scope_request FROM w2_inbox_dispositions LIMIT 1').get();
+  const prunedSeq=store.db.prepare('SELECT max(seq) AS n FROM continuing_events').get().n+100;
+  const prunedEventId='event_'+'a'.repeat(64);
+  store.db.prepare(`INSERT INTO w2_inbox_dispositions(owner_ref,installation_ref,stream_ref,filter,scope_request,event_id,seq,request_id,disposition,reason,first_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?, 'held','verification_pending',1,1)`)
+    .run(scopeRow.owner_ref,scopeRow.installation_ref,scopeRow.stream_ref,scopeRow.filter,scopeRow.scope_request,prunedEventId,prunedSeq,'req_oi_pruned');
+  const prunedPage=store.readOwnerInboxPage();
+  assert.ok(prunedPage.gaps.some(g=>g.eventId===prunedEventId&&g.reason==='job_expired'),'pruned held event is a job_expired gap under its stored event id');
+  store.acknowledgeOwnerInboxPage(receipt(prunedPage));
+  assert.equal(store.db.prepare('SELECT disposition FROM w2_inbox_dispositions WHERE event_id=?').get(prunedEventId).disposition,'parked','acknowledging parks the pruned held event');
   console.log('PASS owner inbox stream');
 } finally { rmSync(dir,{recursive:true,force:true}); }
