@@ -57,6 +57,7 @@ test('a route with no record gets exactly one seat per poll, and the advice widt
 test('a route with a record of N gets at most N seats per poll; removing it returns to one at the next poll', async t => {
   withW1(t, true);
   const f = fixture(t);
+  f.store.workers.workers.get(worker).finishHandoff = { maxJobs: 8 };
   const set = f.store.setRouteWidth(worker, 3, { evidence: 'measured: pool-a starts 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   assert.deepEqual([set.width, set.source, set.generation], [3, 'record', 1]);
   assert.equal((await f.batch(8)).granted, 3);
@@ -71,6 +72,7 @@ test('a route with a record of N gets at most N seats per poll; removing it retu
 test('a record above the job limit, without evidence, with a stale generation or by a worker is refused', t => {
   withW1(t, true);
   const f = fixture(t, { workerMaxClaims: { [worker]: 4 } });
+  f.store.workers.workers.get(worker).finishHandoff = { maxJobs: 8 };
   const write = (width, over = {}) => f.refusal(() => f.store.setRouteWidth(worker, width, { evidence: 'measured', expectedGeneration: 0, actor: 'operator', ...over }));
   assert.equal(write(5), 'route_width_above_limit');
   assert.equal(write(4, { evidence: ' ' }), 'route_width_evidence_required');
@@ -82,6 +84,26 @@ test('a record above the job limit, without evidence, with a stale generation or
   // The history is append-only and the record is never deleted.
   for (const sql of ['DELETE FROM w1_route_width_audit', "UPDATE w1_route_width_audit SET actor='x'", 'DELETE FROM w1_route_widths', 'UPDATE w1_route_widths SET width=8'])
     assert.throws(() => f.store.db.exec(sql), /append-only|retained|generation/);
+});
+
+// M-084 (Amendment 6 W1-03): the record is also bounded by the worker's declared max_jobs
+// (finish_handoff.max_jobs, default 1), not only by the live claim limit.
+test('a record above the declared max_jobs is refused, and a lowered declaration clamps an existing record', t => {
+  withW1(t, true);
+  const f = fixture(t, { workerMaxClaims: { [worker]: 8 } });
+  const config = f.store.workers.workers.get(worker);
+  delete config.finishHandoff; // declares no max_jobs, so the declared value is 1 despite the claim limit of 8
+  const write = width => f.refusal(() => f.store.setRouteWidth(worker, width, { evidence: 'measured', expectedGeneration: 0, actor: 'operator' }));
+  assert.equal(write(8), 'route_width_above_limit');
+  assert.equal(write(2), 'route_width_above_limit');
+  config.finishHandoff = { maxJobs: 3 };
+  assert.equal(write(4), 'route_width_above_limit');
+  assert.equal(write(3), null);
+  assert.equal(f.store.reservationWidth(worker), 3);
+  config.finishHandoff = { maxJobs: 2 }; // a later lower declaration narrows the route without rewriting the record
+  assert.equal(f.store.reservationWidth(worker), 2);
+  const view = f.store.routeWidths().find(w => w.worker === worker);
+  assert.deepEqual([view.width, view.recorded_width, view.declared_max_jobs], [2, 3, 2]);
 });
 
 // W1-02 (v3 line 104, Amendment 1 items 3-4): in v1 a seat is the lane a claim occupies. It is bound before the grant to
