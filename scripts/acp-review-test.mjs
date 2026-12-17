@@ -614,7 +614,8 @@ registerCase(18, async () => fixture(async f => {
   const p=a.prompt(sid,'[dot-decision:review_cancel_outage]\nTask');
   await f.waitForAdmission(sid, 'review_cancel_outage');
   a.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:'job:review_cancel_outage'}});
-  assert.match((await bounded(p)).error?.message ?? '', /withdrawal not yet confirmed/);
+  assert.equal((await bounded(p)).result?.stopReason, 'cancelled');
+  assert.match(a.rawText('agent_message_chunk'), /withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed/);
   assert.match(a.rawText('agent_message_chunk'),/requester_interrupted: true; worker_state: still_running; work_id: review_cancel_outage; compute_stopped: unknown/);
   assert.equal((await f.state(sid)).pending.rid,'review_cancel_outage');
 }));
@@ -1083,7 +1084,8 @@ registerCase(38, async () => fixture(async f => {
     await bounded(cancelled.promise);
     // Keep cancellation cleanup pending while the earlier question read rejects.
     const outcome = await bounded(pending);
-    assert.match(outcome.error?.message ?? '', /withdrawal not yet confirmed/);
+    assert.equal(outcome.result?.stopReason, 'cancelled');
+    assert.match(a.rawText('agent_message_chunk'), /withdrawal not yet confirmed/);
     assert.equal(failures, 1);
     assert.doesNotMatch(a.rawText('agent_message_chunk'), /could not be handled/);
   } finally {
@@ -1604,7 +1606,8 @@ registerCase(101, async () => fixture(async f => {
   await waitFor(()=>f.rows.has(rid),'original work');f.rows.get(rid).protocol_revision=1;
   adapter.cancel(sid,{dalanControl:{intent:'withdraw_work',scope:`job:${rid}`}});
   const interrupted=await bounded(running);
-  assert.match(interrupted.error?.message??'',/withdrawal not yet confirmed/);
+  assert.equal(interrupted.result?.stopReason,'cancelled');
+  assert.match(adapter.rawText('agent_message_chunk'),/withdrawal not yet confirmed/);
   await waitFor(()=>f.rows.get(rid).status==='cancelled','background withdrawal');
   assert(attempts>=4);
 }));
@@ -2164,6 +2167,90 @@ registerCase(414, async () => {
   assert.equal(afterTail.length,4096);
   assert.deepEqual(afterTail.subarray(-tail.length),tail);
 });
+
+// A job that finishes after its withdrawal started stays cancelled for Continue, and Recover returns its result.
+registerCase(600, async () => fixture(async f => {
+  const rid='review_finished_after_withdrawal_recover';
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname!=='/cancel')return false;
+    f.finish(rid,'RESULT KEPT AFTER WITHDRAWAL');
+    json(res,{error:'revision_conflict'},409); return true;
+  });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nRecover the result after withdrawal starts.`);
+  await f.waitForAdmission(sid, rid);
+  f.rows.get(rid).protocol_revision=1;
+  adapter.cancel(sid, { dalanControl: { intent: 'withdraw_work', scope: `job:${rid}` } });
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  const resumed=await bounded(adapter.prompt(sid,bridge.CONTINUE_PROMPT));
+  assert.equal(resumed.result?.stopReason,'cancelled');
+  assert.doesNotMatch(adapter.rawText('agent_message_chunk'),/RESULT KEPT AFTER WITHDRAWAL/);
+  const recovered=await bounded(adapter.prompt(sid,`Recover ${rid}`));
+  assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+  assert.match(adapter.rawText('agent_message_chunk'),/RESULT KEPT AFTER WITHDRAWAL/);
+  assert.equal(f.rows.size,1,'recovery submits no new work');
+}));
+registerCase(601, async () => fixture(async f => {
+  const rid='review_finished_in_grace_recover';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nRecover the result that finished during the grace window.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  f.finish(rid,'RESULT FINISHED IN GRACE');
+  f.rows.get(rid).report.created_at=new Date().toISOString();
+  await waitFor(async()=>(await f.state(sid))?.cancelledRid===rid,'background withdrawal settles the finished job');
+  const recovered=await bounded(adapter.prompt(sid,`Recover ${rid}`));
+  assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+  assert.match(adapter.rawText('agent_message_chunk'),/RESULT FINISHED IN GRACE/);
+  assert.doesNotMatch(adapter.rawText('agent_message_chunk'),/This message was not submitted/);
+  assert.equal(f.rows.size,1,'recovery submits no new work');
+}));
+// A cancellation state file the adapter cannot read is logged; it must not end the adapter process.
+registerCase(602, async () => fixture(async f => {
+  const rid='review_grace_unreadable_intent';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nKeep the adapter alive when the cancel file is unreadable.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  chmodSync(join(f.home,'state',`${sid}.json.cancel`),0o644);
+  adapter.cancel(sid);
+  await sleep(1500);
+  assert.equal(adapter.child.exitCode,null,`adapter exited: ${adapter.stderr().slice(-400)}`);
+  assert.ok((await bounded(adapter.newSession(f.cwd)))?.sessionId,'adapter still answers requests');
+}));
+// Refusals before the worker turn starts still carry a failure type.
+registerCase(603, async () => fixture(async f => {
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  await mkdir(join(f.home,'state'),{recursive:true,mode:0o700});
+  await writeFile(join(f.home,'state',`${sid}.json`),'{not json',{mode:0o600});
+  const reply=await bounded(adapter.prompt(sid,'[dot-decision:review_unreadable_session]\nTask'));
+  assert.equal(reply.error?.code,-32000,JSON.stringify(reply.error));
+  assert.equal(reply.error?.data?.failure_type,'adapter_error');
+  assert.equal(reply.error?.data?.failure_type_source,'dot_acp_adapter');
+  assert.equal(f.rows.size,0);
+}));
+// A new prompt answered by a saved result says that it was not submitted.
+registerCase(604, async () => fixture(async f => {
+  const rid='review_saved_cancel_replay_new_prompt';
+  const a=await f.adapter(); const sid=(await a.newSession(f.cwd)).sessionId;
+  const running=a.prompt(sid,`[dot-decision:${rid}]\nOriginal task.`);
+  await f.waitForAdmission(sid, rid);
+  a.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  a.kill('SIGKILL'); await a.exited;
+  const intent=JSON.parse(await readFile(join(f.home,'state',`${sid}.json.cancel`),'utf8'));
+  await waitFor(()=>Date.now()>=intent.not_before,'grace window ends',4000);
+  f.finish(rid,'ORIGINAL RESULT');
+  const b=await f.adapter(); await b.loadSession(sid,f.cwd);
+  const reply=await bounded(b.prompt(sid,'A completely different new task.'));
+  assert.equal(reply.result?.stopReason,'end_turn');
+  const text=b.rawText('agent_message_chunk');
+  assert.match(text,/ORIGINAL RESULT/);
+  assert.match(text,/This message was not submitted\. Resend the full task/);
+  assert.equal(f.rows.size,1);
+}));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;
 for (const [finding, test] of cases) {
