@@ -664,9 +664,10 @@ async function inbox() {
     // The bridge's own inbox stream answers "what have I not read" for the whole owner, so a lost receipt file loses
     // nothing. A producer-scoped view shows only part of the owner's stream and so neither reads nor acknowledges it.
     const stream=scopeAll?await readOwnerInboxStream():{pages:[],states:[],gaps:[],held:[],parked:[]};
-    const have=new Set(read.states.map(x=>x.request_id));
-    const states=[...read.states,...stream.states.filter(x=>!have.has(x.request_id))];
-    const box=buildInbox(states,scopeAll?'all':producer,{cutoff});
+    const streamIds=new Set(stream.states.map(x=>x.request_id));
+    const states=[...read.states.filter(x=>!streamIds.has(x.request_id)),...stream.states];
+    // The age window is for receipt discovery, not for results this stream page acknowledges.
+    const box=buildInbox(states,scopeAll?'all':producer,{cutoff,streamIds});
     // A job the owner has seen listed is not announced again at a later session start.
     try { claimNotices(noticeDir,box.items); } catch {}
     // The position acknowledges that this page was shown, nothing more; a result is consumed only by reading it.

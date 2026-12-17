@@ -52,6 +52,12 @@ import { startAdapter } from './acp-client.mjs';
   assert.equal(lookup('already-decided'),undefined);
   assert.equal(lookup('consumed-and-decided'),undefined);
   assert.equal(projected.hidden_older,2,'existing never-notified/older results still count against the window');
+  const withStream=buildInbox(states,'owner fixture',{
+    cutoff:Date.parse(at),streamIds:new Set(['older-notice']),
+  });
+  assert.equal(lookup('older-notice'),undefined);
+  assert.ok(withStream.items.some(item=>item.request_id==='older-notice'),'an old stream row is listed before the page is acknowledged');
+  assert.equal(withStream.hidden_older,1,'the remaining old receipt still follows the age window');
   assert.equal(projected.delivered_t3,3,'legacy aggregate still includes old and decided transport-only rows');
   assert.deepEqual(projected.unknown,['unavailable-owner-state']);
   assert.match(formatInbox(projected),/notice-only .*notice delivered; result read not observed/);
