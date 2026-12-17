@@ -14,7 +14,6 @@ import { hostPrerequisiteRefusal } from './execution.mjs';
 import { validRepo } from './assignment-input.mjs';
 import { unitName, SAFE_PATH } from './service.mjs';
 import { gitEnv } from './git-env.mjs';
-import { readEnv } from './env.mjs';
 import { workspaceRoot } from './paths.mjs';
 
 export const DEFAULT_HOST_BUDGET = Object.freeze({ cpu_ms: 900000, wall_ms: 1200000, memory_bytes: 6442450944, processes: 512, disk_write_bytes: 2147483648, output_bytes: 262144 });
@@ -36,7 +35,15 @@ function stageMirror(mirror, stage) {
     if (!/^[A-Za-z0-9._-]+$/.test(name)) continue;
     if (meta.includes(' tree ')) { fs.mkdirSync(path.join(stage, name)); continue; }
     if (!meta.includes(' blob ')) continue;
-    const body = MIRROR_TEXT.test(name) ? git('show', `HEAD:${name}`).stdout ?? '' : '';
+    let body = '';
+    if (MIRROR_TEXT.test(name)) {
+      const shown = git('show', `HEAD:${name}`);
+      // Past the 8 MiB buffer spawnSync hands back truncated stdout; staging it would detect from a cut-off file.
+      if (shown.error?.code === 'ENOBUFS' || shown.error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+        throw refuse('mirror_file_too_large', `${name} in the local mirror exceeds 8 MiB; pass --dir PATH_TO_A_CLONE`);
+      if (shown.status !== 0) return false;
+      body = shown.stdout ?? '';
+    }
     fs.writeFileSync(path.join(stage, name), body);
   }
   return true;
@@ -224,9 +231,11 @@ export function hostChecksStep({ platform = process.platform, home = os.homedir(
   if (refusal) return { state: 'prerequisites_missing', message: `host checks stay off: ${refusal}. Run dalan doctor for details.`, wrote: null, restart: null };
   const unit = unitName(home), unitFile = path.join(unitDir, `${unit}.service`), dropIn = path.join(unitDir, `${unit}.service.d`, DROP_IN);
   if (!fs.existsSync(unitFile)) {
-    const set = readEnv('DALAN_HOST_CHECKS', env) === '1';
-    return { state: set ? 'on' : 'needs_environment', wrote: null, restart: null,
-      message: set ? 'DALAN_HOST_CHECKS=1 is set in this environment' : 'no installed Dalan service found for this home: set DALAN_HOST_CHECKS=1 in the environment that starts the bridge, then restart it' };
+    // The stored drop-in is the setting that starts the bridge; DALAN_HOST_CHECKS in this CLI's own
+    // environment says nothing about the service's, so it never counts as "on" here.
+    const stored = fs.existsSync(dropIn) && /^Environment=(?:"DALAN_HOST_CHECKS=1"|DALAN_HOST_CHECKS=1(?:\s|$))/m.test(fs.readFileSync(dropIn, 'utf8'));
+    return { state: stored ? 'on' : 'needs_environment', wrote: null, restart: null,
+      message: stored ? `DALAN_HOST_CHECKS=1 is set in the stored service drop-in (${dropIn})` : 'no installed Dalan service found for this home: set DALAN_HOST_CHECKS=1 in the environment that starts the bridge, then restart it' };
   }
   const toolPath = trustedToolPath(env.PATH ?? '');
   const wanted = `[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n${toolPath ? `Environment=DALAN_TOOL_PATH=${toolPath}\n` : ''}`;

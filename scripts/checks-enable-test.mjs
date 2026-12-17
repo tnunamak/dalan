@@ -207,5 +207,33 @@ try {
   const allowBefore = fs.readFileSync(files.allowlist, 'utf8'), checksBefore = fs.readFileSync(files.checks, 'utf8');
   assert.throws(() => applyDisable({ repo: 'o/owned', checkId: 'unit' }, files), error => error.code === 'check_in_owner_plan' && /verification_plan "mine"/.test(error.message));
   assert.deepEqual([fs.readFileSync(files.allowlist, 'utf8'), fs.readFileSync(files.checks, 'utf8')], [allowBefore, checksBefore]);
+
+  // M-489: with no installed unit, the "on" state comes from the stored drop-in, not the CLI environment:
+  // DALAN_HOST_CHECKS=1 in this shell says nothing about the environment that starts the bridge.
+  const bareUnits = path.join(home, 'bare-units');
+  fs.mkdirSync(bareUnits);
+  assert.equal(hostChecksStep({ platform: 'linux', home, unitDir: bareUnits, env: { DALAN_HOST_CHECKS: '1' }, prerequisites: () => null }).state, 'needs_environment');
+  const storedDropIn = path.join(bareUnits, `${unit}.service.d`, '20-dalan-checks.conf');
+  fs.mkdirSync(path.dirname(storedDropIn), { recursive: true });
+  fs.writeFileSync(storedDropIn, '[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n');
+  const stored = hostChecksStep({ platform: 'linux', home, unitDir: bareUnits, env: {}, prerequisites: () => null });
+  assert.equal(stored.state, 'on');
+  assert.match(stored.message, /stored/);
+
+  // M-489: a mirror file past the 8 MiB git-show buffer is refused, not staged truncated for detection.
+  const bigSrc = path.join(home, 'big-src');
+  fs.mkdirSync(bigSrc);
+  fs.writeFileSync(path.join(bigSrc, 'package.json'), `{"name":"x","pad":"${'a'.repeat(9 * 1024 * 1024)}"}`);
+  const gitRun = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  gitRun(bigSrc, 'init', '-q');
+  gitRun(bigSrc, 'add', 'package.json');
+  gitRun(bigSrc, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'big');
+  const wsRoot = path.join(home, 'ws');
+  fs.mkdirSync(path.join(wsRoot, 'mirrors/o'), { recursive: true });
+  gitRun(home, 'clone', '-q', '--bare', bigSrc, path.join(wsRoot, 'mirrors/o/big.git'));
+  process.env.DALAN_WORKSPACE_ROOT = wsRoot;
+  try {
+    assert.throws(() => planEnable({ repo: 'o/big' }), error => error.code === 'mirror_file_too_large' && /package\.json.*exceeds 8 MiB/.test(error.message));
+  } finally { delete process.env.DALAN_WORKSPACE_ROOT; }
   console.log('checks-enable: ok');
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
