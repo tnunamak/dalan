@@ -47,8 +47,10 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     });
   };
   const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
-  // Outside effects the host cannot see (v3 lines 69-70, 223; Amendment 12 item 3), refused as the fence refuses them (Store.fenceRefusal):
-  // a job given worker push guidance may still push, and a worker that has not declared unmediated_effects may act on its own.
+  // Outside effects the host cannot see (v3 lines 69-70, 223; Amendment 12 item 3): a job given worker push guidance may still push, and a
+  // worker that has not declared unmediated_effects may act on its own. Host runs stopping proves nothing about those, so this observer
+  // gives no stop proof for such a job, and the fence cannot free it either (Store.fenceRefusal refuses the same two cases): its held
+  // lane is freed only by the explicit retirement of v3 line 120. This is deliberate, not a gap; docs/operations.md says so.
   const unseenEffects = claim => store.workerPushGuided(claim.request_id) || typeof store.workerUnmediatedEffects(claim.worker) !== 'boolean';
   // A worker that declares unmediated effects can still act outside Dalan after its host runs stop: the same residual
   // recordFencedRecovery records for a fenced release.

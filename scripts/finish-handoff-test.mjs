@@ -84,7 +84,9 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
       assert.fail(`claim ${claim_id} for ${request_id} did not requeue after lease expiry`);
     } finally { db.close(); }
   };
-  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
+  // A raw JSON-RPC POST, for frames the helpers above do not build (an explicit notifications/cancelled, a chosen request id).
+  const post = (body, signal) => fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -728,6 +730,23 @@ try {
     await sleep(WAIT_MS + 500);
     assert.ok((await b.queuedIds()).includes('req_handoff_after_abort'), 'the job that arrived after the client left is still queued');
     pass('an aborted wait claims nothing');
+  }
+
+  // 7b. An explicit notifications/cancelled for the waiting finish (the client stays connected) ends the wait too (R-170).
+  {
+    const b = await start('cancel', { finish_handoff: { wait_ms: WAIT_MS } });
+    const job = await b.claimNew('req_handoff_cancel');
+    const started = Date.now();
+    const pending = b.post({ jsonrpc: '2.0', id: 9001, method: 'tools/call', params: { name: 'finish', arguments: { request_id: job.request_id, claim_id: job.claim_id, outcome: 'completed', summary: 'done', result: 'done' } } });
+    await sleep(300);
+    assert.equal((await b.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9001 } })).status, 202);
+    const reply = await pending;
+    assert.equal(reply.status, 202, 'the cancelled call ends without a result frame');
+    assert.ok(Date.now() - started < WAIT_MS - 300, 'the cancel ended the wait instead of letting it run out');
+    await b.submit('req_handoff_after_cancel');
+    await sleep(WAIT_MS + 500);
+    assert.ok((await b.queuedIds()).includes('req_handoff_after_cancel'), 'the job that arrived after the cancel is still queued');
+    pass('an explicit cancel ends the wait and claims nothing');
   }
 
   // 8. Opt-in: a worker without the flag gets today's hint and no claim.

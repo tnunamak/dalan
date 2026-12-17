@@ -134,7 +134,7 @@ const admissionConsumer=(sent,version)=>consumerAtAdmission(sent,version,!w1Lega
 const readersOf=value=>typeof value==='string'?value.split(',').filter(isConsumerName):[];
 import { WORKER_QUESTION_GUIDANCE, WORKER_QUESTION_GUIDANCE_DIRECT, CHECKPOINT_GUIDANCE } from './worker-instructions.mjs';
 import { acceptsMcpEventStream } from './mcp-sse.mjs';
-import { decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
+import { cancelHttpRequest, decodeMcpRequestBody, sdkHttpExchange, writeSdkHttpExchange, workerHttpResult } from './mcp-sdk-http.mjs';
 import { claimInternalErrorFrame, recordClaimInternalError, snapshotClaimQueue } from './claim-internal-error.mjs';
 import { sdkDiscovery } from './mcp-sdk-discovery.mjs';
 import { witnessRootFor } from './restore-witness.mjs';
@@ -2786,7 +2786,11 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.identify(rpc);
     // Metadata only: bodies can carry webhook secrets and worker results.
     log({kind:'mcp_inbound',call_id:outcome.state.call_id,rpc_method:outcome.state.rpc_method,tool:outcome.state.tool,worker:principal.worker,ua:uaToken(req)});
-    if(!Object.hasOwn(rpc,'id')) { res.writeHead(202); res.end(); return; }
+    if(!Object.hasOwn(rpc,'id')) {
+      // An explicit cancel reaches the in-flight request's abort signal before the notification is acknowledged.
+      if(rpc.method==='notifications/cancelled')cancelHttpRequest({requestId:rpc.params?.requestId,headers:req.headers,session:transportSession});
+      res.writeHead(202); res.end(); return;
+    }
     if(outcome.state.tool==='claim'&&!quiescing()) phaseTrace.claimAttempt(principal.worker,principal.subject);
     outcome.state.phase='dispatch';
     if(rpc.method==='subscriptions/listen'){
@@ -2815,7 +2819,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     // Before every claim: only the named jobs' rows (primary-key reads). The lane/queue scan runs only after a -32603.
     const claimBefore=tracksClaim?snapshotClaimQueue({store,principal,args:claimArgs}):null;
     const claimTraceFrame=(message,error)=>claimInternalErrorFrame(message.id,recordClaimInternalError({log,principal,args:claimArgs,before:claimBefore,after:snapshotClaimQueue({store,principal,args:claimArgs,room:()=>batchRoom(principal)}),error,transport:'http'}));
-    const exchange=await sdkHttpExchange({rpc,headers:req.headers,stream,signal:clientGone.signal,
+    const exchange=await sdkHttpExchange({rpc,headers:req.headers,session:transportSession,stream,signal:clientGone.signal,
       onFrame:frame=>{terminal=frame;},
       internalErrorFrame:tracksClaim?claimTraceFrame:undefined,
       recoverDispatch:tracksClaim?message=>{
@@ -2825,10 +2829,10 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
         const reply=withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},args,principal,e.detail);
         return {jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,reply)};
       }:undefined,
-      dispatch:async message=>{
+      dispatch:async (message,requestSignal)=>{
         if(tracksClaim)outcome.state.claim_boundary='dispatch';
         try {
-          const result=await grantTransportSession.run(transportSession,()=>dispatch(message,principal,clientGone.signal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }})));
+          const result=await grantTransportSession.run(transportSession,()=>dispatch(message,principal,requestSignal,outcome.state.call_id,offer=>res.once('finish',()=>{if(!sealing())phaseTrace.offered(offer);}),mark=>res.once('finish',()=>{try{if(!sealing())mark();}catch{ /* response already committed */ }})));
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;
@@ -3631,7 +3635,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()]}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],db:store.db}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});

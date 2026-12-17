@@ -126,11 +126,11 @@ test('an MCP task handle can read, update and cancel but never admit a job or st
 });
 
 // tasks/update and tasks/cancel against a fake bridge: every reply is checked, nothing is assumed applied.
-function taskFixture(t,{status='claimed',questions=[],answerReply,withdrawReply,declineReply}={}) {
+function taskFixture(t,{status='claimed',questions=[],answerReply,withdrawReply,declineReply,bridgeOffsetMs,leaseMs=3_600_000}={}) {
   const home=mkdtempSync(join(tmpdir(),'w2-return-pins-tasks-'));
   const priorHome=process.env.DALAN_HOME;process.env.DALAN_HOME=home;
   t.after(()=>{if(priorHome===undefined)delete process.env.DALAN_HOME;else process.env.DALAN_HOME=priorHome;rmSync(home,{recursive:true,force:true});});
-  const lease=new Date(Date.now()+3_600_000).toISOString();
+  const lease=new Date(Date.now()+(bridgeOffsetMs??0)+leaseMs).toISOString();
   const row={request_id:'task-pin-0002',status,created_at:'2034-01-01T00:00:00.000Z',target_worker:'worker',
     ...(status==='claimed'?{claim:{state:'active',claim_id:'c1',epoch:1,lease_expires_at:lease}}:{})};
   const file=ownerReceiptFile(defaultPath(home,'.local/share/dot-bridge/receipts'),row.request_id);
@@ -140,7 +140,7 @@ function taskFixture(t,{status='claimed',questions=[],answerReply,withdrawReply,
   const route=createTaskRoute({
     submit:async()=>({isError:false,value:{request_id:row.request_id,duplicate:true,status:row.status}}),
     readJob:async()=>({isError:false,value:row}),
-    readQuestions:async()=>({isError:false,value:{questions:questions.map(q=>({claim_id:'c1',epoch:1,answer:null,answered_at:null,...q}))}}),
+    readQuestions:async()=>({isError:false,value:{...(bridgeOffsetMs===undefined?{}:{bridge_time:new Date(Date.now()+bridgeOffsetMs).toISOString()}),questions:questions.map(q=>({claim_id:'c1',epoch:1,answer:null,answered_at:null,...q}))}}),
     answer:async args=>{calls.answer.push(args);return answerReply?.(args)??{structuredContent:{request_id:row.request_id,question_id:args.question_id,answered:true}};},
     decline:async(id,questionId)=>{calls.decline.push([id,questionId]);return declineReply?.(id,questionId)??{structuredContent:{request_id:id,question_id:questionId,disposition:'declined'}};},
     withdraw:async id=>{calls.withdraw.push(id);return withdrawReply?.(id)??{structuredContent:{request_id:id,cancelled:true,disposition:'withdrawn_while_queued'}};},
@@ -161,6 +161,14 @@ test('tasks/update refuses to acknowledge an answer the bridge did not apply',as
   const applied=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'}]});
   assert.deepEqual(await applied.route.request('tasks/update',{taskId:await applied.ready(),inputResponses:{q1:accept('yes')}},{}),{resultType:'complete'});
   assert.deepEqual(applied.calls.answer,[{id:'task-pin-0002',question_id:'q1',text:'yes'}]);
+});
+
+// R-113: the lease deadline is a bridge timestamp; a client whose clock runs 10 minutes ahead still answers a question
+// whose claim has 8 minutes left on the bridge's clock.
+test('tasks/update judges a claim lease by the bridge time of the questions reply, not the client clock',async t=>{
+  const f=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'}],bridgeOffsetMs:-600_000,leaseMs:480_000});
+  assert.deepEqual(await f.route.request('tasks/update',{taskId:await f.ready(),inputResponses:{q1:accept('yes')}},{}),{resultType:'complete'});
+  assert.deepEqual(f.calls.answer,[{id:'task-pin-0002',question_id:'q1',text:'yes'}],'the answer was applied');
 });
 
 // M-172: a declined form ends the question, a dismissed form says so, and an unknown question ID is refused before any effect.
@@ -235,7 +243,7 @@ test('owner events are built only by the journal adapter and owner-attention is 
   assert.deepEqual(importers,['owner-feed-cloud-events.mjs'],'only the adapter imports the envelope');
   const adapter=strip(text('owner-feed-cloud-events.mjs'));
   assert.match(adapter,/store\.continuingEvents\(/,'the adapter reads the journal page');
-  assert.match(adapter,/continuing_events/);
+  // R-180: the adapter takes the projected kind from the journal page itself, so it issues no SQL of its own; any table it names must be the journal.
   assert.doesNotMatch(adapter,/\b(?:FROM|JOIN)\s+(?!continuing_events\b|bridge_state\b)\w+/i,'the adapter reads no event table but the journal (bridge_state is only its source id)');
   const attention=strip(text('owner-attention.mjs'));
   assert.doesNotMatch(attention,/owner-wake-envelope|owner-feed-cloud-events|ownerWakeEnvelope|cloudevents/i);

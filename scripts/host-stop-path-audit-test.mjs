@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { processStart, signalSandboxProcesses, verifyStopped } from '../src/sandbox-supervisor.mjs';
+import { processStart, remainingProcesses, signalSandboxProcesses, verifyStopped } from '../src/sandbox-supervisor.mjs';
 import { resolveHostStopEvidence } from '../src/host-budget.mjs';
 import { prepareHostReceipts, writeHostStart, writeHostStop } from '../src/host-budget-receipts.mjs';
 
@@ -123,6 +123,18 @@ test('pidfd signalling rejects a process whose recorded start time differs', { s
     assert.deepEqual(signalSandboxProcesses([{ pid: child.pid, start }], scope), [child.pid]);
     await once(child, 'exit');
   } finally { try { process.kill(child.pid, 'SIGKILL'); } catch {} }
+});
+
+test('one signal call kills every process of a large sandbox (R-150)', { skip: process.platform !== 'linux' && 'pidfd and /proc are Linux-specific' }, async () => {
+  const group = spawn('/bin/sh', ['-c', 'i=0; while [ $i -lt 150 ]; do /usr/bin/sleep 60 & i=$((i+1)); done; wait'], { detached: true, stdio: 'ignore' });
+  try {
+    const scope = { nsInode: null, pgid: group.pid };
+    let found = [];
+    for (let i = 0; i < 100 && found.length < 151; i++) { await new Promise(resolve => setTimeout(resolve, 50)); found = remainingProcesses(scope); }
+    assert.ok(found.length >= 151, `the fixture started its processes: ${found.length}`);
+    const signalled = signalSandboxProcesses(found, scope);
+    assert.equal(signalled.length, found.length, 'every process was signalled, none left behind at a deadline');
+  } finally { try { process.kill(-group.pid, 'SIGKILL'); } catch {} }
 });
 
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));

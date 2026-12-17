@@ -10,7 +10,7 @@ import {main,createRequesterWorkRoute} from './mcp-stdio.mjs';
 import {parseWorkers,resolveContinuingWorker} from "./workers.mjs";
 import {canonicalGithubRepo} from "./submission-policy.mjs";
 import {Store} from "./store.mjs";
-import {decodeMcpRequestBody,sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
+import {cancelHttpRequest,decodeMcpRequestBody,sdkHttpExchange,writeSdkHttpExchange} from './mcp-sdk-http.mjs';
 import {sdkDiscovery} from './mcp-sdk-discovery.mjs';
 
 test('MCP text decoding refuses malformed UTF-8 without replacing it or retaining decoder state',()=>{
@@ -105,6 +105,62 @@ test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
   resolveDispatch({jsonrpc:'2.0',id:42,result:{}});
   await new Promise(r=>setImmediate(r));
   assert.equal(publish,0);
+});
+
+// A dispatch that waits until its request signal aborts (a stand-in for a long poll), or for `ms`.
+const parked=(ms,calls)=>(m,signal)=>new Promise(resolve=>{
+  calls?.push({id:m.id,signal});
+  const timer=setTimeout(()=>resolve({jsonrpc:'2.0',id:m.id,result:{ran:'to-completion'}}),ms);
+  signal.addEventListener('abort',()=>{clearTimeout(timer);resolve({jsonrpc:'2.0',id:m.id,result:{ran:'aborted'}});},{once:true});
+});
+const settled=(promise,ms=3000)=>Promise.race([promise,new Promise(r=>setTimeout(()=>r('HANG'),ms))]);
+
+test('an explicit notifications/cancelled aborts the request signal and ends the exchange with 202 (R-170)',async()=>{
+  const calls=[];
+  const headers={authorization:'Bearer cancel-a'};
+  const inFlight=sdkHttpExchange({rpc:rpc(9001,'tools/call',{name:'x'}),headers,dispatch:parked(10000,calls)});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(cancelHttpRequest({requestId:9001,headers}),1);
+  const exchange=await settled(inFlight);
+  assert.notEqual(exchange,'HANG','the cancelled exchange ended');
+  try{assert.equal(exchange.response.status,202);}finally{await exchange.close();}
+  assert.equal(calls[0].signal.aborted,true,'dispatch saw the abort');
+});
+
+test('a cancel reaches only the requests of its own session, not another session of the same bearer (R-171)',async()=>{
+  const bearer={authorization:'Bearer shared-principal'};
+  const callsA=[],callsB=[];
+  const a=sdkHttpExchange({rpc:rpc(1,'tools/call',{name:'x'}),headers:bearer,session:'session-a',dispatch:parked(600,callsA)});
+  const b=sdkHttpExchange({rpc:rpc(1,'tools/call',{name:'x'}),headers:bearer,session:'session-b',dispatch:parked(600,callsB)});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(cancelHttpRequest({requestId:1,headers:bearer,session:'session-a'}),1,'only A\'s request matched');
+  assert.equal(callsA[0].signal.aborted,true);assert.equal(callsB[0].signal.aborted,false,'B was not aborted');
+  const [exA,exB]=await Promise.all([settled(a),settled(b)]);
+  try{
+    assert.equal(exA.response.status,202);
+    assert.equal(exB.response.status,200);assert.deepEqual((await exB.response.json()).result,{ran:'to-completion'},'B ran to completion');
+  }finally{await exA.close();await exB.close();}
+  // Without a verified session, the claimed header session still scopes by principal and session together.
+  const other=sdkHttpExchange({rpc:rpc(2,'tools/call',{name:'x'}),headers:{...bearer,'mcp-session-id':'s1'},dispatch:parked(300)});
+  await new Promise(r=>setTimeout(r,30));
+  assert.equal(cancelHttpRequest({requestId:2,headers:{authorization:'Bearer someone-else','mcp-session-id':'s1'}}),0,'another principal cannot cancel by reusing the id');
+  const ex=await settled(other);try{assert.equal(ex.response.status,200);}finally{await ex.close();}
+});
+
+test('cancelling one request of a batch keeps the exchange open for its siblings (R-172)',async()=>{
+  const headers={authorization:'Bearer batch-a'};
+  const batch=[rpc(1,'tools/call',{name:'x'}),rpc(2,'tools/call',{name:'y'})];
+  const inFlight=sdkHttpExchange({rpc:batch,headers,dispatch:(m,signal)=>m.id===1?parked(10000)(m,signal):new Promise(r=>setTimeout(()=>r({jsonrpc:'2.0',id:2,result:{sibling:true}}),300))});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(cancelHttpRequest({requestId:1,headers}),1);
+  const exchange=await settled(inFlight);
+  assert.notEqual(exchange,'HANG');
+  try{
+    assert.equal(exchange.response.status,200);
+    const frames=await exchange.response.json();
+    assert.equal(frames.find(f=>f.id===2).result.sibling,true,'the sibling was answered');
+    assert.equal(frames.find(f=>f.id===1).error.code,-32800,'the cancelled request got a cancelled error frame');
+  }finally{await exchange.close();}
 });
 
 test('native continuing offer and follow advertise the full assignment and refuse incomplete intent before the bridge',async()=>{

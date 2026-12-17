@@ -197,6 +197,21 @@ test('M-062 a session its own Claude host follows (native_followed) is reachable
   } finally { await bridge.stop(); }
 });
 
+// R-116: the policy-routing submit never reads a client's return_mode as a verified native decision: any mode but inbox_only is
+// refused before the reachability check runs, so a session consumer with no route and no waiting cannot be admitted through it.
+test('a policy-routed submit naming a session consumer with a client-sealed native_followed mode is refused, storing nothing', async () => {
+  const bridge = await bridgeUp('http-policy-native', { enforced: true });
+  try {
+    const before = bridge.count();
+    for (const route of ['/submit', '/submit-preview']) {
+      const out = await bridge.call(route, 'POST', submitBody(job(), { routing: { allowed_workers: ['dot'] }, consumer: `session:claude:${CLAUDE_ID}`, return_mode: 'native_followed', return_route: 'claude-transcript' }));
+      assert.equal(out.status, 400, `${route}: ${JSON.stringify(out.body)}`);
+      assert.match(out.body.error ?? '', /return_mode_unsupported/, route);
+    }
+    assert.equal(bridge.count(), before, 'nothing was stored');
+  } finally { await bridge.stop(); }
+});
+
 test('a held --after job checked when held is not checked again when it is released', async () => {
   const bridge = await bridgeUp('http-held');
   try {

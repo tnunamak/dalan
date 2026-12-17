@@ -227,16 +227,16 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const content = Buffer.alloc(stat.size);
     fs.readSync(fd, content, 0, stat.size, 0);
     const lines = maskBuffer(content, secrets).subarray(0, visible).toString('utf8').split('\n');
-    // A worker-supplied pattern can backtrack catastrophically on one long line (e.g. (a+)+$ over aaaa...!), and a
-    // synchronous RegExp.test cannot be interrupted. Patterns with no quantifier or group cannot backtrack, so they
-    // run here under the grepMs budget checked between lines; any other pattern runs in a killable worker thread
+    // A worker-supplied pattern can backtrack catastrophically on one long line (e.g. (a+)+$ or [ab]?[ab]?...c$ over
+    // ababab...!), and a synchronous RegExp.test cannot be interrupted. Patterns with no repeat operator (+ * ? {}) and
+    // no group cannot backtrack, so they run here under the grepMs budget checked between lines; any other pattern runs in a killable worker thread
     // under the same budget: on expiry the worker is terminated and the reply carries the matches found so far with
     // next_cursor at the first unscanned line. Lines are capped before testing so one line cannot be the whole
     // file; a match lying wholly past the cap on a longer line is not reported.
     const start = Math.min(Math.max(cursor ?? 0, 0), lines.length);
     const capped = lines.map(line => line.slice(0, 262144));
-    let found = [], scanned = lines.length;
-    if (!/[+*{(]/.test(pattern)) {
+    let found = [], scanned = lines.length, skipped = null;
+    if (!/[+*?{(]/.test(pattern)) {
       const end = now() + FOLLOW.grepMs;
       for (let at = start; at < lines.length; at++) {
         if (now() > end) { scanned = at; break; }
@@ -245,26 +245,32 @@ export function createLentTools({ store, lent, environments, source, claimSource
         if (found.length > FOLLOW.maxGrepLines) { scanned = at + 1; break; }
       }
     } else {
-      // Shared slots are [done, nextUnscanned, matchCount, ...matchLineIndexes]; each match is published before
-      // it is counted, so the indexes read after a kill are whole.
-      const slots = new Int32Array(new SharedArrayBuffer(4 * (3 + FOLLOW.maxGrepLines + 1)));
+      // Shared slots are [done, nextUnscanned, matchCount, began, ...matchLineIndexes]; each match is published before
+      // it is counted, so the indexes read after a kill are whole. nextUnscanned starts at the caller's cursor, so a
+      // worker killed before it stored anything still reports where the search began.
+      const slots = new Int32Array(new SharedArrayBuffer(4 * (4 + FOLLOW.maxGrepLines + 1)));
+      slots[1] = start;
       const { Worker } = process.getBuiltinModule('node:worker_threads');
       const worker = new Worker(`const { workerData } = require('node:worker_threads');
         const slots = new Int32Array(workerData.sab), regex = new RegExp(workerData.pattern);
         let count = 0, done = true;
         for (let at = workerData.start; at < workerData.lines.length; at++) {
-          Atomics.store(slots, 1, at);
+          Atomics.store(slots, 1, at); Atomics.store(slots, 3, 1);
           if (!regex.test(workerData.lines[at])) continue;
-          Atomics.store(slots, 3 + count, at); Atomics.store(slots, 2, ++count);
+          Atomics.store(slots, 4 + count, at); Atomics.store(slots, 2, ++count);
           if (count > workerData.max) { Atomics.store(slots, 1, at + 1); done = false; break; }
         }
         if (done) Atomics.store(slots, 1, workerData.lines.length);
         Atomics.store(slots, 0, 1); Atomics.notify(slots, 0);`,
         { eval: true, workerData: { sab: slots.buffer, pattern, start, max: FOLLOW.maxGrepLines, lines: capped } });
       worker.unref();
-      if (Atomics.wait(slots, 0, 0, FOLLOW.grepMs) === 'timed-out') worker.terminate().catch(() => {});
-      found = Array.from(slots.subarray(3, 3 + Math.min(Atomics.load(slots, 2), FOLLOW.maxGrepLines + 1)));
+      const timedOut = Atomics.wait(slots, 0, 0, FOLLOW.grepMs) === 'timed-out';
+      if (timedOut) worker.terminate().catch(() => {});
+      found = Array.from(slots.subarray(4, 4 + Math.min(Atomics.load(slots, 2), FOLLOW.maxGrepLines + 1)));
       scanned = Atomics.load(slots, 1);
+      // The first line this call tried used the whole budget: offering it again would repeat the same timeout forever,
+      // so it is reported as skipped and the cursor moves past it.
+      if (timedOut && scanned === start && Atomics.load(slots, 3) === 1 && found.length === 0 && start < lines.length) { skipped = start; scanned = start + 1; }
     }
     const matches = [];
     let next = null, bytes = 0;
@@ -275,7 +281,8 @@ export function createLentTools({ store, lent, environments, source, claimSource
       matches.push(hit);
     }
     if (next === null && scanned < lines.length) next = scanned;
-    return { matches, next_cursor: next, total_lines: lines.length };
+    return { matches, next_cursor: next, total_lines: lines.length,
+      ...(skipped === null ? {} : { skipped_lines: [skipped + 1], note: `line ${skipped + 1} was not scanned: the pattern used the whole time budget on it` }) };
   }
   function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
     const head = view(r);
