@@ -7,6 +7,10 @@ import { writeAtomic } from './as-files.mjs';
 import { setUpdateAgent } from './service-launchd.mjs';
 
 const safePath = /^[A-Za-z0-9_@+=:,./-]+$/;
+// systemd kills the timer's updater at this limit. The updater keeps its own deadline below it (src/service-update.mjs UPDATE_DEADLINE_MS).
+// The value stays 20 min: install and auto-update refuse to replace an update unit whose text differs, so changing it would refuse every
+// existing Linux install, and the update never rewrites this unit, so existing installs keep 20 min whatever a new release generates.
+export const UPDATE_TIMEOUT_MINUTES = 20;
 
 export function autoUpdateUnits({ home, unit, node }) {
   const name = unit.replace(/\.service$/, '');
@@ -19,7 +23,7 @@ export function autoUpdateUnits({ home, unit, node }) {
       '[Service]', 'Type=oneshot',
       `ExecStart=${node} ${home}/current/bin/dalan.mjs service update --home ${home} --json`,
       `Environment=PATH=${[path.dirname(node), '/usr/local/bin', '/usr/bin', '/bin'].join(':')}`,
-      'UMask=0077', 'TimeoutStartSec=20min', 'Nice=19', 'IOSchedulingClass=idle', '',
+      'UMask=0077', `TimeoutStartSec=${UPDATE_TIMEOUT_MINUTES}min`, 'Nice=19', 'IOSchedulingClass=idle', '',
     ].join('\n'),
     [timer]: [
       '[Unit]', 'Description=Daily Dalan update check', '', '[Timer]', 'OnCalendar=daily',

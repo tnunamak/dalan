@@ -154,3 +154,13 @@ test('CLI rejects conflicting consent/options and unsupported platform', async (
     await assert.rejects(setAutoUpdate({ home: f.home, enabled: true }, { platform: 'win32' }), /Linux/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+// fw-deploy-2 M-023: systemd kills the updater at the unit's TimeoutStartSec. The updater's own deadline, plus the time to go back from a stopped but
+// unswitched service, must fit below it, so the limit can never fall after the switch.
+test('the updater deadline and a return to the old release fit inside the timer limit', async () => {
+  const update = await import('../src/service-update.mjs');
+  const service = autoUpdateUnits({ home: '/home/test/bridge', unit: 'dalan-123', node: '/usr/bin/node' }).files['dalan-123-update.service'];
+  const limitMs = Number(service.match(/^TimeoutStartSec=(\d+)min$/m)?.[1]) * 60_000;
+  assert.ok(Number.isSafeInteger(update.UPDATE_DEADLINE_MS) && Number.isSafeInteger(update.GO_BACK_RESERVE_MS), 'the updater exports its deadline and go-back reserve');
+  assert.ok(update.UPDATE_DEADLINE_MS + update.GO_BACK_RESERVE_MS <= limitMs, `${update.UPDATE_DEADLINE_MS} + ${update.GO_BACK_RESERVE_MS} must fit in ${limitMs}`);
+});

@@ -7,7 +7,9 @@ import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarrie
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
-import { autoUpdateUnits } from './service-auto-update.mjs';
+import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
+import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState } from './restore-witness.mjs';
@@ -476,12 +478,30 @@ function recordResult(file, result, startedAtMs) {
 }
 // A pre-update probe of the running service waits this long. A loaded bridge took 80 to 89 s to answer /service-check
 // while every /status call ran full-history counts; the old 30 s refused the update meant to fix it. v3 names no figure.
-// Budget under the daily timer's 20 min limit, every step at its cap: release check and install 120 s, these two probes
-// 360 s, candidate 30 s, rehearsal 150 s, drain 320 s, stop, reload and restart 90 s, about 1070 s plus the snapshot copy.
-// So the limit can only fall in the health check after the restart, where the journal lets the next run recover.
 export const LIVE_PROBE_TIMEOUT_MS = 180_000;
-// Typed outcomes of an update that stopped before touching the service. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive']);
+// The daily timer's unit stops the updater at UPDATE_TIMEOUT_MINUTES. Every step at its cap adds up to more than that (release and
+// install 180 s, these two probes 360 s, candidate 30 s, rehearsal 150 s, drain 320 s, stop, reload and restart 90 s, a health window
+// of up to 270 s, then a rollback) plus two copies of the state with no bound. So the updater keeps its own deadline below the limit
+// and switches only while the time left covers the switch, its health window and a rollback (updateService, phase 'switch').
+// Each systemctl call waits up to 30 s (src/service-update-runtime.mjs controlService).
+const CONTROL_STEP_MS = 30_000;
+// Going back from a stopped but unswitched service: stop, reload and restart at their caps, the 30 s health window, and a minute for
+// the record writes. This gap stays between the deadline and the unit's limit.
+export const GO_BACK_RESERVE_MS = 3 * CONTROL_STEP_MS + HEALTH_TIMEOUT_MS + 60_000;
+export const UPDATE_DEADLINE_MS = UPDATE_TIMEOUT_MINUTES * 60_000 - GO_BACK_RESERVE_MS;
+// After the switch: reload and restart, the health window, then a rollback (stop, reload, restart, health window) and the restore,
+// which copies what the snapshot copied, so it is given the time the snapshot took.
+const switchReserve = (healthWindowMs, healthTimeoutMs, restoreMs = 0) => 5 * CONTROL_STEP_MS + healthWindowMs + healthTimeoutMs + restoreMs;
+function drainCapMs() {
+  const budget = Number(process.env.DALAN_UPGRADE_DRAIN_TIMEOUT_MS ?? 300_000);
+  return (Number.isSafeInteger(budget) && budget >= 1000 ? budget : 300_000) + 20_000; // sealServiceRestart kills the drain 20 s after its budget
+}
+function outOfTime(leftMs, neededMs, after) {
+  const detail = `there is not enough time left in this run to switch and, if needed, go back before the ${UPDATE_TIMEOUT_MINUTES}-minute limit of the update timer (${Math.max(0, Math.round(leftMs / 1000))} s left, ${Math.round(neededMs / 1000)} s needed). ${after} The release is not marked failed; the next run tries again.`;
+  return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
+}
+// Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -490,7 +510,7 @@ async function probeLive(probe, home, receipt) {
     throw Object.assign(new Error(detail), { updateOutcome: 'live_service_unresponsive', detail });
   }
 }
-const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
 // A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
@@ -502,12 +522,13 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || outcome === 'rollback_past_new_commit' || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(outcome === 'rollback_past_new_commit' && error.kept ? { kept: error.kept } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
   // The stamp this operation started at orders its status write against a newer operation's.
-  const startedAtMs = (seams.now ?? Date.now)();
+  const now = seams.now ?? Date.now, startedAtMs = now();
+  const deadline = startedAtMs + UPDATE_DEADLINE_MS;
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
@@ -599,7 +620,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
     if (changedCatalog && !yes) {
       result = { outcome: 'connector_refresh_required', current_version: oldVersion, candidate_version: r.version, connector_refresh_required: true, message: 'Worker tool catalogs changed. Run dalan service update --yes with the same --home to switch, then refresh hosted connectors.' };
-      prune(home, oldVersion, r.version, receipt.repo);
+      pruneVersions(home, oldVersion, r.version, receipt.repo);
       return result;
     }
     // A catalog difference requires explicit consent; exact parity may proceed without it.
@@ -613,6 +634,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
     phase = 'switch';
+    // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
+    const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
+    const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs);
+    if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
@@ -632,15 +657,19 @@ export async function updateService({ home, check = false, yes = false, retry = 
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
       // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
       try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
+      const snapshotStarted = now();
       snapshot(home, txDir);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
+      // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
+      const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
+      if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
       select(home, candidate);
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
-      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, switchHealthWindow(healthTimeoutMs, rehearsal));
+      const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthWindow);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
       const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
@@ -716,7 +745,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
-      if (rollbackError) { const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`); e.updateOutcome = 'rollback_failed'; e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e; }
+      if (rollbackError) {
+        const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
+        // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
+        if (rollbackError.code === 'rollback_past_new_commit' && rollbackError.kept) Object.assign(e, { updateOutcome: 'rollback_past_new_commit', detail: rollbackError.message, kept: rollbackError.kept });
+        else e.updateOutcome = 'rollback_failed';
+        e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
+      }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
       error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
       throw error;
@@ -744,14 +779,14 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive',
+  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
@@ -776,5 +811,23 @@ export function serviceStatus({ home }) {
       last_result = { status: 'unavailable', reason: 'malformed' };
     }
   }
-  return { version, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, trust: trustFromReceipt(receipt), last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null };
+  return { version, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, trust: trustFromReceipt(receipt), last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null,
+    pending_update: pendingUpdateStatus(home, receipt), kept_updates: keptUpdates(home).map(kept => ({ path: kept, remedy: keptRemedy(home, kept) })) };
+}
+// An update journal left on disk, whether an updater still holds it, and what the owner does about it (v3 docs/design/target-architecture-v3.md:799).
+function pendingUpdateStatus(home, receipt) {
+  const pending = pendingUpdate(home);
+  if (!pending) return null;
+  const running = updaterRunning(home);
+  const restart = receipt.platform === 'darwin' && typeof process.getuid === 'function'
+    ? `launchctl kickstart -k user/${process.getuid()}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
+  const remedy = running === true ? 'An update is running now; wait for it to finish.'
+    : pending.phase === 'committed' ? 'The update committed; only its cleanup is left. The next update run or service start removes this record.'
+    : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${home}\` and read the error it prints.`
+    : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
+  return { ...pending, updater_running: running, remedy };
+}
+function keptRemedy(home, kept) {
+  const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
+  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive DIR\`.`;
 }
