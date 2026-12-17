@@ -61,3 +61,64 @@ test('bad digest, unavailable writable scope and invalid diff do not select an u
   await assert.rejects(selectUploadedPatch(got([first],[row]),opts({[first]:patch},{allowsPath:()=>false})),/outside the assignment/);
   await assert.rejects(selectUploadedPatch(got([first],[mockRow(first,notes)]),opts({[first]:notes})),/no named sealed upload is a usable unified diff/);
 });
+
+test('a gzip upload the bridge would adopt is unpacked for the owner too, and its digest names the bytes applied', async()=>{
+  const { gzipSync } = await import('node:zlib');
+  const packed=gzipSync(patch),row=mockRow(first,packed);
+  const result=await selectUploadedPatch(got([first],[row]),opts({[first]:packed}));
+  assert.ok(result,'a gzip-compressed unified diff is a usable upload');
+  assert.deepEqual(result.patch,patch);
+  assert.equal(result.artifact.sha256,createHash('sha256').update(patch).digest('hex'),'applyPatch checks this digest against the unpacked body');
+  assert.equal(result.artifact.upload_sha256,row.sha256);
+});
+
+// adoptUploadedPatch against a stub of the Workspace state it reads, so each refusal reason is checked without a bridge.
+const adoptFixture=async(uploads,{applies=true}={})=>{
+  const fs=(await import('node:fs')).default, os=(await import('node:os')).default, path=(await import('node:path')).default;
+  const { Workspace } = await import('./workspace.mjs');
+  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','adopt-')), rows=new Map(), progress=[], applied=[];
+  for(const [id,body,extra] of uploads) {
+    const file=path.join(dir,id);fs.writeFileSync(file,body);
+    rows.set(id,{path:file,size:body.length,sha256:createHash('sha256').update(body).digest('hex'),...extra});
+  }
+  const self={
+    store:{
+      get:()=>({status:'claimed',assignment:{execution_scope:'implementation'}}),
+      stamp:()=>'2001-02-03T04:05:06.000Z',
+      db:{prepare:sql=>({get:id=>rows.get(id),run:(...args)=>{assert.match(sql,/INSERT INTO progress/);progress.push(args);}})},
+    },
+    ensure:()=>({dir,input:{base_sha:'a'.repeat(40)}}),
+    diff:()=>({paths:[]}),
+    apply:(requestId,claimId,subject,text)=>{ if(!applies) throw new Error('git apply --check failed: missing.txt: No such file'); applied.push(text); },
+  };
+  const result=Workspace.prototype.adoptUploadedPatch.call(self,requestId,claimId,'dot','dot',uploads.map(([id])=>id));
+  fs.rmSync(dir,{recursive:true,force:true});
+  return {result,progress,applied};
+};
+
+test('adoption names why an upload was not applied, records it as progress, and stamps notes with the Store clock', async()=>{
+  const ok=await adoptFixture([[first,patch]]);
+  assert.deepEqual(ok.result,{adopted:true,artifact_id:first});
+  assert.equal(ok.progress.length,1);
+  assert.equal(ok.progress[0][2],'2001-02-03T04:05:06.000Z','the adoption note uses the Store clock');
+
+  const failed=await adoptFixture([[first,patch]],{applies:false});
+  assert.equal(failed.result.adopted,false);
+  assert.equal(failed.result.reason,'apply_failed');
+  assert.match(failed.progress[0][1],/\[bridge\] did not apply the uploaded patch art_finish_upload_test_first.*git apply --check failed/);
+  assert.equal(failed.progress[0][2],'2001-02-03T04:05:06.000Z');
+
+  const both=await adoptFixture([[first,patch],[second,patch]]);
+  assert.equal(both.result.reason,'more_than_one_patch');
+  assert.equal(both.applied.length,0);
+  assert.match(both.progress[0][1],/art_finish_upload_test_first, art_finish_upload_test_other/);
+
+  const none=await adoptFixture([[first,notes]]);
+  assert.equal(none.result.reason,'no_unified_diff');
+  assert.equal(none.progress.length,1);
+
+  const { gzipSync } = await import('node:zlib');
+  const packed=await adoptFixture([[first,gzipSync(patch)]]);
+  assert.deepEqual(packed.result,{adopted:true,artifact_id:first});
+  assert.equal(packed.applied[0],patch.toString());
+});
