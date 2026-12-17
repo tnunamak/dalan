@@ -187,6 +187,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(!inst) return {ok:true,already:true};
     return tx(()=>{
       const result=depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})});
+      if(!result.ok) return result;
       // The owner's switches and every thread binding go off with the pairing, so no start (a T3 one too) outlives it.
       for(const row of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND enabled=1").all(W2_OWNER))
         effects.bind({owner:W2_OWNER,kind:'continue',route:row.route,enabled:false,maxUnitCost:1});
@@ -394,7 +395,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       const last=db.prepare("SELECT effect_key,state,body_digest FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' ORDER BY revision DESC LIMIT 1")
         .get(W2_OWNER,requestId,eventId);
       if(!last||last.state!=='sending'||last.body_digest!==bodyDigest) return {ok:true,repaired:false};
-      return {ok:effects.transition(last.effect_key,'sending','host_accepted','host_accepted:t3_ack_replay'),repaired:true};
+      const repaired=effects.transition(last.effect_key,'sending','host_accepted','host_accepted:t3_ack_replay');
+      return {ok:repaired,repaired};
     });
   }
 
