@@ -13,10 +13,11 @@
 //       an invalid question ID, or text over 4096 UTF-8 BYTES (the server counts bytes, not characters). It never truncates.
 //   send(prepared, deps)                  -> reply
 //       Send the saved envelope (deps.post). A lost reply or timeout re-sends the identical envelope, original key and
-//       original expected revision, never a refreshed one. command_conflict, revision_conflict and ALREADY_ANSWERED
-//       are settled by reading the question back (deps.readQuestion): equal text is confirmed; anything else throws
-//       answer_conflict and the journal is left as it is. Retention or authority loss marks the journal "unknown" and
-//       throws answer_state_unknown; nothing is ever prepared again.
+//       original expected revision, never a refreshed one. command_conflict, revision_conflict, answer_conflict
+//       and ALREADY_ANSWERED are settled by reading the question back (deps.readQuestion): equal text is confirmed;
+//       anything else throws answer_conflict and the journal is left as it is. Retention or authority loss marks
+//       the journal "unknown" and throws answer_state_unknown; a later run with the same text resumes and re-sends
+//       the saved attempt.
 //   reconcile(job, questionId, deps)      -> {state, ...}   (never sends an answer)
 //       Settle a saved attempt by reading the server back (deps.readQuestion). state is one of:
 //       "none" (no journal) | "committed" | "stale" (grant ended; the answer was not applied) | "confirmed" (the server holds our text; the journal is now committed) |
@@ -41,7 +42,7 @@ const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_ANSWER_BYTES = 4096;
 const STATES = new Set(['prepared', 'committed', 'stale', 'unknown']);
 const digestOnly = state => state === 'committed' || state === 'stale';
-const READBACK = /command_conflict|revision_conflict|ALREADY_ANSWERED/;
+const READBACK = /command_conflict|revision_conflict|answer_conflict|ALREADY_ANSWERED/;
 const STATE_LOST = /TOMBSTONE|invalid owner capability|unauthorized|no job ".*" in this bridge home|owner capability/i;
 
 export class AnswerJournalError extends Error {
