@@ -121,6 +121,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.deepEqual(await sent([], { CODEX_THREAD_ID: 'thr-xyz-9' }), { delivery: 'none', consumer: 'session:codex:thr-xyz-9', reason: 'session_not_resumable' });
     assert.equal((await sent([], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).reason, 'session_not_resumable');
     assert.deepEqual(await sent(['--deliver', 'none'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_opted_out' });
+    assert.deepEqual(await sent(['--deliver', 'none', '--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_is_waiting' }, 'M-257: a waiting caller is not an opt-out');
     assert.deepEqual(await sent(['--consumer', 'owner-digest'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: 'owner-digest', reason: 'consumer_not_a_session' });
     assert.deepEqual(await sent(['--thread', 'thread-1234567890'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 't3:thread-1234567890', consumer: 't3:thread-1234567890', reason: undefined }, 'a thread is an explicit destination');
     // Changed expectation (W2cont R8): an explicit route to an unrecorded/unverifiable session stays inbox-only.

@@ -20,7 +20,7 @@ import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { readServiceReadiness } from '../src/service-readiness.mjs';
 import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
-import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT } from '../src/wake.mjs';
+import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
 import { readTrustForHome } from '../src/service-trust.mjs';
 import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../src/status-summary.mjs';
@@ -1031,7 +1031,7 @@ async function main() {
           w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
         delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
-      } else if(delivery==='none') bindingReason=RETURN_BINDING_OPTED_OUT;
+      } else if(delivery==='none') bindingReason=(callerWaiting||keptReceipt?.caller_waiting===true)?RETURN_BINDING_WAITING:RETURN_BINDING_OPTED_OUT; // M-257: a waiting caller (e.g. native Tasks) did not opt out
       // Replays keep the original disposition. A fresh submit may arm only a terminal route known to its inspector.
       const keptWake=keptReceipt?.wake_intent;
       // A saved receipt alone does not prove admission (it is written before the send): a job the bridge does not know
