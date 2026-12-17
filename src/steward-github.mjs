@@ -57,7 +57,6 @@ export function listDalanPulls(repo, publisher = null) {
   // whose head branch is literally a published Dalan branch. Keep only same-repository pull requests opened by the publisher
   // credential (the owner's own gh login opened none of them). No credential, no Dalan pull requests.
   // The login is the credential's own, read through the publisher gh environment: the attestation's principal is a commit
-  if (login === '') return [];
   // identity, which may be a display name (publisherCommitIdentity allows one when commit_email is set) or go stale, and
   // trusting it as the login would filter out every Dalan pull request. Missing identity fields fail closed.
   if (typeof publisher?.dir !== 'string' || publisher.dir === '') return [];
