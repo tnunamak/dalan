@@ -8,10 +8,12 @@ function fixture(){
   database.exec(`CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);
     CREATE TABLE continuing_events(request_id TEXT,seq INTEGER,kind TEXT);
     INSERT INTO continuing_events VALUES ('fixture_job_a',21,'claimed'),('fixture_job_a',25,'accepted');`);
-  const events=[21,25].map(seq=>({seq,job_id:jobId,kind:'accepted',at,attempt_id:'INERT-PRIVATE'}));
+  // Mirror continuingPage: raw claimed projects to accepted, raw accepted to result_accepted, and kind filters the projected kind.
+  const events=[{seq:21,kind:'accepted'},{seq:25,kind:'result_accepted'}]
+    .map(event=>({...event,job_id:jobId,at,attempt_id:'INERT-PRIVATE'}));
   const store={db:database,continuingEvents(id,key,{kind}){
     if(id!==jobId||key!==owner)throw Error('unauthorized');
-    assert.ok(!kind||kind==='accepted');return {events,next_cursor:25,has_more:true};
+    return {events:kind?events.filter(event=>event.kind===kind):events,next_cursor:25,has_more:true};
   }};
   const enclosing=(candidate,options={})=>{
     const a={headers:{},setHeader(k,v){this.headers[k]=v},writeHead(code,h){this.status=code;Object.assign(this.headers,h);return this},end(v){this.body=v}};

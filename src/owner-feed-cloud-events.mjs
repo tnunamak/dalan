@@ -23,7 +23,8 @@ export function writeOwnerCloudEventsPage({store,res,requestId,owner,options}) {
     return;
   }
   const kind=options.kind;
-  const page=store.continuingEvents(requestId,owner,{...options,kind:kind==='result_accepted'?'accepted':kind});
+  // continuingPage filters on the projected kind (raw accepted -> result_accepted), so pass kind through unchanged.
+  const page=store.continuingEvents(requestId,owner,options);
   const getKind=store.db.prepare('SELECT kind FROM continuing_events WHERE request_id=? AND seq=?');
   const envelopes=page.events.flatMap(event=>{
     // E's compatibility projection maps both claimed and accepted to accepted.
