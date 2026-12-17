@@ -162,8 +162,18 @@ function upgradeEffectsTable(db) {
     if(!sql.includes('next_attempt_ms')) db.exec('ALTER TABLE w2_effects ADD COLUMN next_attempt_ms INTEGER');
     return;
   }
-  db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root; ALTER TABLE w2_effects RENAME TO w2_effects_pre_retired');
-  db.exec(`CREATE TABLE w2_effects(
+  // Rebuild as create-new/copy/drop/rename: renaming the old table first would rewrite child foreign keys to the old name (M-153).
+  // Dropping the old parent fails while child rows reference it, so foreign keys must be off for the
+  // rebuild (SQLite 12-step procedure); that toggle is a no-op inside a transaction, where deferring
+  // is the best available and the create-new order still prevents dangling child keys.
+  const fkWasOn=Boolean(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys);
+  const ownTxn=!db.isTransaction;
+  if(db.isTransaction) db.exec('PRAGMA defer_foreign_keys=ON');
+  else if(fkWasOn) db.exec('PRAGMA foreign_keys=OFF');
+  try {
+  if(ownTxn) db.exec('BEGIN IMMEDIATE');
+  db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root');
+  db.exec(`CREATE TABLE w2_effects_new(
       effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
       event_id TEXT NOT NULL, action_kind TEXT NOT NULL CHECK(action_kind IN ('continue','attention')),
       binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id), generation INTEGER NOT NULL,
@@ -174,11 +184,14 @@ function upgradeEffectsTable(db) {
       reason TEXT, ready_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
       expiry_noted_ms INTEGER, next_attempt_ms INTEGER,
       UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
-    INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
+    INSERT INTO w2_effects_new(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
       incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
       SELECT effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
-      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms FROM w2_effects_pre_retired;
-    DROP TABLE w2_effects_pre_retired;`);
+      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms FROM w2_effects;
+    DROP TABLE w2_effects; ALTER TABLE w2_effects_new RENAME TO w2_effects;`);
+  if(ownTxn) db.exec('COMMIT');
+  } catch(e) { if(ownTxn&&db.isTransaction) db.exec('ROLLBACK'); throw e; }
+  finally { if(fkWasOn&&!db.isTransaction) db.exec('PRAGMA foreign_keys=ON'); }
 }
 
 const bindingIdOf=(owner,kind,route)=>'bind_'+sha(JSON.stringify([owner,kind,route])).slice(0,32);

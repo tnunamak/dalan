@@ -25,6 +25,35 @@ function ledger(t,{gates={check:()=>null},ready=()=>T0,root=id=>id}={}) {
   return {db,effects,state,tx,reserve};
 }
 
+test('M-153: rebuilding a pre-retired w2_effects leaves child foreign keys pointing at w2_effects', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE w2_bindings(binding_id TEXT PRIMARY KEY);
+    INSERT INTO w2_bindings VALUES('b1');
+    CREATE TABLE w2_effects(
+      effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      event_id TEXT NOT NULL, action_kind TEXT NOT NULL, binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id),
+      generation INTEGER NOT NULL, body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL,
+      installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT, cost INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','used')), reason TEXT, ready_ms INTEGER NOT NULL,
+      expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expiry_noted_ms INTEGER,
+      UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    INSERT INTO w2_effects VALUES('eff1','o','job-1',0,'ev-1','continue','b1',1,'d','job-1','receiver',NULL,NULL,NULL,NULL,1,'reserved',NULL,0,1,0,0,NULL);
+    CREATE TABLE child_refs(effect_key TEXT NOT NULL REFERENCES w2_effects(effect_key));
+    INSERT INTO child_refs VALUES('eff1');`);
+  migrateW2Effects(db);
+  assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys,1,'foreign_keys restored after rebuild');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name);
+  for(const name of tables)
+    for(const fk of db.prepare(`SELECT "table" AS target FROM pragma_foreign_key_list(?)`).all(name))
+      assert.ok(tables.includes(fk.target),`${name} foreign key names missing table ${fk.target}`);
+  assert.equal(db.prepare('SELECT count(*) n FROM child_refs').get().n,1,'child row preserved');
+  db.prepare("INSERT INTO child_refs VALUES('eff1')").run();
+  db.prepare("UPDATE w2_effects SET state='retired' WHERE effect_key='eff1'").run();
+});
+
+
 test('no binding is no write; a disabled binding is the same (default zero)', t => {
   const {db,effects,tx}=ledger(t);
   const r=tx(()=>effects.reserve({owner:'o',requestId:'job-x',eventId:'ev-x',kind:'continue',route:'resume:claude:none',caller:'receiver',bodyDigest:digest('b'),cost:1}));
