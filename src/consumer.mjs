@@ -96,6 +96,8 @@ export function assertSameConsumer(admitted, sent) {
 export function admissionConsumer(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
     if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest`), { code: 'invalid_consumer' });
+    // M-147: a well-formed placeholder (session:claude:current, t3:<thread>) names nobody. The bridge cannot stand in a session for it, so it refuses.
+    if (consumerPlaceholder(sent)) throw Object.assign(new Error(`${INVALID_CONSUMER}: consumer ${JSON.stringify(String(sent).slice(0, 80))} is a placeholder, not a real name; nothing was admitted`), { code: INVALID_CONSUMER, fix: invalidConsumerError().fix });
     return sent;
   }
   if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
@@ -113,11 +115,15 @@ export const READER_REACHABILITY = Object.freeze({
   [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
 });
 export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
-// The one switch for the whole refusal (every consumer kind). It stays false until a T3 route is qualified on a live bridge,
-// because the T3 rule would otherwise refuse every t3 consumer. It turns on in the release whose route records carry a
-// qualified T3 route (v3 Amendment 5, W2a-11). While false, admission behaves as before: nothing new is refused. Tests turn it
-// on through the `enforced` option (the bridge reads DALAN_TEST_REACHABILITY_ENFORCED outside production only).
-export const REACHABILITY_ENFORCED = false;
+// The switch, one entry per kind (M-062, v3:62 and its falsifier v3:64): from the W2a-11 flip release, steward, session and
+// subagent consumers that cannot take the result in are refused. t3 stays off until a T3 route is qualified on a live bridge,
+// because the T3 rule would otherwise refuse every t3 consumer; it turns on in the release whose route records carry one.
+// `enforced: true` turns every kind on and `false` every kind off (tests; the bridge reads DALAN_TEST_REACHABILITY_ENFORCED
+// outside production only).
+export const REACHABILITY_ENFORCED = Object.freeze({ steward: true, session: true, subagent: true, t3: false });
+const consumerKind = consumer => consumer.includes(':') ? consumer.slice(0, consumer.indexOf(':')) : consumer;
+export const reachabilityEnforcedFor = (consumer, enforced = REACHABILITY_ENFORCED) =>
+  enforced === true || (typeof consumer === 'string' && enforced !== null && typeof enforced === 'object' && enforced[consumerKind(consumer)] === true);
 const WAIT_FIX = 'wait for the result yourself: submit with --wait so this caller takes it in (a later dalan wait does not make an unreturned job reachable)';
 const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
 export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
@@ -134,9 +140,11 @@ const recordedDelivery = delivery => typeof delivery === 'string' ? delivery
 // Refuse a newly admitted consumer with no way to receive or read the result. The caller supplies what only it
 // knows: the recorded delivery, whether the caller waits, the continuing-subagent id on the offer, whether the
 // steward schedule is on for this bridge, and whether the T3 route is qualified on this bridge. A null consumer
-// (a retry that omits it and keeps the admitted one) is not re-checked.
-export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
-  if (!enforced || consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
+// (a retry that omits it and keeps the admitted one) is not re-checked. `nativeFollowed` is a submit sealed native_followed:
+// the caller's own Claude host follows the job in that session (the clients set it only for the session they run in), so the
+// session takes the result in as a waiting caller does.
+export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, nativeFollowed = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
+  if (consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest' || !reachabilityEnforcedFor(consumer, enforced)) return consumer;
   if (consumer === 'steward') {
     if (READER_REACHABILITY.steward === 'steward-schedule-on' && !stewardEnabled)
       throw consumerUnreachableError(consumer, 'the steward schedule is off for this bridge, so no steward pass will read it',
@@ -152,7 +160,7 @@ export function assertConsumerReachable(consumer, { delivery = 'none', callerWai
   if (consumer.startsWith('session:')) {
     const [, harness, ...rest] = consumer.split(':');
     const route = `resume:${harness}:${rest.join(':')}`;
-    if (callerWaiting !== true && recordedDelivery(delivery) !== route)
+    if (callerWaiting !== true && nativeFollowed !== true && recordedDelivery(delivery) !== route)
       throw consumerUnreachableError(consumer, `this submit records no return route to that session (delivery is ${recordedDelivery(delivery)}, not ${route}) and the caller is not waiting`,
         `record a return route to that same session (delivery ${route}), if that session can be resumed`);
     return consumer;
