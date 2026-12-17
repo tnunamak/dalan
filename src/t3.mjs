@@ -5,12 +5,16 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dispatchT3Result, T3PreDispatchAuthError } from './t3-transport.mjs';
+import { dispatchT3Result } from './t3-transport.mjs';
 
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
 export const marker = id => `[dot-bridge event ${id}]`;
-// A typed pre-dispatch HTTP401 or the legacy CLI's definite auth refusal is safe to retry.
-export const preAcceptAuthRejection = error => !error?.cleanupUnconfirmed && (error instanceof T3PreDispatchAuthError || /invalid session credential/i.test(error?.message ?? ''));
+// Failures known to come before T3 could accept the message, matched by code: in this process (error.code) or as the code
+// Dalan's T3 command printed (t3ErrorCode). A send whose process cleanup is unconfirmed is never one. The message match is for a
+// CLI that predates the codes (the fixture CLIs still print it); Dalan's own command emits T3_PRE_DISPATCH_AUTH instead.
+const preDispatchCode = (error, codes) => !error?.cleanupUnconfirmed && (codes.includes(error?.code) || codes.includes(error?.t3ErrorCode));
+export const preAcceptAuthRejection = error => preDispatchCode(error, ['T3_PRE_DISPATCH_AUTH']) || (!error?.cleanupUnconfirmed && /invalid session credential/i.test(error?.message ?? ''));
+export const preDispatchFailure = error => preDispatchCode(error, ['T3_PRE_DISPATCH', 'T3_PRE_DISPATCH_AUTH']);
 export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
 export const t3Origin = 'http://127.0.0.1:3773';
 
@@ -222,16 +226,20 @@ export async function inspectMetadata(threadId, invoke=callT3, options) {
 }
 export async function inspectThread(threadId, environmentId) {
   const data=await inspectMetadata(threadId);
-  if (!data?.thread || data.thread.id!==threadId ||
-      !environmentId || !data.runtime?.environmentId || data.runtime.environmentId!==environmentId) return {state:'unavailable'};
+  if (!environmentId) return {state:'unavailable'};
+  // Another T3 answered (the dev runtime while the main one is down) or none named its environment. That says nothing about
+  // the bound thread, so it is not 'unavailable', which ends the delivery.
+  if (!data?.runtime?.environmentId || data.runtime.environmentId!==environmentId) return {state:'environment_unavailable'};
+  if (!data.thread || data.thread.id!==threadId) return {state:'unavailable'};
   return {...classifyThread(data.thread),generation:threadGeneration(data.thread,data.runtime.environmentId)};
 }
 // T3 has no 'stopped' run status. thread.stop and run.interrupt both leave the latest run 'interrupted', and inspect shows
 // nothing else that tells them apart (measured on T3 4643: docs/t3-wake-fence-r4.md). A wake after either starts a new run.
 // So a latest run in one of these states holds the wake. A held wake over-fences a plain interrupt: it costs a held wake, never a wrong one.
 // A 'failed' run errored on its own, and a wake that restarts it is how a crashed or usage-limited parent resumes, so it is runnable.
-// Queued and starting runs keep the thread active; the wake waits behind the new run.
-export const runnableRunStatuses=['completed','running','queued','starting','failed'];
+// Queued, starting, preparing and waiting runs keep the thread active: the wake waits behind or steers the active run, as
+// the transport's dispatch mode does for these statuses.
+export const runnableRunStatuses=['completed','running','queued','starting','preparing','waiting','failed'];
 export const heldRunStatuses=['interrupted','cancelled','canceled'];
 // The parent generation: the thread, its environment and the latest run seen in one inspect.
 export const threadGeneration=(thread,environmentId)=>({threadId:thread.id,environmentId,runId:thread.latestRun?.runId??null,ordinal:Number.isInteger(thread.latestRun?.ordinal)?thread.latestRun.ordinal:null});

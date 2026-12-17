@@ -9,8 +9,15 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const protocolVersion = 2;
 const activeStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
-// Created only for authenticated HTTP reads/ticket issuance before dispatch.
-export class T3PreDispatchAuthError extends Error {}
+// Thrown only before the message reaches T3's dispatch: no runtime, no matching auth command, no session, a failed read or
+// ticket, or a changed binding. Nothing was sent, so a retry under the same delivery ids is safe. The code survives the CLI.
+export class T3PreDispatchError extends Error {
+  constructor(message, fields = {}) { super(message); Object.assign(this, fields); this.code = 'T3_PRE_DISPATCH'; }
+}
+// HTTP 401 on an authenticated read or ticket issuance before dispatch.
+export class T3PreDispatchAuthError extends T3PreDispatchError {
+  constructor(message) { super(message); this.code = 'T3_PRE_DISPATCH_AUTH'; }
+}
 
 export function resultDeliveryIds(jobId, effectId) {
   if (typeof jobId !== 'string' || !jobId || typeof effectId !== 'string' || !effectId) {
@@ -44,13 +51,13 @@ export async function runtime(home) {
       }
     } catch {}
   }
-  throw new Error('T3 local orchestrator V2 is unavailable');
+  throw new T3PreDispatchError('T3 local orchestrator V2 is unavailable');
 }
 
 export async function cliCommand(serverVersion) {
   const command = readEnv('DALAN_T3_COMMAND') || 't3';
   const version = await execFileAsync(command, ['--version'], { timeout: 5000 }).catch(() => null);
-  if (!version || !version.stdout.includes(serverVersion)) throw new Error('matching T3 auth command is unavailable');
+  if (!version || !version.stdout.includes(serverVersion)) throw new T3PreDispatchError('matching T3 auth command is unavailable');
   return command;
 }
 
@@ -62,10 +69,10 @@ export async function issueSession(command, baseDir) {
       '--subject', 'dot-bridge', '--base-dir', baseDir,
       '--scope', 'orchestration:read', '--scope', 'orchestration:operate',
     ], { timeout: 15000, maxBuffer: 64 * 1024 }));
-  } catch { throw new Error('T3 auth session issue failed'); }
+  } catch { throw new T3PreDispatchError('T3 auth session issue failed'); }
   let issued;
-  try { issued = JSON.parse(stdout); } catch { throw new Error('T3 auth returned invalid JSON'); }
-  if (typeof issued.sessionId !== 'string' || typeof issued.token !== 'string') throw new Error('T3 auth returned an invalid session');
+  try { issued = JSON.parse(stdout); } catch { throw new T3PreDispatchError('T3 auth returned invalid JSON'); }
+  if (typeof issued.sessionId !== 'string' || typeof issued.token !== 'string') throw new T3PreDispatchError('T3 auth returned an invalid session');
   return issued;
 }
 
@@ -83,7 +90,7 @@ export async function authenticatedRequest(origin, token, pathname, method = 'GE
   if (!response.ok) {
     let reason = null;
     try { reason = (await response.json())?.reason ?? null; } catch {}
-    throw Object.assign(new Error(`T3 read failed with HTTP ${response.status}${reason ? ` (${reason})` : ''}`), { status: response.status, reason });
+    throw new T3PreDispatchError(`T3 read failed with HTTP ${response.status}${reason ? ` (${reason})` : ''}`, { status: response.status, reason });
   }
   return response.json();
 }
@@ -131,9 +138,9 @@ export function rpcRequest(url, tag, payload) {
 export async function dispatchWithSession(origin, token, threadId, message, ids, options) {
   const detail = await authenticatedRequest(origin, token, `/api/orchestration/threads/${encodeURIComponent(threadId)}`);
   const projection = detail?.projection;
-  if (projection?.thread?.id !== threadId) throw new Error('T3 thread binding changed');
+  if (projection?.thread?.id !== threadId) throw new T3PreDispatchError('T3 thread binding changed');
   const issued = await authenticatedRequest(origin, token, '/api/auth/websocket-ticket', 'POST');
-  if (typeof issued.ticket !== 'string' || !issued.ticket) throw new Error('T3 did not issue a WebSocket ticket');
+  if (typeof issued.ticket !== 'string' || !issued.ticket) throw new T3PreDispatchError('T3 did not issue a WebSocket ticket');
   const wsUrl = new URL('/ws', origin);
   wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   wsUrl.searchParams.set('wsTicket', issued.ticket);
@@ -150,7 +157,7 @@ export async function dispatchT3Result(threadId, environmentId, jobId, effectId,
   const ids = resultDeliveryIds(jobId, effectId);
   const home = await t3Home();
   const target = await runtime(home);
-  if (target.environmentId !== environmentId) throw new Error('T3 environment binding changed');
+  if (target.environmentId !== environmentId) throw new T3PreDispatchError('T3 environment binding changed');
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
   try {
