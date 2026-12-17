@@ -22,7 +22,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
-import { autoUpdateUnits, setAutoUpdate } from './service-auto-update.mjs';
+import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
@@ -412,14 +412,18 @@ function prepareHome(o, profile) {
   return { config, resourceFile, secret };
 }
 
-function writeUnits(dir, files) {
+function writeUnits(dir, files, replaceable = {}) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const [name, text] of Object.entries(files)) {
     const file = path.join(dir, name);
     try { fs.writeFileSync(file, text, { mode: 0o644, flag: 'wx' }); }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (!fs.lstatSync(file).isFile() || fs.readFileSync(file, 'utf8') !== text) fail(`${file} already exists with different contents; refusing to replace it`);
+      const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : null;
+      if (actual === text) continue;
+      // Only the exact known-older generated text the caller recognised (M-503) is upgraded in place.
+      if (replaceable[name] !== undefined && actual === replaceable[name]) { fs.writeFileSync(file, text, { mode: 0o644 }); continue; }
+      fail(`${file} already exists with different contents; refusing to replace it`);
     }
   }
 }
@@ -616,6 +620,7 @@ async function installServiceLocked(o, seams) {
   }
   let replaceLegacyUnit = false;
   let updateNeedsReplace = false;
+  const replaceableUnits = {};
   // A generated unit the owner edited by hand is never overwritten. A receipt without a manifest has nothing to compare.
   // launchd plists are recorded as managed entries too, so the same fence covers them.
   if (!o.writeUnitsOnly && previous) {
@@ -643,6 +648,9 @@ async function installServiceLocked(o, seams) {
         ? unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover: false }).files[filename] : null;
       // Only the exact former generated unit can be enrolled or retried after interruption.
       if (expected && actual === expected) replaceLegacyUnit = true;
+      // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
+      // other differing text, including a hand edit of that older unit, is still refused.
+      else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
       else fail(`${file} already exists with different contents; refusing to overwrite it`);
     }
   }
@@ -651,7 +659,7 @@ async function installServiceLocked(o, seams) {
   }
   if (updateNeedsReplace) isLoaded(labels.update, seams.launchd);
   if (o.writeUnitsOnly) {
-    if (replaceLegacyUnit) fail('rerun without --write-units-only to enroll an existing service for updates');
+    if (replaceLegacyUnit || Object.keys(replaceableUnits).length) fail('rerun without --write-units-only to enroll an existing service for updates');
     if (mac) {
       for (const [filename, text] of Object.entries(files)) writeAgentPreviewFile(path.join(unitDir, filename), text);
     } else writeUnitPreview(unitDir, files);
@@ -758,7 +766,7 @@ async function installServiceLocked(o, seams) {
     const { kicked, detail } = loadAgent({ label: labels.service, plistFile, knownAbsent: changed }, seams.launchd);
     if (!kicked) fail(`launchctl kickstart ${labels.service} failed: ${detail}`);
   } else {
-    writeUnits(unitDir, files);
+    writeUnits(unitDir, files, replaceableUnits);
     runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn });
     runCommand('systemctl', ['--user', 'enable', '--now', ...enable], { env, spawn });
     if (needsEnrollmentRestart) runCommand('systemctl', ['--user', 'restart', `${name}.service`], { env, spawn });
