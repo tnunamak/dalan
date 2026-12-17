@@ -201,3 +201,24 @@ test('dalan get --json and the terminal view show the forge result for the publi
       `Published head: still ${NEW.slice(0, 12)} (a draft link, not a merge check)`]);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
+
+// Each settled reason says what happened and what to do; none says "Dalan did not check it" (v3 Amendment 3 items 2 and 5, W5.4).
+test('settled owner-leg reasons have their own fix, and none promises a later result', () => {
+  const fix = reason => notRunFix(reason, { id: 'job_9', repo: 'o/r' }).join('\n');
+  for (const reason of ['verification_permission_changed', 'verification_permission_unavailable', 'companion_declaration_missing', 'companion_digest_mismatch',
+    'owner_requirements_invalid', 'verifier_unavailable', 'candidate_digest_unavailable', 'no_tests_ran', 'evidence_below_minimum',
+    'owner_plan_invalid', 'owner_verification_config_unavailable', 'setup_cancelled', 'host_busy', 'sensitive_policy_unavailable']) {
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    assert.doesNotMatch(fix(reason), /Dalan did not check it/, reason);
+  }
+  for (const reason of ['companion_declaration_missing', 'companion_digest_mismatch', 'owner_plan_invalid', 'owner_verification_config_unavailable', 'setup_cancelled', 'no_tests_ran', 'sensitive_policy_unavailable'])
+    assert.ok(typedReasons.has(reason), reason + ' is not a typed owner-leg reason');
+  assert.match(fix('evidence_below_minimum'), /check ran/);
+  assert.match(fix('evidence_below_minimum'), /lower the minimum to attested exit/);
+  assert.match(fix('companion_declaration_missing'), /not in the job's base commit/);
+  assert.match(fix('companion_digest_mismatch'), /approve the new digest/);
+  // The owner leg is settled; nothing runs it again (v3 Amendment 3 item 5).
+  assert.doesNotMatch(fix('host_busy'), /later/);
+  assert.match(fix('host_busy'), /did not run for this result/);
+  assert.match(fix('host_busy'), /Resubmit/);
+});

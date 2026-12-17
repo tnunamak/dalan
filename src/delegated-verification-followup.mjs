@@ -6,7 +6,9 @@ import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs'
 // current repository metadata, or an opt-in supplied by the worker.
 export const readCommittedVerificationRequirements=()=>null;
 // Exported for the per-reason fixes in src/forge-verification.mjs.
-export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','owner_verification_sensitive_paths_present','credential_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed','dependency_preparation_failed','dependency_preparation_timed_out']);
+export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','owner_verification_sensitive_paths_present','credential_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed','dependency_preparation_failed','dependency_preparation_timed_out',
+  'companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid','owner_verification_config_unavailable','setup_cancelled',
+  'sensitive_policy_unavailable','no_tests_ran']);
 const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,canConsumeReceipts=checkIds=>checkIds.every(checkId=>stillPermitted(checkId)===true),
@@ -49,6 +51,11 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       verification.reason=absent.values().next().value;
       for(const check of [...verification.checks,...verification.acceptance])
         if(check?.state==='not_run'&&absent.has(check.check_id)) check.reason=absent.get(check.check_id);
+    }
+    // A check the verifier itself settled with a typed reason (no_tests_ran) names the leg too, not required_checks_not_run.
+    if(verification.state==='not_run'&&verification.reason==='required_checks_not_run') {
+      const typed=verification.checks.find(check=>check?.state==='not_run'&&typedReasons.has(check.reason));
+      if(typed) verification.reason=typed.reason;
     }
     for(const receipt of receipts)
       if(receipt.state==='not_run'&&receipt.exit_code===null&&absent.has(receipt.check_id)) receipt.reason=absent.get(receipt.check_id);

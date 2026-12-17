@@ -318,13 +318,15 @@ test('a verified check entry carries issuer, selector, test count, toolchain, ca
   assert.equal(integration.state, 'passed');
 });
 
-test('a required check that ran zero tests is failed with no_tests_ran, never passed', async () => {
+// It did not check the change, and it is not a test failure (v3 W5.4, line 672).
+test('a required check that ran zero tests is not run with no_tests_ran, never passed or failed', async () => {
   const { verification, receipts } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(0, 0, 0)) } });
-  assert.equal(verification.state, 'failed');
-  assert.equal(verification.checks[0].state, 'failed');
+  assert.equal(verification.state, 'not_run');
+  assert.equal(verification.checks[0].state, 'not_run');
   assert.equal(verification.checks[0].reason, 'no_tests_ran');
   assert.deepEqual(verification.checks[0].test_count, { tests: 0, pass: 0, fail: 0, skipped: 0 });
-  assert.equal(receipts[0].state, 'failed');
+  assert.equal(receipts[0].state, 'not_run');
+  assert.equal(receipts[0].exit_code, 0, 'the observed exit is kept');
   assert.equal(receipts[0].reason, 'no_tests_ran');
 });
 
@@ -332,7 +334,7 @@ test('dalan get shows the test count, toolchain and candidate of each check', as
   const { verification } = await verifyFixture({ exits: { unit: exitWith(NODE_SUMMARY(2, 2, 0)), integration: exitWith(NODE_SUMMARY(0, 0, 0)) } });
   const text = formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(verification) } } }, { id: 'req_x', cli: 'dalan' });
   assert.match(text, /plan frozen v2; 2 tests, 2 passed, 0 failed, 0 skipped; node v22\.1\.0; environment lock e{64}; candidate c{64}/);
-  assert.match(text, /integration: exited 0 but ran no tests/);
+  assert.match(text, /integration: not run \(no_tests_ran\)/);
   const bare = await verifyFixture();
   assert.match(formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: withCheckEvidence(bare.verification) } } }, { id: 'req_x', cli: 'dalan' }), /test count unavailable \(no test summary printed\)/);
 });
