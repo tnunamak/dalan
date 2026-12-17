@@ -326,8 +326,8 @@ const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 // Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
-// caller route of every job. The bridge records no caller route for a job today, so in production every job is unpaired
-// and no successor is offered until a route wave qualifies a pairing and the bridge records the caller route.
+// caller route of every job. The bridge records a job's caller route at admission (see below), so a successor is
+// offered only when a route wave qualifies that pairing.
 const routeRecordsDir=readEnv('DALAN_ROUTE_RECORDS_DIR');
 const successorGate=createSuccessorGate({dir:routeRecordsDir?pathToFileURL(path.resolve(routeRecordsDir)+path.sep):undefined,log});
 // The caller route is what the bridge recorded at admission (qualification/caller-route.mjs); the test variable only overrides it in fixtures.
