@@ -11,11 +11,16 @@ const KEY1='eff_00000000000000a1',KEY2='eff_00000000000000a2',KEY9='eff_00000000
 const SESS='123e4567-e89b-42d3-a456-426614174000',STOP='f'.repeat(64);
 const RUNNER=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../src/w2-wake-runner.mjs');
 const TMP=path.join(os.homedir(),'.tmp'); fs.mkdirSync(TMP,{recursive:true});
+// The owner sudo names when it runs the runner. Tests never inherit the caller's own SUDO_* variables.
+const ME={SUDO_USER:os.userInfo().username,SUDO_UID:String(process.getuid())};
+// A second real account (not the test's own), so a run under it cannot pass by matching a name the runner fixed in advance.
+const OTHER={SUDO_USER:'nobody',SUDO_UID:spawnSync('id',['-u','nobody'],{encoding:'utf8'}).stdout.trim()};
+const BASE_ENV=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('SUDO_')));
 
 /** Spawn the runner and drive its stdin/stdout as the bridge. `script(io)` gets {recv(),send(obj),close()}. */
 function drive(args,script,{env={}}={}) {
   return new Promise(async resolve=>{
-    const child=spawn(process.execPath,[RUNNER,...args],{env:{...process.env,...env},stdio:['pipe','pipe','pipe']});
+    const child=spawn(process.execPath,[RUNNER,...args],{env:{...BASE_ENV,...env},stdio:['pipe','pipe','pipe']});
     let buf='',err=''; const lines=[],waiters=[],seen=[]; let closed=false;
     const pump=()=>{ while(waiters.length&&(lines.length||closed)) waiters.shift()(lines.length?lines.shift():null); };
     child.stdout.on('data',c=>{ buf+=c; let i; while((i=buf.indexOf('\n'))>=0) { const l=buf.slice(0,i); buf=buf.slice(i+1); if(l) { const o=JSON.parse(l); seen.push(o); lines.push(o); } } pump(); });
@@ -35,16 +40,21 @@ async function fixture(t,{accept={ok:true}}={}) {
   f.fakeCli=path.join(root,'dalan.mjs');
   fs.writeFileSync(f.fakeCli,`import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(invocations)},process.argv.slice(2).join(' ')+'\\n');
 if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({state:'delivered'}));`);
+  // A stand-in `sudo` first on PATH: it logs its arguments and answers like the resume helper.
+  f.sudoLog=path.join(root,'sudo.log'); const bin=path.join(root,'bin'); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin,'sudo'),`#!/bin/sh\necho "$*" >> ${JSON.stringify(f.sudoLog)}\necho '{"state":"delivered"}'\n`,{mode:0o755});
+  f.sudoCalls=()=>fs.existsSync(f.sudoLog)?fs.readFileSync(f.sudoLog,'utf8').trim().split('\n'):[];
+  f.path=`${bin}:${process.env.PATH}`;
   f.sd=['--state-dir',stateDir];
-  f.pair=()=>drive(['pair','--harness','claude','--isolation','isolated-account',...f.sd],async io=>{
-    const req=await io.recv(); f.pairReq=req; f.pairedKeyPem=req.receipt_public_key_pem;
-    io.send({op:'paired',installation_id:'inst1',incarnation:3,kid:'kid1'}); });
+  f.pair=(env=ME)=>drive(['pair','--harness','claude','--isolation','isolated-account',...f.sd],async io=>{
+    const req=await io.recv(); if(!req) return; f.pairReq=req; f.pairedKeyPem=req.receipt_public_key_pem;
+    io.send({op:'paired',installation_id:'inst1',incarnation:3,kid:'kid1'}); },{env});
   // bridge script for start: handshake, then accept answer, then receipt_result
-  f.start=(key=KEY1,{deliver=true,digest='D1',acceptReply=accept,stopAt=null,hold=null}={})=>{
+  f.start=(key=KEY1,{deliver=true,digest='D1',acceptReply=accept,stopAt=null,hold=null,ownerExec='direct',env={}}={})=>{
     const session={msgs:[]}; f.sessions.push(session);
     return drive(['start','--effect-key',key,'--generation','1','--body-digest',digest,'--session',SESS,'--stop-generation',STOP,
-      '--prompt','go','--owner-exec','direct',...f.sd],async io=>{
-      session.hello=await io.recv(); if(stopAt==='hello') return io.close();
+      '--prompt','go','--owner-exec',ownerExec,...f.sd],async io=>{
+      session.hello=await io.recv(); if(!session.hello||stopAt==='hello') return io.close();
       session.nonce='n-'+key; io.send({op:'challenge',nonce:session.nonce});
       session.auth=await io.recv();
       if(stopAt==='refuse') { io.send({op:'refused',reason:'incarnation_superseded'}); return; }
@@ -55,7 +65,7 @@ if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({
       io.send(acceptReply.ok?{op:'accept_result',ok:true,stage:'host_accepted',acceptance_seq:7}
         :{op:'accept_result',ok:false,stage:'preaccept_rejected',reason:'permit_revoked'});
       session.receipt=await io.recv(); io.send({op:'receipt_result',ok:true});
-    },{env:{DALAN_RESUME_RUN_CLI:f.fakeCli,FAKE_DELIVER:deliver?'1':'0'}});
+    },{env:{DALAN_RESUME_RUN_CLI:f.fakeCli,FAKE_DELIVER:deliver?'1':'0',PATH:f.path,...env}});
   };
   f.invoked=()=>fs.existsSync(invocations)?fs.readFileSync(invocations,'utf8').trim().split('\n').length:0;
   return f;
@@ -90,7 +100,8 @@ test('pair speaks stdio, writes 0700/0600 state with no credential or token, pri
   assert.equal(fs.statSync(f.stateDir).mode&0o777,0o700);
   assert.equal(fs.statSync(path.join(f.stateDir,'installation.json')).mode&0o777,0o600);
   const st=JSON.parse(fs.readFileSync(path.join(f.stateDir,'installation.json'),'utf8'));
-  assert.deepEqual(Object.keys(st).sort(),['harness','incarnation','installation_id','isolation','kid','private_key_pem']);
+  assert.deepEqual(Object.keys(st).sort(),['harness','incarnation','installation_id','isolation','kid','owner_account','owner_uid','private_key_pem']);
+  assert.equal(st.owner_account,ME.SUDO_USER); assert.equal(st.owner_uid,process.getuid());
   const s=await plain(['status',...f.sd]); assert.equal(s.last.paired,true); assert.equal('credential_expires_at' in s.last,false);
 });
 
@@ -178,4 +189,51 @@ test('start refuses malformed effect key, session or stop generation before any 
     const r=await plain(['start',...a,...f.sd]);
     assert.equal(r.code,64); assert.equal(r.seen.some(o=>o.op==='hello'),false);
   }
+});
+
+// v3:490 the owner turn runs in the owner's own account: the one sudo named when the owner paired, never a fixed name.
+test('the runner names no fixed owner account',()=>{
+  const text=fs.readFileSync(RUNNER,'utf8');
+  assert.equal(/OWNER_ACCOUNT\s*=/.test(text),false); assert.equal(/'-n',\s*'-u',\s*'/.test(text),false,'sudo -u takes a literal account');
+});
+
+test('isolated pairing without a sudo-named owner, or with one sudo did not name, is refused with a typed reason',async t=>{
+  for(const [env,reason] of [[{},'owner_account_unknown'],[{SUDO_USER:ME.SUDO_USER},'owner_account_unknown'],
+    [{SUDO_USER:ME.SUDO_USER,SUDO_UID:String(process.getuid()+1)},'owner_account_inconsistent'],
+    [{SUDO_USER:'root',SUDO_UID:'0'},'owner_account_root']]) {
+    const f=await fixture(t); const r=await f.pair(env);
+    assert.equal(r.code,3,JSON.stringify(env)); assert.equal(r.last.error,reason,JSON.stringify(env));
+    assert.equal(r.seen.some(o=>o.op==='pair_request'),false); assert.equal(fs.existsSync(path.join(f.stateDir,'installation.json')),false);
+  }
+});
+
+test('a sudo start runs the owner turn as the account recorded at pair time',async t=>{
+  const f=await fixture(t); await f.pair(OTHER);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.stateDir,'installation.json'),'utf8')).owner_account,'nobody');
+  const r=await f.start(KEY1,{ownerExec:'sudo',env:OTHER});
+  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started');
+  assert.deepEqual(f.sudoCalls(),[`-n -u nobody /usr/local/libexec/dalan-wake/resume-claude ${SESS} ${KEY1} go`]);
+});
+
+test('a sudo start from an account other than the recorded owner is refused before any handshake',async t=>{
+  const f=await fixture(t); await f.pair();
+  for(const env of [OTHER,{SUDO_USER:'root',SUDO_UID:'0'},{}]) {
+    const r=await f.start(KEY1,{ownerExec:'sudo',env});
+    assert.equal(r.code,3); assert.match(r.last.error,/^owner_account_/); assert.equal(r.seen.some(o=>o.op==='hello'),false);
+  }
+  assert.deepEqual(f.sudoCalls(),[]);
+});
+
+test('a pairing saved before owners were recorded takes the owner from sudo at its next start and keeps it',async t=>{
+  const f=await fixture(t); await f.pair();
+  const file=path.join(f.stateDir,'installation.json'), st=JSON.parse(fs.readFileSync(file,'utf8'));
+  delete st.owner_account; delete st.owner_uid; fs.writeFileSync(file,JSON.stringify(st)+'\n',{mode:0o600});
+  const r=await f.start(KEY1,{ownerExec:'sudo',env:ME});
+  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started');
+  assert.deepEqual(f.sudoCalls(),[`-n -u ${ME.SUDO_USER} /usr/local/libexec/dalan-wake/resume-claude ${SESS} ${KEY1} go`]);
+  const after=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.equal(after.owner_account,ME.SUDO_USER); assert.equal(after.owner_uid,process.getuid());
+  assert.equal(after.private_key_pem,st.private_key_pem); assert.equal(fs.statSync(file).mode&0o777,0o600);
+  const other=await f.start(KEY2,{ownerExec:'sudo',env:OTHER});
+  assert.equal(other.code,3); assert.equal(other.seen.some(o=>o.op==='hello'),false);
 });
