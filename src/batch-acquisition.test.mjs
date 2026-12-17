@@ -218,8 +218,8 @@ test('the original connection is required even when the sealed receipt has no li
 
 // M-513, measured on the live bridge 12-17: a hosted worker batch-claimed five jobs at 02:46:54Z, opened each with one read_file within
 // seconds (that first workspace call is what marks work_started), then worked only one. The rest sat claimed until the
-// 45-minute silence rule reaped them. limits.json worker_post_start_hold_ms is that worker's start window (120000 live).
-const startWindow={leaseMs:3_600_000,laneCapacity:8,workerPostStartHoldMs:{[worker]:120_000}};
+// 45-minute silence rule reaped them. limits.json worker_start_window_ms is that worker's start window (120000 live).
+const startWindow={leaseMs:3_600_000,laneCapacity:8,workerStartWindowMs:{[worker]:120_000}};
 const lifecycleReasons=(store,id)=>store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='abandoned'").all(id).map(r=>r.reason);
 
 test('claims opened with one read and then left go back to the queue, and the next claim waits (M-513)',async t=>{
@@ -279,6 +279,16 @@ test('a worker with no configured start window is unchanged (M-513)',t=>{
   advance(600_000);
   assert.ok(claim(ids[1],'plain-b','queued').claim_id);
   assert.deepEqual([...store.sweepStaleLeases()],[]);
+});
+
+test('a worker with only worker_post_start_hold_ms set gets no start-window behaviour (M-513b)',t=>{
+  const ids=['hold_only_a','hold_only_b'];
+  const {store,advance}=fixture(t,ids,{limits:{leaseMs:3_600_000,laneCapacity:8,workerPostStartHoldMs:{[worker]:120_000}}});
+  const claim=take(store,{leaseMs:3_600_000});
+  claim(ids[0],'hold-only-a','queued');
+  advance(600_000); // well past what was the braided start window
+  assert.ok(claim(ids[1],'hold-only-b','queued').claim_id,'no unstarted_claim_limit from the post-start hold alone');
+  assert.deepEqual([...store.sweepStaleLeases()],[],'no unworked hand-back from the post-start hold alone');
 });
 
 function startupCreditFixture(t,ids) {

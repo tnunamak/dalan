@@ -272,7 +272,7 @@ function submitIntentDigest(identity,delivery,environmentId,review,priority,meta
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
 }
 export const ADAPTIVE_LANES_RETIRED='adaptive_lanes is retired: Dalan v3 adopts no per-worker inferred capacity as an authority (v3:41). Remove it from limits.json or set every worker to false; use worker_max_claims for a fixed cap.';
-const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
+const defaultRedeliveryLimits={dispatchBoundMs:1_200_000,startBoundMs:1_200_000,intervalMs:600000,maxCount:3,silenceMs:DEFAULT_WORKER_SILENCE_MS,claimIdleWarningMs:900000,leaseMs:3600000,workerClaimLeaseMs:{},workerPostStartHoldMs:{},workerStartWindowMs:{},workerClaimHint:{},workerClaimMinGapMs:{},laneCapacity:6,rewakeMs:90000,rewakeWindowMs:7200000,rewakeStaleMs:1200000,breakSilenceMs:1200000,breakProbeMs:1800000,maxClaimsPerHour:90,maxToolCallsPerHour:1000,maxToolCallsPer24h:10000,maxResponseBytesPerHour:8000000,maxResponseBytesPer24h:100000000};
 const RUN_DEADLINE_MARK=' (run deadline)';
 const HOUR=3600000, iso=ms=>new Date(ms).toISOString();
 const MINUTE=60000;
@@ -429,6 +429,12 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_post_start_hold_ms===null||typeof workerPostStartHoldMs!=='object'||Array.isArray(workerPostStartHoldMs)||
     Object.entries(workerPostStartHoldMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<0||ms>604800000))
     throw new Error('invalid worker_post_start_hold_ms');
+  // M-513b: separate from the post-start hold above. This map is each worker's start window after a claim: how long a
+  // workspace call does not yet count as work. A worker with no entry is not under the start-window rule.
+  const workerStartWindowMs=value.worker_start_window_ms??{};
+  if(value.worker_start_window_ms===null||typeof workerStartWindowMs!=='object'||Array.isArray(workerStartWindowMs)||
+    Object.entries(workerStartWindowMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(ms)||ms<0||ms>604800000))
+    throw new Error('invalid worker_start_window_ms');
   // Guidance only: how many claims the bridge tells a worker to hold at once. It never refuses a claim (max_claimed_outer_assignments does that).
   const workerClaimHint=value.worker_claim_hint??{};
   if(value.worker_claim_hint===null||typeof workerClaimHint!=='object'||Array.isArray(workerClaimHint)||
@@ -503,7 +509,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(settlementCapacity!==undefined&&(!Number.isSafeInteger(settlementCapacity)||settlementCapacity<1||settlementCapacity>100000)) throw new Error('invalid settlement_capacity');
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -3664,13 +3670,13 @@ export class Store {
     return this.recordSuccessfulClaimWork(id,claimId,claim.subject,worker,claim.connection_id);
   }); }
   // M-513 (v3:147: service bounds and holds stay independent of capacity; Amendment 6: recovery is decided per job).
-  // A worker whose owner configured limits.json worker_post_start_hold_ms gets that long after a claim to show work on it.
+  // A worker whose owner configured limits.json worker_start_window_ms gets that long after a claim to show work on it.
   // Work evidence names the claim: a progress note, a question, a checkpoint, a running check or lent command, or a
   // workspace call made after that window. A workspace call inside the window is not evidence: the first one is what marks
   // work_started, and a worker can open a job with one read and leave it (a hosted worker on the live bridge, 12-17). A worker with no
   // configured window is not under this rule, as worker_claim_silence_ms works.
   startWindowMs(worker) {
-    const holds=this.limits?.workerPostStartHoldMs;
+    const holds=this.limits?.workerStartWindowMs;
     return holds&&Object.hasOwn(holds,worker)?holds[worker]:null;
   }
   claimWorkEvidence(c,windowMs=this.startWindowMs(c.worker)??0) {
