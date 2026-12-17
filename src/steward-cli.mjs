@@ -11,7 +11,7 @@ import { baseAdvanceOf, loadStewardPolicy, repoPolicy } from './steward-policy.m
 export { baseAdvanceOf };
 import { acquirePassLock, openRecord, readLastPass, sha256, stewardDir, writeLastPass } from './steward-record.mjs';
 import { runStewardPass } from './steward.mjs';
-import { baseTipOrNull, buildFixCommit, changesOnBase, remoteForRepo } from './steward-git.mjs';
+import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteForRepo } from './steward-git.mjs';
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
@@ -43,19 +43,20 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, quietFetch: true, defaultPrBase: prBase, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
     // The job a content-addressed branch was published for, from the publication record.
     requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,
     // Builds the fix commit and keeps it in the clone. Nothing is written to the remote.
     async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
+      // The owner's publisher setting is judged before the patch is even downloaded: a setting only the owner can change is not retried.
+      const publisher = readPublisherCredential(grantFile);
+      if (!publisher || !publisher.covers(repo)) throw publisherRefusal(publisher ? 'publisher_credential_scope' : 'publisher_credential_missing', repo);
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
-      const publisher = readPublisherCredential(grantFile);
-      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message,
-        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null,
-        publisher: publisher?.covers(repo) ? publisher : null });
+      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message, repo,
+        commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null, publisher });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
     decide: (id, decision, note) => deps.request('/decide', 'POST', { id, decision, note }, headers(id)),

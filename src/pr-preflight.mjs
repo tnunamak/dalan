@@ -46,11 +46,14 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   if (remote.base.sha !== input.base_sha) throw Object.assign(new Error('pr_base_mismatch: pinned base revision moved'), {
     prHeadMismatch: { pinned: input.base_sha, observed: remote.base.sha },
   });
-  for (const [side, repo] of [['base', remote.base.repo.full_name], ['head', remote.head.repo.full_name]]) {
-    if (repo.toLowerCase() !== input.github_repo.toLowerCase()) throw Object.assign(new Error(`pr_${side}_repo_mismatch: pinned repository moved`), {
-      prHeadMismatch: { pinned: input.github_repo, observed: repo },
-    });
-  }
+  if (remote.base.repo.full_name.toLowerCase() !== input.github_repo.toLowerCase()) throw Object.assign(new Error('pr_base_repo_mismatch: pinned repository moved'), {
+    prHeadMismatch: { pinned: input.github_repo, observed: remote.base.repo.full_name },
+  });
+  // Review work reads one pinned repository. The input pins no head repository, so a pull request from a fork has a head Dalan cannot
+  // verify; it is named as that (R-004), not reported as a pin that moved. It still ends the offer, as any head that cannot be verified does.
+  if (remote.head.repo.full_name.toLowerCase() !== input.github_repo.toLowerCase()) throw Object.assign(new Error(`pr_head_repo_mismatch: this pull request's head is in ${remote.head.repo.full_name}, not the pinned repository ${input.github_repo}; pull requests from a fork are not reviewed`), {
+    prHeadMismatch: { pinned: input.github_repo, observed: remote.head.repo.full_name },
+  });
   return { github_repo: input.github_repo, pr_number: input.pr_number, head_sha: remote.head.sha, base_sha: remote.base.sha, base_repo: remote.base.repo.full_name, head_repo: remote.head.repo.full_name, draft: remote.draft, checked_at: new Date(now()).toISOString() };
 }
 

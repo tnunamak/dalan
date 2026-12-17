@@ -184,9 +184,16 @@ export function createPublicationOperations({ db, clock, transaction }) {
     if (!from || from.request_id !== input.request_id || from.repo.toLowerCase() !== input.repo.toLowerCase() || from.generation >= fields[9]) return refuse('link_invalid', { message: 'the earlier publication is not one of this job and repository, or is not older' });
     const before = JSON.parse(from.intent_fields);
     if (link.reason === 'owner_new_target') {
-      // A separate publication follows only settled ones: nothing in flight, no conflict, and no indeterminate send the owner has not resolved.
-      const open = db.prepare("SELECT generation FROM publication_operations WHERE request_id=? AND (terminal IS NULL OR terminal='observed_conflict' OR (terminal='publication_indeterminate' AND resolution IS NULL)) ORDER BY generation LIMIT 1").get(input.request_id);
-      if (open) return refuse('earlier_publication_unresolved', { message: 'generation ' + open.generation + ' of this job is not settled' });
+      // A separate publication follows only settled ones of this job and repository: nothing in flight and no indeterminate send the owner has not
+      // resolved. A conflict ends its lineage for good (v3:608), so it is settled: the new intent names another ref and sends nothing to the old one.
+      // Rows already past their bound end first, in this transaction, so a stale open row never blocks the owner's choice (R-013).
+      const repoKey = input.repo.toLowerCase(), now = clock();
+      for (const row of db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? AND lower(repo)=? AND terminal IS NULL AND ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR reconcile_deadline_ms<=?)')
+        .all(input.request_id, repoKey, now, now)) sweep(get(row.op_id));
+      const open = db.prepare("SELECT generation,terminal,stage FROM publication_operations WHERE request_id=? AND lower(repo)=? AND (terminal IS NULL OR (terminal='publication_indeterminate' AND resolution IS NULL)) ORDER BY generation LIMIT 1").get(input.request_id, repoKey);
+      if (open) return refuse('earlier_publication_unresolved', { message: 'generation ' + open.generation + ' of this job ' + (open.terminal
+        ? 'ended publication_indeterminate and has not been resolved (dalan publication resolve ' + publicationOperationId(input.request_id, open.generation) + ' ...)'
+        : 'is still in flight (' + open.stage + ')') });
     } else if (link.reason === 'owner_base') {
       if (before[6] === fields[6] && before[7] === fields[7]) return refuse('link_not_a_selection', { message: 'the base is the same' });
     } else {
@@ -202,10 +209,11 @@ export function createPublicationOperations({ db, clock, transaction }) {
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
     // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
     // M-024: any row past its reconciliation bound is due, in every stage, not only an uncertain one; sweep gives it its one terminal.
-    // Returns how many operations ended as publication_indeterminate in this pass.
+    // Returns how many operations ended as publication_indeterminate in this pass; an operation that ends published is not counted (R-018).
+    // Oldest bound first, and a row whose claim is still live is left out, since sweep cannot end it: neither can starve a later due row.
     sweepDue: () => transaction(() => {
       const now = clock(), due = db.prepare(`SELECT op_id FROM publication_operations WHERE terminal IS NULL AND
-        ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR reconcile_deadline_ms<=?) LIMIT 200`).all(now, now);
+        ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR (claim_id IS NULL AND reconcile_deadline_ms<=?)) ORDER BY reconcile_deadline_ms,op_id LIMIT 200`).all(now, now);
       let ended = 0;
       for (const { op_id } of due) if (sweep(get(op_id)).terminal === 'publication_indeterminate') ended++;
       return ended;
@@ -390,8 +398,11 @@ export function createPublicationOperations({ db, clock, transaction }) {
         // Only an effect that matches the stored intent exactly. A look-alike, an absence or a different head is refused. The branch ref is
         // derived from the intent, so an exact head on it is attributable; a draft read-back counts only if it came under the current draft
         // claim (its epoch), never one seen before that claim was granted.
+        // An observation recorded before attributable and epoch existed carries neither: it was accepted then, and a row still in flight across
+        // the upgrade keeps that, for a read-back recorded at the draft stage of this operation (R-016). Every new observation carries both.
+        const underClaim = data => data.attributable === undefined && data.epoch === undefined ? true : data.attributable === true && data.epoch === op.epoch;
         const match = stage === 'branch' ? seen.find(row => row.kind === 'branch_head' && row.data.exact === true)
-          : seen.find(row => row.kind === 'draft' && row.data.exact === true && row.data.attributable === true && row.data.epoch === op.epoch);
+          : seen.find(row => row.kind === 'draft' && row.stage === 'draft' && row.data.exact === true && underClaim(row.data));
         if (!match) return refuse('observation_does_not_match', { op: view(op) });
         db.prepare("UPDATE publication_operations SET stage=?,uncertain_stage=NULL,pr_url=COALESCE(?,pr_url),resolution=? WHERE op_id=?")
           .run('observed_' + stage, stage === 'draft' ? match.data.pr_url : null, JSON.stringify(resolution), op.op_id);

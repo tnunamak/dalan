@@ -55,7 +55,9 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
 // forge instance, both repositories and their owners by ID (a rename keeps them, a deleted and recreated repository does not), the
 // base ref and commit, the policy revision, the base_advance mode, the publisher principal (not its credential: rotating the
 // credential under the same principal is not a change of publisher, W3-10), the audience
-// visibility and the qualification receipt (v3:593: recheck visibility/protection and qualification at every effect).
+// visibility and the qualification state and receipt (v3:593: recheck visibility/protection and qualification at every effect). Branch
+// protection is not stored here: the publication target refuses a protected dalan/ namespace at every effect (judgeTarget in
+// src/publication-target.mjs), so a binding is only ever built for an unprotected one.
 // Returns the names that differ.
 export function bindingMismatch(stored, fresh) {
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -64,6 +66,7 @@ export function bindingMismatch(stored, fresh) {
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
     ['audience.visibility', stored.audience?.visibility, fresh.audience?.visibility],
+    ['qualification.state', stored.qualification?.state, fresh.qualification?.state],
     ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
 }

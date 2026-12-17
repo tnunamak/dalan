@@ -1601,7 +1601,7 @@ async function main() {
       const headers={'x-owner-capability':receipt(id).token};
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
-        standingOnly:parsed.has('--standing-only'), fetchBase:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
+        standingOnly:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
         ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'), newOperation:parsed.has('--new-operation'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{

@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { baseTipOrNull, buildFixCommit, changesOnBase } from '../src/steward-git.mjs';
+import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -910,7 +910,8 @@ test('a fix job that ends without a patch hands the pull request to the owner an
 });
 
 test('an apply error is final when it cannot change, capped when it might, and never hides another pull request', async () => {
-  for (const code of ['patch_does_not_apply', 'patch_empty']) {
+  // R-079: an owner's publisher setting is a refusal that cannot change by trying again, whichever of the three it is.
+  for (const code of ['patch_does_not_apply', 'patch_empty', 'publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable']) {
     const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
     const head = await publishAndWatch(w, `job-apply-${code.length}`, { checks: [check('unit')] });
     await w.pass();
@@ -1445,6 +1446,19 @@ function gitLog(file) {
   return wrapper;
 }
 
+test('R-079 a missing, out-of-scope or unusable publisher is refused by name before any local preparation', () => {
+  const clone = path.join(scratch('nowhere'), 'no-such-clone');
+  const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: 'a'.repeat(40), patchBytes: 'x', message: 'Fix', repo: 'example-owner/example-repo' };
+  // The clone does not exist: only a check made before the clone is touched can produce these refusals.
+  assert.throws(() => buildFixCommit({ ...input, publisher: null }), error => error.local_code === 'publisher_credential_missing' && /no dedicated publisher login/.test(error.message) && /Fix: /.test(error.message));
+  for (const attestation of [{ principal: 'not a login' }, { principal: 'dalan-steward', commit_email: 'bad email' }, {}]) {
+    assert.throws(() => buildFixCommit({ ...input, publisher: { attestation } }), error => error.local_code === 'publisher_identity_unusable' && /example-owner\/example-repo/.test(error.message) && /principal or commit_email/.test(error.message));
+  }
+  assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' } } }), error => error.local_code === undefined, 'a usable identity reaches the clone check');
+  assert.equal(publisherRefusal('publisher_credential_scope', 'a/b').local_code, 'publisher_credential_scope');
+  assert.match(publisherRefusal('publisher_credential_scope', 'a/b').message, /does not cover a\/b.*Fix: add the repository/);
+});
+
 test('a sealed patch becomes a commit kept in the clone; nothing is written to the remote', () => {
   const { bare, clone } = repoFixture('build');
   const base = git(clone, 'rev-parse', 'HEAD');
@@ -1501,7 +1515,8 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   const { bare, clone } = repoFixture('refuse');
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
-  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000' };
+  // The publisher is judged first now (R-079), so a patch refusal below needs one that is usable.
+  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
   assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
   assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);

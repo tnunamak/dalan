@@ -4,7 +4,7 @@
 // starts, signals or calls the service.
 //   node scripts/patch-join-report.mjs --db PATH [--since ISO] [--limit N] [--request ID ...] [--json]
 import { DatabaseSync } from 'node:sqlite';
-import { patchJoin, LINKS } from '../src/patch-join.mjs';
+import { patchJoin, LINKS, AUXILIARY_LINKS } from '../src/patch-join.mjs';
 
 const args = process.argv.slice(2);
 const opt = { ids: [], json: false };
@@ -26,7 +26,7 @@ try {
   const out = patchJoin(db, { ...(opt.ids.length ? { requestIds: opt.ids } : { since: opt.since }), ...(opt.limit ? { limit: opt.limit } : {}) });
   if (opt.json) console.log(JSON.stringify(out, null, 2));
   else {
-    for (const j of out.jobs) console.log(`${j.request_id}  ${LINKS.map(l => `${l}:${j.links[l]?.state ?? '-'}`).join(' ')}  first_missing=${j.first_missing ?? 'none'}`);
+    for (const j of out.jobs) console.log(`${j.request_id}  ${LINKS.map(l => `${l}:${j.links[l]?.state ?? '-'}`).join(' ')}  [outside the chain: ${AUXILIARY_LINKS.map(l => `${l}:${j.links[l]?.state ?? '-'}`).join(' ')}]  first_missing=${j.first_missing ?? 'none'}`);
     console.log(JSON.stringify(out.summary));
   }
 } finally { db.close(); }

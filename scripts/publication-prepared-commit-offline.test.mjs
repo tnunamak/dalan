@@ -159,6 +159,12 @@ test('PublicationContentEdgeFixturesFailClosed', () => {
     f=>{f.content.entries[1].path='Src/script.js';
       f.content.entries.push({key:'changed-case-dir',kind:'blob',mode:'100644',
       path:'src/SCRIPT.JS',bytes_base64:encode('case duplicate dir')});},
+    // A file and a directory of the same folded name collide as file-versus-directory (R-017).
+    f=>{f.content.entries[1].path='Docs';
+      f.content.entries.push({key:'dir-collision',kind:'blob',mode:'100644',path:'docs/readme.md',bytes_base64:encode('inside the directory')});},
+    // The same accented name in composed and decomposed Unicode is one path on a normalizing filesystem (R-017).
+    f=>{f.content.entries[1].path='caf\u00e9.txt';
+      f.content.entries.push({key:'normalized',kind:'blob',mode:'100644',path:'cafe\u0301.txt',bytes_base64:encode('decomposed duplicate')});},
     // A .git segment is refused in any case, at the root or nested.
     f=>{f.content.entries[1].path='.GIT/config';},
     f=>{f.content.entries[1].path='sub/.Git/hooks/pre-commit';},
