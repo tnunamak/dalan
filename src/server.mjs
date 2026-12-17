@@ -50,7 +50,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
-import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs';
+import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -3844,8 +3844,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
         const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
         // Only a fresh human approval starts a relationship. A repeated approval of an already used code (a lost reply) commits nothing
-        // new, so it never revives a worker the owner removed after that pairing.
-        if(!approval.already_approved) try {startWorkerRelationshipAfterApproval(store.db,approval.worker);}
+        // new, so it never revives a worker the owner removed after that pairing. The doctor self-check approval is synthetic, not a
+        // human-confirmed pairing (M-026): its exact registered client (named by expected_client_id, already matched in approve) and
+        // exact self-check redirect starts no relationship, so an ended relationship stays ended.
+        const selfCheckApproval=body.expected_client_id!==undefined&&approval.client_id===body.expected_client_id&&approval.redirect_uri===SELFCHECK_REDIRECT;
+        if(!approval.already_approved&&!selfCheckApproval) try {startWorkerRelationshipAfterApproval(store.db,approval.worker);}
         catch(error) {
           try {log({kind:'connection_relationship_enrollment_failed',worker:approval.worker,connection_id:approval.connection_id,reason:safeDiagnostic(error?.message)});}
           catch { /* The request log must not change the committed outcome. */ }

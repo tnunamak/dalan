@@ -67,6 +67,7 @@ class Bridge {
   async stop() { if (this.child?.exitCode === null && this.child.signalCode === null) { this.child.kill('SIGTERM'); await new Promise(resolve => this.child.once('exit', resolve)); } }
   connections() { const r = this.cli(['connect', 'list']); assert.equal(r.code, 0, r.all); return r.json(); }
   active(worker) { return this.connections().connections.filter(c => c.worker === worker && c.revoked_at === null); }
+  relationships() { const r = this.cli(['relationships', 'list', '--json']); assert.equal(r.code, 0, r.all); return r.json().relationships; }
 }
 
 const solo = await new Bridge('s', ['lark']).init();
@@ -117,6 +118,24 @@ try {
     assert.ok(out.results.length >= 12 && out.results.every(x => typeof x.name === 'string' && x.status === 'PASS'));
     assertClean(solo, r.all);
     assert.deepEqual(solo.active('lark'), []);
+  });
+
+  // M-026: the doctor's synthetic approval is not a human pairing approval, so it must not start a new
+  // relationship for a worker whose relationship the owner ended.
+  await check('A8', 'doctor --auth after the owner ended the relationship: walk passes, no live relationship returns', () => {
+    const live = solo.relationships().filter(r => r.counterpart_ref === 'lark' && r.ended_at === null);
+    assert.equal(live.length, 1, 'one live relationship before ending it');
+    assert.equal(solo.cli(['relationships', 'end', live[0].relationship_id, '--json']).code, 0);
+    const before = solo.relationships();
+    assert.equal(before.filter(r => r.counterpart_ref === 'lark' && r.ended_at === null).length, 0);
+    const r = solo.cli(['doctor', '--auth']);
+    assert.equal(r.code, 0, r.all);
+    assert.match(r.stdout, /RESULT PASS/);
+    assert.deepEqual(solo.active('lark'), [], 'the self-check connection is revoked');
+    const after = solo.relationships();
+    assert.deepEqual(after.map(x => x.relationship_id), before.map(x => x.relationship_id), 'doctor started no new relationship');
+    assert.equal(after.filter(x => x.counterpart_ref === 'lark' && x.ended_at === null).length, 0, 'the ended relationship stays ended');
+    assertClean(solo, r.all);
   });
 
   await check('A4', 'several workers and no --worker: refused with the names; unknown --worker refused; nothing changes', () => {
