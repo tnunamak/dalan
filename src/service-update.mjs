@@ -291,14 +291,20 @@ function readJournal(home) {
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. A live database that cannot be read keeps the earlier behavior;
-// a snapshot copy that cannot be read when a live database exists is refused, because nothing proves what the rollback would discard.
+// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. When the live database cannot be
+// inspected, nothing proves what a rollback would discard.
 function refuseRollbackPastNewRows(home, tx) {
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
-  if (!fs.existsSync(live)) return;
+  const cannotVerify = () => Object.assign(new Error('rollback_unverified: the live database could not be read. Its history is unknown, so the update was not rolled back.'), { code: 'rollback_unverified' });
+  let stat;
+  try { stat = fs.lstatSync(live); } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw cannotVerify();
+  }
+  if (!stat.isFile()) throw cannotVerify();
   let now;
-  try { now = historyState(live); } catch { return; }
+  try { now = historyState(live); } catch { throw cannotVerify(); }
   let before = null;
   if (fs.existsSync(saved)) { try { before = historyState(saved); } catch { before = undefined; } }
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
@@ -311,7 +317,7 @@ function refuseRollbackPastNewRows(home, tx) {
 // again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
 // saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
 function rollbackRefusal(home, tx) {
-  try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (error.code === 'rollback_past_new_commit') return error; throw error; }
+  try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified'].includes(error.code)) return error; throw error; }
 }
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
@@ -395,7 +401,7 @@ export function recoverService({ home }) {
     const journal = readJournal(home);
     if (!journal) return { outcome: 'nothing_pending' };
     const warning = restoreFromJournal(home, journal.tx);
-    if (warning?.forward) return { outcome: 'rolled_forward', code: 'rollback_past_new_commit', message: warning.forward.message, kept: warning.forward.kept };
+    if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } finally { release(); }
 }
@@ -431,10 +437,12 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
       if (refusal) { try { await control(oldReceipt, 'restart'); } catch { /* the state sentence says whether it runs */ } }
     }
     if (refusal) {
-      const running = { ...oldReceipt, repo: tx.candidate ?? tx.oldRepo };
-      keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
-      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: false });
-      return;
+      const running = tx.candidate ? { ...oldReceipt, repo: tx.candidate, release_integrity: tx.candidate_integrity ?? null }
+        : { ...oldReceipt, repo: tx.oldRepo };
+      const forward = keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
+      outcome.receipt = rollbackReceipt({ home, repo: running.repo, receipt: running, live: null, databaseRestored: false });
+      outcome.receipt.refusal = { code: forward.code, message: forward.message, kept: forward.kept };
+      return forward.message;
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
