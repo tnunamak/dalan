@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS settlement_relationship ON settlement_envelopes(tenan
 CREATE TABLE IF NOT EXISTS settlement_faults(
   seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, obligation_id TEXT NOT NULL, request_id TEXT, incident_id TEXT NOT NULL UNIQUE,
   repair_class TEXT NOT NULL CHECK(repair_class IN ('job_record_unreadable','disposition_refused','kind_unsupported')),
-  at TEXT NOT NULL, alerted_at TEXT
+  at TEXT NOT NULL, alerted_at TEXT, ordinal INTEGER
 );
 -- One repair receipt per fault and action: the operator reconciled the exact original, or attested that the tenant
 -- remains unable to admit. The unique pair is the dedup: an exact replay returns the same receipt, never a second.
@@ -102,6 +102,16 @@ export function migrateSettlement(db) {
   // Columns added after the first release. Envelopes and receipts written before them keep NULL here.
   for (const [table, column] of [['settlement_envelopes', 'payload_digest'], ['settlement_repair_receipts', 'proof']])
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+  // M-184: settlement_faults.seq is the envelope's seq; ordinal is the order in which faults were recorded, which the
+  // version-skew burst counts by. A fault recorded before the column existed keeps its seq as its ordinal, so a stored
+  // reconcile point (the max seq at that time) still splits those faults exactly as before; later faults sort after.
+  if (!db.prepare('PRAGMA table_info(settlement_faults)').all().some(c => c.name === 'ordinal')) {
+    db.exec('ALTER TABLE settlement_faults ADD COLUMN ordinal INTEGER');
+    db.exec('UPDATE settlement_faults SET ordinal=seq');
+  }
+  // A fault an older binary recorded after that has no ordinal: it is newer than every ordered fault.
+  for (const { seq } of db.prepare('SELECT seq FROM settlement_faults WHERE ordinal IS NULL ORDER BY at,seq').all())
+    db.prepare('UPDATE settlement_faults SET ordinal=(SELECT coalesce(max(ordinal),0)+1 FROM settlement_faults) WHERE seq=?').run(seq);
   db.prepare('INSERT OR IGNORE INTO settlement_service VALUES(1,?,0,0,0,1,NULL)').run(`inc_${randomUUID()}`);
 }
 
@@ -120,6 +130,9 @@ const storageFailure = e => e?.code === 'ERR_SQLITE_ERROR' && STORAGE_CODES.has(
 const transientFault = e => e?.transient === true || /uncertain_delivery/.test(String(e?.message ?? ''));
 // Due rows the drain can act on now: due by the cutoff and not waiting out a retry backoff.
 const READY = `tenant=? AND state='open' AND due_ms<=? AND NOT EXISTS(SELECT 1 FROM settlement_retries r WHERE r.seq=settlement_envelopes.seq AND r.next_ms>?)`;
+// Due work by the deadline alone (v3:330 "empty of due work"): a row waiting out a retry backoff is due but deferred,
+// never absent, so it keeps the round from proving the tenant empty and stays visible to the oldest-due watchdog.
+const DUE = `tenant=? AND state='open' AND due_ms<=?`;
 const unverified = detail => Object.assign(new Error(detail), { settlementStorage: true });
 
 const typed = (code, detail, extra = {}) =>
@@ -188,11 +201,9 @@ export function createSettlement(store, options = {}) {
     const o = observer();
     // Rows backfilled at first start were never promised by this drain; it settles them oldest first at its budget, and
     // their backlog must not hold every submit and claim while it does (heartbeat and drain age still prove it runs).
-    // A row in retry backoff counts as due from its next attempt.
+    // A row in retry backoff ages from its deadline like any other due row (v3:334: the oldest-due bound).
     const now = store.nowMs();
-    const oldest = db.prepare(`SELECT min(max(e.due_ms, coalesce(r.next_ms, 0))) due FROM settlement_envelopes e
-      LEFT JOIN settlement_retries r ON r.seq=e.seq WHERE e.tenant=? AND e.state='open' AND e.due_source<>'backfill'
-      AND max(e.due_ms, coalesce(r.next_ms, 0))<=?`).get(LOCAL_TENANT, now).due;
+    const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${DUE} AND due_source<>'backfill'`).get(LOCAL_TENANT, now).due;
     const view = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick,
       oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };
     const verdict = service.admission(o, view);
@@ -294,10 +305,14 @@ export function createSettlement(store, options = {}) {
     if (isolated.changes !== 1) throw unverified(`envelope ${e.seq} changed during its fault transition`);
     const incidentId = `inc_${randomUUID()}`, repairClass = fault.repairClass ??
       (/job record|JSON|unknown job state/.test(String(fault?.message)) ? 'job_record_unreadable' : 'disposition_refused');
-    db.prepare('INSERT INTO settlement_faults(seq,kind,obligation_id,request_id,incident_id,repair_class,at) VALUES(?,?,?,?,?,?,?)')
+    db.prepare(`INSERT INTO settlement_faults(seq,kind,obligation_id,request_id,incident_id,repair_class,at,ordinal)
+      VALUES(?,?,?,?,?,?,?,(SELECT coalesce(max(ordinal),0)+1 FROM settlement_faults))`)
       .run(e.seq, e.kind, e.obligation_id, e.request_id, incidentId, repairClass, store.stamp());
     // A committed fault arms the operator acknowledgement and backup escalation (v3 W4.1 repair ownership).
     clock.openIncidentInTransaction('fault', repairClass, incidentId);
+    // v3 W4.1 version skew: the fault that reaches the burst limit pauses intake and drain, in this same transaction,
+    // whether the drain or a lazy read isolated it (M-091).
+    if (repairClass === 'kind_unsupported') clock.noteSkewInTransaction();
     return true;
   }
 
@@ -503,38 +518,48 @@ export function createSettlement(store, options = {}) {
           const due = db.prepare(`SELECT * FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
             .all(LOCAL_TENANT, cutoff, now, cfg.budget);
           const removed = [];
-          for (const e of due) if (settleOne(e, ended, now)) { removed.push(`e${e.seq}`); lateness.push(store.nowMs() - e.due_ms); }
-          // v3 W4.1 version skew: a burst of future-kind/version faults pauses intake and drain for operator reconciliation.
-          clock.noteSkewInTransaction();
-          const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${READY} LIMIT 1`).get(LOCAL_TENANT, cutoff, now);
+          for (const e of due) {
+            // v3 W4.1 version skew: once a burst of future-kind/version faults paused the profile, the rest of the round
+            // waits for operator reconciliation instead of being quarantined row by row (M-091).
+            if (clock.versionPaused()) break;
+            if (settleOne(e, ended, now)) { removed.push(`e${e.seq}`); lateness.push(store.nowMs() - e.due_ms); }
+          }
+          const paused = clock.versionPaused();
+          const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${DUE} LIMIT 1`).get(LOCAL_TENANT, cutoff);
+          const deferred = db.prepare(`SELECT count(*) n FROM settlement_envelopes e JOIN settlement_retries r ON r.seq=e.seq
+            WHERE e.tenant=? AND e.state='open' AND e.due_ms<=? AND r.next_ms>?`).get(LOCAL_TENANT, cutoff, now).n;
           db.prepare('UPDATE settlement_service SET opportunity_seq=?,cutoff_ms=?,removed=?,empty=?,at=? WHERE id=1')
             .run(step, cutoff, removed.length, empty ? 1 : 0, store.stamp());
           clock.afterRoundInTransaction({ cutoff, empty });
-          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty, lateness,
+          return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty, deferred, paused, lateness,
             oldestDueAgeMs: oldestDue == null ? null : now - oldestDue };
         });
       } catch (error) {
         lastError = String(error?.message ?? error).slice(0, 200);
         return { status: 'unverified', reason: lastError, ended: [] };
       }
+      if (receipt.paused) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended }; }
       // An independent read of the due index after commit is the witness for the round.
       const seqs = receipt.removed.map(id => Number(id.slice(1)));
       const stillOpen = new Set(seqs.length ? db.prepare(`SELECT seq FROM settlement_envelopes WHERE state='open' AND seq IN (${seqs.map(() => '?').join(',')})`).all(...seqs).map(r => r.seq) : []);
-      const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${READY}`).get(LOCAL_TENANT, receipt.cutoff, receipt.now).due;
+      const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${DUE}`).get(LOCAL_TENANT, receipt.cutoff).due;
       const witness = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick, step: receipt.step, cutoff: receipt.cutoff,
         removed: receipt.removed.filter((_, i) => !stillOpen.has(seqs[i])),
         oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };
       service.heartbeat(o, receipt.step);
       const verdict = service.observeRound(o, receipt, witness);
       if (verdict.status !== 'verified') {
-        lastError = 'drain round not verified by the due index';
-        return { status: 'unverified', reason: lastError, ended };
+        // A due row in retry backoff is neither removed nor absent, so the round cannot prove the tenant empty (v3:330).
+        lastError = receipt.deferred && !receipt.empty
+          ? `settlement_retry_deferred: ${receipt.deferred} due row(s) wait out a retry backoff after a transient refusal`
+          : 'drain round not verified by the due index';
+        return { status: 'unverified', reason: lastError, ended, deferred: receipt.deferred };
       }
       lastError = null;
       lastDrainTick = o.tick;
       meter.record({ start: startTick, end: tick(), removed: receipt.removed.length, empty: receipt.empty,
         oldestDueAgeMs: receipt.oldestDueAgeMs, latenessMs: receipt.lateness });
-      return { status: 'verified', step: receipt.step, removed: receipt.removed.length, empty: receipt.empty, ended };
+      return { status: 'verified', step: receipt.step, removed: receipt.removed.length, empty: receipt.empty, deferred: receipt.deferred, ended };
     },
     // v3 W4.1 lazy settle: an authorized read closes the exact due original through the same normal or fault transition,
     // granting nothing. 'unknown' when the clock cannot prove the deadline reached or the writer cannot commit.

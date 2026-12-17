@@ -249,10 +249,13 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     },
     // ---- version skew (v3 "future-kind/generation faults reach the profile's qualified finite burst limit") ----
     versionPaused() { return profile().version_state === 'version_unverified'; },
+    // Called after each future-kind/version fault is committed (drain and lazy settle), so the pause takes effect at the
+    // fault that reaches the limit. Faults count in the order they were recorded (settlement_faults.ordinal) after the
+    // last reconcile point (skew_base_seq holds that ordinal), not by envelope seq: a row admitted earlier can fault later.
     noteSkewInTransaction() {
       const p = profile();
       if (p.version_state !== 'verified') return false;
-      const n = db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported' AND seq>?").get(p.skew_base_seq).n;
+      const n = db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported' AND ordinal>?").get(p.skew_base_seq).n;
       if (n < W4_VERSION_SKEW_BURST) return false;
       const id = openIncidentInTransaction('version', `${n} future-kind or future-version settlement rows`);
       db.prepare("UPDATE settlement_profile SET version_state='version_unverified',since=?,incident_id=? WHERE id=1").run(store.stamp(), id);
@@ -262,7 +265,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       return store.transaction(() => {
         const p = profile();
         if (p.version_state === 'verified') return { status: 'verified' };
-        const base = db.prepare('SELECT coalesce(max(seq),0) m FROM settlement_faults').get().m;
+        const base = db.prepare('SELECT coalesce(max(ordinal),0) m FROM settlement_faults').get().m;
         db.prepare("UPDATE settlement_profile SET version_state='verified',since=?,skew_base_seq=?,incident_id=NULL WHERE id=1").run(store.stamp(), base);
         db.prepare('UPDATE settlement_incidents SET acked_at=coalesce(acked_at,?),acked_by=coalesce(acked_by,?),closed_at=? WHERE incident_id=?').run(store.stamp(), by, store.stamp(), p.incident_id);
         return { status: 'verified' };

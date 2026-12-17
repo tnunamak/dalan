@@ -386,16 +386,86 @@ test('W4-21: a burst of future-version rows pauses intake and the drain until th
   store.db.prepare(`UPDATE settlement_envelopes SET version=2 WHERE request_id IN (${ids.map(() => '?').join(',')})`).run(...ids);
   advance(c, 11 * MIN);
   const round = store.settlement.drain();
-  assert.deepEqual(round.ended, ['v-ok'], 'other rows still settle in the round that finds the skew');
+  // M-091: the pause takes effect at the fault that reaches the limit, so the rest of that round waits too.
+  assert.deepEqual([round.status, round.ended], ['paused', []]);
+  assert.equal(env(store, 'v-ok').state, 'open', 'a row after the pause waits for reconciliation');
   assert.equal(store.db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported'").get().n, W4_VERSION_SKEW_BURST);
   assert.equal(store.settlement.status().version, 'version_unverified');
   assert.equal(store.settlement.status().intake, 'settlement_version_unverified');
   assert.equal(refusal(() => submit(store, 'v-new'))?.code, 'settlement_version_unverified');
   assert.equal(store.settlement.drain().status, 'paused');
   assert.equal(store.settlement.reconcileVersion('test').status, 'verified');
-  assert.equal(store.settlement.drain().status, 'verified');
+  const after = store.settlement.drain();
+  assert.deepEqual([after.status, after.ended], ['verified', ['v-ok']]);
   submit(store, 'v-new');
   store.db.close();
+});
+
+// M-091: the burst limit holds inside one round. Without the in-loop check one round isolated its whole budget (16).
+test('M-091: one round never isolates more future-version rows than the burst limit', () => {
+  const { store, c } = open({ capacity: 64 });
+  store.settlement.drain();
+  const ids = Array.from({ length: 16 }, (_, i) => `b${i}`);
+  for (const id of ids) submit(store, id);
+  store.db.prepare(`UPDATE settlement_envelopes SET version=2 WHERE request_id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+  advance(c, 11 * MIN);
+  assert.equal(store.settlement.drain().status, 'paused');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM settlement_faults WHERE repair_class='kind_unsupported'").get().n, W4_VERSION_SKEW_BURST);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE state='open'").get().n, 16 - W4_VERSION_SKEW_BURST, 'the rest stay open, not quarantined row by row');
+  assert.equal(store.settlement.status().version, 'version_unverified');
+  store.db.close();
+});
+
+// M-091: a lazy settle on read isolates through the same fault transition, so it counts toward the same burst.
+test('M-091: future-version rows ended by lazy reads count toward the burst and pause the profile', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  const ids = Array.from({ length: W4_VERSION_SKEW_BURST + 1 }, (_, i) => `l${i}`);
+  for (const id of ids) submit(store, id);
+  store.db.prepare(`UPDATE settlement_envelopes SET version=2 WHERE request_id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+  atWall(c, env(store, 'l0').due_ms + 2 * U);
+  for (const id of ids.slice(0, W4_VERSION_SKEW_BURST)) assert.equal(store.settlement.settleDueOriginal(id).settlement, 'isolated');
+  assert.equal(store.settlement.status().version, 'version_unverified');
+  assert.deepEqual(store.settlement.settleDueOriginal(ids.at(-1)), { settlement: 'unknown', reason: 'settlement_version_unverified' });
+  assert.equal(env(store, ids.at(-1)).state, 'open');
+  store.db.close();
+});
+
+// M-184: the burst counts faults in the order they were recorded, not by envelope seq. Rows admitted earlier (lower
+// seq) that come due after a reconcile used to sit below the reconcile point and were never counted.
+test('M-184: older-seq future rows that fault after a reconcile still count toward the burst', () => {
+  const { store, c } = open({ capacity: 64 });
+  store.settlement.drain();
+  const late = Array.from({ length: W4_VERSION_SKEW_BURST + 1 }, (_, i) => `late${i}`);
+  const early = Array.from({ length: W4_VERSION_SKEW_BURST }, (_, i) => `early${i}`);
+  for (const id of [...late, ...early]) submit(store, id);
+  const all = [...late, ...early];
+  store.db.prepare(`UPDATE settlement_envelopes SET version=2 WHERE request_id IN (${all.map(() => '?').join(',')})`).run(...all);
+  // The higher-seq rows come due first (version 2 rows are not integrity-checked: they fault on their version).
+  store.db.prepare(`UPDATE settlement_envelopes SET due_ms=due_ms-5*60000 WHERE request_id IN (${early.map(() => '?').join(',')})`).run(...early);
+  advance(c, 6 * MIN);
+  store.settlement.drain();
+  assert.equal(store.settlement.status().version, 'version_unverified');
+  assert.equal(store.settlement.reconcileVersion('test').status, 'verified');
+  advance(c, 5 * MIN);
+  store.settlement.drain();
+  assert.equal(store.settlement.status().version, 'version_unverified', 'the later burst pauses the profile again');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM settlement_faults WHERE request_id LIKE 'late%'").get().n, W4_VERSION_SKEW_BURST);
+  assert.equal(env(store, late.at(-1)).state, 'open');
+  store.db.close();
+});
+
+test('M-184: faults recorded before the fault order existed keep their reconcile point', () => {
+  const { store, file } = open();
+  store.db.exec('DROP TABLE settlement_faults');
+  store.db.exec(`CREATE TABLE settlement_faults(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, obligation_id TEXT NOT NULL, request_id TEXT,
+    incident_id TEXT NOT NULL UNIQUE, repair_class TEXT NOT NULL, at TEXT NOT NULL, alerted_at TEXT)`);
+  for (const seq of [7, 9]) store.db.prepare("INSERT INTO settlement_faults(seq,kind,obligation_id,incident_id,repair_class,at) VALUES(?,'job',?,?,'kind_unsupported','2026-01-01T00:00:00Z')").run(seq, `o${seq}`, `i${seq}`);
+  store.db.prepare('UPDATE settlement_profile SET skew_base_seq=9').run();
+  store.db.close();
+  const { store: again } = open({}, { file });
+  assert.deepEqual(again.db.prepare('SELECT seq,ordinal FROM settlement_faults ORDER BY seq').all().map(r => [r.seq, r.ordinal]), [[7, 7], [9, 9]]);
+  again.db.close();
 });
 
 test('W4-21: fewer future-version rows than the burst limit isolate only those rows', () => {
