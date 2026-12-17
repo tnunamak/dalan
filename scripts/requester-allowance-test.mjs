@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_REQUESTER_ALLOWANCE, assertRequesterAllowance, isTextJob, loadRequesterAllowance, migrateRequesterAllowance, recordRequesterJob } from '../src/requester-allowance.mjs';
+import { DEFAULT_REQUESTER_ALLOWANCE, assertRequesterAllowance, isTextJob, loadRequesterAllowance, migrateRequesterAllowance, recordRequesterJob, describeRequesterAllowance } from '../src/requester-allowance.mjs';
 
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'requester-allowance-'));
 const file = path.join(dir, 'limits.json');
@@ -47,6 +47,11 @@ try {
   const live = codeOf(A, T + 1000);
   assert.equal(live.code, 'requester_live_text_job', 'a second job while one is live is refused');
   assert.match(live.reasons[0].fix, /requester_allowance in limits\.json/);
+  assert.match(live.reasons[0].message, /shared by all requesters without the owner key/, 'M-221: live cap is shared, refusal says so');
+  assert.match(describeRequesterAllowance(path.join(dir,'absent.json')), /shared by all requesters without the owner key/, 'M-221: status says shared');
+  const serverSrc=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  assert.match(serverSrc,/body\.w2_return!==undefined[^\n]*assertW2OrdinarySubmission\(body\)/, 'M-137: legacy submit with w2_return runs ordinary gate');
+  assert.match(serverSrc,/DELETE FROM requester_allowance_events WHERE request_id=\?/, 'M-259: failed submit event deleted');
   assert.equal(live.verdict, 'reject');
   assert.equal(codeOf(null, T + 1000), null, 'the owner lifted the cap');
   assert.equal(codeOf({ ...A, maxLive: 5 }, T + 1000), null, 'the owner approved more live jobs');
@@ -58,6 +63,7 @@ try {
   assert.equal(rate.code, 'requester_rate_limit', 'the fourth job in ten minutes is refused');
   assert.equal(rate.retry_after_seconds, 420, 'retry once the oldest of the three leaves the window');
   assert.match(rate.reasons[0].message, /3 independently initiated text jobs per 10 minutes/);
+  assert.match(rate.reasons[0].message, /shared by all requesters without the owner key/, 'M-221: rate cap is shared');
   assert.equal(codeOf(A, T + 600_001), null, 'the window moves on');
   assert.equal(codeOf({ ...A, maxPerWindow: 4 }, T + 180_000), null);
 

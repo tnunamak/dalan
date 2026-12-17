@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { defaultPath } from './paths.mjs';
 
-// v3 W6.2: a requester that does not hold the owner key may have one live text job and start three independently
-// initiated text jobs per ten minutes, unless the owner approves more. Approval is a `requester_allowance` entry in
+// v3 W6.2: requesters that do not hold the owner key share one live text job and three independently
+// initiated text jobs per ten minutes between them (not per requester), unless the owner approves more. Approval is a `requester_allowance` entry in
 // limits.json: an object with any of max_live, max_per_window, window_minutes, or the string "off" to lift the cap.
 export const DEFAULT_REQUESTER_ALLOWANCE = Object.freeze({ maxLive: 1, maxPerWindow: 3, windowMs: 10 * 60_000 });
 
@@ -66,14 +66,14 @@ export function assertRequesterAllowance(db, allowance, nowMs) {
   const live = db.prepare(`SELECT count(*) n FROM requester_allowance_events e JOIN assignments a ON a.request_id=e.request_id
     WHERE a.status IN ('queued','claimed')`).get().n;
   if (live >= allowance.maxLive) {
-    throw refusal('requester_live_text_job', `a requester without the owner key may have ${allowance.maxLive} live text job${allowance.maxLive === 1 ? '' : 's'} at a time, and ${live} ${live === 1 ? 'is' : 'are'} still running`,
+    throw refusal('requester_live_text_job', `requesters without the owner key share an allowance of ${allowance.maxLive} live text job${allowance.maxLive === 1 ? '' : 's'} at a time (shared by all requesters without the owner key, not per requester), and ${live} ${live === 1 ? 'is' : 'are'} still running`,
       'wait for the live job to finish (dalan wait ID), or ask the bridge owner to approve more with requester_allowance in limits.json', 60);
   }
   const since = nowMs - allowance.windowMs;
   const recent = db.prepare('SELECT count(*) n, min(at) oldest FROM requester_allowance_events WHERE at>?').get(since);
   if (recent.n >= allowance.maxPerWindow) {
     const retry = Math.max(1, Math.ceil((recent.oldest + allowance.windowMs - nowMs) / 1000));
-    throw refusal('requester_rate_limit', `a requester without the owner key may start ${allowance.maxPerWindow} independently initiated text jobs per ${allowance.windowMs / 60_000} minutes, and ${recent.n} started in that time`,
+    throw refusal('requester_rate_limit', `requesters without the owner key share an allowance of ${allowance.maxPerWindow} independently initiated text jobs per ${allowance.windowMs / 60_000} minutes (shared by all requesters without the owner key, not per requester), and ${recent.n} started in that time`,
       `try again in ${retry} s, or ask the bridge owner to approve more with requester_allowance in limits.json`, retry);
   }
 }
@@ -88,6 +88,6 @@ export function describeRequesterAllowance(file) {
     const allowance = loadRequesterAllowance(file);
     if (allowance === null) return 'off (the owner lifted the cap)';
     const jobs = n => `${n} text job${n === 1 ? '' : 's'}`;
-    return `${allowance.maxLive} live ${jobs(allowance.maxLive).replace(/^\d+ /, '')}, ${allowance.maxPerWindow} new per ${allowance.windowMs / 60_000} minutes (the owner key is exempt)`;
+    return `${allowance.maxLive} live ${jobs(allowance.maxLive).replace(/^\d+ /, '')}, ${allowance.maxPerWindow} new per ${allowance.windowMs / 60_000} minutes, shared by all requesters without the owner key (the owner key is exempt)`;
   } catch (error) { return `unreadable (${String(error.message).slice(0, 120)})`; }
 }

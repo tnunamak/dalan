@@ -70,7 +70,7 @@ import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES 
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
-import {assertW2PrivateSubmission} from './w2-submit-consent.mjs';
+import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
@@ -2944,6 +2944,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     dryRequested=url.pathname==='/submit-preview';
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
+    else if(body.w2_return!==undefined&&(url.pathname==='/submit'||url.pathname==='/submit-preview'))assertW2OrdinarySubmission(body); // M-137: legacy path gets same ordinary gate
     log({kind:'admin_call',route:url.pathname,method:req.method});
     if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
     // v3 Amendment 12: a routed policy job and a held --after job have no requester of their own at this step; the field is refused, never dropped.
