@@ -115,3 +115,22 @@ test('the recorded tenant count alone fails closed, even with no second tenant r
   assert.equal(store.pools().pools.find(p => p.pool === worker).tenant_partitions_unbuilt, true);
   assert.equal(store.freeLanes(subject, worker), 0);
 }));
+
+// R-057 (v3:212, Amendment 1 item 4): only a same-epoch held resume is exempt. A charged request whose lease expired and that
+// would take a new epoch is a fresh grant, so with two tenants the tenant gate refuses it before any other check.
+test('two enrolled tenants: a charged request whose lease expired is a fresh grant, not a held resume (R-057)', t => withSwitch('1', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dalan-w1-tenants-'));
+  const clock = { now: start };
+  const store = new Store(path.join(root, 'store.db'), { now: () => clock.now, random: () => 0.5, capacity: 10, limits });
+  t.after(() => { if (store.db.isOpen) store.db.close(); rmSync(root, { recursive: true, force: true }); });
+  store.fenceRefusal = () => 'native_protocol_job'; // the expiry holds the run (stop unproved): it stays charged
+  submit(store, 'expired-1');
+  claim(store, 'expired-1', 'acq-expired');
+  enrollSecondTenant(store);
+  claim(store, 'expired-1', 'acq-expired'); // live lease: held resume, still exempt
+  clock.now += 2 * 3600000;
+  assert.deepEqual(store.sweepStaleLeases().held, ['expired-1']);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL").get().n, 1, 'the run is held and charged');
+  const body = refusal(() => claim(store, 'expired-1', 'acq-expired-2'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2);
+}));
