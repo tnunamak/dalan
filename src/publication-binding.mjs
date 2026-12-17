@@ -81,5 +81,5 @@ export function bindingMismatch(stored, fresh) {
 // binding frozen at admission, else the steward's current default. Never the repository's default branch.
 export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
   const valid=value=>typeof value==='string'&&validPrBase(value)?value:null;
-  return prBase??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??defaultPrBase;
+  return valid(prBase)??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??valid(defaultPrBase);
 }
