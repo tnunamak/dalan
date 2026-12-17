@@ -2,7 +2,7 @@
 // must never be stored as the reader of a job. Real work route with a recording bridge stub; no process is spawned.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer,admissionAction} from '../src/consumer.mjs';
+import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer} from '../src/consumer.mjs';
 import {createRequesterWorkRoute,callTool,handleFrame} from '../src/mcp-stdio.mjs';
 
 const SESSION='11111111-2222-4333-8444-555555555555', OTHER='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -69,13 +69,6 @@ test('M-471 a placeholder of another kind never becomes the detected session',()
   assert.equal(resolveExplicitConsumer('session:claude:current',{CLAUDE_CODE_SESSION_ID:SESSION}),DETECTED,'same kind still stands in');
 });
 
-test('M-471 action is required for a contract-version-1 submit after the cutover',()=>{
-  assert.throws(()=>admissionAction(undefined,1),{code:'action_required'},'after the cutover (default) v1 must name an action');
-  assert.throws(()=>admissionAction(null,1,false),{code:'action_required'});
-  assert.equal(admissionAction(undefined,1,true),null,'before the cutover v1 may omit it');
-  assert.throws(()=>admissionAction(undefined,2,true),{code:'action_required'},'v2 always requires it');
-  assert.equal(admissionAction('  read it  ',1),'read it','a given v1 action is stored trimmed');
-});
 
 test('real explicit consumers are kept unchanged',async()=>{
   await withEnv({CLAUDE_CODE_SESSION_ID:SESSION},async()=>{

@@ -187,11 +187,9 @@ export const actionRequiredError = () => Object.assign(
   new Error(`${ACTION_REQUIRED}: this job says nothing about what will be done with its result`),
   { code: ACTION_REQUIRED, fix: [ACTION_FIX] });
 
-// The action a request on the wire stores (trimmed text), or a refusal. Like admissionConsumer, `legacyOpen`
-// says the running release is before the cutover: only then may a contract-version-1 submit omit the action
-// (stored null); from the cutover every submit must say what will be done with its result (M-471). The
-// default refuses, matching admissionConsumer; jobs admitted before keep their stored action.
-export function admissionAction(sent, version, legacyOpen = false) {
+// The action a request on the wire stores (trimmed text, or null for contract version 1 when none is sent), or a refusal.
+// v3 Amendment 5: action is required on contract v2; contract v1 stores null.
+export function admissionAction(sent, version) {
   if (sent !== undefined && sent !== null) {
     const text = typeof sent === 'string' ? sent.trim() : '';
     // eslint-disable-next-line no-control-regex
@@ -200,6 +198,6 @@ export function admissionAction(sent, version, legacyOpen = false) {
     }
     return text;
   }
-  if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return null;
+  if (!(version >= CONSUMER_CONTRACT_VERSION)) return null;
   throw actionRequiredError();
 }
