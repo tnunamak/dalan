@@ -14,6 +14,7 @@ import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function listeningPort(stdout) {
@@ -111,7 +112,9 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     await stop();await t3Fixture.close();for(const server of sockets){server.closeAllConnections();await new Promise(r=>server.close(r));}
     await rm(home,{recursive:true,force:true});
   }
-  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets,beginPassedTeardown:()=>t3Fixture.beginPassedTeardown()};
+  // A T3 result or question is a wake: it reaches the thread only after the owner turns wake on (scripts/lib/wake-on-fixture.mjs).
+  const wakeOn=(options={})=>turnWakeOn({home,...options});
+  return {home,dbPath,get port(){return port;},get secret(){return secret;},start,stop,close,waitFor,admin,rpc,tool,fixture,submit,cancel,get,ownerGet,sends,inspect,sockets,wakeOn,beginPassedTeardown:()=>t3Fixture.beginPassedTeardown()};
 }
 
 async function main() {
@@ -125,6 +128,8 @@ async function main() {
   let passed=false;
   try {
     await h.start();
+    // 52 jobs, each its own chain, all to one T3 thread: room for every finish to send once.
+    await h.wakeOn({caps:{chain:2,binding24h:64,owner24h:64}});
     const counts={cancelled:0,finished:0},cancelledIds=new Set(),finishedIds=new Set(),finishedFixtures=new Map();
     async function check(f,claim,cancelled,report) {
       const row=await h.get(f.id),notices=(await h.ownerGet(f)).delivery.filter(n=>n.kind==='t3');

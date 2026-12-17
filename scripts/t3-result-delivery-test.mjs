@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { resultDeliveryIds } from '../src/t3-transport.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const threadId='scratch-thread-123', environmentId='scratch-environment';
 const jobId='job-result-retry', effectId='evt_durable_result';
@@ -19,8 +21,7 @@ assert.throws(()=>assertSameReceiptIdentity(
   resultDeliveryIds(jobId,effectId),resultDeliveryIds(jobId,'other-offline-effect'),
 ),/stable identity survives session replacement/);
 const targetReads=[];
-const makeDestination=()=>createT3Destination({
-  ackLedger,
+const makeDestination=()=>createT3Destination({ w2Wake: openT3Gate, ackLedger,
   store:{get:id=>{assert.equal(id,jobId);return row;},paused:()=>false,deliveryAttemptIsCurrent:()=>true},
   inspectThread:async(thread,environment)=>{
     targetReads.push([thread,environment]);

@@ -7,6 +7,8 @@ import { spawn } from 'node:child_process';
 import { Store } from '../src/store.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const payload=id=>({schema_version:1,request_id:id,brief:'state machine regression',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const question='QUESTION: May I proceed?';
@@ -134,7 +136,7 @@ test('C2: MCP returns the committed receipt after reopening beyond the lease',as
 ['none','t3'].forEach(delivery=>test(`C3: ${delivery} repeats identical questions after an answer and a new epoch`,async t=>{
   const {store,id,claim,advance}=fixture(t,delivery);let currentClaim=claim;
   const sent=[];
-  const destination=createT3Destination({store,quiet:()=>null,inspectThread:async()=>({state:'active'}),callT3:async(argv,text)=>sent.push(text),env:{}});
+  const destination=createT3Destination({w2Wake:openT3Gate,store,quiet:()=>null,inspectThread:async()=>({state:'active'}),callT3:async(argv,text)=>sent.push(text),env:{}});
   const ask=()=>store.progress(id,currentClaim.claim_id,question);
   async function deliver(expected) {
     const cursor=store.deliveryCursor(id);
@@ -193,7 +195,7 @@ test('C4: start-attempt fences a question on an already finished assignment',t=>
   const {store,id,claim}=fixture(t,'t3');store.progress(id,claim.claim_id,question);
   const item=notices(store,id)[0],started=store.startAttempt(item.id,null);let inspected=0,sends=0;
   if(finishAt===0)finish(store,id,claim);
-  const destination=createT3Destination({store,quiet:()=>null,env:{},callT3:async()=>{sends++;},inspectThread:async()=>{
+  const destination=createT3Destination({w2Wake:openT3Gate,store,quiet:()=>null,env:{},callT3:async()=>{sends++;},inspectThread:async()=>{
     inspected++;if(inspected===finishAt){await Promise.resolve();finish(store,id,claim);}return {state:'active'};
   }});
   const result=await destination.send(item,{started,argv:destination.argv(item,store.get(id))});

@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3, cliFailureWithUnconfirmedStop, preAcceptAuthRejection } from '../src/t3.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const failure = Object.assign(new Error('invalid session credential'), { code: 'DALAN_T3_TIMEOUT', t3ErrorCode: 'auth', exitCode: 1 });
 const cleanup = cliFailureWithUnconfirmedStop(failure);
@@ -75,7 +77,7 @@ const marker=${JSON.stringify(firstInspect)};
 if(!fs.existsSync(marker)) {fs.writeFileSync(marker,'started');setInterval(()=>{},1000);}
 else console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fixture-env'},thread:{id:'fixture-thread'}}}));\n`,{mode:0o700});
   const budgets=[];
-  const destination=createT3Destination({callT3:(args,body,options)=>{
+  const destination=createT3Destination({w2Wake:openT3Gate,callT3:(args,body,options)=>{
     budgets.push(options?.timeoutMs);
     // Accelerate the real process deadline; the first subprocess never exits on its own.
     return callT3(args,body,options ? {...options,timeoutMs:1500} : undefined);
@@ -86,7 +88,7 @@ else console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'fixture-e
   assert.equal(JSON.parse(verified.generation).threadId,'fixture-thread');
   assert.equal(await readFile(firstInspect,'utf8'),'started');
   let hardErrors=0;
-  const invalid=createT3Destination({callT3:async()=>{hardErrors++;return {thread:{id:'wrong-thread'},runtime:{environmentId:'fixture-env'}};}});
+  const invalid=createT3Destination({w2Wake:openT3Gate,callT3:async()=>{hardErrors++;return {thread:{id:'wrong-thread'},runtime:{environmentId:'fixture-env'}};}});
   await assert.rejects(invalid.validate({threadId:'fixture-thread'}),/thread unavailable/);
   assert.equal(hardErrors,1,'a definitive identity failure is never retried');
   console.log('PASS success, timeout and output overflow settle owned process-group descendants before return');

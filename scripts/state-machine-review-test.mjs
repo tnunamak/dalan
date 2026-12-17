@@ -15,6 +15,8 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
 import { skipCheck } from '../src/test-support/skipped-check.mjs';
 import { prepublicSkip, readPrepublicFixture } from '../src/test-support/prepublic-fixtures.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'db88-'));
 after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -190,7 +192,7 @@ test('C2: artifact-bearing MCP finish retry survives real retention cleanup',asy
   const finish=()=>store.finish(id,claim.claim_id,'completed','done','report');
   if(mode==='quiet') {
     const started=store.startAttempt(item.id,null);
-    const destination=createT3Destination({store,env:{},quiet:()=> 'protected T3 destination',inspectThread:async()=>{finish();return {state:'active'};},callT3:async()=>assert.fail('finished question sent')});
+    const destination=createT3Destination({w2Wake:openT3Gate,store,env:{},quiet:()=> 'protected T3 destination',inspectThread:async()=>{finish();return {state:'active'};},callT3:async()=>assert.fail('finished question sent')});
     const result=await destination.send(item,{started,argv:destination.argv(item,store.get(id))});
     store.finishAttempt(item.id,started.attempt_id,result.state,result.reason);
   } else {

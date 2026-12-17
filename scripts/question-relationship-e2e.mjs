@@ -12,6 +12,9 @@ import { createT3Destination } from '../src/destinations/t3.mjs';
 import { classifyThread, threadGeneration } from '../src/t3.mjs';
 import * as journal from '../src/answer-journal.mjs';
 import { until, directoryChanges } from '../src/test-support/until.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const threadId = '00000000-0000-4000-8000-000000000041';
@@ -73,6 +76,13 @@ if(args.includes('inspect')||args.includes('read')) {
       DALAN_T3_HELD_RECHECK_MS: '10',
     });
     await adapter.startServer();
+    // A T3 question or result starts a turn in the parent thread, so it is a wake: the owner turns wake on, with --clarify for
+    // questions. Every job here is its own chain (at most a question and a result each) and all go to one thread.
+    // A thread's wake is enabled only by a job submitted after `dalan wake on`; this bridge's clock is the test's, so step it.
+    if (mode === 't3') {
+      await turnWakeOn({ home: adapter.home, clarify: true, caps: { chain: 2, binding24h: 32, owner24h: 32 } });
+      await adapter.control({ op: 'advance', to: adapter.now + 1 });
+    }
     const messages = id => (fs.existsSync(messagesFile) ? fs.readFileSync(messagesFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [])
       .filter(row => row.text.includes(id));
     const receiptsDir = path.join(adapter.home, '.local/share/dot-bridge/receipts');
@@ -259,8 +269,7 @@ if(args.includes('inspect')||args.includes('read')) {
     });
     if (mode === 't3') {
       const row = adapter.q1('SELECT thread_id, environment_id, parent_generation FROM assignments WHERE request_id=?', job.id);
-      const destination = createT3Destination({
-        store: {},
+      const destination = createT3Destination({ w2Wake: openT3Gate, store: {},
         inspectThread: async (id, environmentId) => {
           assert.equal(id, threadId);
           assert.equal(environmentId, 'fake-environment');

@@ -3,7 +3,7 @@
 // stopped Claude Code session once, through the paired installation, under the effect ledger's caps and the owner's quiet hours.
 // Anything that is not proven live leaves the result in the inbox.
 import {createHash} from 'node:crypto';
-import {W2_OWNER,w2EffectFence} from './w2-effects.mjs';
+import {W2_OWNER,continuationCaps,t3RouteOf,w2EffectFence} from './w2-effects.mjs';
 import {deliverContinuation,readStopGeneration,reconcileAfterRestart,readBack,runnerCommand,talkToRunner,markContinuationUsed,W2_HOST_RECEIPT_PROTOCOL_VERSION}
   from './w2-host-receipt.mjs';
 import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuationEnabled} from './w2-auto-continuation.mjs';
@@ -51,6 +51,9 @@ export function jobGrantCarriesOutsideEffect(store,requestId) {
     return [...workers].some(worker=>store.outsideEffectTools({worker,request_id:requestId}).length>0);
   } catch { return true; }
 }
+/** Ledger states in which an earlier attempt of an occurrence may already have reached its host. */
+const STARTED_STATES=['sending','host_accepted','turn_started','used','uncertain'];
+const typed=reason=>/^(inbox_only|suppressed):/.test(reason??'')?reason:`inbox_only:${reason??'refused'}`;
 // Must equal the ledger's key derivation (src/w2-effects.mjs); reserve() refuses the start if it ever differs.
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
@@ -182,8 +185,9 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return tx(()=>depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})}));
   }
 
-  function policy({timeZone,quiet,presenceRequired}) {
-    return tx(()=>sealOwnerPolicy(db,{owner:W2_OWNER,timeZone,quiet,presenceRequired,now:clock()}));
+  /** `caps` (chain, binding24h, owner24h) are the owner's continuation budget pools (v3:476); one not named reads the v3 default. */
+  function policy({timeZone,quiet,presenceRequired,caps}) {
+    return tx(()=>sealOwnerPolicy(db,{owner:W2_OWNER,timeZone,quiet,presenceRequired,...(caps===undefined?{}:{caps}),now:clock()}));
   }
 
   function present({surface='user-prompt-hook'}={}) {
@@ -245,12 +249,15 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
   const w24Status=()=>describeW24Receipts(db);
 
+  /** The continuation caps in force: the sealed policy's, else the v3:476 defaults; `source` names which, per cap. */
+  const capsView=()=>{ const c=continuationCaps(db,W2_OWNER); return {per_chain:c.chain,per_binding_24h:c.binding24h,per_owner_24h:c.owner24h,source:c.source}; };
+
   function status() {
     const inst=describeInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS});
     const p=currentOwnerPolicy(db,W2_OWNER), l=live();
     return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
       ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
-      policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired}:null,
+      policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired,caps:capsView()}:null,
       w24:w24Status(),ledger:effects.status(W2_OWNER)};
   }
 
@@ -310,6 +317,56 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       }});
   }
 
+  /** The T3 destination's start gate (v3:61, 64). A T3 result or worker question starts a turn in the requester's thread, so it
+   *  takes the same release switch, owner switch (and clarification switch for a question), quiet hours, presence and ledger caps
+   *  as a resume wake, in one transaction that also makes the effect `sending` before T3 is called. The thread's binding
+   *  `t3:<thread>` is derived as a session's is (src/destinations/resume.mjs reserveWake): enabled only by a job submitted after
+   *  the latest `dalan wake on`, never re-enabled by an older one. Returns {state:'sending',effectKey}, {state:'pending',reason,retryInMs}
+   *  while a scheduled retry waits, {state:'uncertain'} when an earlier attempt may have reached T3, or {state:'refused',reason}
+   *  with a typed `inbox_only:` reason. */
+  function claimThread({requestId,eventId,threadId,kind,revision=0,bodyDigest,submittedAt}) {
+    try { assertAutoContinuationEnabled({kind:'t3'},{enabled:switchOn}); }
+    catch { return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`}; }
+    const route=t3RouteOf(threadId);
+    return tx(()=>{
+      if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
+      if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
+      if(binding(route)?.enabled!==1) {
+        const submitted=Date.parse(submittedAt??'');
+        if(!(Number.isFinite(submitted)&&submitted>binding(MASTER_ROUTE).updated_ms)) return {state:'refused',reason:'inbox_only:binding_disabled'};
+        effects.bind({owner:W2_OWNER,kind:'continue',route,enabled:true,maxUnitCost:1});
+      }
+      // A retry the ledger scheduled waits for its time; claiming early would spend the one fresh fence it gets.
+      const last=db.prepare("SELECT state,next_attempt_ms FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' ORDER BY revision DESC LIMIT 1")
+        .get(W2_OWNER,requestId,eventId);
+      if(last?.state==='reserved'&&last.next_attempt_ms!==null&&store.nowMs()<last.next_attempt_ms)
+        return {state:'pending',reason:'delivery retry backoff',retryInMs:last.next_attempt_ms-store.nowMs()};
+      const out=effects.reserve({owner:W2_OWNER,requestId,revision,eventId,kind:'continue',route,caller:'receiver',bodyDigest,cost:1,fenced:true});
+      if(out.replayed&&STARTED_STATES.includes(out.state)) return {state:'uncertain'};
+      if(out.state!=='reserved') return {state:'refused',reason:typed(out.reason)};
+      if(!effects.markSending(out.effectKey,{fence:out.fence}))
+        return {state:'refused',reason:typed(effects.sendRefusal(out.effectKey,undefined,{fence:out.fence})??'window_expired')};
+      return {state:'sending',effectKey:out.effectKey};
+    });
+  }
+
+  /** After the T3 call for a claimed start: 'accepted' (T3 took the command), 'rejected' (a typed failure before dispatch, so
+   *  nothing reached T3) or 'unknown'. A rejected start is tried again only as the ledger allows (v3:468: 3 attempts, backoff,
+   *  window, route share); with retry false it is only recorded. Returns {ok,retry,retryInMs} (retryInMs: the ledger's backoff before
+   *  the next try) or {ok:false,reason}. */
+  function settleThread(effectKey,outcome,{retry=true}={}) {
+    return tx(()=>{
+      if(outcome==='accepted') return {ok:effects.transition(effectKey,'sending','host_accepted','host_accepted:t3')};
+      if(outcome==='rejected') {
+        if(!effects.transition(effectKey,'sending','rejected_before_accept','preaccept_rejected:t3_pre_dispatch')) return {ok:false,reason:'inbox_only:effect_changed'};
+        if(!retry) return {ok:true,retry:false};
+        const again=effects.retry(effectKey,{needCredential:false});
+        return again.ok?{ok:true,retry:true,retryInMs:Math.max(0,again.nextAttemptMs-store.nowMs())}:{ok:false,reason:typed(again.reason)};
+      }
+      return {ok:effects.transition(effectKey,'sending','uncertain','uncertain:t3_send_unconfirmed')};
+    });
+  }
+
   /** At bridge start: release starts no runner can still accept, then read back accepted starts that have no receipt. */
   async function reconcile() {
     const pending=tx(()=>reconcileAfterRestart(db,effects));
@@ -323,5 +380,5 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   const used=requestId=>tx(()=>markContinuationUsed(db,effects,{requestId}));
-  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,reconcile,used,effects};
+  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,claimThread,settleThread,reconcile,used,effects};
 }

@@ -7,6 +7,8 @@ import { AckLedger } from '../src/ack-ledger.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { Store } from '../src/store.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const dir=await mkdtemp(join(tmpdir(),'dalan-bridge-delivery-recovery-'));
 try {
@@ -21,7 +23,7 @@ try {
   assert.equal(ledger.has(ledger.key('event-1','stable body','webhook\0worker-a\0environment-b')),false,'environment change cannot reuse proof');
   let sends=0;
   let target={request_id:'req_test',status:'claimed',target_worker:'worker-a',thread_id:'thread-a',environment_id:'environment-a',report:{outcome:'completed',summary:'first summary'}};
-  const t3=createT3Destination({store:{get:()=>target,paused:()=>false},ackLedger:ledger,quiet:()=>null,inspectThread:async()=>({state:'active'}),callT3:async()=>{sends++;}});
+  const t3=createT3Destination({w2Wake:openT3Gate,store:{get:()=>target,paused:()=>false},ackLedger:ledger,quiet:()=>null,inspectThread:async()=>({state:'active'}),callT3:async()=>{sends++;}});
   const item={id:'t3-event',kind:'t3',request_id:'req_test'},attempt={attempts:0};
   assert.equal((await t3.send(item,{started:attempt,argv:['threads','send']})).state,'delivered');
   assert.equal((await t3.send(item,{started:attempt,argv:['threads','send']})).reason,'recovered from durable T3 acceptance acknowledgment');
@@ -43,7 +45,8 @@ try {
   const h=await harness('uncertainty-age');
   let passed=false;
   try {
-    await h.start(); const f=h.fixture(); await h.submit(f);
+    // One T3 result send: the v3:476 default caps (no cap in the policy) fit it.
+    await h.start(); await h.wakeOn(); const f=h.fixture(); await h.submit(f);
     const claim=await h.tool('claim',{request_id:f.id,claimant:'age-test',acquisition_id:'age-test-run'});
     await h.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'age test',result:'done'});
     await h.waitFor(async()=>(await h.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial owner notice');

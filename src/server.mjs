@@ -1364,6 +1364,8 @@ const destinations=createDestinations({store,ackLedger,notify:notifyAttachedWait
   resumeBridgeHome:dataDir,
   resumeCommands:{claude:[process.execPath,resumeRunner,'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
   runResume:args=>w2Wake.deliver(args),runnerClaims:true,
+  // A T3 result or question starts a turn in the requester's thread, so it takes the same W2 gate (v3:61, 64).
+  w2Wake,
   inspectResumeSession:async({harness,sessionId,bridgeHome})=>harness==='claude'?{harness,sessionId,bridgeHome,...inspectClaudeSession({dataDir,sessionId})}:null,
   wakeGate:createWakeGate({wakeOn:w2Wake.isOn,parts:w2Wake.parts})});
 w2Wake.reconcile().then(n=>{ if(n) log({kind:'w2_wake_reconciled',accepted_without_receipt:n}); },
@@ -3872,7 +3874,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref}));
       if(action==='pair') return json(res,200,await w2Wake.pair({isolation:body.isolation}));
       if(action==='depair') return json(res,200,w2Wake.depair());
-      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required===true}));
+      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required===true,
+        ...(body.caps===undefined?{}:{caps:body.caps})}));
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());
@@ -4154,11 +4157,11 @@ async function drain() {
       if(quiescing()||store.paused()) break;
       const started=store.startAttempt(item.id,argv); if(!started) continue;
       if(crashAt('after_attempt_commit',item.request_id)) process.exit(71);
-      let state='failed',reason='';
+      let state='failed',reason='',retryInMs=0;
       // The adapter settles every failure it can classify. Anything it rethrows (a failed log write inside its
       // own catch) must escape drain and leave the row 'sending' for startup recovery, as before the refactor.
       let positiveAckObserved=false,ackDurablyRecorded=false;
-      if(row) ({state,reason}=await destination.send(item,{started,argv}));
+      if(row) ({state,reason,retryInMs=0}=await destination.send(item,{started,argv}));
       else try {
         {
           const sub=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
@@ -4204,7 +4207,7 @@ async function drain() {
         state=ackDurablyRecorded?'delivered':webhookFailureState(e)==='suppressed'?'suppressed':positiveAckObserved||ordinary?'uncertain':'failed';
         log({kind:'delivery_error',event_id:item.id,reason});
       }
-      store.finishAttempt(item.id,started.attempt_id,state,reason);
+      store.finishAttempt(item.id,started.attempt_id,state,reason,{retryInMs});
 
     }
   } finally { delivering=false; }
