@@ -36,6 +36,12 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   // Check time again after I/O: a response cannot refresh an expired preparation.
   prInput(assignment, now());
   if (!remote || !['open', 'closed'].includes(remote.state) || typeof remote.draft !== 'boolean' || !fullSha.test(remote.head?.sha ?? '') || !fullSha.test(remote.base?.sha ?? '') || typeof remote.base?.repo?.full_name !== 'string' || !remote.head || (remote.head.repo !== null && typeof remote.head.repo?.full_name !== 'string')) throw Object.assign(new Error('pr_head_unknown: incomplete GitHub observation'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
+  // A pull request from a fork (v3:577: the pinned repository is the only one a job names) or whose fork was deleted (GitHub then reports a null head
+  // repository) is not an outage and not a moved repository: it cannot be retried into working, so it is its own refusal with a fix.
+  if (remote.head.repo === null) throw new Error(`pr_head_repo_deleted: the head repository of this pull request (a fork) no longer exists, so no worker can fetch it. Fix: push the branch to ${input.github_repo} and submit the job again`);
+  if (remote.head.repo.full_name.toLowerCase() !== input.github_repo.toLowerCase()) {
+    throw new Error(`pr_head_is_fork: the pull request comes from a fork (${remote.head.repo.full_name}), and a job runs only on a head branch in ${input.github_repo}. Fix: push the branch to ${input.github_repo} and submit the job again`);
+  }
   // A merged or closed PR withdraws the queued job, like a moved head: no worker should be offered it again.
   if (remote.state !== 'open' || remote.merged === true) throw Object.assign(new Error('PR is no longer open'), {
     prHeadMismatch: { pinned: input.head_sha, observed: remote.merged === true ? 'merged' : 'closed' },
@@ -46,12 +52,6 @@ export async function preflightPR(assignment, { now = Date.now, read = readPullR
   if (remote.base.sha !== input.base_sha) throw Object.assign(new Error('pr_base_mismatch: pinned base revision moved'), {
     prHeadMismatch: { pinned: input.base_sha, observed: remote.base.sha },
   });
-  // A pull request from a fork (v3:577: the pinned repository is the only one a job names) or whose fork was deleted (GitHub then reports a null head
-  // repository) is not an outage and not a moved repository: it cannot be retried into working, so it is its own refusal with a fix.
-  if (remote.head.repo === null) throw new Error(`pr_head_repo_deleted: the head repository of this pull request (a fork) no longer exists, so no worker can fetch it. Fix: push the branch to ${input.github_repo} and submit the job again`);
-  if (remote.head.repo.full_name.toLowerCase() !== input.github_repo.toLowerCase() && remote.base.repo.full_name.toLowerCase() === input.github_repo.toLowerCase()) {
-    throw new Error(`pr_head_is_fork: the pull request comes from a fork (${remote.head.repo.full_name}), and a job runs only on a head branch in ${input.github_repo}. Fix: push the branch to ${input.github_repo} and submit the job again`);
-  }
   for (const [side, repo] of [['base', remote.base.repo.full_name], ['head', remote.head.repo.full_name]]) {
     if (repo.toLowerCase() !== input.github_repo.toLowerCase()) throw Object.assign(new Error(`pr_${side}_repo_mismatch: pinned repository moved`), {
       prHeadMismatch: { pinned: input.github_repo, observed: repo },
