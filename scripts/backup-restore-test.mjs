@@ -268,7 +268,7 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   fs.cpSync(path.join(noWitness, 'w'), homeWitness(home), { recursive: true });
   const ok = await cli(home, 'restore', second, '--yes');
   assert.equal(ok.status, 0, ok.stderr);
-  assert.match(ok.stdout, /witness: checkpoint generation 2 .* matches this copy and the live database held nothing newer/);
+  assert.match(ok.stdout, /witness: checkpoint generation 2 .* matches this copy and the covered live history\./);
   assert.deepEqual(jobIds(db), ['w-1', 'w-2']);
   void data;
 });

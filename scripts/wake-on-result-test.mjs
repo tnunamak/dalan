@@ -562,7 +562,7 @@ test('dalan wake help matches the ledger caps and names no wake.json',async()=>{
   const {COMMANDS}=await import('../src/cli-help.mjs');
   const {W2_LIMITS:{continue:c}}=await import('../src/w2-effects.mjs');
   const text=COMMANDS.find(h=>h.name==='wake').detail.join('\n');
-  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session and ${c.owner24h} in all in 24 hours`));
+  assert.match(text,new RegExp(`${c.chain} wakes per chain of jobs, and ${c.binding24h} per session or T3 thread and ${c.owner24h} in all in 24 hours`));
   assert.equal(/wake\.json/.test(text),false); assert.equal(/Not available yet/.test(text),false);
   assert.doesNotMatch(text,/not enabled in this release/i); assert.match(text,/dalan wake policy --zone/); assert.match(text,/does not turn those sessions back on for jobs they handed over before it/);
 });
