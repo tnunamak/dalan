@@ -1,6 +1,6 @@
 import { callT3, listArgs, readArgs, createArgs, threadSendArgs, waitArgs } from './t3.mjs';
 
-const seconds = ms => Math.max(1, Math.min(115, Math.ceil((ms ?? 120000) / 1000)));
+const waitBudgetMs = ms => Math.max(1, Math.min(115000, Math.floor(ms ?? 115000)));
 
 function setArgs(a) {
   const args=['threads','set','--thread',a.threadId];
@@ -74,9 +74,9 @@ export function compactThreadList(data,{limit=THREAD_LIST_LIMIT,budget=THREAD_LI
     hint:'narrow with projectId or cwd; full paging after a catalog update'};
 }
 
-async function cwdForProject(a) {
+async function cwdForProject(a,call) {
   if (!a.projectId) return a.cwd;
-  const data = await callT3(['projects','list']);
+  const data = await call(['projects','list']);
   const project = data.projects?.find(item => item.id === a.projectId);
   if (!project) throw new Error('project not found');
   if (a.cwd && a.cwd !== project.workspaceRoot) throw new Error('projectId and cwd disagree');
@@ -101,18 +101,18 @@ const PARTIAL_READ_MIN_MS=1000, PARTIAL_READ_MAX_MS=20000;
 export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monotonicMs=()=>performance.now()}={}) {
   switch(name) {
     case 't3_thread_list':
-      return withIds(compactThreadList(await callT3(listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}))));
+      return withIds(compactThreadList(await call(listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}))));
     case 't3_thread_read':
-      return withIds(await callT3(readArgs({thread:a.threadId,detail:a.detail??'messages',turns:a.turns??20,first_turn:a.firstTurn,max_chars:a.maxChars??12000})));
+      return withIds(await call(readArgs({thread:a.threadId,detail:a.detail??'messages',turns:a.turns??20,first_turn:a.firstTurn,max_chars:a.maxChars??12000})));
     case 't3_thread_create':
-      return withIds(await callT3(createArgs({cwd:await cwdForProject(a),workspace_mode:a.workspaceMode,project_policy:a.projectPolicy,open:a.open,provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,env_mode:a.environmentMode,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wait:false,detail:'answers',max_chars:4000}),a.prompt));
+      return withIds(await call(createArgs({cwd:await cwdForProject(a,call),workspace_mode:a.workspaceMode,project_policy:a.projectPolicy,open:a.open,provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,env_mode:a.environmentMode,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wait:false,detail:'answers',max_chars:4000}),a.prompt));
     case 't3_thread_send':
-      return withIds(await callT3(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
+      return withIds(await call(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
     case 't3_thread_wait': {
-      const timeout=seconds(a.timeoutMs);
+      const budgetMs=waitBudgetMs(a.timeoutMs), timeout=Math.ceil(budgetMs/1000);
       // One end-to-end deadline from here (R-082): session setup, the wait, its cleanup and the partial read all draw on it, and the
       // partial read gets only what is left, never a fresh budget.
-      const startedMs=monotonicMs(), remainingMs=()=>Math.max(0,timeout*1000-(monotonicMs()-startedMs));
+      const startedMs=monotonicMs(), remainingMs=()=>Math.max(0,budgetMs-(monotonicMs()-startedMs));
       // Reserve part of the caller's budget for CLI session setup before the
       // inner wait starts and for the partial read after it times out, so the
       // outer kill cannot fire before THREAD_WAIT_TIMEOUT and the fallback
@@ -120,20 +120,20 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
       // and session setup alone can exceed the old 5 s).
       const inner=timeout>30?timeout-25:Math.max(1,Math.ceil(timeout/2));
       try {
-        return withIds(await call(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
+        return withIds(await call(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:budgetMs}));
       } catch(error) {
         if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !(error.message??'').startsWith('T3 command timeout after ')) throw error;
         let partial=null, partialError=null;
         const left=remainingMs();
         if(left<PARTIAL_READ_MIN_MS) partialError='no time was left in the wait budget for a partial read';
         else try {
-          partial=await call(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:Math.min(PARTIAL_READ_MAX_MS,left)});
+          partial=await call(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:Math.floor(Math.min(PARTIAL_READ_MAX_MS,left))});
         } catch(readError) { partialError=readError.message??String(readError); }
-        return withIds({still_running:true,timeout_seconds:timeout,partial,...(partialError?{partial_error:partialError}:{}),error:error.message});
+        return withIds({still_running:true,timeout_seconds:budgetMs/1000,partial,...(partialError?{partial_error:partialError}:{}),error:error.message});
       }
     }
     case 't3_thread_set':
-      return withIds(await callT3(setArgs(a)));
+      return withIds(await call(setArgs(a)));
     default:
       throw new Error('unknown t3 tool');
   }

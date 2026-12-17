@@ -68,3 +68,20 @@ test('R-083: a connection refused and a body cut short are typed too', async () 
     assert.equal(error?.code, 'T3_PRE_DISPATCH', String(error));
   } finally { await cut.close(); }
 });
+
+test('T3 wait honors fractional-second caller budgets',async()=>{
+  for(const timeoutMs of [100,1500]){
+    const calls=[];
+    const result=await runT3Tool('t3_thread_wait',{threadId:'thread-1',timeoutMs},{},{
+      monotonicMs:()=>0,
+      callT3:async(args,_message,options)=>{calls.push({args,options});return {status:'idle'};},
+    });
+    assert.equal(result.status,'idle');
+    assert.equal(calls[0].options.timeoutMs,timeoutMs);
+  }
+});
+test('T3 read routes through the injected transport',async()=>{
+  let sent;
+  await runT3Tool('t3_thread_read',{threadId:'thread-1'},{},{callT3:async args=>{sent=args;return {};}});
+  assert.ok(sent.includes('thread-1'));
+});
