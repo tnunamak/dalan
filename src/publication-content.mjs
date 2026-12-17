@@ -18,8 +18,9 @@ export function inspectPublicationContent(content) {
   for(const entry of content.entries){
     if(!entry||!simple(entry.key)||keys.has(entry.key)||!kinds.has(entry.kind))return null;
     if(entry.kind==='blob'){
-      if(!modes.has(entry.mode)||!filePath(entry.path)||paths.has(entry.path))return null;
-      paths.add(entry.path);
+      // Case-only path duplicates collide on case-insensitive filesystems.
+      if(!modes.has(entry.mode)||!filePath(entry.path)||paths.has(entry.path.toLowerCase()))return null;
+      paths.add(entry.path.toLowerCase());
     }else if(entry.mode!==null||entry.path!==null)return null;
     const raw=entry.bytes_base64;
     if(typeof raw!=='string'||raw.length>MAX_BYTES*2||raw.length%4!==0)return null;

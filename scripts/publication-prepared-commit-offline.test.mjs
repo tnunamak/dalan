@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { preparePublication, encodePreparedCommit, preparationBinding } from '../src/publication-prepare.mjs';
-import { publicationContentDigest } from '../src/publication-content.mjs';
+import { inspectPublicationContent, publicationContentDigest } from '../src/publication-content.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const oid = c => c.repeat(40);
@@ -115,4 +115,33 @@ test('CommitSurvivesReplayExactly', () => {
   assert.notEqual(encodePreparedCommit({...fixture.object,unix_seconds:31}).oid,p.commit.oid);
   fixture.object.signature='FIXTURE-ONLY\nno real signature';
   stop(fixture,'commit_not_exact');
+});
+
+test('PublicationContentEdgeFixturesFailClosed', () => {
+  // No commit entry: nothing binds the scanned bytes to a commit.
+  const noCommit=harness();
+  noCommit.content.entries=noCommit.content.entries.filter(entry=>entry.kind!=='commit');
+  assert.equal(inspectPublicationContent(noCommit.content)?.commit_sha256,null);
+  stop(noCommit,'content_commit_unverified');
+  for (const change of [
+    // LFS pointers, LF and CRLF after the version line, are not ordinary blobs.
+    f=>{f.content.entries[1].bytes_base64=encode(
+      'version https://git-lfs.github.com/spec/v1\noid sha256:'+hash('a')+'\nsize 123\n');},
+    f=>{f.content.entries[1].bytes_base64=encode(
+      'version https://git-lfs.github.com/spec/v1\r\noid sha256:'+hash('a')+'\r\nsize 123\r\n');},
+    // Paths differing only by case collide on case-insensitive filesystems.
+    f=>{f.content.entries.push({key:'changed-case',kind:'blob',mode:'100644',
+      path:'SCRIPT.JS',bytes_base64:encode('case duplicate')});},
+    f=>{f.content.entries[1].path='Src/script.js';
+      f.content.entries.push({key:'changed-case-dir',kind:'blob',mode:'100644',
+      path:'src/SCRIPT.JS',bytes_base64:encode('case duplicate dir')});},
+    // A .git segment is refused in any case, at the root or nested.
+    f=>{f.content.entries[1].path='.GIT/config';},
+    f=>{f.content.entries[1].path='sub/.Git/hooks/pre-commit';},
+  ]) {
+    const f=harness();change(f);
+    assert.equal(inspectPublicationContent(f.content),null);
+    assert.equal(publicationContentDigest(f.content),null);
+    stop(f,'content_closure_unverified');
+  }
 });
