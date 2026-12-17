@@ -2288,13 +2288,19 @@ export class Store {
     const stored = candidates.some(candidate => hash(candidate) === ownerHash);
     return { presented, stored };
   }
-  // True when token is one of this home's owner derivations for request id (and
-  // an optional continuing handle). It proves the owner without any stored row.
+  // True when token is one of this home's owner derivations bound to this
+  // exact request id. It proves the owner without any stored row. An explicit
+  // continuing handle is deliberately not a candidate here: its derivation
+  // (ordinary-stdio-work:<handle>) is the same for every id, so accepting it
+  // would let any handle-token holder probe whether an arbitrary id exists
+  // (unknown_request for absent, assignment-not-found for present). Only the
+  // id-bound derivations (HMAC(secret, id) and the default handle derived
+  // from the id) prove this exact ID; handle ownership of a stored job is
+  // checked against its row by homeOwnerProof/owner instead.
   homeOwnerPresented(id, token, handle) {
     const secret = readOwnerSecret(this.ownerSecretFile);
     if (!secret || typeof token !== 'string' || !token) return false;
-    const validHandle = typeof handle === 'string' && /^sg_[A-Za-z0-9_-]{22,80}$/.test(handle) ? handle : undefined;
-    return homeOwnerTokens(secret, id, validHandle).some(candidate => candidate.length === token.length &&
+    return homeOwnerTokens(secret, id).some(candidate => candidate.length === token.length &&
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
   owner(id, token, {deleted=false}={}) {
@@ -8136,7 +8142,11 @@ export class Store {
   patchJoin(opts) { return patchJoin(this.db,opts); }
   // The requester records what it did with a result. It goes through the one decision path (recordDecision), so the closed
   // decision set, the stale fence and the delegated-use receipt apply unchanged; this adds a typed receipt and a distinct
-  // requester_use event. The same use and reason again returns the original receipt and records nothing.
+  // requester_use event. Replay is keyed on the operation (subagent, use, reason) for this request: the same operation
+  // again, whenever it was first recorded, returns the original receipt and records nothing (no new decision, no second
+  // consumption) -- so use A, use B, use A is a replay of A, not a third receipt. A different use or reason is a new
+  // operation. Recording a use is an owner decision, so the decision path also marks the result consumed (consumeOnce's
+  // 'consumed' lifecycle event); the receipt returned here is the evidence of that use, kept apart from consumption.
   recordUse(id,subagentId,use,reason=null) {
     if(!decisionTypes.includes(use)||use==='stale')throw new Error(`use must be one of ${decisionTypes.filter(d=>d!=='stale').join(', ')}`);
     if(typeof reason!=='string'&&reason!==null&&reason!==undefined)throw new Error('invalid reason');
@@ -8144,15 +8154,24 @@ export class Store {
     return this.transaction(() => {
       const membership=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id);
       if(!membership||membership.subagent_id!==subagentId)throw Object.assign(new Error('subagent_unavailable'),{owner_access_unavailable:true});
+      const assignment=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      if(!assignment)throw new Error('assignment not found');
+      if(assignment.status!=='finished')throw new Error(`only a finished assignment can record use (status: ${assignment.status})`);
+      // The stale fence runs before the replay shortcut, as in recordDecision: accepting or applying again after a
+      // correction is refused result_revised, not answered with the pre-revision receipt.
+      if(use==='accepted'||use==='applied') {
+        const refusal=this.staleRefusal(id);
+        if(refusal)return {request_id:id,subagent_id:subagentId,refused:'result_revised',revised_by:refusal.revised_by};
+      }
       const shape=row=>({request_id:row.request_id,subagent_id:row.subagent_id,use:row.use,...(row.reason===null?{}:{reason:row.reason}),recorded_at:row.recorded_at,contract_version:row.contract_version});
-      const last=this.db.prepare('SELECT * FROM requester_use_receipts WHERE request_id=? ORDER BY seq DESC LIMIT 1').get(id);
-      if(last&&last.use===use&&last.reason===note)return {...shape(last),duplicate:true};
+      const prior=this.db.prepare('SELECT * FROM requester_use_receipts WHERE request_id=? AND subagent_id=? AND use=? AND reason IS ? ORDER BY seq LIMIT 1').get(id,subagentId,use,note);
+      if(prior)return {...shape(prior),duplicate:true};
       const decided=this.recordDecision(id,use,{note,actor:'owner',via:'mcp',actorKind:'agent'});
       if(decided.stale_refusal)return {request_id:id,subagent_id:subagentId,refused:'result_revised',revised_by:decided.stale_refusal.revised_by};
       const at=this.stamp();
-      this.db.prepare('INSERT INTO requester_use_receipts(request_id,subagent_id,use,reason,recorded_at,contract_version) VALUES(?,?,?,?,?,?)').run(id,subagentId,use,note,at,WORK_CONTRACT_VERSION);
+      const inserted=this.db.prepare('INSERT INTO requester_use_receipts(request_id,subagent_id,use,reason,recorded_at,contract_version) VALUES(?,?,?,?,?,?)').run(id,subagentId,use,note,at,WORK_CONTRACT_VERSION);
       continuingEvent(this.db,id,'requester_use',at,null,'use:'+use);
-      return {...shape(this.db.prepare('SELECT * FROM requester_use_receipts WHERE request_id=? ORDER BY seq DESC LIMIT 1').get(id)),duplicate:false};
+      return {...shape(this.db.prepare('SELECT * FROM requester_use_receipts WHERE seq=?').get(inserted.lastInsertRowid)),duplicate:false};
     });
   }
   // Owner verdicts on a finished report (accept and reject, kept as aliases of decide accepted and not_useful).
