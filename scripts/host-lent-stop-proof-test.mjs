@@ -243,3 +243,80 @@ test('fails closed: a marked tool whose kind was never recorded, or whose kind c
   assert.deepEqual(await swapped.observer.sweep(), [], 'a name that was a command and is now another kind is not provable');
   assert.equal(swapped.hold().resolved_at, null);
 });
+
+// Review M-005 (v3 lines 69-70, 223; Amendment 12 item 3): host evidence covers only the host command runs. The observer refuses
+// the same epochs the fence refuses for a reason it cannot see past: a job given worker push guidance, and a worker that has not
+// declared unmediated_effects. A worker that declares true is proved with the fence's residual, as recordFencedRecovery records it.
+const declare = (f, value) => { const entry = f.store.workers.workers.get(worker); if (value === undefined) delete entry.unmediatedEffects; else entry.unmediatedEffects = value; };
+const proveReady = async f => { f.expire(); await f.endRun(); f.tick(1_000); };
+
+test('a job given worker push guidance keeps its hold after its host runs end: the push can still land', async t => {
+  const f = await fixture(t);
+  declare(f, false);
+  f.store.transaction(() => f.store.db.prepare("INSERT INTO worker_push_jobs(request_id,asked_by,asked_at,guided_at,guided_worker,guided_branch) VALUES(?,'owner',?,?,?,'b')")
+    .run(requestId, f.store.stamp(), f.store.stamp(), worker));
+  assert.equal(f.store.workerPushGuided(requestId), true);
+  await proveReady(f);
+  assert.deepEqual(await f.observer.sweep(), []);
+  assert.equal(f.hold().resolved_at, null);
+  assert.equal(f.lane(), 1, 'the lane stays held');
+});
+
+test('a worker that has not declared unmediated_effects keeps its hold after its host runs end', async t => {
+  const f = await fixture(t);
+  declare(f, undefined);
+  await proveReady(f);
+  assert.deepEqual(await f.observer.sweep(), []);
+  assert.equal(f.hold().resolved_at, null);
+});
+
+test('a worker that declares unmediated effects is proved stopped with the residual recorded; one that declares none has no residual', async t => {
+  const open = await fixture(t);
+  declare(open, true);
+  await proveReady(open);
+  assert.deepEqual(await open.observer.sweep(), [requestId]);
+  assert.equal(open.hold().resolution, 'stop_proved');
+  assert.equal(open.hold().residual, 'worker_unmediated_effects_possible');
+  const closed = await fixture(t);
+  declare(closed, false);
+  await proveReady(closed);
+  assert.deepEqual(await closed.observer.sweep(), [requestId]);
+  assert.equal(closed.hold().residual, null);
+});
+
+// Review M-071 (v3 lines 70, 225): an owner cancel of a held command job keeps the hold with the owner's reason; host proof frees it.
+test('a job the owner cancelled while held is freed by the observed stop', async t => {
+  const f = await fixture(t);
+  declare(f, false);
+  f.expire();
+  f.store.transaction(() => f.store.cancelInTransaction(requestId, 'owner changed plans', 'owner'));
+  assert.equal(f.status(), 'cancelled');
+  assert.equal(f.lane(), 1, 'the cancel is a stop request only: the lane stays charged');
+  await f.endRun();
+  f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), [requestId]);
+  assert.equal(f.hold().resolution, 'stop_proved');
+  assert.equal(f.lane(), 2);
+  assert.equal(f.status(), 'cancelled', 'the job stays ended');
+});
+
+// Review M-072 (v3 line 236): a pass reads at most 50 holds, but older holds the observer cannot prove never starve a newer one.
+test('more than 50 older unprovable holds do not starve a newer provable hold', async t => {
+  const f = await fixture(t);
+  declare(f, false);
+  const stuck = Array.from({ length: 60 }, (_, n) => `stuck_${String(n).padStart(2, '0')}`);
+  for (const id of stuck) {
+    f.store.submit({ schema_version: 1, request_id: id, brief: 'Stay held.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+    // An ended job whose hold names no claim of its own: the observer can never prove it.
+    f.store.transaction(() => f.store.cancelInTransaction(id, 'execution_unknown', 'system'));
+    fixtureEdit(f.store.db, () => f.store.db.prepare("INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at) VALUES(?,?,1,?,?,'fixture: not provable',?)")
+      .run(id, 'missing-' + id, worker, subject, f.store.stamp()));
+    f.tick(1);
+  }
+  f.expire();
+  await f.endRun();
+  f.tick(1_000);
+  const resolved = [...await f.observer.sweep(), ...await f.observer.sweep()];
+  assert.deepEqual(resolved, [requestId], 'the newer hold is examined within two passes');
+  assert.equal(f.hold().resolution, 'stop_proved');
+});
