@@ -172,20 +172,6 @@ test('an owner abandon without stop proof is refused while the retirement policy
   assert.equal(status(s,'refused'),'claimed'); assert.equal(hold(s,'refused').resolved_at,null); assert.equal(lane(s),1);
 });
 
-test('a retirement the policy allows is recorded and the next run is told to reconcile', ()=>{
-  const {s,clock}=fixture({outside:true});
-  s.retirementDecisionInTransaction=()=>'policy: fixture';
-  submit(s,'owner'); expire(s,clock,'owner'); s.sweepStaleLeases();
-  s.abandon('owner',{actor:'operator',reason:'owner accepts overlap'});
-  assert.equal(status(s,'owner'),'queued');
-  const row=hold(s,'owner');
-  assert.equal(row.resolution,'owner_released'); assert.match(row.resolved_by,/operator: owner accepts overlap; policy: fixture/);
-  const next=claim(s,'owner','acq-next');
-  assert.equal(next.previous_run.epoch,1); assert.equal(next.previous_run.stop,'unproved');
-  assert.match(next.previous_run.note,/do not make the same change twice/);
-  assert.equal(hold(s,'owner').successor_claim_id,next.claim_id);
-});
-
 test('a job whose grant opens no outside effect is freed by the fence, which refuses the old epoch', ()=>{
   const {s,clock}=fixture();
   grantTool(s,'fixture_t3_send','t3_control'); grantTool(s,'fixture_ask','worker_question');

@@ -6715,15 +6715,19 @@ export class Store {
     this.assertNoUncertainDelivery(id);
     const hold=this.stopUnprovedHold(id,old.claim_id);
     // Amendment 1 item 3: only stop evidence or the held-run retirement policy frees an expired run without stop proof.
+    // M-511: a plain abandon never retires (M-348: it names no policy generation or owner issuer), so the retirement
+    // decision always throws its typed refusal here and abandon() journals it; the only retirement entry point is
+    // retire() (dalan retire decide), which ends the job instead of requeueing it. There is no requeue-after-retirement
+    // path in abandon: if the decision ever returned, the abandon is still refused rather than freeing the lane.
     const unproved=!expired&&!actor.startsWith('worker:')&&(hold||this.leaseExpired(old)&&!this.expiredEpochReleasable(old));
-    const retirement=unproved?this.retirementDecisionInTransaction(hold??old,`${actor}: ${reason}`):null;
-    if(unproved&&!retirement) throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
-      message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and the held-run retirement policy is off, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. Cancelling the job ends it but does not free this lane, because the run may still be working.`,
-      request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
-    if(unproved&&!hold) this.holdStopUnprovedInTransaction(old,`${actor}: ${reason}`);
+    if(unproved) {
+      this.retirementDecisionInTransaction(hold??old,`${actor}: ${reason}`);
+      throw Object.assign(new Error(JSON.stringify({error:'stop_unproved',
+        message:`Request ${id}: its run (epoch ${old.epoch}) went quiet without proof that it stopped, and abandoning it does not retire it, so the job stays with that run. It is freed when the run comes back or releases it, or when stop proof is recorded. Cancelling the job ends it but does not free this lane, because the run may still be working.`,
+        request_id:id,epoch:old.epoch,retirement_policy:Store.HELD_RUN_RETIREMENT})),{code:'stop_unproved'});
+    }
     if(expired) this.recordFencedRecovery(old,reason,actor);
     else if(ownerAbandon) this.recordFencedRecovery(old,`${OWNER_ABANDON_HOLD}: ${actor}: ${reason}`,actor);
-    else if(unproved) this.resolveStopUnprovedInTransaction(id,old.claim_id,'owner_released',`${actor}: ${reason}; ${retirement}`);
     // M-097 (v3 line 69: every recovery records its basis): an expired, fence-releasable epoch requeued by any actor
     // (an owner abandon before the sweep, say) records the fence basis, not just the system expiry path above.
     else if(this.leaseExpired(old)&&this.expiredEpochReleasable(old)) this.recordFencedRecovery(old,`${actor}: ${reason}`,actor);
