@@ -15,7 +15,13 @@ const EVIDENCE_TABLE = name => `CREATE TABLE ${name}(
   )`;
 export function setupAdmissionAccuracy(db) {
   const existing = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
-  if (!existing) { db.exec(EVIDENCE_TABLE('submit_admission_evidence')); return; }
+  if (!existing) {
+    // A pre-savepoint migration could stop after dropping the old table but before renaming its full replacement.
+    const interrupted=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence_next'").get();
+    if(interrupted) db.exec('ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence');
+    else db.exec(EVIDENCE_TABLE('submit_admission_evidence'));
+    return;
+  }
   if (!/REFERENCES|CHECK\s*\(\s*start/i.test(existing.sql ?? '')) return;
   // Migrate a pre-fix table in place, keeping every recorded forecast. One savepoint (R-099): a crash or error between the steps leaves
   // the old table untouched, and a leftover _next table from an earlier attempt is dropped first, so the bridge always starts.

@@ -166,3 +166,15 @@ test('R-099 the evidence-table rebuild is atomic and a leftover _next table cann
   assert.equal(bad.isTransaction,false);
   db.close(); bad.close();
 });
+
+test('recovers forecasts left after a legacy migration dropped the old table',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec("CREATE TABLE submit_admission_evidence_next(request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL, queued_start_p50_ms INTEGER)");
+    db.prepare("INSERT INTO submit_admission_evidence_next VALUES(?,?,?,?)").run('fixture','2026-12-17T00:00:00Z','queued',123);
+    setupAdmissionAccuracy(db);
+    setupAdmissionAccuracy(db);
+    assert.equal(db.prepare("SELECT queued_start_p50_ms FROM submit_admission_evidence WHERE request_id='fixture'").get()?.queued_start_p50_ms,123);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='submit_admission_evidence_next'").get(),undefined);
+  } finally { db.close(); }
+});
