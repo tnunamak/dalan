@@ -189,7 +189,7 @@ function stageCopy(file, dbFile) {
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
 
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.
-// A copy is restored only when it matches the newest witness checkpoint and the live database holds nothing newer (see restore-witness.mjs);
+// A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
 export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {

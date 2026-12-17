@@ -53,7 +53,8 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
   const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
-  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot });
+  const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
+  if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };
   if (json) return { result: plan, plain: false };
   if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };
   const lost = plan.jobs_not_in_backup;
@@ -64,7 +65,8 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
     plan.current ? `current database: ${plan.current.path} (${plan.current.jobs ?? '?'} jobs)` : 'current database: none',
     lostLine,
-    plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy${yes ? ' and the live database held nothing newer' : ''}.` : `witness: NOT OK. ${plan.witness.message}`,
+    plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy and the covered live history.` : `witness: NOT OK. ${plan.witness.message}`,
+    witnessLimit,
     'Only the bridge database changes; keys, receipts, artifacts and the delivery-acknowledgment ledger are left as they are.',
   ];
   if (!yes) lines.push(...(plan.witness.ok ? [`Nothing was changed. The service must be stopped first. ${cmds.stop}`, 'To go ahead, run the same command with --yes.'] : ['Nothing was changed, and --yes would refuse the same way.']));
