@@ -77,8 +77,6 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
   // The publisher and its commit identity are judged before any local preparation, so a configuration refusal costs nothing else.
-  // Coverage is judged here, not only by callers: a direct caller with a non-covering publisher gets the same scope refusal.
-  if (publisher && !publisher.covers?.(repo)) throw publisherRefusal('publisher_credential_scope', repo);
   const commitEnv = commitIdentity(publisher, commitDate, repo);
   const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
   const ref = `refs/heads/${branch}`;
