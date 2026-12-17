@@ -91,8 +91,10 @@ const retiredStillPossiblyRunning=(store,pool)=>store.db.prepare("SELECT count(*
 // R-056 (v3:228 "issued bounded mediated credentials"): only a credential issued to this run before its hold counts. A grant
 // made after the hold (the old epoch is already fenced) or an assignment grant scoped to another job is not one, so
 // unrelated grant churn cannot push the cooling floor past the cutoff. A revoke is logged under the public worker name for both
-// the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job, so a revoke counts unless the
-// last grant logged for that tool and worker before it came after the hold.
+// the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job or grant identity, so a revoke
+// cannot be told apart from a revoke of a pre-hold grant for the same tool and worker: it counts whenever any such pre-hold
+// grant was logged before it (a later post-hold grant must not mask it), and is excluded only when every grant logged before
+// it came after the hold. Ambiguity therefore extends cooling rather than letting retirement proceed without it.
 function lastObservation(store,review) {
   const now=new Date(store.nowMs()).toISOString();
   const grantExpiry="COALESCE(g.expires_at,CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.expires_at') END)";
@@ -100,8 +102,8 @@ function lastObservation(store,review) {
     UNION ALL SELECT 'late_evidence',max(created_at) FROM late_evidence WHERE request_id=? AND claim_id=?
     UNION ALL SELECT 'late_report',max(created_at) FROM reports WHERE request_id=? AND claim_id=? AND late=1
     UNION ALL SELECT 'grant_revoked',max(r.at) FROM tool_registry_log r WHERE r.kind='revoke' AND r.worker=?
-      AND NOT COALESCE((SELECT julianday(g.at)>julianday(?) FROM tool_registry_log g WHERE g.kind='grant' AND g.tool IS r.tool
-        AND g.worker=r.worker AND g.id<r.id ORDER BY g.id DESC LIMIT 1),0)
+      AND COALESCE((SELECT max(julianday(g.at)<=julianday(?)) FROM tool_registry_log g WHERE g.kind='grant' AND g.tool IS r.tool
+        AND g.worker=r.worker AND g.id<r.id),1)
     UNION ALL SELECT 'grant_expired',max(${grantExpiry}) FROM tool_grants g
       WHERE (g.worker=? OR (g.worker=? AND CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id')=? END))
         AND julianday(g.granted_at)<=julianday(?) AND ${grantExpiry} IS NOT NULL AND ${grantExpiry}<=?`)
