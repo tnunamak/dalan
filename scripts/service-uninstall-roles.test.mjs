@@ -76,6 +76,18 @@ test('uninstall lists the roles left active and revokes nothing by default', asy
   assert.deepEqual(state(moved(result)), { active: ['dot'], statics: ['requester_client_1'] });
 });
 
+test('uninstall accepts a receipt whose home is named through a symlink', async () => {
+  const home = await installedHome('symlink-receipt');
+  const link = path.join(root, 'symlink-receipt-link');
+  fs.symlinkSync(home, link, 'dir');
+  const receiptFile = path.join(configOf(home), 'service-install.json');
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  fs.writeFileSync(receiptFile, `${JSON.stringify({ ...receipt, home: link }, null, 2)}\n`, { mode: 0o600 });
+  const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
+  assert.equal(result.home, home);
+  assert.ok(result.moved_to);
+});
+
 test('--revoke workers revokes worker connections only', async () => {
   const home = await installedHome('workers');
   seedStore(home);

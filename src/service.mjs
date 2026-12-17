@@ -148,6 +148,13 @@ async function withRouteInstallLock(env, home, action) {
   try { return await action(); } finally { unlock(); }
 }
 
+// A receipt may name its home through a symlink; compare resolved real paths, not spellings.
+function sameHome(recordedHome, home) {
+  if (typeof recordedHome !== 'string') return false;
+  if (recordedHome === home) return true;
+  try { return fs.realpathSync(recordedHome) === fs.realpathSync(home); } catch { return false; }
+}
+
 function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'service-install.json')) {
   assertRealDirectoryPath(path.dirname(file));
   let fd;
@@ -164,10 +171,7 @@ function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'servi
     let value;
     try { value = JSON.parse(fs.readFileSync(fd, 'utf8')); }
     catch { fail(`service receipt is missing or invalid: ${file}`); }
-    // The caller's home is real (assertRealDirectoryPath above); a receipt may name that same home through a link.
-    let recordedHome = value?.home;
-    if (typeof recordedHome === 'string' && recordedHome !== home) { try { recordedHome = fs.realpathSync(recordedHome); } catch { /* a missing path is not this home */ } }
-    if (!value || value.schema_version !== 1 || recordedHome !== home || !value.unit) fail(`${file} has an unsupported service receipt`);
+    if (!value || value.schema_version !== 1 || !sameHome(value?.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
     return value;
   } finally { fs.closeSync(fd); }
 }
@@ -846,7 +850,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
   const receipt = readReceipt(home);
   const pendingPath = pendingInstallPath(env, home);
   const pending = readPendingInstall(pendingPath);
-  if (receipt && (!receipt.unit || receipt.home !== home)) fail(`no Dalan service is installed for ${home}`);
+  if (receipt && (!receipt.unit || !sameHome(receipt.home, home))) fail(`no Dalan service is installed for ${home}`);
   const removed = [];
   let releasePending;
   if (pending && !receipt?.route_handle) {
