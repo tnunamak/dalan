@@ -458,7 +458,16 @@ test('M-145 A12 falsifier: a reported ref in Dalan\'s own branch namespace is re
   for(const ref of ['dalan/V1/abc','Dalan/v1/abc','refs/heads/DALAN/v1/abc','refs/heads/dalan/V1','dalan/req_12345678','refs/heads/dalan/req_12345678','DALAN/REQ_12345678','dalan/v1/'+'a'.repeat(40)])
     assert.throws(()=>parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),{code:'worker_published_reserved_ref'},ref);
   for(const ref of ['worker/helper/req_12345678','dalan-fix','fix/dalan/req_12345678','dalan/short'])
-    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`),[{kind:'branch',ref,url:null}],ref);
+    assert.deepEqual(parseWorkerPublished(`Branch: ${ref}\nPatch sealed.`,{repo:'owner/example',branch:ref}),[{kind:'branch',ref,url:null}],ref);
+});
+
+test('M-377 a worker may only report the repo and branch this job was told to push',()=>{
+  const allowed={repo:'owner/example',branch:'worker/helper/req_12345678'};
+  assert.equal(parseWorkerPublished('PR: https://github.com/Owner/Example/pull/3\nBranch: refs/heads/worker/helper/req_12345678\nDone.',allowed).length,2);
+  for(const report of ['Branch: worker/helper/other\nDone.','Branch: main\nDone.','PR: https://github.com/evil/example/pull/3\nDone.','PR: https://github.com/owner/other/pull/3\nDone.'])
+    assert.throws(()=>parseWorkerPublished(report,allowed),{code:'worker_published_invalid'},report);
+  assert.throws(()=>parseWorkerPublished('Branch: worker/helper/req_12345678\nDone.'),{code:'worker_published_invalid'});
+  assert.throws(()=>parseWorkerPublished('PR: https://github.com/owner/example/pull/3\nDone.',null),{code:'worker_published_invalid'});
 });
 
 function reportFinishFixture(t,id) {

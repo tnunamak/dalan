@@ -7355,11 +7355,13 @@ export class Store {
       const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
-    const a=this.db.prepare('SELECT status,cancelled_reason,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
+    const a=this.db.prepare('SELECT status,cancelled_reason,payload,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
     // v3 Amendment 12: a branch or pull request the worker reports. Only a job whose guidance let the worker push is read for one;
     // any other result is ordinary text, never refused or labelled. A ref in the reserved publisher namespace refuses the finish
     // before anything is stored, so the worker reports again without it. A cancelled job's finish is late evidence and is kept as is.
-    const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)?parseWorkerPublished(result):[];
+    const workerPublished=a.status!=='cancelled'&&a.execution_scope==='implementation'&&this.workerPushGuided(id)
+      ?parseWorkerPublished(result,{branch:this.workerPushAsk(id)?.guided_branch??null,
+        repo:JSON.parse(a.payload).inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo??null}):[];
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
