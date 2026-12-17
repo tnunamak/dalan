@@ -61,7 +61,7 @@ export function reduceW1FixtureDebt(s, command) {
     x.terminal?.kind!=='execution-unknown' ? 'terminal-not-unknown' :
     others.some(c=>c.seat===x.seat) ? 'seat-overlap' :
     !when(x.fencedAt) ? 'old-epoch-unfenced' :
-    !['none','reconciled'].includes(x.effects) || !when(x.effectsAt) || x.effectsAt<x.lastObservation ? 'effects-unreconciled' :
+    !['none','reconciled'].includes(x.effects) || !when(x.effectsAt) || x.effectsAt<x.lastObservation || x.effectsAt<x.fencedAt ? 'effects-unreconciled' :
     possiblyRunning+1>ceiling ? 'physical-ceiling' : null;
   const reason =
     x.accounting!=='charged' ? 'already-resolved' :
