@@ -67,6 +67,8 @@ const dirUrl = dir => new URL(`file://${dir}/`);
     assert.equal(gate.offered(worker, null), false, 'a job with no caller route is unpaired');
   }
   assert.equal(gate.offered('some-local-worker', null), true, 'a worker no route names is not under qualification');
+  for (const worker of ['constructor', 'toString', '__proto__'])
+    assert.equal(gate.offered(worker, TERMINAL), true, `prototype-named worker ${worker} no route names is not gated`);
   assert.equal(createSuccessorGate({ dir: dirUrl(recordsDir('gate-empty', {})) }).offered('dot', TERMINAL), false, 'committed records qualify nothing');
   assert.equal(createSuccessorGate({ dir: dirUrl(path.join(scratch, 'missing')) }).offered('dot', TERMINAL), false, 'unreadable records qualify nothing');
   assert.equal(createSuccessorGate({ dir: dirUrl(path.join(scratch, 'missing')), enabled: false }).offered('dot', null), true);

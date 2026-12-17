@@ -24,7 +24,7 @@ export function createSuccessorGate({dir, enabled = SUCCESSOR_NEEDS_QUALIFIED_RO
           qualified.set(record.route.route_id, REQUESTER_ROUTES.filter(partner => pairingQualified(record, partner).qualified));
     } catch (error) { loadError = String(error?.message ?? error); }
   }
-  const gated = worker => enabled && worker in routeOfWorker;
+  const gated = worker => enabled && Object.hasOwn(routeOfWorker, worker);
   const offered = (worker, requesterRoute) => !gated(worker) || (requesterRoute != null && !!qualified.get(routeOfWorker[worker])?.includes(requesterRoute));
   const announce = workers => log({kind: 'successor_gate', enabled,
     workers: Object.fromEntries([...workers].sort().map(w => [w, gated(w) ? (qualified.get(routeOfWorker[w]) ?? []) : 'ungated'])),
