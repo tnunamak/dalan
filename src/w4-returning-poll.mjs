@@ -131,8 +131,13 @@ export function createReturningPoll(store, options = {}) {
       const at = store.stamp();
       // M-462: clear stale findings for every claim this scan touched (offered or held) before recording the
       // current ones, so the owner read never shows a superseded code. Foreign tuples are untouched.
-      const clear = db.prepare('DELETE FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
-      for (const c of [...offered, ...findings]) clear.run(c.request_id, c.claim_id);
+      // A poll with nothing stale to clear writes nothing (the W1-off returning poll stays read-only).
+      const stale = db.prepare('SELECT 1 FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
+      const toClear = [...offered, ...findings].filter(c => stale.get(c.request_id, c.claim_id));
+      if (toClear.length) {
+        const clear = db.prepare('DELETE FROM returning_poll_findings WHERE request_id=? AND claim_id=?');
+        for (const c of toClear) clear.run(c.request_id, c.claim_id);
+      }
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
       const keep = new Set(offered.map(c => c.request_id));
       return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings };
