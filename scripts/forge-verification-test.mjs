@@ -53,6 +53,14 @@ test('labels never mix: forge text stays forge_ci, worker exits never count as c
   assert.equal(both.state, 'passed');
   assert.deepEqual(both.evidence.map(e => [e.label, e.state]), [['bridge_verified', 'passed'], ['forge_ci', 'failed'], ['worker_attested', 'reported']]);
 
+  const bridgePending = job({ report: { ...job().report, delegated_result: {
+    verification: { state: 'not_run', reason: 'verification_pending', checks: [] }
+  } } });
+  assert.equal(verificationEvidence(bridgePending).label, 'bridge_pending');
+  const pendingWithFailure = verificationEvidence(bridgePending, { forge: failedForge });
+  assert.equal(pendingWithFailure.label, 'forge_ci');
+  assert.equal(pendingWithFailure.state, 'failed');
+  assert.equal(pendingWithFailure.evidence[0].label, 'bridge_pending');
   // A forge reply can never produce bridge_verified, whatever it contains.
   for (const conclusion of ['success', 'failure', 'neutral', null]) {
     const seen = verificationEvidence(job(), { forge: forgeVerdict(forgeReply(NEW, [run(NEW, 'x', conclusion, conclusion ? 'completed' : 'queued')]), { publication: publication(), now: NOW }) });

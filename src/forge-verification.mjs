@@ -206,7 +206,7 @@ function bridgeEntry(verification) {
   const pending = verification.state === 'not_run' && verification.reason === 'verification_pending';
   if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
   const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
-  return { label: 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
+  return { label: pending ? 'bridge_pending' : 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
     checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
 }
 // What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
@@ -226,7 +226,9 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
   const verification = job?.report?.delegated_result?.verification ?? null;
   // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
-  const decisive = evidence.find(entry => entry.label === 'bridge_verified') ?? evidence.find(entry => entry.label === 'forge_ci');
+  const decisive = evidence.find(entry => entry.label === 'bridge_verified')
+    ?? evidence.find(entry => entry.label === 'forge_ci')
+    ?? evidence.find(entry => entry.label === 'bridge_pending');
   if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
   const reasons = [];
   if (!jobPatchSha256(job)) reasons.push('no_change_to_check');
