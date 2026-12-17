@@ -106,3 +106,12 @@ test('reconcile reads and confirms saved state using injected io', async t => {
   assert.equal(calls.filter(c => c.op === 'renameSync').length, 1);
   assert.equal(calls.filter(c => c.op === 'fsyncSync').length, 2);
 });
+
+test('reconcile reports an expired question as stale, not pending (M-210)', async t => {
+  const { receiptsDir, file } = fixture(t);
+  await prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
+  assert.deepEqual(await reconcile(job, questionId, {
+    receiptsDir, readQuestion: async () => ({ answer: null, park: { state: 'expired' } }),
+  }), { state: 'stale' });
+  assert.equal(readJournal(file, job, questionId).state, 'stale');
+});
