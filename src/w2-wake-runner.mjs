@@ -5,11 +5,11 @@
 import {createHash,createPrivateKey,generateKeyPairSync,randomBytes,sign as signBytes} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 
 const EXIT={ok:0,uncertain:2,refused:3,usage:64,internal:70};
 const IO_TIMEOUT_MS=30*1000, OWNER_TIMEOUT_MS=60*1000;
-const SUDO_HELPER='/usr/local/libexec/dalan-wake/resume-claude', OWNER_ACCOUNT='tnunamak';
+const SUDO_HELPER='/usr/local/libexec/dalan-wake/resume-claude';
 const STATE_FILE='installation.json';
 const HELD_STAGES=new Set(['host_accepted','turn_started','uncertain']);
 
@@ -78,11 +78,33 @@ function lineReader(stream) {
 const readLine=lineReader(process.stdin);
 const recv=()=>readLine(IO_TIMEOUT_MS);
 
+// --- owner account (v3:490: the owner turn runs in the owner's own account) ---------------------------------------------
+/** The account that ran this runner through sudo. sudo itself sets SUDO_USER/SUDO_UID from the authenticated invoker (the
+ *  caller cannot choose them), and the sudoers rule lets only the owner run the runner, so this is the one owner source a
+ *  caller cannot forge. The name must resolve to that uid in the system user database. */
+function sudoOwner() {
+  const name=process.env.SUDO_USER, uidText=process.env.SUDO_UID;
+  if(!/^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,255}$/.test(name??'')||!/^[0-9]{1,10}$/.test(uidText??'')) throw new Fail('owner_account_unknown',EXIT.refused);
+  const uid=Number(uidText);
+  if(uid===0) throw new Fail('owner_account_root',EXIT.refused);
+  const id=spawnSync('id',['-u','--',name],{encoding:'utf8',shell:false,stdio:['ignore','pipe','ignore'],timeout:IO_TIMEOUT_MS});
+  if(id.status!==0||id.stdout.trim()!==uidText) throw new Fail('owner_account_inconsistent',EXIT.refused);
+  return {owner_account:name,owner_uid:uid};
+}
+/** The account a sudo start runs the owner turn as: the one recorded at pair time, and only for that same invoker. A pairing
+ *  saved before owners were recorded takes it from sudo now and keeps it, so live installations survive the upgrade. */
+function ownerAccount(state,stateDir) {
+  const current=sudoOwner();
+  if(state.owner_account===undefined) { writeAtomic(stateDir,STATE_FILE,{...state,...current}); return current.owner_account; }
+  if(state.owner_account!==current.owner_account||state.owner_uid!==current.owner_uid) throw new Fail('owner_account_mismatch',EXIT.refused);
+  return state.owner_account;
+}
+
 // --- owner turn --------------------------------------------------------------------------------------------------------
-function runOwner(mode,{session,key,prompt}) {
+function runOwner(mode,{account,session,key,prompt}) {
   return new Promise(resolve=>{
     let command, args;
-    if(mode==='sudo') { command='sudo'; args=['-n','-u',OWNER_ACCOUNT,SUDO_HELPER,session,key,prompt]; }
+    if(mode==='sudo') { command='sudo'; args=['-n','-u',account,SUDO_HELPER,session,key,prompt]; }
     else {
       const cli=process.env.DALAN_RESUME_RUN_CLI;
       if(!cli) { resolve({delivered:false,why:'resume_cli_unset'}); return; }
@@ -109,6 +131,9 @@ function runOwner(mode,{session,key,prompt}) {
 async function pair(args,{stateDir}) {
   const harness=args.harness, isolation=args.isolation;
   if(!harness||!['isolated-account','same-uid'].includes(isolation)) throw new Fail('usage',EXIT.usage);
+  // An isolated installation runs owner turns through sudo as the owner, so it pairs only when sudo names that owner. A
+  // same-UID installation runs as the owner itself, without sudo, and records none.
+  const owner=isolation==='isolated-account'?sudoOwner():{};
   const {publicKey,privateKey}=generateKeyPairSync('ed25519');
   send({op:'pair_request',receipt_public_key_pem:publicKey.export({type:'spki',format:'pem'}).toString(),os_uid:process.getuid(),harness,isolation});
   const reply=await recv();
@@ -116,7 +141,7 @@ async function pair(args,{stateDir}) {
   if(reply.op!=='paired'||!reply.installation_id) throw new Fail('pair_refused',EXIT.refused,{reason:reply.reason??'unexpected_reply'});
   ensureDir(stateDir);
   writeAtomic(stateDir,STATE_FILE,{installation_id:reply.installation_id,incarnation:reply.incarnation,kid:reply.kid,
-    private_key_pem:privateKey.export({type:'pkcs8',format:'pem'}).toString(),harness,isolation});
+    private_key_pem:privateKey.export({type:'pkcs8',format:'pem'}).toString(),harness,isolation,...owner});
   return {out:{op:'done',installation_id:reply.installation_id,incarnation:reply.incarnation,kid:reply.kid},exit:EXIT.ok};
 }
 
@@ -131,6 +156,7 @@ async function start(args,{stateDir}) {
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)) throw new Fail('usage',EXIT.usage);
   const state=readState(stateDir);
   if(!state) throw new Fail('not_paired',EXIT.internal);
+  const account=args['owner-exec']==='sudo'?ownerAccount(state,stateDir):undefined;
   const common={installation_id:state.installation_id,incarnation:state.incarnation};
   send({op:'hello',...common,kid:state.kid,effect_key:key});
   const challenge=await recv();
@@ -160,7 +186,7 @@ async function start(args,{stateDir}) {
   };
   if(!accept.ok) return finish('preaccept_rejected',String(accept.reason??'rejected'),EXIT.refused);
   writeEffect(stateDir,key,{...base,stage:'host_accepted',acceptance_seq:accept.acceptance_seq});
-  const ran=await runOwner(args['owner-exec'],{session,key,prompt:args.prompt});
+  const ran=await runOwner(args['owner-exec'],{account,session,key,prompt:args.prompt});
   return finish(ran.delivered?'turn_started':'uncertain',ran.delivered?undefined:ran.why,ran.delivered?EXIT.ok:EXIT.uncertain);
 }
 
