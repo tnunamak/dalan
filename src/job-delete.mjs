@@ -45,6 +45,9 @@ export function removeJobBytesInTransaction(db,id) {
   db.prepare("UPDATE integration_candidates SET patch=X'' WHERE request_id=? AND patch IS NOT X''").run(id);
   // The JSON can contain owner-visible reason text and the private finish replay.
   db.prepare("UPDATE delegated_results SET fields='{}' WHERE request_id=?").run(id);
+  // The receipts body keeps input identities, the frozen plan and check hashes; the verification leg keeps its check results.
+  db.prepare("UPDATE delegated_result_receipts SET body='{}' WHERE request_id=?").run(id);
+  db.prepare("UPDATE delegated_result_obligations SET receipt=NULL WHERE request_id=? AND kind='verification'").run(id);
   return artifacts.map(row=>row.id);
 }
 

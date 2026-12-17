@@ -8,7 +8,7 @@
 // state, epoch and the witness it was written under.
 //
 // Rollback: an older Dalan does not register these functions, so a database with these triggers fails every claim write
-// in it. SUPPORTED_SCHEMA_VERSION was raised for that reason (schema 88): an older binary refuses a database above its
+// in it. SUPPORTED_SCHEMA_VERSION was raised for that reason (schema 88; the wave that rebuilt the W1 tables raised it again, to 89): an older binary refuses a database above its
 // own version, and the downgrade guard (scripts/downgrade-guard-test.mjs) covers it.
 //
 // Where the witness stops (v3-silent, stated so the amendment owner can rule on it): the witness is held by the Store's

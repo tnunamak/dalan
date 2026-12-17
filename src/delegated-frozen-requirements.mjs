@@ -91,12 +91,15 @@ export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
 }
 // pure: {publication?, base_ref?, base_advance}. `baseAdvance` is the owner's choice for this repository at this moment
 // (steward.json), or undefined when the owner chose nothing; then v3:595's displayed default applies.
-export function freezePublication(assignment,{baseAdvance}={}) {
+export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const publication=publicationIntent(assignment);
   const baseRef=pinnedBaseRef(assignment);
   const advance=baseAdvance??DEFAULT_BASE_ADVANCE;
   if(!BASE_ADVANCE.includes(advance)) throw refuse('invalid_base_advance','base_advance must be allow_same_ref, archive_only or refuse.');
-  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),base_advance:advance};
+  // M-509: admission accepted a branch or draft job on the strength of the owner's enrolled pr_base when the requester named none.
+  // That binding is frozen with the job, so changing steward.json later never turns an admitted job into a refusal at publication.
+  const ownerBase=baseRef===undefined&&(publication==='branch'||publication==='draft')&&typeof ownerPrBase==='string'&&validPrBase(ownerPrBase)?ownerPrBase:undefined;
+  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
 export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
@@ -233,6 +236,7 @@ export function publicFrozenRequirements(frozen, publication=null) {
   const parts={
     ...(intent!==undefined?{publication:intent}:{}),
     ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
+    ...(publication?.owner_pr_base!==undefined?{owner_pr_base:publication.owner_pr_base}:{}),
     ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),
   };
   if(!frozen&&!publication) return null;

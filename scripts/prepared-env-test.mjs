@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { runHostBudget } from '../src/host-budget.mjs';
-import { normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv, setupNetworkMissing } from '../src/prepared-env.mjs';
+import { fileIdentity, normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv, setupNetworkMissing } from '../src/prepared-env.mjs';
 
 // The prepared store refuses group- or world-writable parents, so the fixture lives in a private directory under the home directory.
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepared-env-test-'));
@@ -243,4 +243,43 @@ test('a live waiter retries a shared setup cancelled for the first job; cancelle
     preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheA }),
     preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheB })]);
   assert.equal(a.state, 'prepared'); assert.equal(b.state, 'prepared'); assert.equal(separate, 2);
+});
+
+// R-167: '.' and 'dir/' normalize to themselves but are directories: an entry that loads must also run.
+test('R-167: setup inputs that name a directory do not load', () => {
+  for (const bad of ['.', 'dir/', 'a/b/']) assert.throws(() => normalizeSetup({ argv: ['x'], inputs: [bad] }), /setup.inputs/, bad);
+  assert.deepEqual(normalizeSetup({ argv: ['x'], inputs: ['dir/file'] }).inputs, ['dir/file']);
+});
+
+// R-168: a quiet binary is hashed once and the identity reused; one the bridge cannot read is identified by its stat fields.
+test('R-168: a quiet toolchain binary is hashed once, and an unreadable one is still identified', () => {
+  const bin = path.join(home, 'identity-cache-tool'); fs.mkdirSync(bin);
+  const file = path.join(bin, 'cache-tool'), later = Date.now() + 3600_000; // an hour on: the file is long quiet
+  fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const reads = [], realRead = fs.readFileSync;
+  fs.readFileSync = (target, ...rest) => { if (target === file) reads.push(target); return realRead(target, ...rest); };
+  try {
+    const first = fileIdentity('cache-tool', file, later);
+    assert.deepEqual(fileIdentity('cache-tool', file, later), first);
+    assert.equal(reads.length, 1, 'the second look read no bytes');
+    // Same size, same mtime, different bytes: ctime moved, so the cached hash is not served.
+    const { mtime } = fs.statSync(file);
+    fs.writeFileSync(file, '#!/bin/sh\nexit 1\n'); fs.utimesSync(file, mtime, mtime);
+    assert.notEqual(fileIdentity('cache-tool', file, later).sha256, first.sha256);
+    assert.equal(reads.length, 2);
+    // A file changed in the last moments is never cached: a second write in the same clock tick could share its ctime.
+    const fresh = path.join(bin, 'fresh-tool'); fs.writeFileSync(fresh, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.readFileSync = (target, ...rest) => { if (target === fresh) reads.push(target); return realRead(target, ...rest); };
+    const before = reads.length;
+    fileIdentity('fresh-tool', fresh, Date.now()); fileIdentity('fresh-tool', fresh, Date.now());
+    assert.equal(reads.length - before, 2, 'a file changed in the last moments is read each time');
+  } finally { fs.readFileSync = realRead; }
+  // Unreadable by the bridge (mode 0111): identified by stat, not an EACCES out of resolveToolchain.
+  const hidden = path.join(bin, 'prepared-env-hidden-test');
+  fs.writeFileSync(hidden, '#!/bin/sh\nexit 0\n', { mode: 0o111 });
+  if (process.getuid() !== 0) {
+    const identity = resolveToolchain(['prepared-env-hidden-test'], { env: { PATH: bin } }).identity[0];
+    assert.equal(identity.sha256, null);
+    assert.ok(Number.isFinite(identity.ctime_ms) && identity.ino > 0);
+  }
 });

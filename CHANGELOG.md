@@ -4,6 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- The bridge database moves from schema 88 to 89 on first start, because this release rebuilds some of its tables. Dalan saves a copy first (`bridge.db.pre-v88-…bak`), and 0.9.86 and earlier refuse to open the upgraded database. To go back, run `dalan restore` with that copy.
 - Restore now also refuses when the file that says which backup record is newest has been deleted together with the newest record itself: records written since that file was introduced say so, and a folder holding any of them without the file is refused instead of letting an older backup look latest. Folders written by 0.9.83, before either existed, still restore as before, and a fresh `dalan backup` repairs a folder whose head file was deleted.
 
 - Restore now refuses an older copy when the newest backup record has been deleted or hidden from the witness folder: a signed head record names the latest checkpoint, and a missing tail is refused as `restore_witness_tail_missing` (archive-only) instead of letting the previous checkpoint look newest. Witness folders written by 0.9.83, which have no head record, still restore as before and gain one on the next backup.

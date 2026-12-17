@@ -39,6 +39,19 @@ try {
 
   c = detect({ 'Cargo.toml': '[workspace]\nmembers = ["crates/*", "tools/cli"]\n', 'crates/a/Cargo.toml': '', 'crates/b/Cargo.toml': '', 'tools/cli/Cargo.toml': '' });
   assert.deepEqual(c.inputs, ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/b/Cargo.toml', 'tools/cli/Cargo.toml'], 'cargo workspace member manifests are inputs');
+  // R-151: more than 16 setup inputs refuse the detection; no lock file or member manifest is dropped silently.
+  const members = Array.from({ length: 30 }, (_, i) => `crates/m${String(i).padStart(2, '0')}`);
+  c = detect({ 'Cargo.toml': `[workspace]\nmembers = ["crates/*"]\n`, 'Cargo.lock': '', ...Object.fromEntries(members.map(m => [`${m}/Cargo.toml`, ''])) });
+  assert.equal(c.refused.reason, 'too_many_setup_inputs');
+  assert.equal(c.setup, null);
+  assert.deepEqual(c.inputs, []);
+  c = detect({ 'Cargo.toml': `[workspace]\nmembers = ["crates/*"]\n`, 'Cargo.lock': '', ...Object.fromEntries(members.slice(0, 14).map(m => [`${m}/Cargo.toml`, ''])) });
+  assert.equal(c.refused, undefined, '16 inputs still fit');
+  assert.equal(c.inputs.length, 16);
+  assert.ok(c.inputs.includes('Cargo.lock'));
+  const poms = Array.from({ length: 20 }, (_, i) => `m${i}`);
+  c = detect({ 'pom.xml': `<project><modules>${poms.map(m => `<module>${m}</module>`).join('')}</modules></project>`, ...Object.fromEntries(poms.map(m => [`${m}/pom.xml`, '<project/>'])) });
+  assert.equal(c.refused.reason, 'too_many_setup_inputs', 'a maven tree with more than 16 poms is refused, not cut');
   c = detect({ 'pom.xml': '<project><modules><module>api</module><module>web</module></modules></project>', 'api/pom.xml': '<project><modules><module>inner</module></modules></project>', 'api/inner/pom.xml': '', 'web/pom.xml': '' });
   assert.deepEqual(c.inputs, ['pom.xml', 'api/pom.xml', 'api/inner/pom.xml', 'web/pom.xml'], 'maven module poms are inputs');
   c = detect({ 'build.gradle': '', gradlew: '' });

@@ -38,7 +38,7 @@ export function tenantPartitionsUnbuiltError(tenants, details = {}) {
   return Object.assign(new Error(JSON.stringify({
     error: TENANT_PARTITIONS_UNBUILT,
     message: `This bridge has ${count} enrolled tenants. Hard tenant partitions are not built in this release, so no new seat is granted until only one tenant is enrolled. Held work is not affected.`,
-    enrolled_tenants: count, tenants, fix: 'remove the extra tenant enrollment, or wait for the release that builds tenant partitions',
+    enrolled_tenants: count, tenants, fix: 'no Dalan command removes an enrolled tenant: wait for the release that builds tenant partitions, or restore a database copy from before the second tenant was recorded (dalan restore --list)',
     ...details,
   })), { code: TENANT_PARTITIONS_UNBUILT });
 }

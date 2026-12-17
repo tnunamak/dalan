@@ -95,7 +95,7 @@ import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
-import { settleVerificationWithoutRun } from './delegated-results-store.mjs';
+import { settleVerificationWithoutRun, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { readW5Admission } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
@@ -288,7 +288,7 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
-  readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home)},
+  readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true})},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
@@ -3134,7 +3134,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // The owner asks for an owner job with the operator key or with this home's owner proof: a signed CLI or MCP stdio entry
       // header, or an owner token derived from the home secret. Anyone else asks as the requester of its own job.
       const workerPushWanted=parseWorkerPushAsk(body.worker_push);
-      const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerPresented(body.assignment.request_id,owner,body.subagent_id);
+      const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
       const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
         stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
@@ -3435,7 +3435,7 @@ const adminServer=http.createServer(async(req,res)=>{
         // A caller that proves this home's owner credentials for this exact ID (the
         // derivation a lane of this owner would have used to submit it) may learn
         // that no such job exists, so a lost submit reply can be resubmitted safely.
-        if(url.searchParams.get('peek')==='1'&&store.homeOwnerPresented(requestId,req.headers['x-owner-capability'],url.searchParams.get('subagent_id')??undefined))
+        if(url.searchParams.get('peek')==='1'&&store.homeOwnerPresented(requestId,req.headers['x-owner-capability']))
           throw Object.assign(new Error(`no job "${requestId}" in this bridge home`),{code:'unknown_request'});
         throw ownerAccessError('assignment not found');
       }
@@ -3995,7 +3995,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
-      return json(res,200,store.deleteJob(requestId,req.headers['x-owner-capability']));
+      // Read before the delete blanks the stored result: the candidate directory is named only there.
+      const candidate=workspace?readPrivateMaterializedCandidate(store.db,requestId):null;
+      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability']);
+      if(candidate&&!deleted.replayed) workspace.removeDeletedCandidate(requestId,candidate);
+      return json(res,200,deleted);
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);

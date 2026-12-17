@@ -247,7 +247,13 @@ test('A12-2 push guidance names a branch outside the publisher namespace and sti
   assert.equal(pushes(text),true,'an owner job that asked, on an allowed repository, with the setting on');
   assert.ok(text.includes(`named worker/helper/${id} `));
   assert.match(text,/You still return the sealed patch/);
-  assert.match(text,/open a draft pull request against the repository's default branch/,'the PR base is pinned, not chosen by the brief');
+  // R-154: a job that names no base branch opens the pull request against the default branch only when its pinned base commit is on it.
+  assert.match(text,/only if that base commit is on the repository's default branch/,'the PR base is pinned, not chosen by the brief');
+  assert.match(text,/open no pull request, push the branch alone/);
+  // A job whose input names the branch it was made on opens the pull request against that branch, whatever the brief says.
+  const onRelease=implementationGuidance('x',{execution_scope:'implementation',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),base_ref:'release/1.2'}]},{workerPush:{branch:'worker/helper/z'}});
+  assert.match(onRelease,/open a draft pull request against the branch release\/1\.2, the branch this job's base commit was taken from/);
+  assert.doesNotMatch(onRelease,/default branch/);
   assert.doesNotMatch(text,/base branch the brief names/);
   assert.match(text,/sealed patch is required/);
   assert.equal(workerPushBranch('helper',id),`worker/helper/${id}`);
@@ -433,7 +439,7 @@ test('M-090 A12-3a the owner asks for worker push from dalan submit and dalan_su
   // The bridge classifies the asker with that proof, not only the operator key.
   const server=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
   assert.match(server,/workerPushAsker\(operatorPresented,homeOwnerPresented\)/);
-  assert.match(server,/const homeOwnerPresented=resolveRequesterRoute\(\{headers:req\.headers,body,secret:readOwnerSecret\(store\.ownerSecretFile\)\}\)!==ROUTE_UNLABELLED\|\|store\.homeOwnerPresented\(/);
+  assert.match(server,/const homeOwnerPresented=resolveRequesterRoute\(\{headers:req\.headers,body,secret:readOwnerSecret\(store\.ownerSecretFile\)\}\)!==ROUTE_UNLABELLED\|\|store\.homeOwnerSubmitting\(/);
 });
 
 test('M-144 A12-2 a requester job gets push guidance only from the relationship worker-push grant, not the W3 publish grant',async t=>{

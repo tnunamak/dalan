@@ -639,6 +639,26 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
   } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries'], ['path', 'PATH']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
 });
 
+test('a single-package pnpm repository with no pnpm-workspace.yaml prepares; the job changed nothing', real, async () => {
+  const dir = path.join(root, 'repo-single'), home = path.join(root, 'single-home');
+  fs.mkdirSync(path.join(home, '.dalan'), { recursive: true, mode: 0o700 }); fs.chmodSync(home, 0o700);
+  put(dir, 'package.json', { name: 'solo', version: '1.0.0', private: true, packageManager: `pnpm@${pnpmVersion}`, dependencies: { 'tiny-a': '1.0.0' } });
+  const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--registry', registryUrl, '--store-dir', path.join(root, 'lock-store')], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...fixtureEnv, CI: 'true', npm_config_userconfig: emptyRc } });
+  if (lock.status !== 0) throw new Error(lock.stderr || lock.stdout);
+  assert.equal(fs.existsSync(path.join(dir, 'pnpm-workspace.yaml')), false);
+  const git = (...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+  git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const baseSha = git('rev-parse', 'HEAD');
+  const { Workspace } = await import('../src/workspace.mjs');
+  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries };
+  Object.assign(process.env, { HOME: home, pnpm_config_registry: registryUrl, pnpm_config_fetch_retries: '0' });
+  try {
+    // Before the fix this threw dependencies_changed_by_job: pnpm-workspace.yaml differs from the base commit.
+    assert.equal(await Workspace.prototype.prepareDependencies.call({}, dir, baseSha), 'prepared');
+    assert.equal(resolvePreparedPnpm(dir, { cacheDir: path.join(home, '.dalan', 'prepared-node-modules'), env: offlineEnv() }).kind, 'pnpm');
+  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
+});
+
 // ---- prune ----
 function fakeStore(name, ages, now) {
   const base = cacheOf(name), entries = [];

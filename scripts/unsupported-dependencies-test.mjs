@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'unsupported-deps-'));
 process.env.HOME = home;
-const { unsupportedDependencies } = await import('../src/prepared-node-modules.mjs');
+const { unsupportedDependencies, resolvePreparedNodeModules } = await import('../src/prepared-node-modules.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
 
 // Which manifests and locks the host can never prepare, so run_check is not offered for them.
@@ -21,6 +21,12 @@ assert.match(unsupportedDependencies(pkg(), '{not json'), /not valid JSON/, 'an 
 assert.match(unsupportedDependencies('null', lock()), /not valid JSON/, 'a non-object manifest is unsupported, not supported');
 assert.match(unsupportedDependencies('[]', lock()), /not valid JSON/, 'an array manifest is unsupported, not supported');
 assert.match(unsupportedDependencies(pkg(), 'null'), /not valid JSON/, 'a non-object lock is unsupported, not supported');
+// R-155: preparation refuses the same bytes with the same code claim and get report, not a different one.
+const badDir = fs.mkdtempSync(path.join(home, 'bad-json-'));
+fs.writeFileSync(path.join(badDir, 'package.json'), '{not json'); fs.writeFileSync(path.join(badDir, 'package-lock.json'), lock());
+assert.throws(() => resolvePreparedNodeModules(badDir, { cacheDir: path.join(home, 'cache') }), { code: 'dependencies_unsupported', message: /manifest or lock is not valid JSON/ });
+fs.writeFileSync(path.join(badDir, 'package.json'), 'null');
+assert.throws(() => resolvePreparedNodeModules(badDir, { cacheDir: path.join(home, 'cache') }), { code: 'dependencies_unsupported' });
 assert.match(unsupportedDependencies(pkg({ workspaces: ['packages/*'] }), lock()), reason, 'workspaces');
 assert.match(unsupportedDependencies(pkg(), lock({ 'node_modules/p': { resolved: 'packages/p', link: true } })), reason, 'linked package');
 assert.match(unsupportedDependencies(pkg(), lock({ 'packages/p': { version: '1.0.0' } })), reason, 'a package outside node_modules');

@@ -58,7 +58,7 @@ async function midMigrationFailure(name, file, seed) {
     assert.deepEqual(snapshot(db), baseline, 'failed migration must roll back every migration schema, attribution and version write (only the bootstrap tables and indexes may remain)');
     db.exec('DROP TABLE worker_calls_v35'); db.close(); db = null;
     current = new Store(file);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,89);
     assert.equal(current.get(payload.request_id).claim.claim_id, claim.claim_id);
     assert.equal(current.get(payload.request_id).assignment.brief, payload.brief);
     assert.doesNotThrow(() => current.progress(payload.request_id, claim.claim_id, 'continued after retry', 'subject'));
@@ -91,7 +91,7 @@ try {
     assert.equal(fixture.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='connection_id'").get(), undefined,
       'schema-34 fixture must not retain the schema-61 connection column');
     fixture.migrate();
-    assert.equal(fixture.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(fixture.db.prepare('PRAGMA user_version').get().user_version,89);
     assert.ok(fixture.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='connection_id'").get(),
       'migration 61 recreates the connection column');
   } finally { fixture.db.close(); }

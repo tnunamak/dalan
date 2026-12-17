@@ -236,9 +236,10 @@ export function enrollTenant(store,pool,tenant,capC,expectedGeneration,actor) {
   return configure(store,pool,expectedGeneration,actor,'enroll_tenant',(next,current)=>{
     const row=next.tenants.find(t=>t.tenant===tenant);
     if(row) { row.cap_c=capC; return; }
-    if(current.enrolled_tenants!==W1_ENROLLED_TENANTS||current.tenants.length!==W1_ENROLLED_TENANTS) throw new Error('w1 enrolled tenant count does not match its record');
     const caps=[...next.tenants.map(t=>t.cap_c),capC];
-    const reasons=[...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
+    // A recorded count that disagrees with the rows (it can only be written outside the Store) is the same typed refusal, with its own reason.
+    const reasons=[...(current.enrolled_tenants!==W1_ENROLLED_TENANTS||current.tenants.length!==W1_ENROLLED_TENANTS?['tenant_count_record_mismatch']:[]),
+      ...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
       ...(caps.every(c=>c!==null)&&caps.reduce((sum,c)=>sum+c,0)>current.cap_k?['tenant_caps_exceed_k']:[]),
       'tenant_fairness_domain_not_in_chooser','two_principal_approval_not_enforced'];
     throw refusal('tenant_enrollment_refused',`Pool ${pool} has one enrolled tenant; a second tenant is refused until every rule that partitions it is in force.`,

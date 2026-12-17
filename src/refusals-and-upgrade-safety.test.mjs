@@ -174,6 +174,21 @@ test('opening an older database copies it first; a current or new one makes no c
   fs.rmSync(dir, { recursive: true });
 });
 
+test('R-135: a database already at schema 88 is copied before this wave rebuilds its tables, and an older binary refuses it', () => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  new Store(file, { allowDefaultHomeMigration: true }).db.close();
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA user_version=88');
+  db.close();
+  const upgraded = new Store(file, { allowDefaultHomeMigration: true });
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 89);
+  upgraded.db.close();
+  const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
+  assert.equal(copies.length, 1);
+  assert.match(copies[0], /^bridge\.db\.pre-v88-\d{8}T\d{6}Z\.bak$/);
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('restore-check warns when the archive schema differs from this install', () => {
   const dir = tmp(), data = path.join(dir, 'data'), config = path.join(dir, 'config');
   fs.mkdirSync(data); fs.mkdirSync(config);

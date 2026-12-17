@@ -177,6 +177,19 @@ try {
   pass('with one tenant K is the only cap; a second tenant is refused as tenant_enrollment_refused with its reasons named');
 
   {
+    // R-139: a recorded count that disagrees with the rows is a typed refusal, not a plain Error.
+    const s=open('tenant-count');
+    s.setPoolCap('dot',3,pool(s).generation,'operator');
+    s.withPoolWitness(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1 WHERE pool='dot'"));
+    const generation=pool(s).generation;
+    assert.throws(()=>s.enrollTenant('dot','second',1,generation,'operator'),error=>error?.code==='tenant_enrollment_refused'&&JSON.parse(error.message).reasons.includes('tenant_count_record_mismatch'));
+    submit(s,'c1');
+    assert.throws(()=>s.claim('c1','dot','subject_a',CAP),error=>error?.code==='tenant_partitions_unbuilt'&&/no Dalan command removes an enrolled tenant/.test(JSON.parse(error.message).fix));
+    s.db.close();
+  }
+  pass('a recorded tenant count that disagrees with the rows is a typed refusal, and the grant refusal names a fix that exists');
+
+  {
     const s=open('conjunctive');
     submit(s,'k1','k2');
     const capped=open('conjunctive-max',{limits:{...limits,workerMaxClaims:{dot:1}}});

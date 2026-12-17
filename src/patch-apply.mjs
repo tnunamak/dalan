@@ -17,7 +17,7 @@ import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
 export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
@@ -408,8 +408,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // W3-11: the pull request base is the branch the requester named at submit (frozen with the job). --base (prBase) is the owner's
       // override on the CLI only; the steward's pr_base is the default for a job that names none. M-048 (v3:577): never the repository's
       // default branch, which can change between two runs: with no named base there is no binding, so the patch stays a patch.
-      const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
-      const effectiveBase=prBase??jobBase??defaultPrBase;
+      const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
       if(!effectiveBase) return refused(result,decision,'publication_binding_unavailable');
       // W3.3: the route is read again at the dispatch cut and must still be the one the job started on.
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
