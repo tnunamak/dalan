@@ -9,7 +9,7 @@
 // - `history_digest` (version 1, written since 0.9.83): assignments (id, payload hash, creation time, whether cancelled), claims and reports (receipt id,
 //   outcome), and the W4 settlement decisions: every settled or fault-isolated obligation and every admitted one (v3 W4.2, Amendment 2
 //   `RestoreResurrectsSettledRow`). It stays because its columns survive schema upgrades and older checkpoints and `dalan service update` use it.
-// - `fact_digest` (version 2): the full rows of every table in bridge.db except the named caches and counters in NOT_FACTS, so a revocation, a
+// - `fact_digest` (version 2, and version 3 without bridge_state): the full rows of every table in bridge.db except the named caches and counters in NOT_FACTS, so a revocation, a
 //   decision, a deletion tombstone, an effect or publication record, an owner receipt or a report's text committed after the copy is seen (Amendment 2
 //   item 5, Amendment 11 item 3). checkRestore compares the live database with the copy over it whatever the checkpoint's version.
 // Neither covers as.sqlite (grants and revocations of the built-in authorization server) or files outside bridge.db; the docs say so.
@@ -29,14 +29,29 @@ const KEEP = 200;
 // It is enough to refuse a stale or foreign copy but not to survive losing the disk.
 const IN_HOME = '.local/share/dalan-witness';
 const passwdHome = () => { try { return path.resolve(os.userInfo().homedir); } catch { return null; } };
-export function witnessRootFor(home) {
+// Only a writer asks for `adopt`: reading a witness (a refusal message, a restore plan) never moves, copies or renames checkpoint folders, so a
+// dry run changes nothing and two processes never race on the move. A reader finds checkpoints that are not adopted yet where they still are.
+export function witnessRootFor(home, { adopt = false } = {}) {
   const chosen = readEnv('DALAN_WITNESS_DIR');
   if (chosen) return chosen;
-  const resolved = path.resolve(home);
-  if (resolved === passwdHome() || path.dirname(resolved) === resolved) return path.join(resolved, IN_HOME);
-  const root = path.join(path.dirname(resolved), 'dalan-witness');
-  adoptInHomeCheckpoints(resolved, root);
-  return root;
+  const resolved = path.resolve(home), inHome = path.join(resolved, IN_HOME);
+  if (resolved === passwdHome() || path.dirname(resolved) === resolved) return inHome;
+  const parent = path.dirname(resolved), root = path.join(parent, 'dalan-witness');
+  // A folder beside a home the owner cannot write to, or in a folder every account can write to (homes straight under /tmp would all share one),
+  // is no custody: such a home keeps the in-home folder, which `witnessInsideHome` reports.
+  if (!usableWitnessParent(parent, root)) return inHome;
+  if (adopt) { adoptInHomeCheckpoints(resolved, root); return root; }
+  return hasUnadoptedCheckpoints(inHome, root) ? inHome : root;
+}
+function usableWitnessParent(parent, root) {
+  try {
+    if (fs.statSync(parent).mode & 0o002) return false;
+    fs.accessSync(fs.existsSync(root) ? root : parent, fs.constants.W_OK);
+    return true;
+  } catch { return false; }
+}
+function hasUnadoptedCheckpoints(old, root) {
+  try { return fs.readdirSync(old).some(id => /^[0-9a-f]{16}$/.test(id) && !fs.existsSync(path.join(root, id))); } catch { return false; }
 }
 // Checkpoints that an earlier Dalan wrote inside the home move to the default folder the first time it is used, so an existing backup stays restorable.
 // A home whose subfolder already exists there keeps that one; a move that fails leaves the old folder in place (its copies are then archive-only).
@@ -63,7 +78,11 @@ const TABLES = [
   ['reports', ['receipt_id', 'request_id', 'outcome'], 'receipt_id'],
   ['settlement_envelopes', ['seq', 'kind', 'obligation_id', 'state', 'outcome'], 'seq', "state<>'open' OR due_source='admission'"],
 ];
-export const DIGEST_VERSION = 2;
+export const DIGEST_VERSION = 3;
+// Version 3 also leaves out bridge_state, the bridge's own key-value store for retry and growth timers, observation records, scan results and cursors:
+// it is rewritten on timers with no accepted fact, so a restore of a copy taken a minute ago was refused as "work committed since". A copy is still
+// compared with a version 2 checkpoint over the version 2 digest (`fact_digest_v2`), so checkpoints written before this version keep working.
+const NOT_FACTS_V3 = new Set(['bridge_state']);
 // Version 2 leaves out only tables that hold no accepted fact: SQLite's own tables, virtual tables and their shadow tables (derived indexes), and the
 // caches, counters, cursors, heartbeats and leases below, which the bridge rewrites while it runs or opens without anyone deciding anything. Changing
 // this list changes what version 2 means: add a new version instead.
@@ -99,7 +118,7 @@ function factShape(db) {
 // compared, because an upgrade adds tables and columns (see checkRestore).
 function factDigest(db, shape) {
   const present = new Set(db.prepare("PRAGMA table_list").all().filter(row => row.schema === 'main' && row.type === 'table').map(row => row.name));
-  const hash = createHash('sha256'), tables = {};
+  const hash = createHash('sha256'), hashV2 = createHash('sha256'), tables = {};
   for (const [table, columns] of Object.entries(shape)) {
     const one = createHash('sha256');
     one.update(`${table}\x1e${columns.join('\x1f')}\x1e`);
@@ -111,9 +130,10 @@ function factDigest(db, shape) {
       for (const row of statement.iterate()) { for (const value of Array.isArray(row) ? row : Object.values(row)) feedValue(one, value); one.update('\n'); }
     }
     tables[table] = one.digest('hex');
-    hash.update(`${table}:${tables[table]}\n`);
+    hashV2.update(`${table}:${tables[table]}\n`);
+    if (!NOT_FACTS_V3.has(table)) hash.update(`${table}:${tables[table]}\n`);
   }
-  return { digest: hash.digest('hex'), tables };
+  return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), tables };
 }
 
 // What a database file holds, read without changing it. `history_digest` (version 1) changes if any row it covers is added, removed or changed;
@@ -134,7 +154,7 @@ export function historyState(file, { shape = null } = {}) {
     }
     const factShapeUsed = shape ?? factShape(db), facts = factDigest(db, factShapeUsed);
     return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex'),
-      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_tables: facts.tables, fact_shape: factShapeUsed };
+      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_tables: facts.tables, fact_shape: factShapeUsed };
   } finally { db.close(); }
 }
 
@@ -147,10 +167,10 @@ export function issuerGeneration(configRoot) {
 // The witness root for a database file opened without one (a Store with no `upgradeSnapshot`, a backup or restore called without `witnessRoot`):
 // the same root as witnessRootFor for the bridge home that holds it, so every writer and `dalan restore` use one folder. A database in a home's data
 // folder (<home>/.local/share/dalan or dot-bridge) belongs to that home; any other database file's folder counts as its home.
-export function defaultWitnessRoot(dbFile) {
+export function defaultWitnessRoot(dbFile, options) {
   const dir = path.dirname(path.resolve(dbFile)), share = path.dirname(dir);
   const inHome = ['dalan', 'dot-bridge'].includes(path.basename(dir)) && path.basename(share) === 'share' && path.basename(path.dirname(share)) === '.local';
-  return witnessRootFor(inHome ? path.dirname(path.dirname(share)) : dir);
+  return witnessRootFor(inHome ? path.dirname(path.dirname(share)) : dir, options);
 }
 export const homeIdOf = dbFile => createHash('sha256').update(path.join(fs.realpathSync(path.dirname(path.resolve(dbFile))), path.basename(dbFile))).digest('hex').slice(0, 16);
 
@@ -298,7 +318,7 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   const witness = latestWitness(witnessRoot, homeId);
   const version = witness.digest_version ?? 1;
   if (witness.issuer_generation !== issuer) throw unverifiedRestore('restore_issuer_mismatch', `this home's issuer key generation is ${issuer ?? 'none'}, but the checkpoint was taken at ${witness.issuer_generation ?? 'none'}. A copy from another issuer generation cannot carry the old authority forward. Nothing was changed.`);
-  if (candidate.history_digest !== witness.history_digest || (version >= 2 && candidate.fact_digest !== witness.fact_digest)) {
+  if (candidate.history_digest !== witness.history_digest || (version >= 2 && (version >= 3 ? candidate.fact_digest : candidate.fact_digest_v2 ?? candidate.fact_digest) !== witness.fact_digest)) {
     throw unverifiedRestore('restore_witness_mismatch', `this copy is not the state the newest checkpoint (generation ${witness.witness_generation}, ${witness.at}) recorded: it holds ${candidate.high_water.assignments} jobs and the checkpoint ${witness.high_water.assignments}. A stale or foreign copy is archive-only, never the current database. Nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`.`);
   }
   if (!live) {
@@ -308,7 +328,7 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports, ${live.high_water.settlement_envelopes ?? 0} settlement records now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports}, ${witness.high_water.settlement_envelopes ?? 0} in the copy). Going back would discard accepted rows or bring back settled ones, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   if (typeof live.fact_digest !== 'string' || live.fact_digest !== candidate.fact_digest) {
-    const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => live.fact_tables?.[table] !== candidate.fact_tables[table]);
+    const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => !NOT_FACTS_V3.has(table) && live.fact_tables?.[table] !== candidate.fact_tables[table]);
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds records that differ from this copy${changed.length ? ` (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? `, and ${changed.length - 8} more` : ''})` : ''}: decisions, revocations, deletions, effects or results were committed after it was made. Going back would discard them or bring back what was revoked or deleted, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   return witness;

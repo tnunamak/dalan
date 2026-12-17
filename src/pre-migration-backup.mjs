@@ -75,7 +75,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
-    writeWitness(witnessRoot ?? defaultWitnessRoot(filename), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
+    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });

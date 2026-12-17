@@ -12,7 +12,7 @@ import { gitEnv } from '../src/git-env.mjs';
 import { verifyMaterializedCandidate } from '../src/delegated-candidate-verifier.mjs';
 import { createFirstPartyBuildCache } from '../src/delegated-build-output-cache.mjs';
 import { FINISH_MATERIALIZATION, SEALED_PATCH_MAX_BYTES, materializeDelegatedCandidate, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from '../src/delegated-materialized-candidate.mjs';
-import { readPrivateMaterializedCandidate } from '../src/delegated-results-store.mjs';
+import { readPrivateMaterializedCandidate, verificationObligationState } from '../src/delegated-results-store.mjs';
 import { freezeRequirements, isCheckStillPermitted, readFrozenRequirements, recordFrozenRequirements, verificationLaunchRefusal } from '../src/delegated-frozen-requirements.mjs';
 import { normalizeCheck } from '../src/projects.mjs';
 import { scheduleCommittedVerification } from '../src/delegated-verification-followup.mjs';
@@ -236,7 +236,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
   f.store.db.exec('DROP TABLE delegated_result_receipts; ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=79;');
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
     assert.deepEqual(snap(store),before);
     assert.equal(receipts(store,id),undefined);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
@@ -371,7 +371,7 @@ test('materialization accepts a sealed patch above the old 16 MiB limit and refu
     {candidate:null,reason:'sealed_patch_invalid'});
 });
 
-for(const scenario of ['exact','unappliable','changed','planned-pass','planned-withdrawn','planned-mutated']) {
+for(const scenario of ['exact','unappliable','changed','planned-pass','planned-withdrawn','planned-mutated','deleted']) {
   test(`finish stores the candidate result atomically (${scenario})`,async t=>{
     const {root,request,expectedTree,workerWorkspace}=materializationFixture(t);
     const {store}=fixture(t), id='materialized-finish';
@@ -408,13 +408,26 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
     assert.equal(done.receipt_id,report_id);
     assert.equal(report.delegated_result.verification.state,'not_run');
     assert.equal(projected.materialized_path,undefined,'public report does not disclose private local directories');
-    if(scenario==='exact'||scenario.startsWith('planned-')) {
+    if(scenario==='exact'||scenario==='deleted'||scenario.startsWith('planned-')) {
       assert.equal(projected.state,'materialized');
       assert.equal(projected.git_tree,expectedTree);
       assert.equal(projected.tree_digest,prepared.candidate.tree_digest);
       const saved=readPrivateMaterializedCandidate(store.db,id);
       assert.equal(saved.artifact_id,ready.artifact_id);
       assert.equal(saved.materialized_path,prepared.candidate.materialized_path);
+      if(scenario==='deleted') {
+        // R-133: the owner's delete takes the receipts body and the materialized copy of the job's source tree with it.
+        const body=()=>store.db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(report_id).body;
+        assert.notEqual(body(),'{}');
+        assert.ok(existsSync(saved.materialized_path));
+        store.deleteJob(id,'fixture-owner');
+        assert.equal(body(),'{}');
+        assert.equal(readPrivateMaterializedCandidate(store.db,id),null,'the stored result no longer names the directory');
+        assert.equal(Workspace.prototype.removeDeletedCandidate.call({verificationInFlight:new Set([id])},id,saved,root),false,'a running check keeps its copy for the sweep');
+        assert.equal(Workspace.prototype.removeDeletedCandidate.call({},id,saved,root),true);
+        assert.equal(existsSync(saved.materialized_path),false,'the copy of the source tree is gone with the job');
+        return;
+      }
       const obligation=()=>store.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(report_id);
       const current=scenario==='planned-withdrawn'?{}:ownerConfig;
       const frozen=readFrozenRequirements(store.db,id);
@@ -446,7 +459,12 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
         assert.equal(obligation().state,passed?'done':scenario==='planned-withdrawn'?'refused':'indeterminate');
         const leg=JSON.parse(obligation().receipt);
         assert.equal(leg.verification.state,passed?'passed':'not_run');
-        assert.equal(savedResult.verification.state,'not_run','intake verification is not rewritten');
+        assert.equal(JSON.parse(store.db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(report_id).fields).verification.state,
+          'not_run','intake verification is not rewritten');
+        // What a reader sees is the settled leg over the intake record (v3:48): passed reads passed and publication finds the receipts.
+        assert.equal(savedResult.verification.state,leg.verification.state);
+        assert.equal(savedResult.verification.reason,leg.verification.reason);
+        assert.deepEqual(savedResult.receipts.e5_check_runs,leg.receipts);
         assert.equal(calls,scenario==='planned-withdrawn'?0:1);
         assert.equal(leg.receipts.length,calls);
         if(calls) {
@@ -588,7 +606,8 @@ test('a frozen job with no candidate to check settles at intake as typed not_run
     const result=store.get(id).report.delegated_result;
     assert.deepEqual([result.verification.state,result.verification.reason],['not_run',expected],shape);
     const obligation=result.obligations.find(o=>o.kind==='verification');
-    assert.deepEqual([obligation?.state,obligation?.receipt],['failed',{state:'not_run',reason:expected}],shape);
+    // R-136: an unrun check is not a failed one; intake maps it as the owner check's follow-up does.
+    assert.deepEqual([obligation?.state,obligation?.receipt],['refused',{state:'not_run',reason:expected}],shape);
     assert.equal(store.verificationSettling(id),false,shape);
   });
 });
@@ -810,4 +829,16 @@ test('the result receipt names its input identities: repository pins and the sel
     {repositories:[{github_repo:'o/r',base_sha:sha}],selected_context:'none'});
   assert.equal(delegatedInputs(JSON.stringify({inputs:[],brief:'no inputs'})),'none');
   assert.equal(delegatedInputs('{not json'),'none');
+});
+
+test('R-136: intake and the owner check follow-up map a not-run leg to one obligation state',()=>{
+  const leg=(state,reason,checks=[])=>({state,reason,checks,acceptance:[]});
+  assert.equal(verificationObligationState(leg('passed',null)),'done');
+  assert.equal(verificationObligationState(leg('failed','check_failed')),'failed');
+  assert.equal(verificationObligationState(leg('not_run','permission_withdrawn')),'refused');
+  assert.equal(verificationObligationState(leg('not_run','required_checks_not_run',[{reason:'owner_plan_invalid'}])),'refused');
+  assert.equal(verificationObligationState(leg('not_run','candidate_changed')),'indeterminate');
+  assert.equal(verificationObligationState(leg('not_run','host_busy')),'unresolved','a later run may settle it');
+  assert.equal(verificationObligationState(leg('not_run','no_change_to_check'),{terminal:true}),'refused','nothing can settle it later');
+  assert.equal(verificationObligationState(leg('not_run','no_change_to_check')),'unresolved');
 });

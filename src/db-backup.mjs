@@ -87,7 +87,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   }
   // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
   let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
+  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
   catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
   return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
@@ -129,7 +129,7 @@ export function schemaRefusalFix(dbFile, supported) {
     // would send the owner to a dead end.
     const dir = path.dirname(path.resolve(dbFile)), share = path.dirname(dir);
     const inHome = ['dalan', 'dot-bridge'].includes(path.basename(dir)) && path.basename(share) === 'share' && path.basename(path.dirname(share)) === '.local';
-    const issuer = issuerGeneration(inHome ? path.join(path.dirname(path.dirname(path.dirname(share))), '.config', 'dalan') : null);
+    const issuer = issuerGeneration(inHome ? path.join(path.dirname(path.dirname(share)), '.config', 'dalan') : null);
     for (const copy of copies) {
       let stage = null;
       try {

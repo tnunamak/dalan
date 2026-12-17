@@ -17,7 +17,7 @@ import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
 export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
@@ -393,8 +393,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     // override on the CLI only; the steward's pr_base is the default for a job that names none. M-048 (v3:577): never the repository's
     // default branch, which can change between two runs: with no named base there is no binding, so the patch stays a patch.
     // Judged for a preview and an unapproved decision too (R-003), so the owner sees this blocker before approving, not after.
-    const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
-    const effectiveBase=prBase??jobBase??defaultPrBase;
+    const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
     if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.

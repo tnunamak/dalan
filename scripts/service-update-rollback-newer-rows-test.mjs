@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { updateService, recoverService, serviceStatus } from '../src/service-update.mjs';
+import { updateService, recoverService, serviceStatus, snapshotMarker } from '../src/service-update.mjs';
 import { isServiceHomeEntry } from '../src/service.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-rollback-rows-'));
@@ -132,12 +132,13 @@ for (const [name, change, expectRows] of [
   });
 }
 
-test('a rollback is refused when the saved copy of the database cannot be read but a live database exists', async () => {
+// The saved copy is overwritten after the update sealed it, so the snapshot's integrity check refuses the restore before any history is read.
+test('a rollback is refused when the saved copy of the database was changed after it was sealed', async () => {
   const f = fixture();
   const seams = { ...f.seams, controlService: async (_r, action) => {
     if (action === 'restart') { fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.local', 'share', 'dalan', 'bridge.db'), 'not a database'); throw new Error('candidate restart failed'); }
   } };
-  await assert.rejects(updateService({ home: f.home }, seams), /rollback_past_new_commit: the update could not be undone because the copy of your data saved before it cannot be read/);
+  await assert.rejects(updateService({ home: f.home }, seams), /rollback failed: transaction snapshot integrity check failed; refusing to restore service state/);
   assert.deepEqual(rows(f.dbFile), ['job-1:h1']);
 });
 
@@ -163,7 +164,7 @@ test('recovery at service start takes the same decision as the live rollback', a
   fs.mkdirSync(snapshot, { recursive: true });
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
   const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
   fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
   const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
@@ -238,7 +239,7 @@ test('recovery at service start moves the install record to the selected release
   fs.mkdirSync(snapshot, { recursive: true });
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
   const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
   fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
   const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));

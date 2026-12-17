@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
+import { publicationBase } from '../src/publication-binding.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
@@ -154,7 +155,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'checkReceiptProblem', 'w4DisclosureGate',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -177,7 +178,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => ({ dir: '/fixture-publisher', covers: () => true }),
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, checkReceiptProblem, w4DisclosureGate,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({

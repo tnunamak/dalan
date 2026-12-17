@@ -193,10 +193,11 @@ function snapshot(home, txn) {
       roots[item] = true; copyTree(src, path.join(target, item));
     } else roots[item] = false;
   }
-  const entries = snapshotInventory(target, roots);
-  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots, entries }));
+  atomic(path.join(target, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(target, roots)));
   const ready = path.join(txn, 'snapshot'); fs.rmSync(ready, { recursive: true, force: true }); fs.renameSync(target, ready); return ready;
 }
+/** The integrity marker of a finished snapshot: every entry under the copied roots, read now. Tests build interrupted updates with it. */
+export const snapshotMarker = (root, roots) => ({ complete: true, version: 1, roots, entries: snapshotInventory(root, roots) });
 function validateSnapshot(tx) {
   const root = tx.snapshot;
   let marker;
@@ -336,6 +337,17 @@ function readJournal(home) {
 // Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
 // `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. When the live database cannot be
 // inspected, nothing proves what a rollback would discard.
+// Reading the saved copy must leave the sealed snapshot as it was: SQLite opens a WAL-mode file, even read-only, by creating its -shm and
+// -wal files beside it, which the snapshot's integrity check then sees as changed contents. Remove only the sidecar files this read created.
+function savedHistoryState(saved) {
+  const sidecars = ['-wal', '-shm'].map(suffix => saved + suffix).filter(file => !fs.existsSync(file));
+  try { return historyState(saved); }
+  finally {
+    for (const file of sidecars) {
+      try { if (file.endsWith('-shm') || fs.statSync(file).size === 0) fs.rmSync(file, { force: true }); } catch { /* not created */ }
+    }
+  }
+}
 function refuseRollbackPastNewRows(home, tx) {
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
@@ -349,7 +361,7 @@ function refuseRollbackPastNewRows(home, tx) {
   let now;
   try { now = historyState(live); } catch { throw cannotVerify(); }
   let before = null;
-  if (fs.existsSync(saved)) { try { before = historyState(saved); } catch { before = undefined; } }
+  if (fs.existsSync(saved)) { try { before = savedHistoryState(saved); } catch { before = undefined; } }
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before && before.history_digest === now.history_digest) return;
   if (before === null && rows(now) === 0) return;
@@ -406,7 +418,7 @@ function restoreFiles(home, tx) {
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
-  const witness = witnessRootFor(home), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
+  const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const real = target => {
     const rest = []; let at = path.resolve(target);

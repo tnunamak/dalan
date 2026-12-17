@@ -74,6 +74,7 @@ export function planEnable({ repo, dir, checkId = 'default', argv, setup, inputs
   if (!checkIdOk(checkId)) throw refuse('invalid_check', 'a check ID is letters, digits, period, dash or underscore, up to 64 characters');
   const detected = argv && !dir ? null : detect({ repo, dir });
   if (!argv && !detected) throw refuse('no_default_check', 'no known test setup found in the repository root; pass --argv JSON (and --setup JSON) to name the command');
+  if (!argv && detected.refused) throw refuse(detected.refused.reason, detected.refused.message);
   const base = argv ? null : detected;
   const setupArgv = setup ? (Array.isArray(setup) ? setup : setup.argv) : base?.setup?.argv;
   const setupInputs = inputs ?? (setup && !Array.isArray(setup) ? setup.inputs : undefined) ?? (argv ? detected?.inputs : base?.inputs) ?? [];
@@ -235,7 +236,7 @@ export function hostChecksStep({ platform = process.platform, home = os.homedir(
     // environment says nothing about the service's, so it never counts as "on" here.
     const stored = fs.existsSync(dropIn) && /^Environment=(?:"DALAN_HOST_CHECKS=1"|DALAN_HOST_CHECKS=1(?:\s|$))/m.test(fs.readFileSync(dropIn, 'utf8'));
     return { state: stored ? 'on' : 'needs_environment', wrote: null, restart: null,
-      message: stored ? `DALAN_HOST_CHECKS=1 is set in the stored service drop-in (${dropIn})` : 'no installed Dalan service found for this home: set DALAN_HOST_CHECKS=1 in the environment that starts the bridge, then restart it' };
+      message: stored ? `DALAN_HOST_CHECKS=1 is set in the stored service drop-in (${dropIn}); no ${unit}.service is installed in ${unitDir} yet, so it takes effect only once that service is installed and (re)started` : 'no installed Dalan service found for this home: set DALAN_HOST_CHECKS=1 in the environment that starts the bridge, then restart it' };
   }
   const toolPath = trustedToolPath(env.PATH ?? '');
   const wanted = `[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n${toolPath ? `Environment=DALAN_TOOL_PATH=${toolPath}\n` : ''}`;

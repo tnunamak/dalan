@@ -103,7 +103,9 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const baseRef=pinnedBaseRef(assignment)??owned;
   const advance=baseAdvance??DEFAULT_BASE_ADVANCE;
   if(!BASE_ADVANCE.includes(advance)) throw refuse('invalid_base_advance','base_advance must be allow_same_ref, archive_only or refuse.');
-  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),base_advance:advance};
+  // M-509 (R-143): when the target came from the owner's binding, not the requester, the record also says so (owner_pr_base).
+  const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
+  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
 export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
@@ -248,6 +250,7 @@ export function publicFrozenRequirements(frozen, publication=null, planUnavailab
   const parts={
     ...(intent!==undefined?{publication:intent}:{}),
     ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
+    ...(publication?.owner_pr_base!==undefined?{owner_pr_base:publication.owner_pr_base}:{}),
     ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),
   };
   if(!frozen&&!publication&&!unavailable) return null;

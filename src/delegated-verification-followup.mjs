@@ -1,4 +1,4 @@
-import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
+import { readPrivateMaterializedCandidate, verificationObligationState } from './delegated-results-store.mjs';
 import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs';
 
 // The frozen owner requirements are deliberately not commonly persisted on
@@ -89,17 +89,8 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
             JSON.stringify({state:'not_run',reason,verification:leg,receipts}),now(),reportId,requestId,operationId).changes;
         return settled?{verification:leg,receipts}:null;
       }
-      // A busy/unavailable host is not a failed worker: map by state, then reason.
-      const reasons=[verification.reason,...verification.checks,...verification.acceptance]
-        .map(entry=>typeof entry==='string'?entry:entry?.reason).filter(Boolean);
-      const refused=new Set(['permission_withdrawn','verification_permission_changed','check_not_allowlisted',
-        'host_execution_not_admitted','owner_plan_not_recorded','owner_plan_empty','owner_requirements_invalid',
-        'owner_plan_invalid','owner_verification_sensitive_paths_present','sensitive_policy_unavailable']);
-      const indeterminate=new Set(['host_stop_unverified','candidate_changed','candidate_digest_unavailable',
-        'host_execution_input_mismatch','candidate_identity_not_recorded']);
-      const disposition=verification.state==='passed'?'done':verification.state==='failed'?'failed'
-        :reasons.some(reason=>refused.has(reason))?'refused'
-        :reasons.some(reason=>indeterminate.has(reason))?'indeterminate':'unresolved';
+      // A busy/unavailable host is not a failed worker: map by state, then reason (one mapping with intake).
+      const disposition=verificationObligationState(verification);
       // Settle as a separately keyed leg record on the obligation row. The
       // intake fields/receipts are not rewritten, and a missing receipts row
       // (old reports) cannot roll the settlement back.

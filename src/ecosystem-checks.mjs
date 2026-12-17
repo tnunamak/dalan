@@ -24,8 +24,11 @@ const result = (ecosystem, argv, setupArgv, inputs, note) => {
     const rel = safeRel(argv0);
     if (rel && !declared.includes(rel)) declared.push(rel);
   }
-  const capped = declared.slice(0, MAX_INPUTS);
-  return { ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs: capped } : null, inputs: capped, note };
+  // Never drop an input silently: a lock file or member manifest left out of the list is one whose edits would reuse a stale prepared environment.
+  if (declared.length > MAX_INPUTS)
+    return { ecosystem, argv, setup: null, inputs: [], note,
+      refused: { reason: 'too_many_setup_inputs', message: `the ${ecosystem} setup reads ${declared.length} files, and an owner check names at most ${MAX_INPUTS}; pass --argv JSON, --setup JSON and --inputs for the files that matter` } };
+  return { ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs: declared } : null, inputs: declared, note };
 };
 
 // Expand one workspace-member pattern (literal path or single-segment * / ? globs) to
@@ -68,7 +71,7 @@ function cargoMemberManifests(dir) {
 function mavenModulePoms(dir) {
   const poms = [];
   const visit = rel => {
-    if (poms.includes(rel) || poms.length >= MAX_INPUTS || !isFile(dir, rel)) return;
+    if (poms.includes(rel) || poms.length > MAX_INPUTS || !isFile(dir, rel)) return;
     poms.push(rel);
     const base = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel);
     for (const match of text(dir, rel).matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
@@ -142,7 +145,7 @@ function dotnet(dir) {
   const projects = rootFiles(dir).filter(n => /\.(?:sln|csproj)$/.test(n) && isFile(dir, n)).sort();
   if (!projects.length) return null;
   return result('dotnet', ['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'],
-    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])].slice(0, 16),
+    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])],
     isFile(dir, 'packages.lock.json') ? 'setup restores over the network from packages.lock.json; the check itself runs with --no-restore'
       : 'no packages.lock.json, so dotnet restore is not pinned to exact package versions; enable RestorePackagesWithLockFile to pin them');
 }
@@ -151,7 +154,8 @@ const make = dir => /^test:/m.test(text(dir, 'Makefile')) ? result('make', ['mak
 
 const DETECTORS = [node, python, cargo, golang, maven, gradle, bundler, dotnet, make];
 
-// `{ecosystem, argv, setup|null, inputs, note}` for the first ecosystem the checkout's root files show, or null.
+// `{ecosystem, argv, setup|null, inputs, note}` for the first ecosystem the checkout's root files show, or null. A detection whose setup
+// would need more than MAX_INPUTS input files carries `refused: {reason, message}` instead of a cut list.
 export function defaultOwnerCheck(dir) {
   for (const detect of DETECTORS) { const found = detect(dir); if (found) return found; }
   return null;

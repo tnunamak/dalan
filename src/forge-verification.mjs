@@ -159,6 +159,10 @@ const FIXES = {
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
     'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly',
     'owner_requirements_invalid', 'verifier_unavailable', 'candidate_digest_unavailable'].map(reason => [reason, hostCouldNotRun(reason)])),
+  // The sealed patch could not be turned into a tree to check (v3 Amendment 3 item 4): nothing ran, and it is not a test failure.
+  patch_does_not_apply: ['The sealed patch does not apply to the job\'s base commit, so the owner check had no changed tree to run on; this is not a test failure. Read the report with dalan get {id}.', publish],
+  ...Object.fromEntries(['candidate_materialization_failed', 'sealed_patch_unavailable', 'sealed_patch_invalid', 'candidate_root_not_private', 'candidate_checkout_unavailable',
+    'candidate_base_unavailable', 'candidate_tree_unavailable'].map(reason => [reason, ['Dalan could not build the changed tree from the sealed patch (' + reason + '), so the owner check did not run for this result; this is not a test failure. Read the report with dalan get {id}.', publish]])),
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],

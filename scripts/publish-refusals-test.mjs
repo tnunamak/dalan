@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements, requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
+import { publicationBase } from '../src/publication-binding.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -52,6 +53,19 @@ import { testLedger } from './lib/test-ledger.mjs';
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
     assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);
   }
+  // R-143: the owner binding that admitted the job is frozen with it, so a later steward.json change cannot refuse it at publication.
+  for (const publication of ['branch', 'draft']) {
+    const frozen = freezePublication(job({ publication }), { ownerPrBase: 'release' });
+    assert.equal(frozen.owner_pr_base, 'release', publication);
+    const shown = publicFrozenRequirements(admit(job({ publication })), frozen);
+    assert.equal(publicationBase({ frozen: shown, defaultPrBase: null }), 'release', 'the owner removed pr_base after admission; the job still has its target');
+    assert.equal(publicationBase({ frozen: shown, defaultPrBase: 'main' }), 'release', 'and a changed one does not move it');
+    assert.equal(publicationBase({ prBase: 'hotfix', frozen: shown, defaultPrBase: 'main' }), 'hotfix', '--base stays the owner override');
+  }
+  assert.equal(Object.hasOwn(freezePublication(job({ publication: 'patch_only' }), { ownerPrBase: 'release' }), 'owner_pr_base'), false);
+  assert.equal(Object.hasOwn(freezePublication({ ...job({ publication: 'branch' }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'release' }), 'owner_pr_base'), false, 'a requester-named base needs no owner binding');
+  assert.equal(publicationBase({ frozen: { pr_base: 'main', owner_pr_base: 'release' } }), 'main');
+  assert.equal(publicationBase({ frozen: null, defaultPrBase: 'main' }), 'main', 'a job admitted before the freeze keeps reading the steward');
   for (const extra of [{ publication: 'patch_only' }, {}]) assert.equal(requirePublicationTarget(job(extra)), undefined);
   // R-027: a plan_unavailable marker is shown with its reason, as a record or as the reader's separate reason; a plan is unchanged.
   assert.deepEqual(publicFrozenRequirements({ repo, plan_unavailable: 'owner_plan_invalid' }), { plan_unavailable: 'owner_plan_invalid' });

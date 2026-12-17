@@ -7,7 +7,7 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
@@ -69,7 +69,7 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   const oldReceipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   const txDir = path.join(f.home, 'update-backup'), snapshot = path.join(txDir, 'snapshot');
   fs.mkdirSync(snapshot, { recursive: true }); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': false } }));
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': false })));
   if (receiptCommitted) fs.writeFileSync(receiptFile, JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }), { mode: 0o600 });
   if (config === 'missing') fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
   if (config === 'partial') {

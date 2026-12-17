@@ -21,8 +21,9 @@ export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
 
 // The one rule for setup inputs. The owner-config reader (projects.mjs) uses it too, so an entry that loads also runs.
 // Each input is a distinct, already-normalized relative path inside the repository that cannot be read as an option.
+// '.' and 'dir/' normalize to themselves but name a directory, never a file setup can read, so they do not load.
 const setupInput = name => typeof name === 'string' && name !== '' && !name.includes('\0') && !name.includes('\\') && !name.startsWith('/') &&
-  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '.' && name !== '..' && !name.startsWith('../');
+  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../') && name !== '.' && !name.endsWith('/');
 export const setupInputsOk = inputs => Array.isArray(inputs) && inputs.length > 0 && inputs.length <= 16 && inputs.every(setupInput) && new Set(inputs).size === inputs.length;
 
 export function normalizeSetup(setup) {
@@ -63,9 +64,26 @@ function unwrap(name, file, cwd, env) {
   return found && path.isAbsolute(found) && executable(found) ? fs.realpathSync(found) : null;
 }
 
-const fileIdentity = (name, real) => {
-  const bytes = fs.readFileSync(real);
-  return { name, path: real, size: bytes.length, sha256: hash(bytes) };
+// A toolchain binary is hashed once per (path, size, mtime, ctime, inode): resolveToolchain runs on every check, and node or git is tens of
+// megabytes. ctime moves on every write and utimes cannot set it, so a same-size, same-mtime edit still changes the key; and, as git does for
+// "racily clean" files, nothing changed in the last RACY_MS is cached, because a second write within the clock's granularity could share its ctime.
+// One the bridge can run but not read (mode 0111) is identified by those stat fields instead of failing the check.
+const IDENTITY_CACHE_MAX = 64, RACY_MS = 2000;
+const identityCache = new Map();
+export const fileIdentity = (name, real, now = Date.now()) => {
+  const st = fs.statSync(real), stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`, hit = identityCache.get(real);
+  if (hit?.stamp === stamp) { identityCache.delete(real); identityCache.set(real, hit); return { name, ...hit.identity }; }
+  let identity;
+  try { identity = { path: real, size: st.size, sha256: hash(fs.readFileSync(real)) }; }
+  catch (error) {
+    if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+    identity = { path: real, size: st.size, sha256: null, mtime_ms: st.mtimeMs, ctime_ms: st.ctimeMs, ino: st.ino };
+  }
+  if (now - Math.max(st.mtimeMs, st.ctimeMs) > RACY_MS) {
+    identityCache.set(real, { stamp, identity });
+    if (identityCache.size > IDENTITY_CACHE_MAX) identityCache.delete(identityCache.keys().next().value);
+  }
+  return { name, ...identity };
 };
 // The operating system release: a system upgrade replaces the interpreters a prepared environment links to.
 let osRelease;

@@ -1038,6 +1038,12 @@ export class Workspace {
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
   }
+  // The owner deleted the job: its materialized candidate, a copy of the job's source tree, goes with the other bytes. A candidate whose
+  // check or build is still running is left for the orphan sweep, which no longer protects it once the result is gone.
+  removeDeletedCandidate(requestId,candidate,candidatesRoot=materializedCandidates) {
+    if(this.materializationInFlight?.has(requestId)||this.verificationInFlight?.has(requestId)) return false;
+    try { return removeDelegatedCandidate(candidatesRoot,candidate); } catch { return false; }
+  }
   sweepMaterializedOrphans() {
     const building=this.materializingCandidateNames??=new Set();
     return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
@@ -1678,7 +1684,8 @@ export class Workspace {
       return {available_checks:[],available_check_runnable:{},available_checks_error:'invalid check metadata',...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'invalid check metadata'}:{})};
     }
   }
-  // The reason this repository's manifest and lockfile cannot be prepared on the host, or null. Best effort: unreadable input is not a reason.
+  // The reason this repository's manifest and lockfile cannot be prepared on the host, or null. A missing or unreadable file is not a reason, but
+  // bytes that are not valid JSON are: preparation refuses them with the same code (dependencies_unsupported).
   // claim and get pass no checkout, so this reads the pinned base: a worker's later edit of the lockfile is not seen here, and run_check
   // (which prepares only a lockfile identical to the base) still refuses it with its own error.
   dependenciesUnsupported(assignment,dir,worker='dot') {
@@ -2315,7 +2322,7 @@ export class Workspace {
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
+    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'))&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';

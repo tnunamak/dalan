@@ -32,11 +32,11 @@ export function serviceCommands(bridgeHome, realHome = os.userInfo().homedir) {
 }
 
 // Returns { result, plain }: plain text for people, an object for --json.
-export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = witnessRootFor(bridgeHome) }) {
+export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = null }) {
   if (command === 'backup') {
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out'] });
     if (opts.positional.length) throw new Error(usage.backup);
-    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot, configRoot });
+    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome, { adopt: true }), configRoot });
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${witnessRoot} (generation ${copy.witness_generation}); a restore needs it.`;
     return json ? { result: { ...copy, note }, plain: false }
       : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}`, plain: true };
@@ -53,7 +53,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
   const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
-  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot });
+  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome) });
   const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
   if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };
   if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };

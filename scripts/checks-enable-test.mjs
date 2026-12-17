@@ -87,6 +87,10 @@ try {
   // Refusals.
   assert.throws(() => planEnable({ repo: 'o/none' }), /checkout_needed: pass --dir PATH_TO_A_CLONE/);
   assert.throws(() => planEnable({ repo: 'o/r', dir: home + '/missing' }), /checkout_needed/);
+  const wide = fs.mkdtempSync(path.join(home, 'wide-'));
+  fs.writeFileSync(path.join(wide, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\n');
+  for (let i = 0; i < 30; i++) { fs.mkdirSync(path.join(wide, 'crates', `m${i}`), { recursive: true }); fs.writeFileSync(path.join(wide, 'crates', `m${i}`, 'Cargo.toml'), ''); }
+  assert.throws(() => planEnable({ repo: 'o/wide', dir: wide }), error => error.code === 'too_many_setup_inputs' && /pass --argv JSON/.test(error.message));
   assert.throws(() => planEnable({ repo: 'o/empty', dir: fs.mkdtempSync(path.join(home, 'empty-')) }), /no_default_check/);
   assert.throws(() => planEnable({ repo: 'bad', dir: clone }), /invalid_repo/);
   assert.throws(() => planEnable({ repo: 'o/r', argv: ['x'], setup: { argv: ['x'], inputs: ['/abs'] } }), /invalid_check/);
@@ -219,6 +223,7 @@ try {
   const stored = hostChecksStep({ platform: 'linux', home, unitDir: bareUnits, env: {}, prerequisites: () => null });
   assert.equal(stored.state, 'on');
   assert.match(stored.message, /stored/);
+  assert.match(stored.message, /takes effect only once that service is installed/, 'R-152: a drop-in with no installed unit is not presented as active');
 
   // M-489: a mirror file past the 8 MiB git-show buffer is refused, not staged truncated for detection.
   const bigSrc = path.join(home, 'big-src');

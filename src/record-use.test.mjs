@@ -74,3 +74,12 @@ test('M-281: a handle token alone does not prove an arbitrary request id', t => 
   // Id-bound derivations still prove this exact id (lost-submit recovery).
   assert.equal(store.homeOwnerPresented('some_other_job', ownerToken(secret, 'some_other_job')), true);
 });
+
+test('R-134: a submit accepts the explicit handle derivation as the owner asking; the existence peek does not', t => {
+  const { store } = fixture(t);
+  const handleToken = ownerToken(secret, 'ordinary-stdio-work:' + handle);
+  assert.equal(store.homeOwnerSubmitting('fresh_job', handleToken, handle), true);
+  assert.equal(store.homeOwnerSubmitting('fresh_job', handleToken, undefined), false, 'no handle named, no handle derivation');
+  assert.equal(store.homeOwnerSubmitting('fresh_job', ownerToken(secret, 'ordinary-stdio-work:other'), handle), false);
+  assert.equal(store.homeOwnerPresented('fresh_job', handleToken, handle), false);
+});

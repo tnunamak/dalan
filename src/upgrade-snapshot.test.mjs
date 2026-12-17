@@ -174,7 +174,7 @@ test('the version 2 digest covers every table but the named caches, full rows in
   const dir = tmp(), file = path.join(dir, 'bridge.db'), db = database(file);
   factTables(db);
   const base = historyState(file);
-  assert.equal(base.digest_version, 2);
+  assert.equal(base.digest_version, 3);
   for (const [change, undo] of [
     ["UPDATE relationships SET ended_at='2026-12-16T00:00:00Z'", "UPDATE relationships SET ended_at=NULL"],
     ["UPDATE relationships SET publish_grant=NULL", `UPDATE relationships SET publish_grant='{"repos":["a/b"]}'`],
@@ -220,7 +220,7 @@ test('a restore is refused when the live database holds a fact the copy lacks, a
   db.exec('UPDATE relationships SET ended_at=NULL');
   // A version 2 checkpoint of the same copy.
   writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'v2' });
-  assert.equal(latestWitness(root, home).digest_version, 2);
+  assert.equal(latestWitness(root, home).digest_version, 3);
   assert.equal(check(liveOver())().witness_generation, 2);
   db.exec("INSERT INTO decisions VALUES (1,'a','applied')");
   assert.throws(check(liveOver()), refused('decisions'));
@@ -259,4 +259,74 @@ test('every writer and restore use one default witness folder, beside the bridge
     for (const [name, value] of [['DALAN_WITNESS_DIR', saved.dalan], ['DOT_BRIDGE_WITNESS_DIR', saved.legacy]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     fs.rmSync(dir, { recursive: true });
   }
+});
+
+test('R-140: a home whose parent folder cannot hold a private witness keeps the in-home folder', () => {
+  const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
+  delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
+  const dir = tmp();
+  try {
+    const open = path.join(dir, 'open'), shared = path.join(dir, 'shared'), locked = path.join(dir, 'locked');
+    for (const parent of [open, shared, locked]) fs.mkdirSync(path.join(parent, 'home'), { recursive: true });
+    fs.chmodSync(open, 0o755); fs.chmodSync(shared, 0o777); fs.chmodSync(locked, 0o555);
+    assert.equal(witnessRootFor(path.join(open, 'home')), path.join(open, 'dalan-witness'));
+    for (const parent of [shared, locked]) {
+      const home = path.join(parent, 'home'), root = witnessRootFor(home);
+      assert.equal(root, path.join(home, '.local/share/dalan-witness'), parent);
+      assert.equal(witnessInsideHome(root, home), true, 'and it says so');
+    }
+  } finally {
+    fs.chmodSync(path.join(dir, 'locked'), 0o755);
+    for (const [name, value] of [['DALAN_WITNESS_DIR', saved.dalan], ['DOT_BRIDGE_WITNESS_DIR', saved.legacy]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test('R-141: reading the witness folder never moves checkpoints; only a writer adopts them', () => {
+  const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
+  delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
+  const dir = tmp(), home = path.join(dir, 'bridge-home'), id = 'ab'.repeat(8);
+  try {
+    const old = path.join(home, '.local/share/dalan-witness', id);
+    fs.mkdirSync(old, { recursive: true }); fs.writeFileSync(path.join(old, 'checkpoint-0000000001.json'), '{}');
+    const beside = path.join(dir, 'dalan-witness');
+    assert.equal(witnessRootFor(home), path.join(home, '.local/share/dalan-witness'), 'a reader looks where the checkpoints still are');
+    assert.equal(defaultWitnessRoot(path.join(home, '.local/share/dalan/bridge.db')), path.join(home, '.local/share/dalan-witness'));
+    assert.ok(fs.existsSync(old), 'a read moved nothing');
+    assert.equal(fs.existsSync(beside), false, 'and created nothing');
+    assert.equal(witnessRootFor(home, { adopt: true }), beside);
+    assert.ok(fs.existsSync(path.join(beside, id, 'checkpoint-0000000001.json')), 'a writer adopts them');
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(witnessRootFor(home), beside, 'after adoption a reader finds them beside the home');
+  } finally {
+    for (const [name, value] of [['DALAN_WITNESS_DIR', saved.dalan], ['DOT_BRIDGE_WITNESS_DIR', saved.legacy]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test('R-142: bridge_state timers are not accepted facts; a version 2 checkpoint still verifies its copy', () => {
+  const dir = tmp(), file = path.join(dir, 'data', 'bridge.db'), copyFile = path.join(dir, 'copy.db'), root = path.join(dir, 'witness');
+  fs.mkdirSync(path.dirname(file));
+  const db = database(file), home = homeIdOf(file);
+  factTables(db);
+  db.exec("CREATE TABLE bridge_state (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID; INSERT INTO bridge_state VALUES ('legacy_stranded_alert_retry:a','1')");
+  db.prepare('VACUUM INTO ?').run(copyFile);
+  const candidate = historyState(copyFile);
+  const liveOver = () => historyState(file, { shape: candidate.fact_shape });
+  const check = () => checkRestore({ witnessRoot: root, homeId: home, candidate, issuer: 'g1', live: liveOver() });
+  writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'v3' });
+  // One alert tick later: nothing was decided, so the restore of the copy taken a moment ago still goes ahead.
+  db.exec("UPDATE bridge_state SET value='2'; INSERT INTO bridge_state VALUES ('dispatch_deadline_round_observations:v1','[]')");
+  assert.equal(check().witness_generation, 1);
+  db.exec("INSERT INTO decisions VALUES (1,'a','applied')");
+  assert.throws(check, error => error.reason === 'rollback_past_new_commit' && error.message.includes('decisions') && !error.message.includes('bridge_state'));
+  db.exec('DELETE FROM decisions');
+  // A checkpoint written before version 3 digested bridge_state too: its copy still matches it.
+  const { fact_digest_v2 } = candidate;
+  const old = path.join(dir, 'witness-v2');
+  writeWitness(old, home, { kind: 'backup', state: { ...candidate, digest_version: 2, fact_digest: fact_digest_v2 }, issuer: 'g1', copy: 'v2' });
+  assert.equal(latestWitness(old, home).digest_version, 2);
+  assert.equal(checkRestore({ witnessRoot: old, homeId: home, candidate, issuer: 'g1', live: liveOver() }).witness_generation, 1);
+  db.close();
+  fs.rmSync(dir, { recursive: true });
 });

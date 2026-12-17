@@ -70,3 +70,10 @@ export function bindingMismatch(stored, fresh) {
     ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
 }
+
+// The pull request base of a publication (W3-11, M-048, M-509): the owner's --base, else the branch the requester named, else the owner's
+// binding frozen at admission, else the steward's current default. Never the repository's default branch.
+export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
+  const valid=value=>typeof value==='string'&&validPrBase(value)?value:null;
+  return prBase??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??defaultPrBase;
+}

@@ -449,3 +449,24 @@ test('schema refusal fix witness-checks the copy before recommending restore',t=
   fs.rmSync(live); make(live,2,['a']);
   assert.match(schemaRefusalFix(live,1),/dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak/);
 });
+
+// R-132: a home's issuer key lives in <home>/.config/dalan, not above the home, so a copy witnessed under that issuer is still recommended.
+test('schema refusal fix reads the issuer key from the home config folder',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-fix-home-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const home=path.join(dir,'home'), data=path.join(home,'.local/share/dalan'), config=path.join(home,'.config/dalan');
+  fs.mkdirSync(data,{recursive:true}); fs.mkdirSync(config,{recursive:true});
+  fs.writeFileSync(path.join(config,'as-jwks.json'),JSON.stringify({signing_kid:'kid-1'}));
+  const make=(file,schema)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run('a','h','2026-01-01T00:00:00Z');
+    db.close(); };
+  const live=path.join(data,'bridge.db'), copy=path.join(data,'bridge.db.backup-20260101T000000Z.bak');
+  make(copy,1); make(live,2);
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(copy),issuer:'kid-1',copy:path.basename(copy)});
+  const fix=schemaRefusalFix(live,1);
+  assert.match(fix,/^Fix: stop the service, then run `dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak`/);
+  assert.doesNotMatch(fix,/no copy this Dalan can open/);
+});

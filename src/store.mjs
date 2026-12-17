@@ -137,7 +137,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 88;
+export const SUPPORTED_SCHEMA_VERSION = 89;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -1590,6 +1590,9 @@ export class Store {
       // An older binary does not register it and would fail every claim write, so the schema number refuses it (the triggers
       // themselves are installed on every open, below, after every table they name exists).
       if(version<88) this.db.exec('PRAGMA user_version=88;');
+      // This wave rebuilds tables on a database that was already at 88 (w1_pools, settlement_incidents, the w2_return_binding trigger, new
+      // w1_debt_reviews columns). The number refuses an older binary, and makes the open take the sealed pre-upgrade copy and witness checkpoint first.
+      if(version<89) this.db.exec('PRAGMA user_version=89;');
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -2305,10 +2308,18 @@ export class Store {
   // id-bound derivations (HMAC(secret, id) and the default handle derived
   // from the id) prove this exact ID; handle ownership of a stored job is
   // checked against its row by homeOwnerProof/owner instead.
-  homeOwnerPresented(id, token, handle) {
+  homeOwnerPresented(id, token) {
+    return this.homeOwnerTokenMatches(id, token, undefined);
+  }
+  // A submit has no stored row to probe: the owner's own session derives its token from its explicit handle, and that is the owner
+  // asking (for worker push), so the submit path accepts the handle derivation that the existence peek above refuses.
+  homeOwnerSubmitting(id, token, handle) {
+    return this.homeOwnerTokenMatches(id, token, handle);
+  }
+  homeOwnerTokenMatches(id, token, handle) {
     const secret = readOwnerSecret(this.ownerSecretFile);
     if (!secret || typeof token !== 'string' || !token) return false;
-    return homeOwnerTokens(secret, id).some(candidate => candidate.length === token.length &&
+    return homeOwnerTokens(secret, id, handle).some(candidate => candidate.length === token.length &&
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
   owner(id, token, {deleted=false}={}) {
