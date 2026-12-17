@@ -250,7 +250,7 @@ try {
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
       reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
-      publishPending:()=>{},
+      publishPending:()=>{}, takeIn:async()=>null, log(){},
     });
     handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
     const reply = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'second',

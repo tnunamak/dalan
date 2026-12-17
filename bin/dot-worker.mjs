@@ -1582,7 +1582,7 @@ async function main() {
       }
       if(!json) { plainOutput=true; result=[result.op_id+'  '+(result.terminal??result.stage)+(result.tombstone?'  (ref fenced)':''),'  branch '+result.branch_ref+' at '+result.commit_oid,
         ...(result.resolution?['  resolved: '+result.resolution.action+' ('+result.resolution.reason+')']:[]),
-        ...result.observations.map(o=>'  #'+o.revision+' '+o.kind+' '+JSON.stringify(o.data)+(o.notice?' notice:'+o.notice:''))].join('\n'); }
+        ...result.observations.map(o=>'  #'+o.revision+' '+o.kind+' '+JSON.stringify(o.data)+(o.kind==='provider_nonapplication'?'  [owner-stated: Dalan did not read this from GitHub]':'')+(o.notice?' notice:'+o.notice:''))].join('\n'); }
       break;
     }
     case 'materialize': {
@@ -1713,7 +1713,8 @@ async function main() {
         if(open) {
           // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first:
           // a patch whose bytes do not match the recorded digest, or whose base is not in this checkout, is never confirmed.
-          if(!art.sha256||createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error('not applied: patch sha256 does not match the recorded digest');
+          // With no recorded digest there is nothing to compare, as in applyPatch, so a resumed apply is not refused for it.
+          if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error('not applied: patch sha256 does not match the recorded digest');
           const {baseProblem}=await import('../src/patch-apply.mjs');
           const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
           if(problem) throw new Error(`not applied: ${problem}`);

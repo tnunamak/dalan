@@ -165,6 +165,11 @@ test('a build sends the branch its session is on as the explicit target, and not
   const { calls, resolveCommit } = resolver();
   run(own.work, 'checkout', '-qb', 'feature/x');
   try {
+    // A branch that exists only in this checkout selects nothing (R-090): origin must hold it at the same commit.
+    const localOnly = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
+    assert.equal(Object.hasOwn(localOnly.assignment.inputs[0], 'base_ref'), false);
+    assert.match(localOnly.repositoryContext, /Target branch: none\./);
+    run(own.work, 'push', '-qu', 'origin', 'feature/x');
     const onBranch = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
     assert.equal(onBranch.assignment.publication, 'branch');
     assert.equal(onBranch.assignment.inputs[0].base_ref, 'feature/x', 'the branch the session is on, not main');
@@ -174,7 +179,7 @@ test('a build sends the branch its session is on as the explicit target, and not
     const detached = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
     assert.equal(Object.hasOwn(detached.assignment.inputs[0], 'base_ref'), false);
     assert.match(detached.repositoryContext, /Target branch: none\./);
-  } finally { run(own.work, 'checkout', '-q', 'main'); run(own.work, 'branch', '-qD', 'feature/x'); }
+  } finally { run(own.work, 'checkout', '-q', 'main'); run(own.work, 'branch', '-qD', 'feature/x'); run(own.work, 'push', '-q', 'origin', '--delete', 'feature/x'); }
   // Another repository's default branch is resolved to a commit to work on, never taken as the target.
   const elsewhere = await prepare(own.work, '[dot-build]\nRepository: github.com/acme/target.\nAdd a test.', { resolveCommit });
   assert.equal(Object.hasOwn(elsewhere.assignment.inputs[0], 'base_ref'), false);

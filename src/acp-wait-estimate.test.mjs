@@ -9,13 +9,13 @@ const status = (queued_ahead, free_lanes) => ({
 });
 
 test('M-329: empty queue with a free lane estimates no wait, not one median job', () => {
-  assert.equal(expectedWait(status(0, 1), 'muse', { includeSelf: true }).minutes_estimate, 0);
-  assert.match(withExpectedWait('Queued.', status(0, 1), 'muse', { includeSelf: true }), /Expected wait: 0 minutes\./);
+  assert.equal(expectedWait(status(0, 1), 'muse').minutes_estimate, 0);
+  assert.match(withExpectedWait('Queued.', status(0, 1), 'muse'), /Expected wait: 0 minutes\./);
 });
 
 test('M-329: only jobs ahead count toward the wait', () => {
-  assert.equal(expectedWait(status(1, 1), 'muse', { includeSelf: true }).minutes_estimate, 10);
-  assert.equal(expectedWait(status(1, 2), 'muse', { includeSelf: true }).minutes_estimate, 0);
-  assert.equal(expectedWait(status(2, 2), 'muse', { includeSelf: true }).minutes_estimate, 10);
-  assert.equal(expectedWait(status(3, 2), 'muse', { includeSelf: true }).minutes_estimate, 10);
+  assert.equal(expectedWait(status(1, 1), 'muse').minutes_estimate, 10);
+  assert.equal(expectedWait(status(1, 2), 'muse').minutes_estimate, 0);
+  assert.equal(expectedWait(status(2, 2), 'muse').minutes_estimate, 10);
+  assert.equal(expectedWait(status(3, 2), 'muse').minutes_estimate, 10);
 });

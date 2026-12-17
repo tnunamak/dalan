@@ -168,7 +168,8 @@ export function unnamedWorkerRefusal(status, worker) {
   return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
 }
 
-export function expectedWait(status, worker, { includeSelf = false } = {}) {
+// `queued` is the number of jobs ahead of a new one: the same count the minutes estimate uses.
+export function expectedWait(status, worker) {
   const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
   const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
   const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
@@ -176,7 +177,6 @@ export function expectedWait(status, worker, { includeSelf = false } = {}) {
   const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
   const median = status?.median_job_minutes;
   let minutes_estimate = null;
-  const counted = queued === null ? null : queued + (includeSelf ? 1 : 0);
   // The wait is for the jobs ahead of this one; counting the job itself would
   // estimate a full median job even on an empty queue with a free lane.
   const ahead = queued;
@@ -187,13 +187,13 @@ export function expectedWait(status, worker, { includeSelf = false } = {}) {
       if (Number.isFinite(estimate)) minutes_estimate = estimate;
     }
   }
-  return {queued: counted, free_lanes, state, minutes_estimate};
+  return {queued, free_lanes, state, minutes_estimate};
 }
 
-export function withExpectedWait(acknowledgement, status, worker, { includeSelf = false } = {}) {
+export function withExpectedWait(acknowledgement, status, worker) {
   const workers = Object.keys(status?.by_worker ?? {});
   const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
-  const wait = expectedWait(status, target, { includeSelf });
+  const wait = expectedWait(status, target);
   const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
     wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
   return `${acknowledgement}\nExpected wait: ${label}.`;
@@ -309,7 +309,7 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
 // The branch the editor session's checkout is on, read once when a build's assignment is made (M-509, v3:577). It is the
 // requester's explicit selection of where the published patch goes: sent as the repository input's base_ref, frozen with the job
 // at admission and never looked up again. Only a checkout of the pinned repository whose current branch tip is exactly the pinned
-// commit selects it. A detached HEAD, another repository or a branch at another commit selects nothing; the bridge then refuses
+// commit, with origin holding that branch at the same commit, selects it. A detached HEAD, another repository or a branch at another commit selects nothing; the bridge then refuses
 // the build at submit with its one-line fix. The repository's default branch is never used.
 export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) {
   if (!cwd || !input?.github_repo || !/^[a-f0-9]{40}$/.test(input.base_sha ?? '') || !fs.existsSync(cwd)) return null;
@@ -318,7 +318,11 @@ export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) 
   if (!ref.ok || !ref.out.startsWith('refs/heads/')) return null;
   const name = ref.out.slice('refs/heads/'.length);
   const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref.out}^{commit}`]);
-  return tip.ok && tip.out === input.base_sha && validPrBase(name) ? name : null;
+  if (!(tip.ok && tip.out === input.base_sha && validPrBase(name))) return null;
+  // The publication targets this branch on the remote: origin must hold it at the same commit (read from the remote-tracking ref, no fetch).
+  // A branch that exists only locally selects nothing, so the build is refused at submit with its one-line fix, not after the build cost.
+  const remote = await git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
+  return remote.ok && remote.out === input.base_sha ? name : null;
 }
 
 // This is requester-side evidence only. Report counts without putting local paths into the assignment.

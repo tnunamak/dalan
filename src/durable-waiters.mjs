@@ -160,6 +160,7 @@ export function createDurableWaiters({ db, authorize, readEvents, predicates, cl
     `);
 
     let added = 0;
+    let skipped = 0;
     let previousSeq = -1;
     let scanned = row.scan_seq;
     const seenIds = new Set();
@@ -169,9 +170,9 @@ export function createDurableWaiters({ db, authorize, readEvents, predicates, cl
       previousSeq = event.seq;
       if (seenIds.has(event.id)) fail('native_event_conflict');
       seenIds.add(event.id);
-      // Validate even filtered-out facts before advancing beyond them. A
-      // malformed fact is parked as a visible delivery with a typed reason
-      // instead of blocking every later event for this waiter forever.
+      // Validate even filtered-out facts before advancing beyond them. A malformed fact never blocks every later event for this waiter.
+      // A waiter for every event ('any') gets it as a visible parked delivery with a typed reason. A waiter for terminal or input events
+      // could never have matched it, so it is skipped and counted in the result, not delivered as a wake.
       let fact;
       let parkedReason = null;
       try {
@@ -183,6 +184,7 @@ export function createDurableWaiters({ db, authorize, readEvents, predicates, cl
       if (event.seq <= row.scan_seq) continue;
       scanned = event.seq;
 
+      if (parkedReason && row.predicate !== 'any') { skipped += 1; continue; }
       if (parkedReason) {
         fact = serialize({
           parked: true, reason: parkedReason, eventId: event.id, eventSeq: event.seq, job,
@@ -203,7 +205,7 @@ export function createDurableWaiters({ db, authorize, readEvents, predicates, cl
     }
     db.prepare('UPDATE durable_waiters SET scan_seq = ? WHERE job = ? AND owner = ? AND waiter = ?')
       .run(scanned, job, owner, waiter);
-    return { expired: false, added };
+    return { expired: false, added, ...(skipped ? { skipped } : {}) };
   }
 
   // Inbox reads pending deliveries only. It neither reads native events nor mutates state.

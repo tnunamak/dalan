@@ -2,6 +2,7 @@
 // the CLI must run the version the service runs, or the two drift. This runs the service's `current` package instead of this one.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isatty } from 'node:tty';
 import { spawn } from 'node:child_process';
 import { readDefaultHome } from './default-home.mjs';
 import { resolveHelp } from './cli-help.mjs';
@@ -36,8 +37,9 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
     if (options[i] === '--home') { i++; continue; }
     if (!options[i].startsWith('-')) { command = options[i]; break; }
   }
+  const lead = options.find((arg, i) => !(arg === '--home' || arg.startsWith('--home=') || options[i - 1] === '--home'));
   const repair = ['help', 'doctor', 'service', 'setup'].includes(command)
-    || options.some(arg => ['--help', '-h', '--version', '-v'].includes(arg))
+    || ['--version', '-v'].includes(lead)
     || (options.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
   const fail = () => {
     if (repair) return null;
@@ -59,9 +61,13 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
 // Runs the other package with the same arguments and exits with its status. Never returns.
 export function handOver(target, { argv = process.argv.slice(2), env = process.env } = {}) {
   const child = spawn(process.execPath, [target, ...argv], { stdio: 'inherit', env: { ...env, DALAN_FOLLOWED: '1' } });
-  // The child shares this process group, so terminal signals already reach it directly; forwarding would deliver
-  // Ctrl-C twice. Swallow them here and mirror the child's exit below instead.
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {});
+  // SIGTERM and SIGHUP are forwarded: a signal sent to this pid alone (kill, a supervisor, a wrapper) would otherwise never reach the CLI
+  // and this process would wait on it forever. A terminal Ctrl-C already reaches the child through the shared process group, so SIGINT is
+  // forwarded only when no standard stream is a terminal (a supervisor or CI run), where no terminal delivers it directly.
+  const interactive = [0, 1, 2].some(fd => isatty(fd));
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => { if (signal !== 'SIGINT' || !interactive) child.kill(signal); });
+  }
   child.on('error', error => { process.stderr.write(`dalan: could not run the selected service CLI at ${JSON.stringify(target)} (${error.message}). ${recovery}\n`); process.exit(1); });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exit(code ?? 1); });
 }

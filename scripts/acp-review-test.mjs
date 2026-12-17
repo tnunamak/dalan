@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -115,33 +115,29 @@ registerCase(37, async () => {
   assert.equal(bridge.expectedWait(status(8,4),'fixture').minutes_estimate,2);
   assert.match(bridge.withExpectedWait('accepted',status(3,4),'fixture'),/Expected wait: 0 minutes/);
   assert.match(bridge.withExpectedWait('accepted',status(8,0),'fixture'),/Expected wait: unknown/);
-  // The line counts the job just submitted: a pre-submit snapshot of four queued with two open
-  // lanes and a median of 3 minutes is five queued, two whole waves, 6 minutes.
-  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).queued,5);
-  assert.equal(bridge.expectedWait(status(4,2,3),'fixture',{includeSelf:true}).minutes_estimate,6);
-  // A post-submit snapshot counts the same: four ahead of the joined job is five queued.
+  // Only the jobs ahead count (M-329): four queued with two open lanes and a median of 3 minutes is two whole waves, 6 minutes.
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture').queued,4,'queued is the jobs ahead, as the estimate counts');
+  assert.equal(bridge.expectedWait(status(4,2,3),'fixture').minutes_estimate,6);
+  // A post-submit snapshot reads the same: four ahead of the joined job.
   const post = {default_worker:'fixture',median_job_minutes:3,
     dispatch:{by_worker:{fixture:{queued_ahead:4,free_lanes:2}}}};
-  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).queued,5);
-  assert.equal(bridge.expectedWait(post,'fixture',{includeSelf:true}).minutes_estimate,6);
-  // Without the option the same snapshots keep the old counts.
-  assert.equal(bridge.expectedWait(status(4,2,3),'fixture').queued,4);
   assert.equal(bridge.expectedWait(post,'fixture').queued,4);
-  // Five queued is a second discriminating shape: six counted is three waves, 9 minutes.
-  assert.equal(bridge.expectedWait(status(5,2,3),'fixture',{includeSelf:true}).minutes_estimate,9);
-  assert.match(bridge.withExpectedWait('accepted',status(5,2,3),'fixture',{includeSelf:true}),/Expected wait: about 9 min/);
-  // Zero ahead with open lanes is 0 minutes even counting the joined job.
+  assert.equal(bridge.expectedWait(post,'fixture').minutes_estimate,6);
+  // Five ahead is a second discriminating shape: two whole waves of three minutes.
+  assert.equal(bridge.expectedWait(status(5,2,3),'fixture').minutes_estimate,6);
+  assert.match(bridge.withExpectedWait('accepted',status(5,2,3),'fixture'),/Expected wait: about 6 min/);
+  // Zero ahead with open lanes is 0 minutes.
   const none = {default_worker:'fixture',median_job_minutes:3,
     dispatch:{by_worker:{fixture:{queued_ahead:0,free_lanes:2}}}};
-  assert.equal(bridge.expectedWait(none,'fixture',{includeSelf:true}).minutes_estimate,0);
-  assert.match(bridge.withExpectedWait('accepted',none,'fixture',{includeSelf:true}),/Expected wait: 0 minutes/);
+  assert.equal(bridge.expectedWait(none,'fixture').minutes_estimate,0);
+  assert.match(bridge.withExpectedWait('accepted',none,'fixture'),/Expected wait: 0 minutes/);
   // A paused worker is unchanged: no estimate, whatever the count.
   const paused = {default_worker:'fixture',median_job_minutes:3,
     by_worker:{fixture:{queued_normal:4,free_lanes:2,paused:true}}};
-  assert.equal(bridge.expectedWait(paused,'fixture',{includeSelf:true}).minutes_estimate,null);
-  assert.match(bridge.withExpectedWait('accepted',paused,'fixture',{includeSelf:true}),/Expected wait: paused/);
-  // The submit line counts the joined job.
-  assert.match(bridge.withExpectedWait('accepted',status(4,2,3),'fixture',{includeSelf:true}),/Expected wait: about 6 min/);
+  assert.equal(bridge.expectedWait(paused,'fixture').minutes_estimate,null);
+  assert.match(bridge.withExpectedWait('accepted',paused,'fixture'),/Expected wait: paused/);
+  // The submit line uses the same jobs-ahead count.
+  assert.match(bridge.withExpectedWait('accepted',status(4,2,3),'fixture'),/Expected wait: about 6 min/);
 });
 // END wait batch fixture
 
@@ -2250,6 +2246,82 @@ registerCase(604, async () => fixture(async f => {
   assert.match(text,/ORIGINAL RESULT/);
   assert.match(text,/This message was not submitted\. Resend the full task/);
   assert.equal(f.rows.size,1);
+}));
+
+// R-100: showing a result with Recover consumes it, so the bridge stops listing the job as unread.
+registerCase(605, async () => fixture(async f => {
+  const rid='review_recover_takes_result_in';
+  const gets=[];
+  f.hook(async ({url,res,json}) => { if(url.pathname==='/get')gets.push(url.searchParams.get('receive')); return false; });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nRecover takes the result in.`);
+  await f.waitForAdmission(sid, rid);
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  f.finish(rid,'RESULT TO TAKE IN');
+  f.rows.get(rid).report.created_at=new Date().toISOString();
+  await waitFor(async()=>(await f.state(sid))?.cancelledRid===rid,'background withdrawal settles the finished job');
+  assert.ok(!gets.includes('recover'),'keeping a finished job reads no receipt');
+  const recovered=await bounded(adapter.prompt(sid,`Recover ${rid}`));
+  assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+  assert.match(adapter.rawText('agent_message_chunk'),/RESULT TO TAKE IN/);
+  assert.ok(gets.includes('recover'),'the Recover replay reads the result in with receive=recover');
+}));
+// R-101: a result whose text cannot be built is not taken in, so it is not marked consumed without ever being shown.
+registerCase(606, async () => fixture(async f => {
+  const rid='review_text_build_fails';
+  const gets=[];
+  f.hook(async ({url}) => { if(url.pathname==='/get')gets.push(url.searchParams.get('receive')); return false; });
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nA result whose text cannot be built.`);
+  await f.waitForAdmission(sid, rid);
+  // A build result reads its patch artifact to build the text; this fixture bridge serves no artifacts, so the read fails.
+  const row=f.rows.get(rid);
+  row.assignment={...row.assignment,brief:'[dot-build]\nFix the fixture.'};
+  f.finish(rid,'RESULT NEVER SHOWN');
+  row.report.workspace_evidence={patch_artifact:{artifact_id:'artifact_missing_fixture',size:5}};
+  const outcome=await bounded(running);
+  assert.ok(outcome.error,`the turn fails when its text cannot be built: ${JSON.stringify(outcome)}`);
+  assert.ok(!gets.includes('recover'),`a result that was never shown must not be consumed: ${JSON.stringify(gets)}`);
+  assert.doesNotMatch(adapter.rawText('agent_message_chunk'),/RESULT NEVER SHOWN/);
+}));
+// R-102: a follow-up of work kept after a withdrawal names Recover, not a bare ownership refusal.
+registerCase(607, async () => fixture(async f => {
+  const a=await f.adapter(); const sid=(await a.newSession(f.cwd)).sessionId;
+  const rid='review_kept_finished_job';
+  const first=a.prompt(sid,`[dot-decision:${rid}]\nOriginal task.`);
+  await f.waitForAdmission(sid, rid);
+  a.cancel(sid);
+  assert.equal((await bounded(first)).result?.stopReason, 'cancelled');
+  const saved=await f.state(sid);
+  saved.pending=null; saved.cancelledRid=null;
+  rmSync(join(f.home,'state',`${sid}.json.cancel`),{force:true});
+  f.hook(async ({url,res,json}) => {
+    if(url.pathname!=='/status')return false;
+    json(res,{default_worker:'dot',counts:[],throttle:{},owner_features:{continuing_subagents:1}}); return true;
+  });
+  saved.continuing={id:'sub_review_fixture'};
+  saved.completed=[{rid,work_id:rid,continuing:{id:'sub_review_fixture'},preserved_on_cancel:true,finished_after_withdrawal:true,terminal:null}];
+  a.kill('SIGKILL'); await a.exited;
+  await writeFile(join(f.home,'state',`${sid}.json`),JSON.stringify(saved),{mode:0o600});
+  const b=await f.adapter(); await b.loadSession(sid,f.cwd);
+  const reply=await bounded(b.prompt(sid,`Follow-up ${rid}\nNext step.`));
+  assert.match(reply.error?.message??'',new RegExp(`Recover ${rid}`),JSON.stringify(reply));
+  assert.doesNotMatch(reply.error?.message??'',/does not own the named completed work/);
+  assert.equal(f.rows.size,1,'no new work was submitted');
+}));
+// R-103: when the cancellation cannot be recorded, the turn says no withdrawal is running instead of promising a retry.
+registerCase(608, async () => fixture(async f => {
+  const rid='review_grace_not_recorded';
+  const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
+  const running=adapter.prompt(sid,`[dot-decision:${rid}]\nCancel with an unreadable intent file.`);
+  await f.waitForAdmission(sid, rid);
+  await writeFile(join(f.home,'state',`${sid}.json.cancel`),'{}',{mode:0o644});
+  adapter.cancel(sid);
+  assert.equal((await bounded(running)).result?.stopReason, 'cancelled');
+  const text=adapter.rawText('agent_message_chunk');
+  assert.match(text,/withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running/);
+  assert.doesNotMatch(text,/Retrying in the background/);
 }));
 
 const only = process.argv[2] ? Number(process.argv[2]) : null;

@@ -39,11 +39,13 @@ function git(cwd, args, { maxBuffer = 4 * 1024 * 1024, diff = false, deadline } 
   });
 }
 // Decode each NUL-separated name on its own and drop the ones that are not UTF-8: one unrepresentable
-// file name must not fail the whole submit; that file is simply omitted from the packed context.
+// file name must not fail the whole submit; that file is omitted from the packed context. The list's `dropped`
+// count says how many were left out, so the brief and the pinned-base scan never silently lose them.
 const names = buffer => {
-  const parts = []; let start = 0;
+  const parts = []; let start = 0, dropped = 0;
   for (let i = 0; i <= buffer.length; i++) if (i === buffer.length || buffer[i] === 0) { parts.push(buffer.subarray(start, i)); start = i + 1; }
-  return parts.flatMap(part => { try { const name = new TextDecoder('utf-8', { fatal: true }).decode(part); return name ? [name] : []; } catch { return []; } });
+  const list = parts.flatMap(part => { try { const name = new TextDecoder('utf-8', { fatal: true }).decode(part); return name ? [name] : []; } catch { dropped++; return []; } });
+  return Object.assign(list, { dropped });
 };
 const sensitiveError = error => /^(?:hard sensitive (?:path|content|patch content) exclusion|sensitive scope path):?/.test(error.message);
 const sizeError = error => /^(?:brief|task instructions): \d+ UTF-8 bytes exceeds/.test(error.message);
@@ -60,6 +62,7 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
   const tracked = names(await run(cwd, [...diffArgs, '--name-only', '-z', base, '--']));
   const untracked = names(await run(cwd, ['ls-files', '--others', '--exclude-standard', '-z']));
   const changed = [...new Set([...tracked, ...untracked])].sort();
+  const unnamedLine = (tracked.dropped + untracked.dropped) ? `omitted: ${tracked.dropped + untracked.dropped} file names not representable` : null;
   const untrackedSet = new Set(untracked), trackedSet = new Set(tracked), omitted = new Set();
   const probe = (file, diff = '') => validateSubmission({ ...assignment, brief: 'Review the local change.', scope_paths: [file] }, {
     scanInput: () => ({ files: [file], diffFiles: [file], diff, symlinks: [] }),
@@ -76,9 +79,11 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
       else throw error;
     }
   }
-  const diagnostics = () => changed.map(file => unrepresentable.has(file) ? 'omitted: (unrepresentable file name)' : omitted.has(file) ? `omitted: ${file} (sensitive)` : `changed: ${file}`);
+  // Print a name only when it is safe to echo: an unrepresentable name is never written into the brief, and the label says why.
+  const omittedLine = file => unrepresentable.has(file) ? 'omitted: (unrepresentable file name)' : `omitted: ${file} (sensitive)`;
+  const diagnostics = () => changed.map(file => omitted.has(file) ? omittedLine(file) : `changed: ${file}`);
   const fallback = reason => {
-    let context = `Context not packed: ${reason}.\nChanged files:`;
+    let context = `Context not packed: ${reason}.${unnamedLine ? `\n${unnamedLine}` : ''}\nChanged files:`;
     // File lists can themselves be larger than a brief. Keep complete names, then report the number left out.
     let listed = 0;
     for (const line of diagnostics()) {
@@ -130,11 +135,13 @@ export async function packRepoDiff(cwd, assignment, base, noRepoNote) {
   const context = [
     `The repository checkout is at pushed base ${base}. Apply this unified diff mentally to see the requester's state.`,
     'For checks, use apply_patch if implementation scope permits it; otherwise return a proposed patch/check plan. Binary and sensitive files are omitted.',
-    ...[...omitted].map(file => `omitted: ${file} (sensitive)`), ...skipped,
+    ...[...omitted].map(omittedLine), ...(unnamedLine ? [unnamedLine] : []), ...skipped,
     `${fence}diff\n${diff}${fence}`,
   ].join('\n');
   const out = { ...assignment, brief: withContext(assignment.brief, context) };
   const tree = names(await run(cwd, ['ls-tree', '-r', '-z', base]));
+  // A name that is not UTF-8 cannot reach the pinned-base scan, so a base holding one is not scanned in full: send no diff.
+  if (tree.dropped) return fallback('the pinned base has file names that cannot be scanned');
   const files = tree.map(entry => entry.slice(entry.indexOf('\t') + 1));
   const symlinks = tree.filter(entry => entry.startsWith('120000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1));
   try {

@@ -336,8 +336,8 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (positional.length !== 1 || !worker || args.filter(arg => arg === '--worker').length !== 1 ||
           args.includes('--rotate') || args.includes('--minutes')) throw new Error(USAGE);
       if (preview) {
-        if (args.filter(arg => arg === '--worker').length !== 1 || args.filter(arg => arg === '--preview').length !== 1 ||
-            args.includes('--rotate') || args.includes('--minutes')) throw new Error(USAGE);
+        // The worker, --rotate and --minutes terms are already refused above for every approve call.
+        if (args.filter(arg => arg === '--preview').length !== 1) throw new Error(USAGE);
         const found = {};
         const status = await pairingPreview(positional[0], worker, request, headers, found);
         const message = pairingPreviewMessages[status] + ' Nothing was approved. This preview does not verify client identity.';
