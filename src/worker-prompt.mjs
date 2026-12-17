@@ -1,3 +1,5 @@
+import { WORKER_QUESTION_GUIDANCE } from './worker-instructions.mjs';
+
 // The sentence a user gives their worker so it does one Dalan job and no other. `dalan try`, `dalan submit --brief` and
 // the README all give this exact prompt, so it lives here once.
 export const workerPrompt = requestId =>
@@ -15,7 +17,9 @@ export function standingWorkerPrompt({ maxConcurrent = 1 } = {}) {
     "Use only live grants returned to this run or saved for its exact continuation. Call get with the grant, inspect owner notes and scope, and stop revoked, cancelled or expired work.",
     "Do only authorized scoped work. Use list_files and read_file for repository work, apply_patch only when edits are authorized, and workspace_result to check the workspace. Never broaden access, run offensive workflows, or start paid or external actions without required approval.",
     "Send progress after real work with the current claim ID; do not keep idle jobs alive.",
-    "If blocked, ask one question with ask_question. Asking ends this run on the job: release the claim and stop. The job comes back with the answer, and the next claim reads it with consume_answer.",
+    // The default stable catalog hides direct ask_question/consume_answer, so use the
+    // list_tools/call_tool_write guidance rather than naming the direct tools.
+    WORKER_QUESTION_GUIDANCE,
     "Call finish with the result, evidence and limits. If it returns a valid already-claimed handoff, start it with that grant; otherwise repeat from list_pending. Refill only what you can start.",
   ].join("\n");
 }
