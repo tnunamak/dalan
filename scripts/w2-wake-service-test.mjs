@@ -917,7 +917,7 @@ test('the per-binding gate names the first part that is not live for the route, 
   // Presence required with only the session hook as its source is refused for the binding too (v3:60).
   wake.policy({timeZone:'UTC',presenceRequired:true});
   assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'presence_source_unqualified',detail:'presence_source_unqualified'});
-  wake.policy({timeZone:'UTC'});
+  wake.policy({timeZone:'UTC',presenceRequired:false}); // R-166: a reseal keeps omitted fields, so name the change.
   assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
   wake.depair();
   assert.equal(continuationPartsLive(route,wake.parts).ok,false,'no paired installation: not live');

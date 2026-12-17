@@ -153,7 +153,7 @@ export function assertConsumerReachable(consumer, { delivery = 'none', callerWai
   if (consumer.startsWith('t3:')) {
     if (READER_REACHABILITY.t3 === 't3-route-qualified' && !t3RouteQualified)
       throw consumerUnreachableError(consumer, 'the T3 route is not qualified on this bridge, so the result cannot be delivered to that thread',
-        'qualify the T3 route and record its route-wave qualification receipts on this bridge, then submit again');
+        'requalify the T3 route for this release: run its live route wave (scripts/live-trial/route-wave.mjs), ship the route-wave qualification receipts in the release records, then submit again');
     return consumer;
   }
   if (consumer.startsWith('session:')) {

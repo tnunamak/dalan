@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {loadRouteRecords, PACKET, SCENARIO_T_IDS} from '../../qualification/route-records.mjs';
+import {ACP_FACADE_ADAPTER, shippedFacadeFingerprint} from '../caller-route-status.mjs';
 
 const RELEASE = 'a'.repeat(64);
 
@@ -24,7 +25,9 @@ const qualify = (record, callers, requesters) => {
       attempt_id: `fx_attempt_${route.route_id}_${paired_route}_activation`.replaceAll('-', '_'), wake_enabled: true,
       activated_run: {work_id: submit.work_id, attempt_id: `fx_attempt_${route.route_id}_${paired_route}_activation`.replaceAll('-', '_'), target: route.activation_target}});
   }
-  return {...record, qualification: {...record.qualification, state: 'passed_for_declared_scope'}, route: {...route, serving_release_id: RELEASE}, receipts};
+  // A qualified ACP facade route pins the facade it ran against (src/caller-route-status.mjs); the fixture pins this checkout's.
+  const pins = record.adapter_id === ACP_FACADE_ADAPTER ? {...record.pins, catalog_fingerprint: shippedFacadeFingerprint()} : record.pins;
+  return {...record, pins, qualification: {...record.qualification, state: 'passed_for_declared_scope'}, route: {...route, serving_release_id: RELEASE}, receipts};
 };
 
 /** Writes one record per route into dir. Each worker route carries live receipts for the listed callers only, and each listed requester route (e.g. a T3 child route) for its own paired worker. */

@@ -33,7 +33,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1262#90fe38fab685",
+        "bin/dot-acp-agent.mjs:1362#985045f1c057",
         "scripts/acp-e2e.mjs"
       ]
     },
@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1290#f653187c5747",
+        "bin/dot-acp-agent.mjs:1396#c04d1fa52ccb",
         "scripts/acp-e2e.mjs"
       ]
     },

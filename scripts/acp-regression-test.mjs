@@ -261,6 +261,8 @@ try {
     assert.equal(saves,1);
     assert.equal(state.cwd,join(work,'new-location'));
     assert.equal(taken,1);
+    // A Continue replays only after a session/load (or by exact work id), as a relaunched host sends it.
+    handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
     const lost = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'third',
       client:{notify:async()=>{ throw new Error('fixture notification failure'); }}});
     assert.equal(lost._meta?.dalan?.result_delivery_confirmed,false);
