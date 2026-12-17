@@ -10,7 +10,7 @@ import os from 'node:os';
 import { Store } from '../src/store.mjs';
 import { readFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { createHash } from 'node:crypto';
-import { admitInputKinds } from '../src/w4-route.mjs';
+import { admitInputKinds, admitWholeRoute } from '../src/w4-route.mjs';
 import { requesterLocalContextMarker } from '../src/requester-local-context.mjs';
 
 const owner = 'route-owner', worker = 'dot', repo = 'fixture/route';
@@ -66,6 +66,18 @@ test('WholeRouteSplice: acceptance checks on a job that cannot run them are refu
   } finally { store.db.close(); }
 });
 
+test('WholeRouteUnknownExecution: acceptance checks with no known execution are refused, not skipped', () => {
+  const payload = pinned('unknown_execution', { required_acceptance_checks: ['unit'] });
+  const requirements = { acceptance: ['unit'] };
+  for (const execution of [undefined, null]) {
+    assert.throws(() => admitWholeRoute(payload, { execution, requirements }), refused('checks_need_host'), String(execution));
+  }
+  assert.throws(() => admitWholeRoute(payload, { requirements }), refused('checks_need_host'));
+  // No named checks: an unknown execution alone does not block the route predicate.
+  assert.doesNotThrow(() => admitWholeRoute(pinned('unknown_no_checks'), {}));
+  assert.doesNotThrow(() => admitWholeRoute(payload, { execution: 'host', requirements }));
+});
+
 // W4-52 typed inputs (v3 Continuing subagents amendment, "Portable context"; W4.3 "Manifest and confinement").
 const inputRefused = reason => error => error.code === 'immutable_input_unsupported' && error.reason === reason;
 const sha = 'c'.repeat(40);
@@ -116,6 +128,11 @@ test('UntypedInputRefused: an input the bridge cannot carry is refused with its 
       ['pin_upper', [{ github_repo: repo, base_sha: sha.toUpperCase() }], 'input_untyped', new RegExp(`set base_sha to "${sha}"`)],
       // The bridge carries the commit ids the workspace checks out (40-hex SHA-1); a 64-hex id names nothing GitHub serves.
       ['pin_sha256', [{ github_repo: repo, base_sha: 'a'.repeat(64) }], 'mutable_ref', /set base_sha to the full 40-character commit SHA\. dalan submit/],
+      ['pin_empty_repo', [{ github_repo: '', base_sha: sha }], 'input_untyped', /github_repo.*owner\/name/],
+      ['pin_repo_no_slash', [{ github_repo: 'name', base_sha: sha }], 'input_untyped', /github_repo.*owner\/name/],
+      ['pin_repo_extra_segment', [{ github_repo: 'a/b/c', base_sha: sha }], 'input_untyped', /github_repo.*owner\/name/],
+      ['pin_repo_dotdot', [{ github_repo: '../x', base_sha: sha }], 'input_untyped', /github_repo.*owner\/name/],
+      ['pin_repo_space', [{ github_repo: 'a b/c', base_sha: sha }], 'input_untyped', /github_repo.*owner\/name/],
     ];
     for (const [id, inputs, reason, fix] of cases) {
       let error;
