@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { parseWorkers } from './workers.mjs';
 import { W1_UNQUALIFIED_RESERVATION_WIDTH, w1Domain } from './w1-chooser.mjs';
 import { createHash } from 'node:crypto';
 import { pollGeneration } from './w4-returning-poll.mjs';
@@ -46,7 +47,7 @@ test('a route with no record gets exactly one seat per poll, and the advice widt
   withW1(t, true);
   const f = fixture(t);
   assert.equal(W1_UNQUALIFIED_RESERVATION_WIDTH, 1);
-  assert.deepEqual(f.store.routeWidths().find(w => w.worker === worker), { worker, width: 1, source: 'default', generation: 0 });
+  assert.deepEqual(f.store.routeWidths().find(w => w.worker === worker), { worker, width: 1, source: 'default', declared_max_jobs: null, generation: 0 });
   const first = await f.batch(8);
   assert.equal(first.granted, 1, 'an unqualified route reserves one seat per poll');
   assert.deepEqual(first.slots.slice(1).map(s => s.reason), Array(7).fill('reservation_width'));
@@ -82,6 +83,36 @@ test('a record above the job limit, without evidence, with a stale generation or
   // The history is append-only and the record is never deleted.
   for (const sql of ['DELETE FROM w1_route_width_audit', "UPDATE w1_route_width_audit SET actor='x'", 'DELETE FROM w1_route_widths', 'UPDATE w1_route_widths SET width=8'])
     assert.throws(() => f.store.db.exec(sql), /append-only|retained|generation/);
+});
+
+// M-084 (v3 Amendment 6 W1-03): N must not exceed the worker's declared finish_handoff.max_jobs. Only an explicit
+// max_jobs declares; no finish_handoff (or one without max_jobs) keeps today's live-limit bound and shows null.
+test('route width is bounded by declared max_jobs: above refused, lowered declaration clamps, undeclared unbound by it', t => {
+  withW1(t, true);
+  const parsed = finish_handoff => parseWorkers({ workers: { [worker]: { connections: [{ issuer: 'i', subject: 's', client_id: 'c' }], ...(finish_handoff === undefined ? {} : { finish_handoff }) } } }).workers.get(worker);
+  assert.equal(parsed({ max_jobs: 2 }).finishHandoff.declaredMaxJobs, 2);
+  assert.equal(parsed({}).finishHandoff.declaredMaxJobs, undefined, 'finish_handoff without max_jobs declares nothing');
+  assert.equal(parsed(true).finishHandoff.declaredMaxJobs, undefined);
+  assert.equal(parsed(undefined).finishHandoff, undefined);
+  const f = fixture(t);
+  const cfg = f.store.workers.workers.get(worker);
+  cfg.finishHandoff = parsed({ max_jobs: 2 }).finishHandoff;
+  let refusal = null;
+  try { f.store.setRouteWidth(worker, 3, { evidence: 'measured', expectedGeneration: 0, actor: 'operator' }); } catch (error) { refusal = JSON.parse(error.message); }
+  assert.deepEqual([refusal.error, refusal.width, refusal.declared_max_jobs], ['route_width_above_limit', 3, 2]);
+  assert.match(refusal.message, /3.*declared max_jobs of 2/);
+  const set = f.store.setRouteWidth(worker, 2, { evidence: 'measured', expectedGeneration: 0, actor: 'operator' });
+  assert.deepEqual([set.width, set.declared_max_jobs], [2, 2]);
+  // Declaration later lowered (config reload): the existing record clamps at read time.
+  cfg.finishHandoff = { ...cfg.finishHandoff, maxJobs: 1, declaredMaxJobs: 1 };
+  const clamped = f.store.routeWidths().find(w => w.worker === worker);
+  assert.deepEqual([clamped.width, clamped.recorded_width, clamped.declared_max_jobs], [1, 2, 1]);
+  assert.equal(f.store.reservationWidth(worker), 1);
+  // Undeclared again: bound is the live job limit only, declared_max_jobs is null, wider writes pass as today.
+  delete cfg.finishHandoff;
+  const undeclared = f.store.routeWidths().find(w => w.worker === worker);
+  assert.deepEqual([undeclared.width, undeclared.declared_max_jobs], [2, null]);
+  assert.equal(f.store.setRouteWidth(worker, 4, { evidence: 'measured', expectedGeneration: 1, actor: 'operator' }).width, 4);
 });
 
 // W1-02 (v3 line 104, Amendment 1 items 3-4): in v1 a seat is the lane a claim occupies. It is bound before the grant to
