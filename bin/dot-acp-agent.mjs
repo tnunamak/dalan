@@ -1113,7 +1113,8 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         await say('agent_message_chunk', `withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running and the work may still be running. ${ctl.graceNotRecorded.file} could not be read or written (${ctl.graceNotRecorded.reason}). Fix that file or its folder, or delete it, then run "dalan cancel ${workId ?? 'WORK_ID'}" to stop the work.\n`);
       else if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
         await say('agent_message_chunk', 'withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.\n');
-      return { stopReason: 'cancelled', ...(unconfirmed ? { _meta: { dalan: { withdrawal_confirmed: false, work_id: workId } } } : {}) };
+      return { stopReason: 'cancelled', _meta: { dalan: { requester_interrupted: true, work_id: workId,
+        ...(unconfirmed ? { withdrawal_confirmed: false } : {}) } } };
     };
     let inTurn = false;
     let lock;
@@ -1245,7 +1246,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         if (ctl.withdrawWork) {
           await Promise.race([cancelPending(s, ctl), sleep(CANCEL_CLEANUP_MS)]);
         }
-        return { stopReason: 'cancelled' };
+        return await cancelledOutcome();
       }
       let outcome;
       // T3 allows 10 s after session/cancel; if acquire or a notification stalls, answer anyway and let runTurn finish
