@@ -79,12 +79,23 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
     .get(requestId,claimId,epoch);
   const first=db.prepare('SELECT at FROM offer_start_evidence WHERE request_id=? AND epoch=?').get(requestId,epoch);
   const check=checkFacts(db,requestId,claimId,candidate);
+  // M-477: record the owner plan frozen at admission, or why it could not be frozen;
+  // 'none' only when no frozen record exists for this request.
+  let plan='none';
+  try {
+    const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
+    const frozen=frozenRow?JSON.parse(frozenRow.fields):null;
+    if(frozen?.plan) plan={repo:frozen.repo??null,id:frozen.plan.id,version:frozen.plan.version,
+      checks:frozen.plan.checks??[],acceptance:frozen.acceptance??[],
+      ...(frozen.plan.min_evidence?{min_evidence:frozen.plan.min_evidence}:{}),
+      ...(frozen.plan.allow_partial===true?{allow_partial:true}:{})};
+    else if(frozen?.plan_unavailable) plan={repo:frozen.repo??null,plan_unavailable:frozen.plan_unavailable};
+  } catch { plan='none'; }
   const body={
     candidate:candidate??'none',
     inputs:assignment?delegatedInputs(assignment.payload):'none',
     environment:check.environment,
-    // No frozen owner plan is stored at admission in step 1.
-    plan:'none',
+    plan,
     preparation:check.preparation,
     queue:{submitted_at:assignment?.created_at??null,claimed_at:claim?.claimed_at??null,
       first_action_at:first?.at??null,finished_at:at},
@@ -97,8 +108,10 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
 
 export function recordDelegatedUse(db,requestId,decision,at) {
   if(!db.isTransaction) throw new Error('delegated use receipt requires the decision transaction');
-  // Old reports without start/finish receipts are intentionally unchanged.
+  // Old reports without start/finish receipts are intentionally unchanged. A decision is per
+  // request (M-477/S-29): record it on every receipt row for the request, never assuming the
+  // single report a scalar subquery would pick.
   db.prepare(`UPDATE delegated_result_receipts SET body=json_set(body,'$.use',json(?))
-    WHERE request_id=? AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`)
-    .run(JSON.stringify({decision,at}),requestId,requestId);
+    WHERE request_id=?`)
+    .run(JSON.stringify({decision,at}),requestId);
 }

@@ -96,6 +96,40 @@ test('native workspace shape binds stored sealed artifacts and keeps receipts se
   assert.deepEqual(receipts(store,id).use,{decision:'applied',at:applied.at});
 });
 
+// M-477: the receipt names the plan frozen at admission; 'none' is only for a job with no frozen record.
+test('receipt records the frozen owner plan, and its unavailability, instead of none',t=>{
+  const repo='fixture/repo', unit={argv:['node','--test','scripts/example-test.mjs']};
+  const owner={[repo]:{verification_plan:{id:'plan',version:1,checks:['unit'],acceptance_checks:['named/1']},
+    checks:{unit,'named/1':unit}}};
+  const frozen=fixture(t), id='receipt-plan', claim=start(frozen.store,id);
+  frozen.store.transaction(()=>recordFrozenRequirements(frozen.store.db,id,freezeRequirements(
+    {execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],
+     required_acceptance_checks:['named/1']},owner)));
+  finish(frozen.store,id,claim);
+  assert.deepEqual(receipts(frozen.store,id).plan,
+    {repo,id:'plan',version:1,checks:['unit'],acceptance:['named/1']});
+  const unavailable=fixture(t), id2='receipt-plan-unavailable', claim2=start(unavailable.store,id2);
+  unavailable.store.transaction(()=>recordFrozenRequirements(unavailable.store.db,id2,
+    {repo,plan_unavailable:'owner_plan_invalid'}));
+  finish(unavailable.store,id2,claim2);
+  assert.deepEqual(receipts(unavailable.store,id2).plan,{repo,plan_unavailable:'owner_plan_invalid'});
+});
+// M-477/S-29: a decision is per request, so its use receipt lands on every receipt row for the
+// request rather than the single report a scalar subquery happens to pick.
+test('later use is recorded on every receipt for the request, not one assumed report',t=>{
+  const {store}=fixture(t),id='receipt-use-all',claim=start(store,id);
+  finish(store,id,claim);
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  store.db.prepare('INSERT INTO delegated_result_receipts(report_id,request_id,body) VALUES(?,?,?)')
+    .run('report_second_fixture',id,'{}');
+  store.db.exec('PRAGMA foreign_keys=ON');
+  const accepted=store.decide(id,'accepted');
+  const bodies=store.db.prepare('SELECT body FROM delegated_result_receipts WHERE request_id=? ORDER BY report_id')
+    .all(id).map(row=>JSON.parse(row.body));
+  assert.equal(bodies.length,2);
+  for(const body of bodies) assert.deepEqual(body.use,{decision:'accepted',at:accepted.at});
+});
+
 test('unverified and stale-epoch descriptors are not candidate receipts',t=>{
   for(const shape of [{sealed:0},{otherEpoch:true}]) {
     const {store}=fixture(t),id='receipt-no-candidate',claim=start(store,id);
