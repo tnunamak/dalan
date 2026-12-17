@@ -4,12 +4,12 @@
   "adapter_id": "t3-acp-facade",
   "observed_on": "2026-12-17",
   "pins": {
-    "dalan_commit": "3b8f810e0e444a7552d176e9f560b5dbf818eef9",
+    "dalan_commit": "707a98d84dd5999fa4bd1e321f28c19486a6c23f",
     "requester_ref": "T3 Code provider instance muse (acpRegistry, bin/dot-acp-agent.mjs)",
     "worker_host_ref": "Muse hosted worker (muse)",
     "protocol": "acp",
     "sdk": null,
-    "catalog_fingerprint": "a61b59edde16d07b5538187be7aa5f239e11684bab6516b7dfd8a9c8d57cd610"
+    "catalog_fingerprint": "f556fef738800eecb3a4b9a2f46bc554e0892a2998cdce7798ef0117401aa768"
   },
   "roles": [
     "requester"
@@ -87,11 +87,16 @@
       "T3 child on muse, 17:14Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
       "T3 child on muse, 17:09Z: worker question surfaced as a T3 pending request, answered blue; result chosen: blue",
       "T3 child on muse, 17:17Z: facade killed while queued, then Continue relaunched the facade, which re-attached and delivered the result (done: 70)",
-      "T3 child on muse, 17:53Z: job queued; live bridge restarted 17:53:52Z (systemctl restart) while it was outstanding; the bridge came back healthy and the child received the result (done: 170)"
+      "T3 child on muse, 17:53Z: job queued; live bridge restarted 17:53:52Z (systemctl restart) while it was outstanding; the bridge came back healthy and the child received the result (done: 170)",
+      "T3 Code child task on provider muse-rc (0.9.90 candidate ACP facade 707a98d8, live bridge 0.9.89), 2026-12-17 19:26Z: self-contained brief submitted, child turn returned the worker's exact answer (words: 15, sum: 42, first: The)",
+      "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:29Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
+      "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:29Z: facade killed while queued, then Continue relaunched the facade, which re-attached via session/load and delivered the same job's result (done: 60)",
+      "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:26Z: worker question surfaced as a T3 pending request, answered blue; result chosen: blue",
+      "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:37Z: job claimed by Muse at 19:37:48Z; live bridge restarted 19:37:50Z (systemctl restart) while the job was in flight; the bridge came back healthy and the child received the result (done: 100)"
     ]
   },
   "limits": [
-    "Qualified by the 2026-12-17 live wave on 0.9.89 (commit 3b8f810e) with Muse as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade needs a new live wave.",
+    "Qualified by the 2026-12-17 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 707a98d8) with Muse as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade reads unqualified (src/caller-route-status.mjs) until a new live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
     "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:92-94#4df1731f4a2f, exercised by scripts/acp-review-test.mjs:1764#eed035200794). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:430#b84abad3e6c8)."
   ],
@@ -99,7 +104,7 @@
     "route_id": "t3-child-worker-b",
     "product_surface": "T3 Code child task to the second hosted worker (ACP facade bound to it)",
     "role": "requester",
-    "client_version": "dalan 0.9.89 ACP facade under T3 Code",
+    "client_version": "dalan 0.9.90 candidate facade on bridge 0.9.89 ACP facade under T3 Code",
     "client_source_pin": null,
     "transport": "ACP over stdio: T3 launches bin/dot-acp-agent.mjs with DOT_ACP_WORKER set to the second hosted worker",
     "mcp_revision": null,
@@ -266,6 +271,141 @@
         "scenario_id": "T9",
         "description": "waitLoop gives up on the first bridge transport error instead of waiting through the outage",
         "evidence_ref": "scripts/acp-robustness-e2e.mjs red ('timed out: outage heartbeat') at 3b8f810e; baseline PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-b+muse-hosted/submit",
+      "wave_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "submit",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-17",
+      "evidence_ref": "T3 Code child task on provider muse-rc (0.9.90 candidate ACP facade 707a98d8, live bridge 0.9.89), 2026-12-17 19:26Z: self-contained brief submitted, child turn returned the worker's exact answer (words: 15, sum: 42, first: The)",
+      "work_id": "acp-62874ffad9791612aad0f063",
+      "attempt_id": "run_6264fd28c0c5e74b9fc0a9fd4f6f3125",
+      "paired_route": "muse-hosted",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T1",
+      "red_mutation": {
+        "scenario_id": "T1",
+        "description": "the facade's acquire() refuses before submitting, so the prompt turn returns without a bridge job",
+        "evidence_ref": "scripts/acp-e2e.mjs red ('throw new Error(`ACP first prompt ${root1} ended before its queue row: ${cause || earlyPrompt?.result?.stopReason || 'no refusal message'}`);') at 707a98d8; baselines PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-b+muse-hosted/end_turn",
+      "wave_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "end_turn",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-17",
+      "evidence_ref": "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:29Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
+      "work_id": "acp-d06757560c05dc7fc96991fb",
+      "attempt_id": "run_966766a818bdc333c246d5f88812ddcc",
+      "paired_route": "muse-hosted",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T5",
+      "red_mutation": {
+        "scenario_id": "T5",
+        "description": "publishPending() writes no durable pending-work record for the session",
+        "evidence_ref": "scripts/acp-crash-points-e2e.mjs red ('throw new Error(`timed out: ${label}`);') and scripts/acp-robustness-e2e.mjs red ('AssertionError [ERR_ASSERTION]: pending identity survives without the late response writer') at 707a98d8; baselines PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-b+muse-hosted/recover",
+      "wave_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "recover",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-17",
+      "evidence_ref": "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:29Z: facade killed while queued, then Continue relaunched the facade, which re-attached via session/load and delivered the same job's result (done: 60)",
+      "work_id": "acp-b95712166b3daf53c8b9852f",
+      "attempt_id": "run_acc2112597392e64a4933c42531d9dba",
+      "paired_route": "muse-hosted",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T9",
+      "red_mutation": {
+        "scenario_id": "T9",
+        "description": "session/load ignores the saved pending record (ctl.pending = null), so a relaunched facade does not re-attach",
+        "evidence_ref": "scripts/acp-crash-points-e2e.mjs red ('throw new Error(`timed out: ${label}`);') at 707a98d8; baselines PASS; reverted (acp-robustness-e2e.mjs did not catch it)"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-b+muse-hosted/clarification",
+      "wave_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "clarification",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-17",
+      "evidence_ref": "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:26Z: worker question surfaced as a T3 pending request, answered blue; result chosen: blue",
+      "work_id": "acp-bd3b7f7326688d7d33300932",
+      "attempt_id": "run_363588fce9c6a4167dba8ba7d62ccd4b",
+      "paired_route": "muse-hosted",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T7",
+      "red_mutation": {
+        "scenario_id": "T7",
+        "description": "the facade drops the requester's answer instead of posting it to the bridge /answer",
+        "evidence_ref": "scripts/acp-malformed-clarification-accept-test.mjs red ('AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:') and scripts/acp-question-failure-regression-test.mjs red ('AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:') at 707a98d8; baselines PASS; reverted (acp-e2e.mjs did not catch it)"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-b+muse-hosted/restart_recovery",
+      "wave_id": "wave-2026-12-17-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "restart_recovery",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-17",
+      "evidence_ref": "T3 child on muse-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:37Z: job claimed by Muse at 19:37:48Z; live bridge restarted 19:37:50Z (systemctl restart) while the job was in flight; the bridge came back healthy and the child received the result (done: 100)",
+      "work_id": "acp-119a890ca75c8ef06658dc9b",
+      "attempt_id": "run_e155d639d6d5d62a07c176e6a55283b7",
+      "paired_route": "muse-hosted",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T9",
+      "red_mutation": {
+        "scenario_id": "T9",
+        "description": "waitLoop gives up on the first bridge transport error instead of waiting through the outage",
+        "evidence_ref": "scripts/acp-robustness-e2e.mjs red ('throw new Error(`timed out: ${label}\\n${serviceOutput.slice(-2000)}`);') at 707a98d8; baselines PASS; reverted"
       },
       "adapter_case": null,
       "store_binding": {
