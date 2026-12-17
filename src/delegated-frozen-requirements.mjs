@@ -169,6 +169,11 @@ export function evaluateFrozenAdmission(assignment,options) {
   // Without a frozen plan nothing commits it: the work still runs, and publication later refuses check_receipt_absent.
   return frozenPlan(assignment,options);
 }
+// A host job whose owner plan could not be read or validated at admission freezes this marker instead of a plan: no checks, and
+// the reason the job's result gives (v3:48: a plan the owner approved is never reported as absent). Readers of the plan see none.
+const PLAN_UNAVAILABLE_REASONS = Object.freeze({
+  owner_verification_config_unavailable:'owner_verification_config_unavailable', owner_verification_plan_invalid:'owner_plan_invalid' });
+const planUnavailable = (repo,code) => ({repo,plan_unavailable:PLAN_UNAVAILABLE_REASONS[code]});
 function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   const acceptance=acceptanceList(assignment);
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
@@ -178,13 +183,13 @@ function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   catch {
     if(acceptance.length) throw refuse('owner_verification_config_unavailable','The owner verification configuration could not authorize the named acceptance checks.');
     onWarning('owner_verification_config_unavailable');
-    return null;
+    return planUnavailable(pinnedImplementationRepo(assignment),'owner_verification_config_unavailable');
   }
   try { return freezeRequirements(assignment,config); }
   catch(error) {
     if(acceptance.length||error.code!=='owner_verification_plan_invalid') throw error;
     onWarning(error.code);
-    return null;
+    return planUnavailable(pinnedImplementationRepo(assignment),error.code);
   }
 }
 
@@ -194,9 +199,19 @@ export function recordFrozenRequirements(db, requestId, frozen) {
     .run(requestId, JSON.stringify(frozen));
 }
 
-export function readFrozenRequirements(db, requestId) {
+const readFrozenRecord = (db, requestId) => {
   const row = db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
   return row ? JSON.parse(row.fields) : null;
+};
+// The frozen plan, or null when none was frozen, including a plan_unavailable marker: it holds no checks to run or permit.
+export function readFrozenRequirements(db, requestId) {
+  const frozen = readFrozenRecord(db, requestId);
+  return frozen && Object.hasOwn(frozen, 'plan_unavailable') ? null : frozen;
+}
+// The typed reason a host job's owner plan could not be frozen at admission, or null.
+export function readFrozenPlanUnavailable(db, requestId) {
+  const reason = readFrozenRecord(db, requestId)?.plan_unavailable;
+  return Object.values(PLAN_UNAVAILABLE_REASONS).includes(reason) ? reason : null;
 }
 
 // What a reader of the job sees of the frozen record: the owner plan (when there is one) and what publication needs. A job admitted

@@ -1,5 +1,5 @@
 import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
-import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { readFrozenPlanUnavailable, readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import { blockedReportReason } from './finish-result.mjs';
 
 // A finish names an unordered set of artifact IDs. The finalized patch digest
@@ -128,12 +128,14 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     evidence.diff_omissions_total===0 && !evidence.diff_unavailable;
   // Current check_runs lack a frozen owner plan and materialization identity.
   // Neither an E4 worker-loop check nor the legacy finish check attests to E5.
+  // A host job whose owner plan was unreadable or invalid at admission says so, not that no plan exists.
+  const planUnavailable=readFrozenPlanUnavailable(db,requestId);
   const fields=deriveResultFields({
     legacyOutcome:outcome,
     ...(outcome==='blocked'?{legacyReason:reason}:{}),
     ...candidate,
     noChange,
-    plan:null,
+    plan:planUnavailable?{plan_unavailable:planUnavailable}:null,
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });

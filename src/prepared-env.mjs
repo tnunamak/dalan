@@ -19,14 +19,19 @@ export const preparedEnvStore = options => path.resolve(options.cacheDir ?? defa
 // Setup output lives on the owner's disk, not in the sandbox's tmpfs; this caps what one entry may publish.
 export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
 
+// The one rule for setup inputs. The owner-config reader (projects.mjs) uses it too, so an entry that loads also runs.
+// Each input is a distinct, already-normalized relative path inside the repository that cannot be read as an option.
+const setupInput = name => typeof name === 'string' && name !== '' && !name.includes('\0') && !name.includes('\\') && !name.startsWith('/') &&
+  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../');
+export const setupInputsOk = inputs => Array.isArray(inputs) && inputs.length > 0 && inputs.length <= 16 && inputs.every(setupInput) && new Set(inputs).size === inputs.length;
+
 export function normalizeSetup(setup) {
   if (setup === undefined || setup === null) return null;
   const argv = setup.argv, inputs = setup.inputs ?? [];
   if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string' && arg && !arg.includes('\0')))
     throw failure('owner_check_invalid', 'setup.argv must be a non-empty array of strings');
-  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 16 || !inputs.every(name => typeof name === 'string' && name && !name.startsWith('/') &&
-      path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../')))
-    throw failure('owner_check_invalid', 'setup.inputs must list 1 to 16 relative paths inside the repository: the lock and manifest files setup reads');
+  if (!setupInputsOk(inputs))
+    throw failure('owner_check_invalid', 'setup.inputs must list 1 to 16 distinct relative paths inside the repository: the lock and manifest files setup reads');
   return { argv: [...argv], inputs: [...inputs].sort() };
 }
 
