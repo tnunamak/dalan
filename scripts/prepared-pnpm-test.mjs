@@ -392,6 +392,15 @@ test('bad archive bytes and symlinks cannot reach pnpm or the prepared cache', (
   assert.deepEqual(fs.readdirSync(cacheDir), []);
 });
 
+test('an importer directory missing from the checkout is a typed dependencies_invalid, not a raw ENOENT', () => {
+  const dir = path.join(root, 'missing-importer'), cacheDir = cacheOf('missing-importer-cache');
+  put(dir, 'package.json', { name: 'root', version: '1.0.0', private: true, packageManager: 'pnpm@9.15.0' });
+  put(dir, 'pnpm-workspace.yaml', "packages:\n  - 'packages/*'\n");
+  put(dir, 'pnpm-lock.yaml', "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n\n  packages/a: {}\n");
+  assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env: process.env }), { code: 'dependencies_invalid', message: /cannot resolve importer directory: packages\/a/ });
+  assert.deepEqual(fs.readdirSync(cacheDir), []);
+});
+
 // ---- validateTree link rules (synthetic trees) ----
 function syntheticEntry() {
   const entry = path.join(root, `tree-${crypto.randomUUID()}`);

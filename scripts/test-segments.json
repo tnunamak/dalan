@@ -659,6 +659,7 @@
   "node --test scripts/tool-grant-expiry-test.mjs",
   "node scripts/t3-supported-surface-test.mjs",
   "node scripts/t3-deliver-production-path-e2e.mjs",
+  "node --test src/t3-cli-ids.test.mjs",
   "node scripts/requester-allowance-test.mjs",
   "node scripts/ordinary-retention-test.mjs",
   "node --test src/lent-output-cursor.test.mjs",

@@ -522,7 +522,10 @@ function inputs(source, env = process.env, versionTimeoutMs = 5000) {
   const files = new Map();
   for (const name of importers) {
     const dir = path.join(root, name);
-    if (fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'importer path must not contain links');
+    // A missing importer directory is an invalid input like a missing manifest, not an untyped crash.
+    let real;
+    try { real = fs.realpathSync(dir); } catch { throw failure('dependencies_invalid', 'cannot resolve importer directory: ' + name); }
+    if (real !== dir) throw failure('dependencies_invalid', 'importer path must not contain links');
     for (const settings of SETTINGS_FILES) if (fs.existsSync(path.join(dir, settings))) throw failure('dependencies_unsupported', 'an importer ' + settings + ' is unsupported');
     const bytes = read(name + '/package.json');
     if (!bytes) throw failure('dependencies_invalid', 'cannot read importer package.json: ' + name);

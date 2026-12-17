@@ -10,7 +10,7 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { t3Home, runtime, cliCommand, issueSession, revokeSession, authenticatedRequest, rpcRequest } from './t3-transport.mjs';
 
@@ -166,6 +166,20 @@ async function readThread(s, threadId, flags) {
   return { thread: { ...threadMetadata(projection), messages, view: { omittedTurns: Math.max(0, byOrdinal(projection.runs).length - shownRuns.size) } }, runtime: { environmentId: s.environmentId } };
 }
 
+// The marker Dalan's notices start with (`marker` in src/t3.mjs). Its event id is the notification id.
+const eventMarker = /^\[dot-bridge event ([^\]\s]+)\]/;
+// Ids for one send. T3 replays a dispatch whose command id it has already seen (docs/t3-wake-fence-r4.md finding 3), so ids
+// derived from the caller's --idempotency-key, else from the notice's event id and exact text, make a retry after an unconfirmed
+// send one message, not two (v3 T14: zero resends). The text is part of a notice's basis so another sender that copies the marker
+// cannot claim that notice's ids. A send with neither key nor marker has nothing stable to derive from and draws fresh ids.
+function sendIds(threadId, text, key) {
+  const event = key === undefined ? eventMarker.exec(text)?.[1] : undefined;
+  if (key === undefined && event === undefined) return { commandId: `dalan:${randomUUID()}`, messageId: `dalan-message:${randomUUID()}` };
+  const basis = key !== undefined ? ['key', threadId, key] : ['event', threadId, event, createHash('sha256').update(text).digest('hex')];
+  const digest = createHash('sha256').update(JSON.stringify(basis)).digest('hex');
+  return { commandId: `dalan:${digest}`, messageId: `dalan-message:${digest}` };
+}
+
 export async function run(argv, stdin = readStdin) {
   const { positional: [group, verb], flags } = parse(argv.filter(arg => arg !== '--json'));
   if (flags.origin !== undefined) delete flags.origin; // The adapter passes the loopback origin; the runtime record decides it.
@@ -180,6 +194,8 @@ export async function run(argv, stdin = readStdin) {
   if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags));
   if (key === 'threads send') {
     const selection = modelSelection(flags, 'threads send');
+    const idempotencyKey = flags['idempotency-key'];
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey)) throw new T3CliError('T3_USAGE', 'threads send: --idempotency-key needs a value');
     const text = flags.stdin ? await stdin() : flags.prompt;
     if (typeof text !== 'string' || !text) throw new T3CliError('T3_USAGE', 'threads send: no message');
     return withSession(async s => {
@@ -188,9 +204,9 @@ export async function run(argv, stdin = readStdin) {
       const state = lifecycle(projection.thread);
       if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
       if (state === 'settled' && !flags['wake-settled']) throw new T3CliError('THREAD_SETTLED', 'thread is settled; pass --wake-settled to wake it');
-      const messageId = `dalan-message:${randomUUID()}`;
+      const { commandId, messageId } = sendIds(flags.thread, text, idempotencyKey);
       const receipt = await dispatch(s, {
-        type: 'message.dispatch', threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
+        type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
       });
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
@@ -221,6 +237,8 @@ export async function run(argv, stdin = readStdin) {
     });
   }
   if (key === 'threads wait') {
+    // A non-numeric timeout would make the deadline NaN, and a NaN deadline is never reached.
+    if (flags.timeout !== undefined && (typeof flags.timeout !== 'string' || !/^[1-9][0-9]*$/.test(flags.timeout))) throw new T3CliError('T3_USAGE', 'threads wait: --timeout must be a positive whole number of seconds');
     const timeoutMs = (count(flags.timeout) ?? 600) * 1000;
     return withSession(async s => {
       const deadline = Date.now() + timeoutMs;
