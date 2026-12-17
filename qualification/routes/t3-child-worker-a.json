@@ -90,7 +90,7 @@
     ]
   },
   "limits": [
-    "Unqualified. No live receipt exists for this route; the listed capabilities are what the code delivers today, each not_tested until a live receipt shows it.",
+    "Qualified by the 2026-12-17 live wave on 0.9.89 (commit 3b8f810e) with Dot as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade needs a new live wave.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
     "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:974-983#ea3065318af9)."
   ],
