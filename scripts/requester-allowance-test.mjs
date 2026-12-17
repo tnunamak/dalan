@@ -24,6 +24,11 @@ try {
     write({ requester_allowance: bad }); assert.throws(() => loadRequesterAllowance(file), /invalid requester_allowance/, JSON.stringify(bad));
   }
   write({ requester_allowance: 'off' }, 0o644); assert.throws(() => loadRequesterAllowance(file), /mode 0600/);
+  // A symlinked limits file is refused, not followed, even when its target is mode 0600.
+  const target = path.join(dir, 'real-limits.json');
+  fs.writeFileSync(target, JSON.stringify({ requester_allowance: 'off' }), { mode: 0o600 });
+  const link = path.join(dir, 'link-limits.json'); fs.symlinkSync(target, link);
+  assert.throws(() => loadRequesterAllowance(link), /must not be a symlink/);
 
   // A text job reads no repository.
   assert.equal(isTextJob({ execution_scope: 'read-only', inputs: [] }), true);
@@ -55,5 +60,15 @@ try {
   assert.match(rate.reasons[0].message, /3 independently initiated text jobs per 10 minutes/);
   assert.equal(codeOf(A, T + 600_001), null, 'the window moves on');
   assert.equal(codeOf({ ...A, maxPerWindow: 4 }, T + 180_000), null);
+
+  // Old events are pruned on the next check (widest window is 1440 minutes), but a live job keeps its event.
+  const later = T + 25 * 3600_000;
+  add('ancient-live', 'claimed', T);
+  assert.equal(codeOf(null, later), null, 'pruning also runs when the cap is lifted');
+  const kept = db.prepare('SELECT request_id FROM requester_allowance_events ORDER BY request_id').all().map(row => row.request_id);
+  assert.deepEqual(kept, ['ancient-live'], 'finished events older than 24h are pruned, the live one is kept');
+  db.prepare("UPDATE assignments SET status='finished' WHERE request_id='ancient-live'").run();
+  assert.equal(codeOf(A, later + 1000), null);
+  assert.equal(db.prepare('SELECT count(*) n FROM requester_allowance_events').get().n, 0, 'once finished and old, it is pruned too');
   console.log('requester allowance: ok');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

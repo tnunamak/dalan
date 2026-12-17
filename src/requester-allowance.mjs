@@ -11,9 +11,20 @@ const whole = (value, low, high) => Number.isSafeInteger(value) && value >= low 
 
 // Returns null when the owner lifted the cap, otherwise the effective limits. Mirrors limits.mjs: mode 0600, loud on bad values.
 export function loadRequesterAllowance(file = defaultPath(os.homedir(), '.config/dot-bridge/limits.json')) {
-  if (!fs.existsSync(file)) return DEFAULT_REQUESTER_ALLOWANCE;
-  if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
-  const value = JSON.parse(fs.readFileSync(file, 'utf8')).requester_allowance;
+  // Open once with O_NOFOLLOW and fstat the descriptor: no symlink following, and the mode checked is the file read.
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
+  catch (error) {
+    if (error.code === 'ENOENT') return DEFAULT_REQUESTER_ALLOWANCE;
+    if (error.code === 'ELOOP') throw new Error('limits policy must not be a symlink');
+    throw error;
+  }
+  let value;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
+    value = JSON.parse(fs.readFileSync(fd, 'utf8')).requester_allowance;
+  } finally { fs.closeSync(fd); }
   if (value === undefined) return DEFAULT_REQUESTER_ALLOWANCE;
   if (value === 'off') return null;
   const known = ['max_live', 'max_per_window', 'window_minutes'];
@@ -42,8 +53,15 @@ const refusal = (code, message, fix, retryAfterSeconds) => Object.assign(new Err
   reasons: [{ code, field: 'requester', message, fix }]
 });
 
+// Events only matter inside the widest configurable window (1440 minutes) or while their job is live; prune the rest
+// so the table stays bounded. Live jobs keep their event however old, so the live count never loses one.
+const pruneRequesterEvents = (db, nowMs) => db.prepare(`DELETE FROM requester_allowance_events
+  WHERE at<=? AND request_id NOT IN (SELECT request_id FROM assignments WHERE status IN ('queued','claimed'))`)
+  .run(nowMs - 1440 * 60_000);
+
 // Call in the same synchronous step as the submit it guards, then record the committed job with recordRequesterJob.
 export function assertRequesterAllowance(db, allowance, nowMs) {
+  pruneRequesterEvents(db, nowMs);
   if (allowance === null) return;
   const live = db.prepare(`SELECT count(*) n FROM requester_allowance_events e JOIN assignments a ON a.request_id=e.request_id
     WHERE a.status IN ('queued','claimed')`).get().n;
