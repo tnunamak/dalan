@@ -147,6 +147,23 @@ test('the same idempotency key replays; a worker cannot see or cancel another wo
   } finally { f.cleanup(); }
 });
 
+test('a command that swaps out.log or out/ for a symlink cannot make run_follow or run_files read a bridge file (M-001, M-002)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const dir = f.lent.row(run_id).dir;
+    // A bridge-user file the command must never reach: a publisher credential.
+    const cred = path.join(f.root, 'publisher-gh');
+    fs.mkdirSync(cred); fs.writeFileSync(path.join(cred, 'hosts.yml'), 'oauth_token: PUBLISHER-SECRET\n');
+    fs.rmSync(path.join(dir, 'out.log')); fs.symlinkSync(path.join(cred, 'hosts.yml'), path.join(dir, 'out.log'));
+    await assert.rejects(f.call('dot', 'run_follow', { run_id, tail_lines: 200 }), error => error.code === 'invalid_path');
+    fs.rmSync(path.join(dir, 'out'), { recursive: true }); fs.symlinkSync(f.root, path.join(dir, 'out'));
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'publisher-gh/hosts.yml' }), error => error.code === 'invalid_path');
+  } finally { f.cleanup(); }
+});
+
 test('a secret from the environment file never reaches the worker, even split across chunks', { skip }, async () => {
   const f = fixture();
   try {
