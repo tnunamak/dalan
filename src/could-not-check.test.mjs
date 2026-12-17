@@ -1,10 +1,32 @@
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {parseWorkerRuns} from './worker-runs.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
 import {projectAdmission} from './mcp-stdio.mjs';
-import {workerCheckReadiness} from './worker-check-pin.mjs';
+import {workerCheckPin,workerCheckReadiness} from './worker-check-pin.mjs';
+
+test('git failure while checking cleanliness is unavailable, not dirty',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'worker-pin-'));
+  try {
+    const env={...process.env,GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@example.invalid',
+      GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@example.invalid'};
+    const git=(...args)=>{const r=spawnSync('git',['-C',dir,...args],{encoding:'utf8',env});
+      assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+    git('init','-q');
+    fs.writeFileSync(path.join(dir,'file.txt'),'x\n');
+    git('add','file.txt');
+    git('commit','-qm','fixture');
+    const commit=git('rev-parse','HEAD');
+    fs.writeFileSync(path.join(dir,'.git','index'),'not an index');
+    assert.equal(workerCheckPin(dir,commit,{request_id:'req-1',claim_id:'claim-1',
+      repository:'example/project',selector:'node test'}).state,'worker_checkout_verification_unavailable');
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
 
 test('worker pin readiness advises about checks without gating a scoped patch',()=>{
   const base_sha='ab'.repeat(20), github_repo='example/project';

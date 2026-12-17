@@ -9,8 +9,8 @@ const identifier=/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
 const repoName=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const digest=selector=>createHash('sha256').update(selector).digest('hex');
 const git=(dir,...args)=>{
-  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout:3000,
-    maxBuffer:args[0]==='ls-files'?8*1024*1024:4096,
+  const result=spawnSync('git',['--no-replace-objects','-C',dir,...args],{encoding:'utf8',timeout:30000,
+    maxBuffer:8*1024*1024,
     env:{...gitEnv(),GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0'}});
   return result.status===0?result.stdout.trim():null;
 };
@@ -35,8 +35,9 @@ export function workerCheckPin(directory,commit,{request_id,claim_id,repository,
   try { verifyFetchedCommit(dir,commit,'worker'); }
   catch(error) { return reply(error.mirrorIncomplete?'worker_checkout_incomplete':'worker_checkout_verification_unavailable'); }
   const index=git(dir,'ls-files','-v','-z');
-  if(index===null||index.split('\0').some(entry=>/^[Sa-z] /.test(entry))||
-    git(dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none')!=='')
+  const status=git(dir,'status','--porcelain','--untracked-files=all','--ignore-submodules=none');
+  if(index===null||status===null)return reply('worker_checkout_verification_unavailable');
+  if(index.split('\0').some(entry=>/^[Sa-z] /.test(entry))||status!=='')
     return reply('worker_checkout_not_clean');
   return {...reply('exact_source_resolved'),receipt:{request_id,claim_id,repository,commit,tree,selector_sha256:digest(selector)}};
 }
