@@ -100,11 +100,18 @@ export function createReturningPoll(store, options = {}) {
     ON CONFLICT(request_id,claim_id,code) DO UPDATE SET reason=excluded.reason,at=excluded.at WHERE reason<>excluded.reason`);
   // The bounded selection: the first R members (deadline order) of each of the first K tuples, among the given claims.
   // A tuple is (relationship, class); its place is the deadline order of its earliest member. At most K*R rows.
-  const boundedRows = own => db.prepare(`WITH own AS (
+  // One row per request_id before windowing: duplicate own entries are deduped and only the lowest-seq open
+  // 'job' envelope per job joins, so neither can consume member/tuple slots or inflate the excess count.
+  const boundedRows = own => db.prepare(`WITH ids AS (SELECT DISTINCT value AS request_id FROM json_each(?)),
+    envelopes AS (
+      SELECT e.request_id, e.seq, e.relationship, e.due_ms,
+        ROW_NUMBER() OVER (PARTITION BY e.request_id ORDER BY e.seq, e.relationship, e.due_ms) AS pick
+      FROM ids JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=ids.request_id AND e.state='open'),
+    own AS (
       SELECT a.request_id, a.execution, e.seq, e.relationship, e.due_ms,
         ROW_NUMBER() OVER (PARTITION BY e.relationship, a.execution ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq) AS member
-      FROM json_each(?) j JOIN assignments a ON a.request_id=j.value
-      LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=a.request_id AND e.state='open'),
+      FROM ids j JOIN assignments a ON a.request_id=j.request_id
+      LEFT JOIN envelopes e ON e.request_id=a.request_id AND e.pick=1),
     tuples AS (SELECT relationship, execution, ROW_NUMBER() OVER (ORDER BY due_ms IS NOT NULL, due_ms, seq) AS place FROM own WHERE member=1)
     SELECT o.request_id, o.execution, o.seq, o.relationship, o.due_ms FROM own o
       JOIN tuples t ON t.relationship IS o.relationship AND t.execution IS o.execution
@@ -132,7 +139,9 @@ export function createReturningPoll(store, options = {}) {
       // R-067: the work is bounded by K*R, not by how many claims the worker holds. One windowed query returns only
       // the first R members of each of the first K tuples in deadline order, so the claims past the bound are neither
       // read nor written: they are reported as one count (`excess`). Only the claims evaluated here get a finding.
-      const own = heldClaims.filter(c => c.worker === worker && claimGeneration(c) === generation);
+      // Duplicate held entries for one job count once (the last, as byId below already took), so excess is per job.
+      const own = [...new Map(heldClaims.filter(c => c.worker === worker && claimGeneration(c) === generation)
+        .map(c => [c.request_id, c])).values()];
       const offered = [], findings = [], evaluated = [];
       const hold = (c, code, reason) => findings.push({ request_id: c.request_id, claim_id: c.claim_id, code, reason });
       if (own.length) {
