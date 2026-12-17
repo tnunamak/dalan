@@ -17,6 +17,8 @@ import { continuingPage } from '../src/continuing-events.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { PUBLICATION_ISSUE_MS, PUBLICATION_RECONCILE_MS, PUBLICATION_CLAIM_MS } from '../src/publication-operations.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
+import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
+import { prepareAssignmentWithContext } from '../src/acp-bridge.mjs';
 
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
@@ -983,6 +985,50 @@ test('M-048 a job that names no base branch is refused before any write, and the
     // The owner (--base) or the steward (pr_base) names the branch: then it publishes there.
     const named = await f.publish(row, { ledger, prBase: 'main' });
     assert.equal(named.published, true); assert.equal(named.target_base, 'main'); assert.equal(f.pushes(), 1);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// M-509: the job is admitted by the bridge's Store and finished there, and publication reads the base from that record.
+function admitAndFinish(store, assignment) {
+  store.submit(assignment, { mode: 'none' }, null, 'fixture-owner', false, null, 'normal', null, assignment, null, 'dot', 'host');
+  const claim = store.claim(assignment.request_id, 'fixture', 'fixture-subject', 10, null, 'dot', 'first', 10000);
+  store.finish(assignment.request_id, claim.claim_id, 'completed', 'done', 'result', 'fixture-subject', null, 'dot');
+  return store.get(assignment.request_id).report.delegated_result.requirements;
+}
+
+test('M-509 a job submitted with no base branch (dalan submit, or an agent-client build) publishes to the default branch named at submit', async () => {
+  const root = tmp('m-509-'), clock = { t: Date.now() };
+  try {
+    const f = fixture(root), store = openStore(root, clock), ledger = ledgerOver(store, { trace: f.trace });
+    const defaultBranch = async repo => (repo === REPO ? { branch: 'main', sha: f.base } : null);
+    // dalan submit: a job file that pins the commit and names no branch.
+    const cliJob = { schema_version: 1, request_id: 'm509_cli_1', brief: 'Change line five', expected_output: 'a patch', execution_scope: 'implementation',
+      scope_paths: ['a.txt'], publication: 'draft',
+      inputs: (await pinRepositoryInputs([{ github_repo: REPO, base_sha: f.base }], { defaultBranch, nameDefault: true })).inputs };
+    assert.equal(cliJob.inputs[0].base_ref, 'main');
+    // An agent-client build that names the repository by commit: the route names no base branch of its own.
+    const cfg = path.join(root, 'producer.json');
+    fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: [] }));
+    const { assignment: acpJob } = await prepareAssignmentWithContext({ requestId: 'm509_acp_1', brief: `[dot-build]\nIn ${REPO}@${f.base} change line five.`,
+      validUntil: '2099-01-01T00:00:00Z' }, { resolveDefaultBranch: defaultBranch }, { DALAN_ACP_BUILD_OWNERS: 'example-owner', DALAN_ACP_REPO_CONFIG: cfg });
+    assert.equal(acpJob.inputs[0].base_ref, 'main');
+    for (const job of [cliJob, acpJob]) {
+      const requirements = admitAndFinish(store, job);
+      assert.equal(requirements.pr_base, 'main', job.request_id + ': frozen at admission');
+      const result = await f.publish(f.makeRow(job.request_id, { prBase: requirements.pr_base }), { ledger });
+      assert.equal(result.published, true, job.request_id + ': ' + result.reason); assert.equal(result.target_base, 'main');
+      assert.equal(f.calls(/^\["gh","repo"/).length, 0, 'publication still never reads the default branch');
+    }
+    assert.equal(f.pushes(), 2);
+    // The default branch could not be read at submit: the job is admitted without a base and publishing refuses as before.
+    const offline = async () => { throw Object.assign(new Error('offline'), { code: 'base_unresolved' }); };
+    const unbound = { ...cliJob, request_id: 'm509_offline_1',
+      inputs: (await pinRepositoryInputs([{ github_repo: REPO, base_sha: f.base }], { defaultBranch: offline, nameDefault: true })).inputs };
+    const requirements = admitAndFinish(store, unbound);
+    assert.equal(Object.hasOwn(requirements, 'pr_base'), false);
+    const refused = await f.publish(f.makeRow(unbound.request_id, { prBase: requirements.pr_base ?? null }), { ledger });
+    assert.equal(refused.published, false); assert.equal(refused.reason, 'publication_binding_unavailable'); assert.equal(f.pushes(), 2);
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

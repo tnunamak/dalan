@@ -11,6 +11,9 @@ import { prepareAssignment, prepareAssignmentWithContext, withoutNote, NO_REPO_N
 import { createHash } from 'node:crypto';
 import { validateSubmission, submissionLimits, outputPathsHeading, allowListHeading } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix, stripPacked } from '../src/acp-context.mjs';
+// A build names no base branch on this route, so submit reads the default branch's name (M-509); these fixtures use made-up
+// repositories, so that lookup must never reach GitHub. Tests that need a name inject resolveDefaultBranch.
+process.env.DALAN_TEST_NO_DEFAULT_BRANCH = '1';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
 // Only builder-shaped suffixes strip: prose lines, a wrong note count, an inexact trailer and a

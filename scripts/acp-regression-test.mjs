@@ -23,6 +23,9 @@ import * as bridge from '../src/acp-bridge.mjs';
 const { prepareAssignment, repoInputs, promptText, parsePrompt, withoutNote, sizeRefusal, NO_REPO_NOTE, UNTRACKED_NOTE, Refusal, adminRequest, ownerToken, readOrCreateSecret } = bridge;
 const fixtureRequest = label => 'acp-' + bridge.sha256(label).slice(0, 24);
 import { submissionLimits } from '../src/submission-policy.mjs';
+// A build names no base branch on this route, so submit reads the default branch's name (M-509); these fixtures use made-up
+// repositories, so that lookup must never reach GitHub. Tests that need a name inject resolveDefaultBranch.
+process.env.DALAN_TEST_NO_DEFAULT_BRANCH = '1';
 
 const root = fs.mkdtempSync(join(tmpdir(), 'acp-fixture-')), originalHome = process.env.HOME;
 process.env.HOME = join(root, 'home'); fs.mkdirSync(process.env.HOME);

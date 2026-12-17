@@ -91,8 +91,26 @@ test('W3-11 the requester tools keep the branch they resolved to a commit', asyn
   const pinned = async inputs => (await pinRepositoryInputs(inputs, { resolve })).inputs;
   assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: 'v3-all' }]), [{ github_repo: REPO, base_sha: 'c'.repeat(40), base_ref: 'v3-all' }]);
   assert.deepEqual(await pinned([{ repo: REPO, ref: 'feature/x' }]), [{ github_repo: REPO, base_sha: 'c'.repeat(40), base_ref: 'feature/x' }]);
+  // A job that cannot publish (nameDefault off: read-only) gets no base for a commit or the default branch.
   assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: BASE }]), [{ github_repo: REPO, base_sha: BASE }], 'a commit names no branch');
-  assert.deepEqual(await pinned([{ repo: REPO }]), [{ github_repo: REPO, base_sha: 'b'.repeat(40) }], 'the default branch is named by nobody');
+  assert.deepEqual(await pinned([{ repo: REPO }]), [{ github_repo: REPO, base_sha: 'b'.repeat(40) }], 'no base for a job that does not publish');
   assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: '#12' }]), [{ github_repo: REPO, base_sha: 'c'.repeat(40) }], 'a pull request is not a branch to publish to');
   assert.equal((await pinned([{ github_repo: REPO, base_sha: 'v3-all', base_ref: 'other' }]))[0].base_ref, 'other', 'an explicit base_ref is kept as sent');
+});
+
+test('M-509 an implementation job submitted with no base branch freezes the default branch name at admission', async t => {
+  const MAIN = 'd'.repeat(40);
+  const defaultBranch = async repo => (repo === REPO ? { branch: 'trunk', sha: MAIN } : null);
+  const offline = async () => { throw Object.assign(new Error('offline'), { code: 'base_unresolved' }); };
+  const resolve = async () => { throw new Error('a commit or the default branch needs no other lookup'); };
+  const pinned = async (inputs, lookup = defaultBranch) => (await pinRepositoryInputs(inputs, { resolve, defaultBranch: lookup, nameDefault: true })).inputs;
+  assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: BASE }]), [{ github_repo: REPO, base_sha: BASE, base_ref: 'trunk' }], 'a commit gets the default branch as its base');
+  assert.deepEqual(await pinned([{ repo: REPO }]), [{ github_repo: REPO, base_sha: MAIN, base_ref: 'trunk' }], 'no revision: the default branch commit and its name');
+  assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: BASE, base_ref: 'v3-all' }]), [{ github_repo: REPO, base_sha: BASE, base_ref: 'v3-all' }], 'a named base is kept');
+  assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: BASE }], offline), [{ github_repo: REPO, base_sha: BASE }], 'unreadable: admitted without a base');
+  const { store } = fixture(t);
+  const frozen = finished(store, job('base_default', { publication: 'draft' }, (await pinned([{ github_repo: REPO, base_sha: BASE }]))[0]));
+  assert.equal(frozen.report.delegated_result.requirements.pr_base, 'trunk', 'frozen with the job, where publication reads it');
+  const unbound = finished(store, job('base_offline', { publication: 'draft' }, (await pinned([{ github_repo: REPO, base_sha: BASE }], offline))[0]));
+  assert.equal(Object.hasOwn(unbound.report.delegated_result.requirements, 'pr_base'), false);
 });

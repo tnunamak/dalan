@@ -11,6 +11,9 @@ import { gitEnv } from '../src/git-env.mjs';
 import { parsePrompt, mentionedRepos, buildIneligible, prepareAssignmentWithContext, isBuild } from '../src/acp-bridge.mjs';
 import { envelope } from './acp-t3-fixtures.mjs';
 import { promptText } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
+// A build names no base branch on this route, so submit reads the default branch's name (M-509); these fixtures use made-up
+// repositories, so that lookup must never reach GitHub. Tests that need a name inject resolveDefaultBranch.
+process.env.DALAN_TEST_NO_DEFAULT_BRANCH = '1';
 
 const ROLE = role => `Act as the ${role} sub-agent for this task.\n\n`;
 const ATTRIBUTION = '[T3 Code: the agent in T3 thread "mcp:launch:abc" sent this message, not the user.]\n\n';
@@ -111,6 +114,24 @@ test('a build from a clean pushed checkout works in that checkout', async () => 
   const linked = await prepare(own.work, '[dot-build]\nIn github.com/acme/own and github.com/acme/elsewhere, add a test.', { resolveCommit });
   assert.deepEqual(linked.assignment.inputs, assignment.inputs);
   assert.deepEqual(calls, []);
+});
+
+test('M-509 a build names the default branch as its base at submit, so the finished build can publish; unreadable leaves it patch-only', async () => {
+  const seen = [];
+  const resolveDefaultBranch = async repo => { seen.push(repo); return { branch: 'main', sha: remoteSha }; };
+  const { resolveCommit } = resolver();
+  const local = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit, resolveDefaultBranch });
+  assert.deepEqual(local.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head(), base_ref: 'main' }]);
+  const linked = await prepare(undefined, '[dot-build]\nRepository: github.com/acme/target.\nAdd a test.', { resolveCommit, resolveDefaultBranch });
+  assert.deepEqual(linked.assignment.inputs, [{ github_repo: 'acme/target', base_sha: remoteSha, head_sha: remoteSha, base_ref: 'main' }]);
+  assert.deepEqual(seen, ['acme/own', 'acme/target']);
+  // A read never publishes, so it is not given a base and nothing is looked up.
+  seen.length = 0;
+  const read = await prepare(own.work, 'Review the test.', { resolveCommit, resolveDefaultBranch });
+  assert.equal(read.assignment.inputs[0].base_ref, undefined); assert.deepEqual(seen, []);
+  const offline = async () => { throw Object.assign(new Error('offline'), { code: 'base_unresolved' }); };
+  const unbound = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit, resolveDefaultBranch: offline });
+  assert.equal(Object.hasOwn(unbound.assignment.inputs[0], 'base_ref'), false);
 });
 
 test('a build that links another repository works on its default branch, whatever the current checkout holds', async () => {

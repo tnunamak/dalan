@@ -952,7 +952,7 @@ async function main() {
       // full commit (src/requester-defaults.mjs pinRepositoryInputs). A name that cannot be resolved fails here and sends nothing.
       if(Array.isArray(body.inputs)) {
         let pinned;
-        try { pinned=await pinRepositoryInputs(body.inputs); }
+        try { pinned=await pinRepositoryInputs(body.inputs,{nameDefault:body.execution_scope==='implementation'}); }
         catch(e) { if(!['base_unresolved','invalid_repo','invalid_base'].includes(e.code)) throw e;
           throw jobFix(`${e.message}; nothing was sent`, 'check the repository and branch name and that the branch is pushed, or set base_sha to the full 40-character commit SHA'); }
         body.inputs=pinned.inputs;

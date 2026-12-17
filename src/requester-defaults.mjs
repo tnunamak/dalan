@@ -78,6 +78,32 @@ export async function resolveGithubCommit(repo, ref) {
   throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
 }
 
+// The repository's default branch name and the commit it names now, in one lookup: GitHub's API returns both together, and the
+// git fallback reads both from one ls-remote --symref. Used only at submit, when the requester named no base branch, so the name is
+// frozen with the job and publication has a base fixed at admission (M-509). Publication itself never reads it (v3:577, M-048).
+// Throws (code base_unresolved) when either part is unknown.
+export async function resolveGithubDefaultBranch(repo) {
+  if (!REPO.test(repo ?? '')) throw Object.assign(new Error('repository must be owner/name'), { code: 'invalid_repo' });
+  const unresolved = () => Object.assign(new Error(`could not read the default branch of ${repo}`), { code: 'base_unresolved' });
+  // Hermetic tests set either variable: the shared test environment sets DALAN_TEST_NO_DEFAULT_BRANCH, because fixture jobs name
+  // made-up repositories by commit and must not each wait on GitHub (scripts/test-runner-env.mjs).
+  if (process.env.DALAN_TEST_NO_GITHUB === '1' || process.env.DALAN_TEST_NO_DEFAULT_BRANCH === '1') throw unresolved();
+  const [owner, name] = repo.split('/');
+  const pair = (branch, sha) => validPrBase(branch) && fullShaAnyCase(sha) ? { branch, sha: sha.toLowerCase() } : null;
+  const viaApi = await run('gh', ['api', 'graphql', '-f', `owner=${owner}`, '-f', `name=${name}`,
+    '-f', 'query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}}}}',
+    '--jq', '.data.repository.defaultBranchRef | "\\(.name) \\(.target.oid)"'], 10000);
+  const api = /^(\S+) (\S+)\s*$/.exec(viaApi ?? '');
+  const fromApi = api && pair(api[1], api[2]);
+  if (fromApi) return fromApi;
+  const remote = await run('git', ['ls-remote', '--symref', `https://github.com/${repo}.git`, 'HEAD'], 10000);
+  const symref = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(remote ?? '')?.[1];
+  const shaRow = /^([a-f0-9]{40})\tHEAD$/im.exec(remote ?? '')?.[1];
+  const fromGit = symref && shaRow && pair(symref, shaRow);
+  if (fromGit) return fromGit;
+  throw unresolved();
+}
+
 // The bridge admits only typed inputs and refuses a repository named by a branch, tag or short name (src/w4-route.mjs).
 // Packaging is the caller's job (v3 "Portable context"), so the requester tools pin here, before anything is sent:
 // a pin whose base_sha or head_sha names a ref gets the commit that ref names now, and the older repository entry
@@ -93,28 +119,63 @@ export function repositoryAlias(input) {
 // The branch the requester named, kept beside the commit it resolved to (W3-11): the pull request for this job's patch goes to that
 // branch. Only a plain branch name is kept; a commit SHA, a pull request name or a full ref names no branch to publish to.
 const namedBranch = ref => typeof ref === 'string' && ref !== 'HEAD' && !/^[a-f0-9]{4,40}$/i.test(ref) && !/^(?:#|pull\/|refs\/)/.test(ref) && validPrBase(ref) ? { base_ref: ref } : {};
-export async function pinRepositoryInputs(inputs, { resolve = resolveGithubCommit } = {}) {
-  const filled = [];
-  const commit = async (repo, ref, label) => {
-    if (fullShaAnyCase(ref)) return ref.toLowerCase();
-    const sha = await resolve(repo, ref);
-    filled.push(`${label}: ${ref ?? 'default branch'} -> ${sha}`);
-    return sha;
+// M-509: a job that can publish (an implementation job) and names no base branch, either because it names no revision (the default
+// branch) or because it names a commit, gets the default branch's name frozen as its base at submit. The fill is reported back like
+// every other default, so the requester sees the selected target; publication then checks that the commit is on that branch.
+// A pull request, a tag or a full ref is not filled: it names a revision whose branch is not the default one. When the default
+// branch cannot be read the job is sent without a base, and publishing it refuses publication_binding_unavailable, as before.
+const namesDefault = ref => ref === undefined || ref === 'HEAD';
+const namesCommit = ref => typeof ref === 'string' && /^[a-f0-9]{4,40}$/i.test(ref);
+// One pinning context per request: the commit resolver, the default-branch lookup (read at most once per repository) and the fills.
+// A caller that brings its own commit resolver (a test) brings its own default-branch lookup too, or none (null): nothing then
+// reaches GitHub behind its back.
+function pinner({ resolve = resolveGithubCommit, defaultBranch = resolve === resolveGithubCommit ? resolveGithubDefaultBranch : null, nameDefault = false } = {}) {
+  const filled = [], defaults = new Map();
+  const defaultOf = repo => {
+    if (!defaultBranch) return null;
+    if (!defaults.has(repo)) defaults.set(repo, Promise.resolve().then(() => defaultBranch(repo))
+      .then(found => validPrBase(found?.branch) && fullShaAnyCase(found?.sha) ? { branch: found.branch, sha: found.sha.toLowerCase() } : null, () => null));
+    return defaults.get(repo);
   };
-  const out = await Promise.all(inputs.map(async input => {
+  // {sha, base_ref?} for ref of repo. `named` is the base_ref the requester sent, if any.
+  const pin = async (repo, ref, label, named) => {
+    const found = nameDefault && named === undefined && (namesDefault(ref) || namesCommit(ref)) ? await defaultOf(repo) : null;
+    let sha;
+    if (fullShaAnyCase(ref)) sha = ref.toLowerCase();
+    else {
+      sha = namesDefault(ref) && found ? found.sha : await resolve(repo, ref);
+      filled.push(`${label}: ${ref ?? 'default branch'} -> ${sha}`);
+    }
+    if (found) filled.push(`base_ref: ${repo} default branch -> ${found.branch} (the pull request base)`);
+    return { sha, ...(named !== undefined ? {} : found ? { base_ref: found.branch } : namedBranch(ref)) };
+  };
+  return { pin, filled };
+}
+async function pinInputs(inputs, { pin }) {
+  return Promise.all(inputs.map(async input => {
     const alias = repositoryAlias(input);
-    if (alias) return { github_repo: alias.github_repo, base_sha: await commit(alias.github_repo, alias.ref, `inputs: ${alias.github_repo} ref`), ...namedBranch(alias.ref) };
+    if (alias) {
+      const { sha, ...named } = await pin(alias.github_repo, alias.ref, `inputs: ${alias.github_repo} ref`);
+      return { github_repo: alias.github_repo, base_sha: sha, ...named };
+    }
     if (!input || typeof input.github_repo !== 'string') return input;
-    // A pin that is not a string is passed on unchanged for the bridge to refuse; one already in final form is kept as is.
+    // A pin that is not a string is passed on unchanged for the bridge to refuse.
     if ((input.base_sha !== undefined && typeof input.base_sha !== 'string') || (input.head_sha !== undefined && typeof input.head_sha !== 'string')) return input;
-    if (isCommitSha(input.base_sha) && (input.head_sha === undefined || isCommitSha(input.head_sha))) return input;
-    const base = await commit(input.github_repo, input.base_sha, 'base_sha');
-    const named = input.base_ref === undefined ? namedBranch(input.base_sha) : {};
+    const { sha: base, ...named } = await pin(input.github_repo, input.base_sha, 'base_sha', input.base_ref);
     // A head equal to the old ref named the same commit.
-    const head = typeof input.head_sha !== 'string' ? undefined : input.head_sha === input.base_sha ? base : await commit(input.github_repo, input.head_sha, 'head_sha');
+    const head = typeof input.head_sha !== 'string' ? undefined : input.head_sha === input.base_sha ? base
+      : (await pin(input.github_repo, input.head_sha, 'head_sha', null)).sha;
+    // A pin already in final form with nothing to add is kept as is.
+    if (base === input.base_sha && head === input.head_sha && !Object.keys(named).length) return input;
     return { ...input, ...named, base_sha: base, ...(head !== undefined ? { head_sha: head } : {}) };
   }));
-  return { inputs: out, filled };
+}
+// `nameDefault` (M-509): fill the default branch's name as base_ref for a commit or default-branch pin that names no branch. Callers set
+// it for implementation jobs, the only jobs that publish.
+export async function pinRepositoryInputs(inputs, options = {}) {
+  const context = pinner(options);
+  const out = await pinInputs(inputs, context);
+  return { inputs: out, filled: context.filled };
 }
 
 // Returns {args, filled}. args is a new object; filled names each default used.
@@ -124,21 +185,19 @@ function bridgeWidensReadOnly(a) {
   return a.execution_scope === 'read-only' && a.read_paths === undefined && a.read_list === undefined && a.scope_text === undefined &&
     a.protocol === undefined && !(Array.isArray(a.output_paths) && a.output_paths.length) && inputs.length <= 1 && inputs[0]?.input_patch === undefined;
 }
-export async function completeRequest(args, { resolve = resolveGithubCommit } = {}) {
-  const filled = [];
+// Options: resolve (commit resolver) and defaultBranch (default-branch lookup), as for pinRepositoryInputs. Only an implementation job
+// gets the default branch's name filled as its base (M-509).
+export async function completeRequest(args, options = {}) {
   const out = { ...args, assignment: args.assignment === undefined ? undefined : { ...args.assignment } };
-  if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
-    const ref = out.base;
-    out.base = await resolve(out.repo, ref);
-    Object.assign(out, namedBranch(ref));
-    filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
-  } else if (out.repo !== undefined) out.base = out.base.toLowerCase();
   const a = out.assignment;
-  if (a && Array.isArray(a.inputs)) {
-    const pinned = await pinRepositoryInputs(a.inputs, { resolve });
-    a.inputs = pinned.inputs;
-    filled.push(...pinned.filled);
+  const context = pinner({ ...options, nameDefault: a?.execution_scope === 'implementation' });
+  const { filled } = context;
+  if (out.repo !== undefined) {
+    const { sha, ...named } = await context.pin(out.repo, out.base, 'base', out.base_ref);
+    out.base = sha;
+    Object.assign(out, named);
   }
+  if (a && Array.isArray(a.inputs)) a.inputs = await pinInputs(a.inputs, context);
   const pinned = out.repo !== undefined || (Array.isArray(a?.inputs) && a.inputs.some(input => input?.github_repo));
   // An offer that carries a selected local file keeps its explicit writable-scope rule.
   const attached = out.local_context_file !== undefined || out.require_local_context === true;

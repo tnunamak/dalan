@@ -32,6 +32,8 @@ assert.match(env.NODE_OPTIONS, /--import="[^"]*src\/test-support\/fixture-consum
 assert.equal(testRunnerEnv(root, env).NODE_OPTIONS, env.NODE_OPTIONS, 'shared environment is not idempotent');
 assert.equal(testRunnerEnv(root, { DALAN_CONSUMER: 'steward' }).DALAN_CONSUMER, 'steward',
   'shared environment overrides a consumer the caller named');
+// Fixture jobs name made-up repositories: no test process asks GitHub for a default branch at submit (M-509).
+assert.equal(env.DALAN_TEST_NO_DEFAULT_BRANCH, '1');
 
 // The known case, in a clean environment with no preload and no consumer named: direct node
 // fails consumer_required, the verify-check path passes. That pair is the red/green proof.

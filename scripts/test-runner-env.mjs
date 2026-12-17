@@ -39,14 +39,18 @@ export function testRunnerEnv(root, base = process.env) {
     // Tests are scripts, not agent sessions: a submit must name its consumer, and the suite
     // names one for all of them. A test that checks the refusal clears this variable itself.
     DALAN_CONSUMER: base.DALAN_CONSUMER ?? 'owner-digest',
+    // Fixture jobs name made-up repositories: submit must not ask GitHub for their default branch (M-509,
+    // src/requester-defaults.mjs resolveGithubDefaultBranch). A test that needs the name injects its own lookup.
+    DALAN_TEST_NO_DEFAULT_BRANCH: base.DALAN_TEST_NO_DEFAULT_BRANCH ?? '1',
   };
 }
 
 /** Apply testRunnerEnv to `env` in place, for a runner whose children inherit its environment. */
 export function applyTestRunnerEnv(root, env = process.env) {
-  const { PATH, NODE_OPTIONS, DALAN_CONSUMER } = testRunnerEnv(root, env);
+  const { PATH, NODE_OPTIONS, DALAN_CONSUMER, DALAN_TEST_NO_DEFAULT_BRANCH } = testRunnerEnv(root, env);
   env.PATH = PATH;
   env.NODE_OPTIONS = NODE_OPTIONS;
   env.DALAN_CONSUMER = DALAN_CONSUMER;
+  env.DALAN_TEST_NO_DEFAULT_BRANCH = DALAN_TEST_NO_DEFAULT_BRANCH;
   return env;
 }

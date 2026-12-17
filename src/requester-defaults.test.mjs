@@ -12,7 +12,7 @@ const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
 // Use the actual resolver source with an inert replacement for its only process-launch import.
 // Even a regression in fallback arguments cannot start gh, Git, a shell or a network connection.
-function fallbackFixture(gitRows, ghReply = null) {
+function fallbackFixture(gitRows, ghReply = null, exported = 'resolveGithubCommit') {
   const source = readFileSync(new URL('./requester-defaults.mjs', import.meta.url), 'utf8');
   const importLine = "import { execFile } from 'node:child_process';";
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
@@ -28,7 +28,7 @@ function fallbackFixture(gitRows, ghReply = null) {
     callback(reply === null ? new Error('fixture command unavailable') : null, reply);
   };
   const resolve = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
+    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(/^export /gm, '') + '\n' + exported + ';',
     { execFile, isCommitSha, validPrBase, process: { env: {} } },
   );
   return { calls, resolve };
@@ -149,6 +149,59 @@ test('a read-only request leaves scope to the bridge, and a build that only adds
   const adds = await completeRequest({ repo: 'o/r', assignment: { request_id: 'new_files_01', inputs: [], execution_scope: 'implementation', output_paths: ['docs/new.md'] } }, { resolve });
   assert.deepEqual(adds.args.assignment.scope_paths, ['.']);
   assert.deepEqual(adds.args.assignment.output_paths, ['docs/new.md']);
+});
+
+test('M-509 the default branch is read once, name and commit together, from GitHub or from one ls-remote --symref', async () => {
+  const api = fallbackFixture(null, 'trunk ' + SHA.toUpperCase() + '\n', 'resolveGithubDefaultBranch');
+  // The resolver runs in its own realm: copy its answer before comparing.
+  assert.deepEqual({ ...await api.resolve('o/r') }, { branch: 'trunk', sha: SHA });
+  assert.equal(api.calls.length, 1);
+  assert.deepEqual(api.calls[0].slice(0, 7), ['gh', 'api', 'graphql', '-f', 'owner=o', '-f', 'name=r']);
+  const symref = 'ref: refs/heads/release/2\tHEAD\n' + SHA + '\tHEAD\n';
+  for (const ghReply of [null, '../x ' + SHA + '\n', 'trunk not-a-sha\n']) {
+    const git = fallbackFixture(symref, ghReply, 'resolveGithubDefaultBranch');
+    assert.deepEqual({ ...await git.resolve('o/r') }, { branch: 'release/2', sha: SHA }, String(ghReply));
+    assert.deepEqual(git.calls[1], ['git', 'ls-remote', '--symref', fallbackRemote, 'HEAD']);
+  }
+  // No name (a remote without a symref row), no commit, or nothing at all: unresolved, never a guess.
+  for (const rows of [SHA + '\tHEAD\n', 'ref: refs/heads/main\tHEAD\n', null]) {
+    await assert.rejects(fallbackFixture(rows, null, 'resolveGithubDefaultBranch').resolve('o/r'), { code: 'base_unresolved' });
+  }
+  const invalid = fallbackFixture(null, null, 'resolveGithubDefaultBranch');
+  await assert.rejects(invalid.resolve('invalid repo'), { code: 'invalid_repo' });
+  assert.deepEqual(invalid.calls, []);
+});
+
+test('M-509 an implementation job that names no base branch gets the default branch name as its base; a named branch is kept', async () => {
+  const MAIN = 'd'.repeat(40);
+  const lookups = [];
+  const defaultBranch = async repo => { lookups.push(repo); assert.equal(repo, 'o/r'); return { branch: 'trunk', sha: MAIN }; };
+  const build = extra => ({ repo: 'o/r', ...extra, assignment: { inputs: [], execution_scope: 'implementation' } });
+  // No revision: the default branch's commit and name come from the one lookup, and the requester is told which base was chosen.
+  const plain = await completeRequest(build({}), { resolve: async () => { throw new Error('the default branch is read once'); }, defaultBranch });
+  assert.equal(plain.args.base, MAIN); assert.equal(plain.args.base_ref, 'trunk');
+  assert.ok(plain.filled.includes('base_ref: o/r default branch -> trunk (the pull request base)'), plain.filled.join('; '));
+  // A full commit SHA is kept as sent; the default branch's name is still frozen as its base.
+  const commit = await completeRequest(build({ base: SHA.toUpperCase() }), { resolve, defaultBranch });
+  assert.equal(commit.args.base, SHA); assert.equal(commit.args.base_ref, 'trunk');
+  // A named branch is kept, and the default branch is never read for it.
+  lookups.length = 0;
+  const named = await completeRequest(build({ base: 'release' }), { resolve, defaultBranch });
+  assert.equal(named.args.base_ref, 'release'); assert.deepEqual(lookups, []);
+  // A pull request names a revision, not a base branch: nothing is filled.
+  assert.equal((await completeRequest(build({ base: '#12' }), { resolve, defaultBranch })).args.base_ref, undefined);
+  // A read-only job never publishes: nothing is looked up or filled.
+  const read = await completeRequest({ repo: 'o/r', base: SHA, assignment: { inputs: [], execution_scope: 'read-only' } }, { resolve, defaultBranch });
+  assert.equal(read.args.base_ref, undefined); assert.deepEqual(lookups, []);
+  // An unreadable default branch admits the job without a base: the commit still comes from the resolver.
+  const offline = async () => { throw Object.assign(new Error('offline'), { code: 'base_unresolved' }); };
+  const none = await completeRequest(build({}), { resolve, defaultBranch: offline });
+  assert.equal(none.args.base, SHA); assert.equal(Object.hasOwn(none.args, 'base_ref'), false);
+  // The same rule for a job that names its repository in inputs.
+  const inputs = await completeRequest({ assignment: { inputs: [{ github_repo: 'o/r', base_sha: SHA }], execution_scope: 'implementation' } }, { resolve, defaultBranch });
+  assert.deepEqual(inputs.args.assignment.inputs, [{ github_repo: 'o/r', base_sha: SHA, base_ref: 'trunk' }]);
+  // A caller that brings its own resolver and no lookup gets none: nothing reaches GitHub behind a test's back.
+  assert.equal((await completeRequest(build({ base: SHA }), { resolve })).args.base_ref, undefined);
 });
 
 test('a refusal the bridge answered is reported as declined, not uncertain', () => {

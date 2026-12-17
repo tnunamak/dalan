@@ -19,7 +19,7 @@ import { isLiteralScopePath, submissionLimits, withheldRepoPath } from './submis
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
-import { resolveGithubCommit } from './requester-defaults.mjs';
+import { pinRepositoryInputs, resolveGithubCommit, resolveGithubDefaultBranch } from './requester-defaults.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
 
@@ -458,6 +458,10 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   let denyPathTerms;
   let brief=request.brief;
   if (build) {
+    // A build names no base branch on this route, so the default branch's name is frozen as its base at submit (M-509): the
+    // finished build publishes there (materializeBuildResult), after checking the commit is on it. Unreadable: no base, patch only.
+    const named = await pinRepositoryInputs(context.inputs, { nameDefault: true, defaultBranch: options?.resolveDefaultBranch ?? resolveGithubDefaultBranch });
+    context = { ...context, inputs: named.inputs };
     const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
     if (policy.reason) throw new Refusal(policy.reason);
     denyPathTerms = policy.terms;
