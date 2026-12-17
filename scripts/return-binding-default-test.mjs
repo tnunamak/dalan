@@ -91,10 +91,12 @@ test('the default binding is the session the consumer names, and every other cas
 });
 
 test('a resume route is quiet for admission when wake is off, or on and the session was recorded', () => {
-  const configDir = fresh('quiet-config'), dataDir = fresh('quiet-data');
-  const quiet = (harness = 'claude', sessionId = claudeId) => wake.returnRouteIsQuiet({ configDir, dataDir, harness, sessionId });
+  const dataDir = fresh('quiet-data');
+  // The owner's switch as the bridge Store answers it (v3:463).
+  let on = false;
+  const quiet = (harness = 'claude', sessionId = claudeId) => wake.returnRouteIsQuiet({ wakeOn: h => on && h === 'claude', dataDir, harness, sessionId });
   assert.equal(quiet(), true, 'wake off: nothing can start a turn, so the route is inbox-only');
-  wake.setWake(configDir, 'claude', true);
+  on = true;
   assert.equal(quiet(), false, 'wake on and the session was never recorded here');
   wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: terminalConfig('quiet-claude') });
   assert.equal(quiet(), true, 'wake on and recorded');
@@ -194,7 +196,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   // The session lookup walks up from this process's parent (claudeAncestor), as a hook-recorded Claude process is. Record it
   // there, so the test does not depend on running under a real Claude Code process.
   wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: terminalConfig('offer-claude') });
-  assert.equal(wake.wakeEnabled(path.join(home, '.config/dot-bridge'), 'claude'), false, 'wake is off here');
+  // Wake is off here: no bridge Store has the owner's switch on.
   const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
   const store = new Store(':memory:'); t.after(() => store.db.close());
   const bodies = [];
@@ -334,9 +336,10 @@ function effectLedger(gates) {
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }
+// The owner's switch is the master binding in the Store (v3:463); the per-binding parts are all live in this fixture.
+const storeSwitchOn = db => db.prepare("SELECT enabled FROM w2_bindings WHERE owner_ref='owner' AND kind='continue' AND route='harness:claude'").get()?.enabled === 1;
+const ALL_LIVE = Object.freeze({ host_receipt: () => ({ ok: true }), installation: () => ({ ok: true }), quiet_hours: () => ({ ok: true }), presence: () => ({ ok: true }), w24_receipt: () => ({ ok: true }) });
 async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: claudeRoute, thread_id: null }, inspector = null }) {
-  const configDir = fresh(`gate-config-${Math.random()}`);
-  wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
   // Wake on binds the master route; the job below is submitted after it (v3:434).
   if (wakeOn) effects.w2Effects.bind({ owner: 'owner', kind: 'continue', route: 'harness:claude', enabled: true, maxUnitCost: 1 });
@@ -346,7 +349,7 @@ async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: 
     holdDelivery: (id, reason) => held.set(id, reason), quietDelivery: () => {}, heldDeliveries: () => [], retireHeld: () => {}, releaseHeld: () => false };
   const entries = new Set();
   const dest = await createDestinations({ store, ackLedger: { key: (...p) => JSON.stringify(p), has: k => entries.has(k), record: k => entries.add(k) },
-    resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ configDir }),
+    resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ wakeOn: harness => harness === 'claude' && storeSwitchOn(effects.db), parts: ALL_LIVE }),
     resumeCommands: { claude: ['/fixture/never-start', '{session_id}', '{prompt}', '{effect_id}'] },
     inspectResumeSession: async () => inspector ?? ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900, sessionClass: 'terminal', nativeFollower: false }),
     runResume: async args => { calls.push(args); return { state: 'delivered' }; } }).for(parseDelivery(`resume:claude:${claudeId}`));

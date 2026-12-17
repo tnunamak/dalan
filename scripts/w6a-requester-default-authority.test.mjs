@@ -16,7 +16,6 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createSavedTools } from '../src/saved-tools.mjs';
 import { wakeStatus } from '../src/wake-cli.mjs';
-import { readWakeConfig } from '../src/wake.mjs';
 import { assertAutoContinuationEnabled, AUTO_CONTINUATION_REFUSAL } from '../src/w2-auto-continuation.mjs';
 import { ensureWorkerRelationship } from '../src/workers.mjs';
 import { Store } from '../src/store.mjs';
@@ -89,17 +88,16 @@ test('(2) a saved tool reaches a job only inside the limits its owner saved', ()
 // Wake on result is an owner switch (`dalan wake on`, run by the owner on this computer, through the paired installation and
 // its quiet hours; the W2 rows own that path). Here: no requester gets automatic continuation by default.
 test('(3) automatic continuation is off by default and not qualified until the owner turns it on', () => {
-  const root = fs.mkdtempSync(path.join(scratch, 'w6a-wake-'));
-  const configDir = path.join(root, 'config');
-  fs.mkdirSync(configDir, { recursive: true });
-  try {
-    assert.deepEqual([wakeStatus({ configDir }).enabled, wakeStatus({ configDir }).qualified], [false, false], 'off by default, and not qualified');
-    assert.deepEqual(readWakeConfig(configDir).harnesses, {}, 'nothing is switched on for any harness');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  // The switch lives only in the bridge Store (v3:463): with no bridge answer, and with a fresh bridge's answer, nothing is on.
+  for (const bridge of [null, { live: false, reason: 'wake_off', on: false }]) {
+    const status = wakeStatus(bridge);
+    assert.deepEqual([status.enabled, status.qualified], [false, false], 'off by default, and not qualified');
+    assert.deepEqual(status.harnesses, {}, 'nothing is switched on for any harness');
+  }
 });
 
 test('(4) the automatic-continuation gate refuses when the switch is off', () => {
-  assert.throws(() => assertAutoContinuationEnabled(null, { kind: 'thread' }, { enabled: false }), error => {
+  assert.throws(() => assertAutoContinuationEnabled({ kind: 'thread' }, { enabled: false }), error => {
     assert.equal(error.code, AUTO_CONTINUATION_REFUSAL);
     assert.equal(error.code, 'auto_continuation_not_enabled');
     assert.equal(JSON.parse(error.message).error, 'auto_continuation_not_enabled');

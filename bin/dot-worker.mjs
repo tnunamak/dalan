@@ -1291,12 +1291,12 @@ async function main() {
       result = await request('/status');
       // Wake has one source, the bridge's /w2/wake/status, the same answer `dalan wake status` prints (R-26). If only
       // that request fails, say so in the wake block instead of a silent null set that reads as off and unpaired.
-      const {wakeStatus}=await import('../src/wake-cli.mjs'), wakeDirs={configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root};
+      const {wakeStatus}=await import('../src/wake-cli.mjs');
       let wake, operatorKey=null;
-      try { operatorKey=operator(); } catch { wake={...wakeStatus(wakeDirs),reason:'operator_key_unavailable'}; }
+      try { operatorKey=operator(); } catch { wake={...wakeStatus(),reason:'operator_key_unavailable'}; }
       if(operatorKey!==null) {
-        try { wake=wakeStatus(wakeDirs,await request('/w2/wake/status','GET',null,{'x-operator-key':operatorKey},2000,true)); }
-        catch { wake={...wakeStatus(wakeDirs),reason:'bridge_status_unavailable'}; }
+        try { wake=wakeStatus(await request('/w2/wake/status','GET',null,{'x-operator-key':operatorKey},2000,true)); }
+        catch { wake={...wakeStatus(),reason:'bridge_status_unavailable'}; }
       }
       result = {...result,caller_routes:(await import('../src/caller-route-status.mjs')).callerRoutes(undefined,{workers:result.configured_workers??Object.keys(result.by_worker??{})}),wake,trust:readTrustForHome(home)};
       let recoveryLine='';
@@ -1608,7 +1608,7 @@ async function main() {
     }
     case 'wake': {
       const {wakeCommand}=await import('../src/wake-cli.mjs');
-      result=await wakeCommand(args,{configDir:defaultPath(home,'.config/dot-bridge'),dataDir:root,
+      result=await wakeCommand(args,{dataDir:root,
         request:(route,method,body)=>request(route,method,body,{'x-operator-key':operator()})});
       if(args[0]==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
       if(!json&&['on','off','status'].includes(args[0])) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }

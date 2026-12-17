@@ -39,11 +39,12 @@ async function session(id,steps,env={}) {
   return {pid:child.pid,out:JSON.parse(text),
     end:async()=>{ const done=once(child,'exit'); child.stdin.end(); await done; }};
 }
-const wakeOn=on=>wake.setWake(configDir,'claude',on);
+// The owner's switch is the master binding in the bridge Store (v3:463). Each fake bridge below binds it on, and its gate reads it.
+const ALL_LIVE=Object.freeze({host_receipt:()=>({ok:true}),installation:()=>({ok:true}),quiet_hours:()=>({ok:true}),presence:()=>({ok:true}),w24_receipt:()=>({ok:true})});
 
 // The bridge side: a fake store around the real resume destination, inspector, gate and runner, with the real W2 ledger on an
 // in-memory database (the ledger's own gates are tested in w2-effects-test; here quiet hours and installation are open).
-function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
+function bridge({now=Date.now,parts=ALL_LIVE,inspect,run}={}) {
   const held=new Map(), retired=[], entries=new Set(), rows=new Map(), readyAt=new Map();
   const db=new DatabaseSync(':memory:'); migrateW2Effects(db); db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
   const rootOf=id=>{ let row=rows.get(id); for(let i=0;i<32;i++) { const prior=row?.follows?.request_id??row?.revises?.request_id; if(!prior||!rows.get(prior)) break; row=rows.get(prior); } return row?.request_id??id; };
@@ -60,7 +61,8 @@ function bridge({now=Date.now,qualified=()=>true,inspect,run}={}) {
     quietDelivery(){},heldDeliveries:()=>[...held.values()],retireHeld:(id,reason,opts)=>{retired.push([id,reason,opts]);held.delete(id);},
     releaseHeld:id=>held.delete(id)};
   const ledger={key:(...p)=>JSON.stringify(p),has:k=>entries.has(k),record:k=>entries.add(k)};
-  const gate=wake.createWakeGate({configDir,qualified});
+  const switchOn=harness=>harness==='claude'&&db.prepare("SELECT enabled FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND route='harness:claude'").get(W2_OWNER)?.enabled===1;
+  const gate=wake.createWakeGate({wakeOn:switchOn,parts});
   const dest=createDestinations({store,ackLedger:ledger,resumeBridgeHome:dataDir,now,wakeGate:gate,...(run?{runResume:run}:{}),
     resumeCommands:{claude:[process.execPath,path.join(repo,'bin/dalan.mjs'),'resume-run','claude','{session_id}','{effect_id}','{prompt}']},
     inspectResumeSession:inspect??(async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,...wake.inspectClaudeSession({dataDir,sessionId})}))});
@@ -260,12 +262,10 @@ test('an automatic wake tells the caller what it can read and that shell command
 });
 
 test('(f) the session is the route whether wake is off or on, an explicit none wins, no session means none',async()=>{
-  wakeOn(false);
   const s=await session('cde64b12-4828-4ac5-8b25-3464a8f9ae50',[{transcript:'cde64b12-4828-4ac5-8b25-3464a8f9ae50'},{probe:true},{probe:true,returnTo:'resume:claude:6c936625-78c8-4f4a-885d-0691534db2e4'}]);
   assert.equal(s.out.route,'none','an explicit route without transcript proof remains inbox-only'); await s.end();
   const off=await session('0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77',[{transcript:'0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77'},{probe:true}]);
   assert.equal(off.out.route,'resume:claude:0a7d2f31-6c1e-4a6f-9d0b-5d2c1f4e8a77','wake off still records where the result belongs'); await off.end();
-  wakeOn(true);
   const t=await session('4a788802-d67d-4648-8ced-116dde892346',[{transcript:'4a788802-d67d-4648-8ced-116dde892346'},{probe:true}]);
   assert.equal(t.out.route,'resume:claude:4a788802-d67d-4648-8ced-116dde892346');
   await t.end();
@@ -274,7 +274,6 @@ test('(f) the session is the route whether wake is off or on, an explicit none w
 });
 
 test('(h) two live sessions and the hook record each find their own session',async()=>{
-  wakeOn(true);
   const a=await session('87f01996-7daa-496d-81d4-ae79dadd82f5',[{transcript:'87f01996-7daa-496d-81d4-ae79dadd82f5'},{probe:true}]);
   const b=await session('fd6e6cc2-8291-41b5-8e95-3782508a411c',[{transcript:'fd6e6cc2-8291-41b5-8e95-3782508a411c'},{probe:true}]);
   assert.equal(a.out.route,'resume:claude:87f01996-7daa-496d-81d4-ae79dadd82f5'); assert.equal(b.out.route,'resume:claude:fd6e6cc2-8291-41b5-8e95-3782508a411c');
@@ -349,7 +348,7 @@ test('a session started with CLAUDE_CONFIG_DIR is resumed with it, and a stale c
 });
 
 test('(a) a job from a session that then exits wakes it once, with the effect id, and the receipt is recorded',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const s=await session('ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',[{transcript:'ce2a0c58-5f4d-4bcf-88f1-0f0fe19d91a9',at:'2026-01-01T00:00:00.000Z'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_wake_0001',s.out.route);
   await s.end();
@@ -366,7 +365,7 @@ test('(a) a job from a session that then exits wakes it once, with the effect id
 });
 
 test('(b) a live session holds the wake, then it fires after the process exits',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const s=await session('b4c5a084-ff7e-420d-80e6-a2487038bdb5',[{transcript:'b4c5a084-ff7e-420d-80e6-a2487038bdb5'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_live_0001',s.out.route);
   assert.equal((await b.send(job)).state,'pending');
@@ -380,7 +379,7 @@ test('(b) a live session holds the wake, then it fires after the process exits',
 });
 
 test('(c) a lost runner reply is recorded uncertain and never sent again',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const s=await session('5021bf58-abb7-451e-847d-d2128571286a',[{transcript:'5021bf58-abb7-451e-847d-d2128571286a'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_lost_0001',s.out.route); await s.end();
   process.env.FAKE_CLAUDE_MODE='silent';
@@ -393,7 +392,7 @@ test('(c) a lost runner reply is recorded uncertain and never sent again',async(
 });
 
 test('(g) a deleted transcript retires the wake; an unknown session stays pending',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const s=await session('4bc81e26-753f-42ae-81f6-7aa837089afd',[{transcript:'4bc81e26-753f-42ae-81f6-7aa837089afd'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_gone_0001',s.out.route); await s.end();
   fs.rmSync(path.join(claudeConfig,'projects/proj/4bc81e26-753f-42ae-81f6-7aa837089afd.jsonl'));
@@ -414,7 +413,7 @@ test('(g) a deleted transcript retires the wake; an unknown session stays pendin
 });
 
 test('(d) a native follow takes no turn: the native route is marked none; if a native caller holds the occurrence the resume send is refused',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   // Stock Tasks auto-follow is exclusive native compatibility (v3:434): the submit carries return_to none, so no route exists.
   assert.equal(wake.returnRoute({returnTo:'none',configDir,dataDir}),'none');
   // A qualifying native caller of the same reserve wins the occurrence; the receiver then starts nothing and the inbox keeps the result.
@@ -441,7 +440,6 @@ test('(d) a native follow takes no turn: the native route is marked none; if a n
 });
 
 test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refusal is typed, replays count once, the window lets them go',async()=>{
-  wakeOn(true);
   let now=Date.parse('2026-06-01T00:00:00Z'); const clock=()=>now;
   const active=async({harness,sessionId,bridgeHome})=>({harness,sessionId,bridgeHome,state:'active',createdAt:1,sessionClass:'terminal',nativeFollower:false});
   const b=bridge({now:clock,inspect:active,run:async()=>({state:'delivered'})});
@@ -478,18 +476,17 @@ test('(e) 2 per chain, 4 per session, 8 per owner, a 15 minute window: each refu
   assert.equal((await b.send(fresh)).state,'delivered','the 24 h counters rolled and the event is inside its window');
   assert.equal(fs.existsSync(path.join(dataDir,'wake/permits')),false,'no file permits');
   assert.equal(fs.existsSync(path.join(dataDir,'wake/log.jsonl')),false,'no wake log file');
-  assert.equal(JSON.stringify(wake.readWakeConfig(configDir)).includes('caps'),false,'no caps in wake.json');
+  assert.equal(fs.existsSync(path.join(configDir,'wake.json')),false,'no wake.json: the switch and the caps are the Store\'s');
 });
 
 test('turning wake off holds a pending wake',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const s=await session('95f4763e-76c9-47c9-882f-05f5d0edc1cd',[{transcript:'95f4763e-76c9-47c9-882f-05f5d0edc1cd'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_offl_0001',s.out.route); await s.end();
-  wakeOn(false);
+  b.effects.bind({owner:W2_OWNER,kind:'continue',route:'harness:claude',enabled:false,maxUnitCost:1}); // dalan wake off, in the Store
   assert.equal((await b.send(job)).state,'pending');
   assert.equal(b.held.get(job.item.id).reason,'wake on result is off for this harness');
   assert.equal(calls().length,0);
-  wakeOn(true);
 });
 
 // A status that says qualified must mean it: live on the bridge AND a qualified (isolated-account) installation.
@@ -497,9 +494,9 @@ test('wake status is qualified only when the installation is, not merely when th
   const {wakeStatus}=await import('../src/wake-cli.mjs');
   const sameUid={live:true,on:true,clarify:false,installation:{paired:true,isolation:'same-uid',qualified:false,
     qualification:'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused'}};
-  const s=wakeStatus({configDir,dataDir},sameUid);
+  const s=wakeStatus(sameUid);
   assert.equal(s.qualified,false); assert.equal(s.installation.qualified,false); assert.equal(s.reason,'installation_unqualified');
-  const isolated=wakeStatus({configDir,dataDir},{...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
+  const isolated=wakeStatus({...sameUid,installation:{...sameUid.installation,isolation:'isolated-account',qualified:true}});
   assert.equal(isolated.qualified,true); assert.equal('reason' in isolated,false);
 });
 
@@ -579,12 +576,11 @@ test('until the bridge reports continuation live, wake on is refused and a saved
   await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='continuation_unavailable'&&
     e.message.startsWith('continuation_unavailable:w2_not_live_on_this_bridge')&&/installation_missing/.test(e.message)&&/inbox/.test(e.message)&&e.fix.length>1);
   assert.equal((await wakeCommand(['off'],{configDir,dataDir,request})).enabled,false,'off still works');
-  wakeOn(true); // a switch saved by an earlier build
-  assert.equal(wakeStatus({configDir,dataDir},notLive).enabled,false);
-  assert.equal(wakeStatus({configDir,dataDir},notLive).qualified,false);
+  assert.equal(wakeStatus(notLive).enabled,false);
+  assert.equal(wakeStatus(notLive).qualified,false);
   resetCalls();
   const s=await session('da349a6e-89ec-489b-865a-49250bcd2cf3',[{transcript:'da349a6e-89ec-489b-865a-49250bcd2cf3'}]);
-  const b=bridge({qualified:()=>false}), job=await b.submit('req_unq_00001','resume:claude:da349a6e-89ec-489b-865a-49250bcd2cf3'); await s.end();
+  const b=bridge({parts:{}}), job=await b.submit('req_unq_00001','resume:claude:da349a6e-89ec-489b-865a-49250bcd2cf3'); await s.end();
   assert.equal((await b.send(job)).state,'pending');
   assert.match(b.held.get(job.item.id).reason,/not set up on this bridge/);
   assert.equal(calls().length,0,'no claude process was started');
@@ -593,12 +589,11 @@ test('until the bridge reports continuation live, wake on is refused and a saved
 
 test('with the release switch off, dalan wake on fails with auto_continuation_not_enabled and saves no switch',async()=>{
   const {wakeCommand}=await import('../src/wake-cli.mjs');
-  wakeOn(false);
   const request=async route=>route==='/w2/wake/on'?{ok:false,reason:'auto_continuation_not_enabled',fix:'Results and questions wait in the inbox: run dalan inbox.'}:
     route==='/w2/wake/status'?{live:false,reason:'auto_continuation_not_enabled',on:false}:{ok:true};
   await assert.rejects(wakeCommand(['on'],{configDir,dataDir,request}),e=>e.code==='auto_continuation_not_enabled'&&
     e.message.startsWith('auto_continuation_not_enabled')&&e.fix.some(f=>/inbox/.test(f)));
-  assert.equal(wake.readWakeConfig(configDir).harnesses.claude?.enabled===true,false,'no switch was saved');
+  assert.equal(fs.existsSync(path.join(configDir,'wake.json')),false,'no switch was saved');
 });
 
 // --- review fixes (PR 981) ----------------------------------------------------------------------------------------------------
@@ -606,7 +601,6 @@ const uid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const {parseResumeAddress}=await import('../src/destinations/index.mjs');
 const deadPid=async()=>{ const c=spawn(process.execPath,['-e','0']); await once(c,'exit'); return c.pid; };
 test('(P1-2) a session with an older live record is running even when the newest record is dead',async()=>{
-  wakeOn(true);
   const id=uid(3), s=await session(id,[{transcript:id},{probe:true}]);
   const dead=await deadPid();
   wake.recordSession(dataDir,{pid:dead,sessionId:id,configDir:claudeConfig,now:Date.now()+60000});
@@ -620,7 +614,6 @@ test('(P1-2) a session with an older live record is running even when the newest
 });
 
 test('(P1-3) a session id that starts with a dash is refused everywhere, and a Claude id must be a UUID',async()=>{
-  wakeOn(true);
   const bad='--dangerously-skip-permissions', dead=await deadPid();
   assert.throws(()=>wake.recordSession(dataDir,{pid:dead,sessionId:bad,configDir:claudeConfig}),/invalid session record/);
   assert.throws(()=>wake.recordSession(dataDir,{pid:dead,sessionId:'not-a-uuid-at-all',configDir:claudeConfig}),/invalid session record/);
@@ -633,7 +626,7 @@ test('(P1-3) a session id that starts with a dash is refused everywhere, and a C
 });
 
 test('(P1-3) the runner passes the id as --resume=<id>, never a bare argument',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const id=uid(5), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]);
   const b=bridge(), job=await b.submit('req_p13_equals',s.out.route); await s.end();
   assert.equal((await b.send(job)).state,'delivered');
@@ -660,17 +653,17 @@ test('(P1-3) a record names a transcript only under the Claude projects folder, 
 
 test('(P2-1) a resume route is quiet only while wake is on for the harness and the session was recorded',async()=>{
   const id=uid(7), s=await session(id,[{transcript:id},{probe:true}]);
-  const quiet=(sessionId,harness='claude')=>wake.resumeIsQuiet({configDir,dataDir,harness,sessionId});
+  let on=false;
+  const quiet=(sessionId,harness='claude')=>wake.resumeIsQuiet({wakeOn:h=>on&&h==='claude',dataDir,harness,sessionId});
   try {
-    wakeOn(false); assert.equal(quiet(id),false,'wake off');
-    wakeOn(true); assert.equal(quiet(id),true);
+    assert.equal(quiet(id),false,'wake off');
+    on=true; assert.equal(quiet(id),true);
     assert.equal(quiet(uid(8)),false,'no record for that session');
     assert.equal(quiet(id,'other'),false,'other harness');
-  } finally { await s.end(); wakeOn(true); }
+  } finally { await s.end(); }
 });
 
 test('(P2-3) a claude that never writes the marker is killed, and only that child',async()=>{
-  wakeOn(true);
   const id=uid(10), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]); await s.end();
   const pidfile=path.join(root,'hang.pid'); fs.rmSync(pidfile,{force:true});
   Object.assign(process.env,{FAKE_CLAUDE_MODE:'hang',FAKE_CLAUDE_PIDFILE:pidfile});
@@ -686,7 +679,7 @@ test('(P2-3) a claude that never writes the marker is killed, and only that chil
 });
 
 test('(P2-3) resume-run reads only the bytes appended since the last poll',async()=>{
-  wakeOn(true); resetCalls();
+  resetCalls();
   const id=uid(11), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]); await s.end();
   const file=path.join(claudeConfig,'projects/proj',`${id}.jsonl`);
   const big=JSON.stringify({type:'assistant',message:{content:'x'.repeat(1<<20)}})+'\n';
@@ -699,3 +692,45 @@ test('(P2-3) resume-run reads only the bytes appended since the last poll',async
   assert.deepEqual(reads,[],'the existing megabyte is never read again');
 });
 
+
+// M-134: the owner's switch has one copy, the bridge Store (v3:463). `dalan wake on` writes no local file, a stale wake.json is
+// ignored, and status, the wake gate and admission read only the Store's answer.
+test('(M-134) the wake switch is read only from the bridge Store: wake on writes no file and a stale local file is ignored',async()=>{
+  const {wakeCommand,wakeStatus}=await import('../src/wake-cli.mjs');
+  const staleDir=path.join(root,'m134-config'); fs.mkdirSync(staleDir,{recursive:true});
+  fs.writeFileSync(path.join(staleDir,'wake.json'),JSON.stringify({harnesses:{claude:{enabled:true}}}));
+  fs.chmodSync(staleDir,0o500); // a config folder that cannot be written
+  let bridgeOn=false;
+  const request=async route=>route==='/w2/wake/on'?(bridgeOn=true,{ok:true}):route==='/w2/wake/off'?(bridgeOn=false,{ok:true}):
+    route==='/w2/wake/status'?{live:bridgeOn,on:bridgeOn,installation:{qualified:true}}:{ok:true};
+  try {
+    const on=await wakeCommand(['on'],{configDir:staleDir,dataDir,request});
+    assert.deepEqual([on.enabled,on.harnesses],[true,{claude:{enabled:true}}],'the bridge turned it on, and nothing local can fail after that');
+    assert.equal((await wakeCommand(['off'],{configDir:staleDir,dataDir,request})).enabled,false,'the stale file saying on is ignored');
+  } finally { fs.chmodSync(staleDir,0o700); }
+  assert.equal(wakeStatus({live:true,on:true,installation:{qualified:true}}).enabled,true,'on in the Store is on, with no local file');
+  assert.equal(wakeStatus({live:true,on:false,installation:{qualified:true}}).enabled,false);
+  // The destination gate and the admission check take the same Store reader.
+  const route=`resume:claude:${uid(20)}`;
+  assert.equal(wake.createWakeGate({wakeOn:h=>h==='claude',parts:ALL_LIVE}).check({delivery_mode:route}).ok,true);
+  assert.equal(wake.createWakeGate({wakeOn:()=>false,parts:ALL_LIVE}).check({delivery_mode:route}).reason,'wake on result is off for this harness');
+  assert.equal(wake.createWakeGate({wakeOn:()=>{ throw new Error('store closed'); },parts:ALL_LIVE}).check({delivery_mode:route}).ok,false,'an unreadable switch is off');
+  assert.equal(wake.returnRouteIsQuiet({wakeOn:()=>false,dataDir,harness:'claude',sessionId:uid(20)}),true,'off in the Store: the route is the inbox');
+  assert.equal(wake.returnRouteIsQuiet({wakeOn:h=>h==='claude',dataDir,harness:'claude',sessionId:uid(20)}),false,'on in the Store, session not recorded');
+});
+
+// M-211: a claude that exits 0 without writing the marker will never write it. The run is uncertain at once, and the process
+// group of a child that is gone is never signalled (its id may belong to another group by the deadline).
+test('(M-211) a claude that exits without the marker is uncertain at once, and no process group is signalled',async()=>{
+  const id=uid(21), s=await session(id,[{transcript:id,at:'2026-01-01T00:00:00.000Z'},{probe:true}]); await s.end();
+  process.env.FAKE_CLAUDE_MODE='silent';
+  const {resumeRun}=await import('../src/wake-cli.mjs');
+  const groupKills=[], realKill=process.kill;
+  process.kill=(pid,signal)=>{ if(pid<0) { groupKills.push([pid,signal]); return true; } return realKill.call(process,pid,signal); };
+  const started=Date.now();
+  try {
+    await assert.rejects(resumeRun(['claude',id,'eff-silent','prompt'],{dataDir,env:process.env,timeoutMs:4000,pollMs:20}),/exited/);
+  } finally { process.kill=realKill; delete process.env.FAKE_CLAUDE_MODE; }
+  assert.ok(Date.now()-started<3000,'refused when the child exited, not at the deadline');
+  assert.deepEqual(groupKills,[],'no process group was signalled after the child was gone');
+});

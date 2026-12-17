@@ -27,8 +27,36 @@ export function migrateW2RouteQualification(db) {
       superseded_by TEXT, CHECK(expires_at_ms>certified_at_ms));
     CREATE UNIQUE INDEX IF NOT EXISTS w2_route_certificate_current
       ON w2_route_certificates(route,installation_id,incarnation) WHERE superseded_by IS NULL;
+    CREATE TABLE IF NOT EXISTS w2_w24_receipts(
+      part TEXT PRIMARY KEY CHECK(part IN ('host_receipt','installation','quiet_hours')),
+      evidence_ref TEXT NOT NULL CHECK(length(evidence_ref) BETWEEN 1 AND 512), recorded_at_ms INTEGER NOT NULL);
   `);
   addPairedRoute(db);
+}
+
+/** v3 Amendment 5 items 2 and 5 (v3:60, v3:63): a session binding may start a turn only once host receipt, installation and
+ *  incarnation, and quiet hours have passed their W2.4 rows. The operator records one row per part when a W2.4 run passes;
+ *  the bridge never writes one by itself. Until all three exist no session certificate is issued or honoured. */
+export const W24_PARTS=Object.freeze(['host_receipt','installation','quiet_hours']);
+export const W24_RECEIPT_MISSING='w24_receipt_missing';
+/** The recorded W2.4 passes. `ok` only when every part has a row; otherwise the missing parts, in order. Never throws. */
+export function w24Receipt(db) {
+  let rows=[];
+  try { migrateW2RouteQualification(db); rows=db.prepare('SELECT part,evidence_ref,recorded_at_ms FROM w2_w24_receipts').all(); } catch { rows=[]; }
+  const missing=W24_PARTS.filter(part=>!rows.some(row=>row.part===part&&text(row.evidence_ref)));
+  return missing.length?{ok:false,reason:W24_RECEIPT_MISSING,missing}:{ok:true,receipts:W24_PARTS.map(part=>({...rows.find(row=>row.part===part)}))};
+}
+// The W2.4 passes a session certificate rests on, as one digest of the recorded evidence.
+const w24Digest=receipts=>createHash('sha256').update(JSON.stringify(receipts.map(r=>[r.part,r.evidence_ref]))).digest('hex').slice(0,32);
+/** Record that one part passed its W2.4 rows, naming the run that shows it. A later pass replaces the earlier evidence. */
+export function recordW24Receipt(db,{part,evidenceRef,now}={}) {
+  if(!W24_PARTS.includes(part)) throw new Error(`part must be one of ${W24_PARTS.join(', ')}`);
+  if(!text(evidenceRef)) throw new Error('evidenceRef must name the passing W2.4 run');
+  if(!ms(now)) throw new Error('now must be a time in milliseconds');
+  migrateW2RouteQualification(db);
+  db.prepare(`INSERT INTO w2_w24_receipts(part,evidence_ref,recorded_at_ms) VALUES (?,?,?)
+    ON CONFLICT(part) DO UPDATE SET evidence_ref=excluded.evidence_ref,recorded_at_ms=excluded.recorded_at_ms`).run(part,evidenceRef,now);
+  return w24Receipt(db);
 }
 
 const current=(db,route,installation)=>db.prepare(`
@@ -128,10 +156,13 @@ export function qualifyRoute(db,{route,installation,paired_route,serving_release
 export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeSource='settlement.clock'}={}) {
   const input={route,installation,paired_route:SESSION_PAIRED_ROUTE,fingerprint,now};
   const first=routeQualification(db,input);
-  if(first.ok||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
+  // With no recorded W2.4 pass (v3:60) the certificate is never issued; routeQualification has already refused with that reason.
+  if(first.ok||first.detail===W24_RECEIPT_MISSING||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
   const missing=fields.find(field=>!observed(fingerprint?.[field]));
   if(missing) return refuse(missing+'_drift');
   return write(db,()=>{
+    const passed=w24Receipt(db);
+    if(!passed.ok) return refuse(W24_RECEIPT_MISSING);
     const prior=current(db,route,installation);
     if(prior) {
       if(prior.paired_route!==SESSION_PAIRED_ROUTE||prior.expires_at_ms>now.U) return first;
@@ -143,7 +174,7 @@ export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeS
     if(prior) db.prepare('UPDATE w2_route_certificates SET superseded_by=? WHERE certificate_id=?').run(id,prior.certificate_id);
     db.prepare('INSERT INTO w2_route_certificates(certificate_id,route,installation_id,incarnation,fingerprint_json,evidence_receipt_id,certified_at_ms,expires_at_ms,time_source,superseded_by,paired_route) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)')
       .run(id,route,installation.installationId,installation.incarnation,JSON.stringify(normalize(fingerprint)),
-        `host-receipt:${installation.installationId}:${installation.incarnation}`,now.L,expiry,timeSource,SESSION_PAIRED_ROUTE);
+        `host-receipt:${installation.installationId}:${installation.incarnation};w24:${w24Digest(passed.receipts)}`,now.L,expiry,timeSource,SESSION_PAIRED_ROUTE);
     return routeQualification(db,input);
   });
 }
@@ -153,6 +184,8 @@ export function routeQualification(db,{route,installation,paired_route,fingerpri
   if(!pairing(installation)) return refuse('other_pairing');
   if(!text(route)) return refuse('no_certificate');
   migrateW2RouteQualification(db);
+  // A session certificate counts only while the W2.4 passes are recorded, so one issued before that rule is not honoured (v3:63).
+  if(paired_route===SESSION_PAIRED_ROUTE&&!w24Receipt(db).ok) return refuse(W24_RECEIPT_MISSING);
   const row=current(db,route,installation);
   if(!row) {
     const other=db.prepare('SELECT 1 FROM w2_route_certificates WHERE route=? LIMIT 1').get(route);

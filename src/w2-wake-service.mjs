@@ -10,7 +10,7 @@ import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuati
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,repairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,parseQuietIntervals,presenceSourceQualified,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
-import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute} from './w2-route-qualification.mjs';
+import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,w24Receipt} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -101,6 +101,28 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return key?{installationId:row.installation_id,incarnation:row.incarnation,kid:key.kid,isolation:row.isolation}:null;
   };
   const command=isolation=>runnerCommand({isolation,runnerFile,stateDir,resumeCli});
+  /** The owner's switch for a harness, read from the Store binding: the one copy admission, the wake gate and status read (v3:463). */
+  const isOn=harness=>harness===WAKE_HARNESS&&enabled(MASTER_ROUTE);
+  /** What continuationPartsLive (src/wake.mjs) reads for one binding's route (v3:60): each part answers {ok} or {ok:false,reason}. */
+  const parts=Object.freeze({
+    host_receipt:route=>{ const inst=installation(); return inst?qualification(route,inst):{ok:false,reason:'installation_missing'}; },
+    installation:()=>{
+      const inst=installation();
+      if(!inst) return {ok:false,reason:'installation_missing'};
+      const hold=installationHold(db,inst.installationId);
+      return hold?{ok:false,reason:hold.reason}:{ok:true};
+    },
+    quiet_hours:()=>{
+      const p=currentOwnerPolicy(db,W2_OWNER);
+      if(!p||!canonicalTimeZone(p.timeZone)) return {ok:false,reason:'policy_missing'};
+      return parseQuietIntervals(p.quiet)?{ok:true}:{ok:false,reason:'policy_invalid'};
+    },
+    presence:()=>{
+      const p=currentOwnerPolicy(db,W2_OWNER);
+      return p&&presenceSourceQualified(p)?{ok:true}:{ok:false,reason:p?'presence_source_unqualified':'policy_missing'};
+    },
+    w24_receipt:()=>w24Receipt(db),
+  });
 
   /** Every part this needs, read without writing. `ok` is the single answer to "is automatic continuation live here". */
   function live({qualificationRequired=true}={}) {
@@ -176,7 +198,10 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const result=tx(()=>{
       for(const route of clarify?[MASTER_ROUTE,CLARIFY_ROUTE]:[MASTER_ROUTE]) {
         const checked=qualification(route,inst);
-        if(!checked.ok) return {...checked,fix:'This exact route is not qualified. Results and questions wait in the inbox: run dalan inbox.'};
+        // v3:60: no recorded W2.4 pass for host receipt, installation and quiet hours refuses every binding by that reason.
+        if(!checked.ok) return {...checked,fix:checked.detail===W24_RECEIPT_MISSING
+          ?'No W2.4 pass is recorded on this bridge for host receipt, installation and quiet hours. Results and questions wait in the inbox: run dalan inbox.'
+          :'This exact route is not qualified. Results and questions wait in the inbox: run dalan inbox.'};
       }
       effects.bind({owner:W2_OWNER,kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
       effects.bind({owner:W2_OWNER,kind:'continue',route:CLARIFY_ROUTE,enabled:clarify===true,maxUnitCost:1});
@@ -212,7 +237,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(!l.ok||harness!==WAKE_HARNESS) return {state:'held',reason:`inbox_only:${l.reason??'harness'}`};
     // The single interim refusal (W2b): lifted only by the release switch, never by the live W2 parts. live() above
     // already refuses while the switch is off; this call keeps the start path on the one shared refusal.
-    try { assertAutoContinuationEnabled(null,{kind},{enabled:switchOn}); }
+    try { assertAutoContinuationEnabled({kind},{enabled:switchOn}); }
     catch { return {state:'held',reason:'inbox_only:auto_continuation_not_enabled'}; }
     if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'held',reason:'inbox_only:clarify_off'};
     let requestId, eventId;
@@ -273,5 +298,5 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   const used=requestId=>tx(()=>markContinuationUsed(db,effects,{requestId}));
-  return {live,pair,depair,policy,present,on,off,status,deliver,reconcile,used,effects};
+  return {live,isOn,parts,pair,depair,policy,present,on,off,status,deliver,reconcile,used,effects};
 }
