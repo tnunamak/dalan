@@ -58,7 +58,10 @@ function unwrap(name, file, cwd, env) {
   return found && path.isAbsolute(found) && executable(found) ? fs.realpathSync(found) : null;
 }
 
-const fileIdentity = (name, real) => { const st = fs.statSync(real); return { name, path: real, size: st.size, mtime_ms: Math.trunc(st.mtimeMs) }; };
+const fileIdentity = (name, real) => {
+  const bytes = fs.readFileSync(real);
+  return { name, path: real, size: bytes.length, sha256: hash(bytes) };
+};
 // The operating system release: a system upgrade replaces the interpreters a prepared environment links to.
 let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();

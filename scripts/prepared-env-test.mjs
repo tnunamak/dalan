@@ -63,6 +63,23 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
   assert.deepEqual(result.identity.map(entry => entry.name), ['sh', 'mytool', 'sdktool-xyz', 'npm']);
 });
 
+test('toolchain identity changes when executable bytes change at the same size and mtime', () => {
+  const bin = path.join(home, 'same-size-tool'); fs.mkdirSync(bin);
+  const name = 'prepared-env-identity-test';
+  const file = path.join(bin, name);
+  const fixedTime = new Date('2024-01-01T00:00:00Z');
+  const options = { env: { PATH: bin } };
+  fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.utimesSync(file, fixedTime, fixedTime);
+  const first = resolveToolchain([name], options);
+  fs.writeFileSync(file, '#!/bin/sh\nexit 1\n');
+  fs.utimesSync(file, fixedTime, fixedTime);
+  const second = resolveToolchain([name], options);
+  assert.deepEqual(second.binds, first.binds);
+  assert.equal(first.identity[0].size, second.identity[0].size);
+  assert.notDeepEqual(second.identity, first.identity);
+});
+
 test('a setup run has the network and writes /cache; a check gets that /cache read-mostly and offline', { skip: setupSandbox }, async () => {
   const project = path.join(home, 'project'); fs.mkdirSync(project);
   fs.writeFileSync(path.join(project, 'input.txt'), 'v1\n');
