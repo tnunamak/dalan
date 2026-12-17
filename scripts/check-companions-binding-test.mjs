@@ -162,6 +162,13 @@ test('prepare-deps --companion freezes the same verified bytes, and refuses a ch
     assert.equal(done.companion.base_sha, base);
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: changed, dir: repo, cacheDir }), /companion_digest_mismatch/);
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', checkId: 'plain', baseSha: base, dir: repo, cacheDir }), /companion_not_approved/);
+    // M-486: only a full 40-hex pinned base is read; a short sha, a ref name, or uppercase hex is refused before git runs.
+    for (const bad of [base.slice(0, 7), 'HEAD', base.toUpperCase(), `${base}:x`, '', undefined])
+      assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: bad, dir: repo, cacheDir }), error => error.code === 'companion_base_sha_invalid', String(bad));
+    // M-486: inherited GIT_* variables must not redirect the bridge's git read (gitEnv()).
+    process.env.GIT_DIR = path.join(home, 'no-such-git-dir');
+    try { assert.deepEqual(fs.readFileSync(prepareCompanionForCheck({ repo: 'owner/repo', baseSha: base, dir: repo, cacheDir }).stored), Buffer.from(text)); }
+    finally { delete process.env.GIT_DIR; }
   } finally { if (saved === undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE = saved; }
 });
 
