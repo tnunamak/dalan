@@ -39,7 +39,9 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   // M-325: a normal finish is ready at acceptedAt, with no 30 s delay.
   assert.equal(x.exchange.observe()[0].readyAt,x.finish.acceptedAt);
   for(const unsafe of [{fixtureExecutor:false},{fixtureWaiter:false},{freshIntent:false},{fact:{...f,seat:'s2'}}]) {
-    expect(x.exchange.attempt({...x.opts,...unsafe}),'continuity-unverified');
+    const refused=x.exchange.attempt({...x.opts,...unsafe});
+    expect(refused,'continuity-unverified');
+    assert.equal(refused.zero,'continuity_unverified','M-413: refusal carries a typed zero');
   }
   const before=x.allocate.observe().domains[0].commits;
   assert.equal(before,1);
@@ -50,6 +52,13 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   assert.equal(work.take.id,'new-priority');
   assert.equal(work.take.seat,f.seat);
   assert.deepEqual(x.exchange.attempt(x.opts),work);
+  // M-413: a replay of the stored take is identified by receipt + identity,
+  // not by the mutable continuity flags, which may have changed since.
+  assert.deepEqual(x.exchange.attempt({...x.opts,fixtureExecutor:false,fixtureWaiter:false,freshIntent:false,
+    fact:{...f,authorized:false,qualified:false,configGeneration:99}}),work);
+  const wrongIdentity=x.exchange.attempt({...x.opts,fact:{...f,seat:'s2'}});
+  expect(wrongIdentity,'continuity-unverified');
+  assert.equal(wrongIdentity.zero,'continuity_unverified');
   assert.equal(x.allocate.observe().domains[0].commits,before+1);
   x.store.close();
   const y=fixtures();
@@ -66,7 +75,9 @@ test('ExchangeCannotReallocateHeldWork', () => {
   x.time.sample(sample(31_000));
   expect(x.release('fixture-stop-unknown'),'uncertain');
   expect(x.exchange.offer(x.finish),'unreleased');
-  expect(x.exchange.attempt(x.opts),'no-offer');
+  const noOffer=x.exchange.attempt(x.opts);
+  expect(noOffer,'no-offer');
+  assert.equal(noOffer.zero,'no_offer','M-413: refusal carries a typed zero');
   const old=x.exchange.resume({fact:f,id:x.old.id,epoch:x.old.epoch});
   expect(old,'resumed'); assert.equal(old.id,x.old.id);
   assert.equal(x.allocate.observe().domains[0].commits,1);
