@@ -224,8 +224,14 @@ export async function sweepDelegatedCandidateOrphans(root, db, building=new Set(
   if(!entries.length) return 0;
   const protectedNames=new Set(building);
   const names=new Set(entries.map(entry=>entry.name));
-  for(const {materialized_path} of db.prepare(`SELECT json_extract(fields,'$.candidate.materialized_path') AS materialized_path
-    FROM delegated_results WHERE json_type(fields,'$.candidate.materialized_path')='text'`).iterate()) {
+  // M-478: protect only live candidates -- those whose verification
+  // obligation is still unsettled. A settled (or never-checkable) result's
+  // materialized_path is history, not a reason to keep the directory.
+  for(const {materialized_path} of db.prepare(`SELECT json_extract(d.fields,'$.candidate.materialized_path') AS materialized_path
+    FROM delegated_results d JOIN delegated_result_obligations o USING(report_id)
+    WHERE o.kind='verification' AND o.state IN ('open','unresolved','indeterminate')
+      AND json_extract(d.fields,'$.candidate.state')='materialized'
+      AND json_type(d.fields,'$.candidate.materialized_path')='text'`).iterate()) {
     if(path.dirname(materialized_path)===canonical&&names.has(path.basename(materialized_path)))
       protectedNames.add(path.basename(materialized_path));
   }

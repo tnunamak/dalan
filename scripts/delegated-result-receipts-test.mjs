@@ -430,6 +430,12 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
           writeFileSync(join(dir,'partial'),'left behind');
         }
         symlinkSync(workerWorkspace,link,'dir');
+        // M-478: a materialized candidate is live only while its verification
+        // obligation is unsettled; once settled the sweep may reclaim it.
+        store.db.prepare(`INSERT INTO delegated_result_obligations
+          (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at)
+          VALUES(?,?,'verification','open',?,NULL,?,?)`)
+          .run(report_id,id,report_id+':verification',store.stamp(),store.stamp());
         const building=new Set(['candidate-active']);
         assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
         assert.equal(existsSync(crashed),false);
@@ -438,6 +444,11 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
         assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1);
         assert.equal(existsSync(active),false);
         assert.ok(existsSync(saved.materialized_path));
+        store.db.prepare(`UPDATE delegated_result_obligations SET state='done'
+          WHERE report_id=? AND kind='verification'`).run(report_id);
+        assert.equal(await sweepDelegatedCandidateOrphans(root,store.db,building),1,
+          'settled candidate is reclaimed, not protected forever');
+        assert.equal(existsSync(saved.materialized_path),false);
         assert.equal(readFileSync(join(workerWorkspace,'example.txt'),'utf8'),'worker\n');
       }
       assert.equal(removeDelegatedCandidate(root,saved),true);
