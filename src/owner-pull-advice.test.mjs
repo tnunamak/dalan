@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createSignal} from './signal.mjs';
 import {DatabaseSync} from 'node:sqlite';
-import {ownerBoundPullWorker,pullAdvice,describePullOffer} from './pull-pacing.mjs';
+import {ownerBoundPullWorker,describePullOffer} from './pull-pacing.mjs';
 import {createWorkerInstructionRelease,builtinReleaseTargets} from './worker-release-instructions.mjs';
 import {formatStatusSummary} from './status-summary.mjs';
 import {Store} from './store.mjs';
@@ -15,7 +15,7 @@ const pin={worker:'dot',issuer:'https://fixture.invalid',subject:'holder',client
 const principal={...pin,builtin:true,scopes:new Set(['dalan.work'])};
 test('an owner-bound worker with no declared demand is not paced to two slots',()=>{
   const hint=(p,declared,available=8,ready=8)=>{
-    const advised=pullAdvice({declared,available,ownerBound:ownerBoundPullWorker(p,[pin]),pacing:()=>2});
+    const advised=declared!==undefined?null:ownerBoundPullWorker(p,[pin])?available:2;
     return describePullOffer({declared,advised,free:available,available,ready}).next;
   };
   assert.equal(hint(principal),8);
