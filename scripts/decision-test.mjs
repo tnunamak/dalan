@@ -92,6 +92,22 @@ store.decide(rid(21), 'applied'); assert.equal(store.latestDecision(rid(21)).dec
 assert.deepEqual(rowsOf(21).map(r => r.decision), ['stale', 'applied']);
 add(23, { finishedAt: new Date(t0 + 1 * 86400000).toISOString() }); store.sweepStaleDecisions(7, { now: clock });
 
+// A correction supersedes automatic acceptance, not an explicit owner judgment.
+for (const n of [31, 32, 33, 34]) add(n);
+store.decide(rid(31), 'accepted', {actor:'system',via:'consumed',actorKind:'policy'});
+store.decide(rid(32), 'accepted');
+const revisedAt = new Date(clock).toISOString();
+for (const [prior, next] of [[31,33], [32,34]])
+  db.prepare('INSERT INTO job_revisions(request_id,prior_id,at) VALUES(?,?,?)').run(rid(next),rid(prior),revisedAt);
+const refusal = (n, record = true) => store.transaction(() => store.staleRefusal(rid(n), {record}));
+assert.equal(refusal(31, false).recorded, false, 'a read-only lookup appends nothing');
+assert.equal(store.latestDecision(rid(31)).decision, 'accepted');
+assert.equal(refusal(31).recorded, true, 'the first refusal marks automatic acceptance superseded');
+assert.equal(refusal(31).recorded, false, 'a second refusal adds no duplicate stale decision');
+assert.deepEqual(rowsOf(31).map(r => r.decision), ['accepted', 'stale']);
+assert.equal(refusal(32).recorded, false, 'the owner decision remains an audit fact');
+assert.deepEqual(rowsOf(32).map(r => r.decision), ['accepted']);
+
 db.close();
 // ---- migration preserves the legacy read projection durably, not new authority
 const migrationNow = Date.parse('2027-02-01T00:00:00.000Z');

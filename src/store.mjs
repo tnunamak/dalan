@@ -8075,10 +8075,11 @@ export class Store {
     const row=this.db.prepare("SELECT r.request_id,r.input_revision,r.at FROM job_revisions r JOIN assignments a ON a.request_id=r.request_id WHERE r.prior_id=? AND a.status<>'cancelled' ORDER BY r.rowid LIMIT 1").get(id);
     return row?{...row}:null;
   }
-  // The refusal for a result whose job has a newer revision, or null. Records stale on an undecided result. Run it inside a transaction.
+  // Run inside a transaction. A correction supersedes an undecided result or a policy decision, not an owner decision.
   staleRefusal(id,{record=true}={}) {
     const newer=this.newerRevision(id); if(!newer) return null;
-    const recorded=record&&!this.latestDecision(id);
+    const latest=record?this.latestDecision(id):null;
+    const recorded=record&&(!latest||(latest.actor_kind==='policy'&&latest.decision!=='stale'));
     if(recorded) this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale',?,'system','revises',?,'policy',?)").run(id,`revised by ${newer.request_id}`,this.stamp(),this.resultDigest(id));
     return {request_id:id,revised_by:newer.request_id,at:newer.at,recorded};
   }
