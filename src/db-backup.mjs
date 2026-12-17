@@ -163,7 +163,8 @@ function takeFence(dbFile, waitMs) {
     catch (error) {
       try { live?.close(); } catch { /* ignore */ }
       live = null;
-      // An unreadable database is the disaster this tool exists for; only a writer that will not let go is a refusal.
+      // An unreadable live database does not stop the fence: the restore check then refuses it as `live_state_unreadable`, so the copy is archive-only.
+      // Only a writer that will not let go is a refusal here.
       if (/locked|busy/i.test(error.message)) { storage.release(); throw fail('restore_fence_busy', `restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`); }
     }
   }
@@ -211,7 +212,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
     const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
     const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
-    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
+    // The live database's covered tables are read over the copy's shape, so an upgrade's new tables and columns are not a difference (restore-witness.mjs).
+    const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables }; } catch { return null; } };
+    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
       const seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };

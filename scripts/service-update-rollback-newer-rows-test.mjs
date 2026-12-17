@@ -97,6 +97,22 @@ test('a failed update with nothing committed since the snapshot rolls back as be
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
 });
 
+test('a rollback keeps a witness folder inside the home as it is now, so checkpoints written since the snapshot survive', async () => {
+  const saved = process.env.DALAN_WITNESS_DIR;
+  let f;
+  const witness = () => path.join(f.home, '.local', 'share', 'dalan-witness', 'home1');
+  f = fixture(() => fs.writeFileSync(path.join(witness(), 'checkpoint-0000000002.json'), 'written after the snapshot'));
+  process.env.DALAN_WITNESS_DIR = path.join(f.home, '.local', 'share', 'dalan-witness');
+  try {
+    fs.mkdirSync(witness(), { recursive: true });
+    fs.writeFileSync(path.join(witness(), 'checkpoint-0000000001.json'), 'written before the snapshot');
+    await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+    assert.equal(outcomeOf(f.home), 'rolled_back');
+    assert.deepEqual(fs.readdirSync(witness()).sort(), ['checkpoint-0000000001.json', 'checkpoint-0000000002.json'], 'the newer checkpoint was not rolled back');
+    assert.ok(!fs.existsSync(path.join(f.home, 'update-backup', 'witness-kept')), 'nothing is left parked');
+  } finally { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; }
+});
+
 for (const [name, change, expectRows] of [
   ['a new job', db => db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"), ['job-1:h1', 'job-2:h2']],
   ['an edit to an existing job in place', db => db.exec("UPDATE assignments SET payload_hash='forged' WHERE request_id='job-1'"), ['job-1:forged']],

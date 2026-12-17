@@ -15,7 +15,7 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
-import { latestWitness, writeWitness } from '../src/restore-witness.mjs';
+import { homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 import { scratchDir } from '../src/test-support/scratch.mjs';
@@ -50,7 +50,9 @@ const sealedJobIds = (file, db) => {
 function setVersion(file, version) { const db = new DatabaseSync(file); db.exec(`PRAGMA user_version=${version}`); db.close(); }
 const cli = (home, ...args) => new Promise(resolve => execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(repo, 'bin/dot-worker.mjs'), ...args],
   { env: { ...process.env, HOME: home, DALAN_HOME: home }, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
-const witnessDir = home => path.join(home, '.local/share/dalan-witness');
+// The default witness folder is beside the bridge home, never inside it; each home has its own subfolder.
+const witnessDir = home => path.join(path.dirname(home), 'dalan-witness');
+const homeWitness = home => path.join(witnessDir(home), homeIdOf(path.join(home, '.local/share/dalan/bridge.db')));
 const restoreFail = async (home, file, code, ...more) => {
   const run = await cli(home, 'restore', file, '--yes', ...more);
   assert.notEqual(run.status, 0, `${code}: ${run.stdout}`);
@@ -129,7 +131,7 @@ test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, origi
   assert.ok(!sealed.includes('job-before-1') && !sealed.includes('SQLite format'), 'the owner\'s data is not readable in the copy');
   assert.equal(fs.statSync(path.join(data, copies[0])).mode & 0o777, 0o600);
   assert.equal(fs.readdirSync(data).filter(name => name.includes('.sealing-')).length, 0, 'no plain scratch copy is left');
-  assert.equal(fs.readdirSync(path.join(witnessDir(home), fs.readdirSync(witnessDir(home))[0])).filter(name => name.startsWith('checkpoint-')).length, 1, 'a witness checkpoint was recorded outside the home');
+  assert.equal(fs.readdirSync(homeWitness(home)).filter(name => name.startsWith('checkpoint-')).length, 1, 'a witness checkpoint was recorded outside the home');
   // The next Dalan version upgrades the schema; this build is now the older code.
   setVersion(db, SUPPORTED_SCHEMA_VERSION + 1);
   assert.throws(() => openStore(db), error => {
@@ -243,7 +245,7 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   await restoreFail(home, second, 'restore_issuer_mismatch');
   fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-1' }));
   // A checkpoint that is changed, or has no key, is not trusted.
-  const dir = path.join(witnessDir(home), fs.readdirSync(witnessDir(home))[0]);
+  const dir = homeWitness(home);
   const newest = path.join(dir, 'checkpoint-0000000002.json'), text = fs.readFileSync(newest, 'utf8');
   fs.writeFileSync(newest, text.replace(/"history_digest":"([0-9a-f])/, (_m, c) => `"history_digest":"${c === '0' ? '1' : '0'}`)); // always a changed digest (a digest that starts with 0 was left unchanged before)
   await restoreFail(home, second, 'restore_witness_invalid');
@@ -259,11 +261,11 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   fs.writeFileSync(firstCheckpoint, firstText, { mode: 0o600 });
   // A copy made by an earlier Dalan has no checkpoint at all.
   const noWitness = fs.mkdtempSync(path.join(scratch, 'no-witness-'));
-  fs.cpSync(witnessDir(home), path.join(noWitness, 'w'), { recursive: true });
-  fs.rmSync(witnessDir(home), { recursive: true });
+  fs.cpSync(homeWitness(home), path.join(noWitness, 'w'), { recursive: true });
+  fs.rmSync(homeWitness(home), { recursive: true });
   await restoreFail(home, second, 'restore_witness_missing');
   assert.equal(jobIds(db).length, 2, 'the live database was never touched');
-  fs.cpSync(path.join(noWitness, 'w'), witnessDir(home), { recursive: true });
+  fs.cpSync(path.join(noWitness, 'w'), homeWitness(home), { recursive: true });
   const ok = await cli(home, 'restore', second, '--yes');
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(ok.stdout, /witness: checkpoint generation 2 .* matches this copy and the live database held nothing newer/);
@@ -516,6 +518,54 @@ test('an unfinished write beside a store (-journal) still stops a restore, and n
   fs.rmSync(copy, { force: true });
 });
 
+test('a restore never brings back a revoked relationship or a deleted result, and never drops a decision committed after the copy', () => {
+  const { home, data, db } = makeHome();
+  const witnessRoot = witnessDir(home);
+  let n = 0;
+  const backup = () => backupDatabase(db, { out: path.join(data, `facts-${++n}.bak`), witnessRoot }).path;
+  const restore = file => restoreDatabase(db, file, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot });
+  const store = openStore(db);
+  store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_restore','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date().toISOString());
+  for (const id of ['facts-kept', 'facts-decided']) {
+    store.submit(job(id), { mode: 'none' }, null, 'fixture owner');
+    const claim = store.claim(id, 'dot', 'subject_a', 6);
+    store.finish(id, claim.claim_id, 'completed', 'done', 'the result text', 'subject_a');
+  }
+  store.db.close();
+  // Each change is made by the Store code the CLI runs, after a fresh backup; none of them touches a job, claim or receipt id.
+  for (const [what, change, table] of [
+    ['the relationship is ended', s => s.endRelationship('rel_restore'), 'relationships'],
+    ['the publish grant changes', s => s.setPublishGrant('rel_restore', { repos: ['example-owner/fixture'] }), 'relationships'],
+    ['the owner records a decision', s => s.decide('facts-decided', 'applied', { note: 'applied by hand', via: 'test' }), 'decisions'],
+    ['the owner deletes a result', s => s.deleteJob('facts-kept', 'fixture owner'), 'job_deletions'],
+  ]) {
+    const copy = backup();
+    const s = openStore(db);
+    try { change(s); } finally { s.db.close(); }
+    const live = fs.readFileSync(db);
+    assert.throws(() => restore(copy), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit' && error.message.includes(table) && /Nothing was changed/.test(error.message), what);
+    assert.ok(live.equals(fs.readFileSync(db)), `${what}: the live database is untouched`);
+    assert.deepEqual(asideFiles(data), [], what);
+  }
+  // With nothing committed since the copy, the same restore goes ahead.
+  const copy = backup();
+  assert.equal(restore(copy).applied, true);
+});
+
+test('the default witness folder is beside the bridge home, never inside it, and checkpoints an earlier Dalan kept inside move there', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['beside-1']);
+  const inHome = path.join(home, '.local/share/dalan-witness');
+  backupDatabase(db, { out: path.join(data, 'earlier.bak'), witnessRoot: inHome });
+  const made = await cli(home, 'backup', '--json');
+  assert.equal(made.status, 0, made.stderr);
+  assert.ok(!fs.existsSync(path.join(inHome, homeIdOf(db))), 'no checkpoint of this home is left inside it');
+  assert.ok(!homeWitness(home).startsWith(`${home}${path.sep}`), 'the witness folder is outside the bridge home');
+  assert.deepEqual(fs.readdirSync(homeWitness(home)).filter(name => name.startsWith('checkpoint-')), ['checkpoint-0000000001.json', 'checkpoint-0000000002.json'], 'the earlier checkpoint moved out and the chain went on');
+  const done = await cli(home, 'restore', JSON.parse(made.stdout).path, '--yes');
+  assert.equal(done.status, 0, done.stderr + done.stdout);
+});
+
 test('deleting or hiding the newest checkpoint refuses the older copy; deleting the head alone is refused too', () => {
   const { home, data, db } = makeHome();
   const witnessRoot = witnessDir(home);
@@ -525,7 +575,7 @@ test('deleting or hiding the newest checkpoint refuses the older copy; deleting 
   const first = backup('tail-first.bak');
   addJobs(db, ['tail-2']);
   const second = backup('tail-second.bak');
-  const dir = path.join(witnessRoot, fs.readdirSync(witnessRoot)[0]);
+  const dir = homeWitness(home);
   const newest = path.join(dir, 'checkpoint-0000000002.json'), newestText = fs.readFileSync(newest, 'utf8');
   const live = fs.readFileSync(db);
   const tailMissing = error => error.code === 'restore_unverified' && error.reason === 'restore_witness_tail_missing'
