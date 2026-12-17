@@ -77,7 +77,12 @@ export function localInputFiles(lock) {
 }
 export function unsupportedDependencies(manifest, lock) {
   if (!lock) return null;
-  try { return unsupportedReason(JSON.parse(manifest), JSON.parse(lock)); } catch { return null; }
+  let pkg, data;
+  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); }
+  catch { return 'manifest or lock is not valid JSON'; }
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || !data || typeof data !== 'object' || Array.isArray(data))
+    return 'manifest or lock is not valid JSON';
+  return unsupportedReason(pkg, data);
 }
 function inputs(source) {
   const root = path.resolve(source);

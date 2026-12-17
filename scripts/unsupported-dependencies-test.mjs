@@ -16,7 +16,11 @@ const reason = /workspaces|local or link|lockfiles of version/;
 
 assert.equal(unsupportedDependencies(pkg(), lock({ 'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' } })), null, 'a plain registry lockfile is supported');
 assert.equal(unsupportedDependencies(pkg(), null), null, 'no lockfile: nothing to prepare, not unsupported');
-assert.equal(unsupportedDependencies('{not json', lock()), null, 'unparseable input is left to the normal refusal path');
+assert.match(unsupportedDependencies('{not json', lock()), /not valid JSON/, 'an unparseable manifest is unsupported, not supported');
+assert.match(unsupportedDependencies(pkg(), '{not json'), /not valid JSON/, 'an unparseable lock is unsupported, not supported');
+assert.match(unsupportedDependencies('null', lock()), /not valid JSON/, 'a non-object manifest is unsupported, not supported');
+assert.match(unsupportedDependencies('[]', lock()), /not valid JSON/, 'an array manifest is unsupported, not supported');
+assert.match(unsupportedDependencies(pkg(), 'null'), /not valid JSON/, 'a non-object lock is unsupported, not supported');
 assert.match(unsupportedDependencies(pkg({ workspaces: ['packages/*'] }), lock()), reason, 'workspaces');
 assert.match(unsupportedDependencies(pkg(), lock({ 'node_modules/p': { resolved: 'packages/p', link: true } })), reason, 'linked package');
 assert.match(unsupportedDependencies(pkg(), lock({ 'packages/p': { version: '1.0.0' } })), reason, 'a package outside node_modules');
