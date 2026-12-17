@@ -109,7 +109,7 @@ test('new installs default off and retries preserve the saved update choice', as
     const receiptFile = path.join(f.config, 'service-install.json');
     const receipt = JSON.parse(fs.readFileSync(receiptFile));
     assert.equal(receipt.auto_update, false);
-    assert.equal(receipt.approved_release, JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    assert.equal(receipt.approved_release, undefined, 'approved_release is not recorded');
     assert(!calls.some(call => call[2] === 'enable' && call.some(arg => arg.endsWith('-update.timer'))),
       'a fresh install must never enable the update timer');
     const retried = await installService(options, seams);

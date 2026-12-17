@@ -717,10 +717,12 @@ async function installServiceLocked(o, seams) {
       (requireRecordedPlan && row.install_plan_sha256 !== planDigest)) {
       fail('the service receipt no longer matches the inspected install plan; refusing to confirm setup');
     }
+    // approved_release was written once, never read or updated; do not carry the misleading record forward.
+    delete row.approved_release;
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, approved_release: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
     requireRecordedPlan = requireRecordedHome = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
@@ -822,7 +824,21 @@ export async function uninstallService({ home, confirmRouteStop, revoke = [] }, 
   const env = seams.env ?? process.env;
   home = path.resolve(home);
   for (const kind of revoke) if (!REVOKE_KINDS.includes(kind)) fail(`--revoke takes workers or requesters, not ${JSON.stringify(kind)}`);
-  return withRouteInstallLock(env, home, () => uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams));
+  return withRouteInstallLock(env, home, async () => {
+    // Never stop units or move the home out from under an update: hold the
+    // update lock for the whole uninstall, and refuse while an update
+    // journal is pending so its recovery path stays in place.
+    let releaseUpdateLock;
+    if (readReceipt(home)) {
+      releaseUpdateLock = acquirePrivateLock(path.join(home, 'update-lock.sqlite'), 'another service update is already running');
+      if (fs.existsSync(path.join(home, 'update-transaction.json'))) {
+        releaseUpdateLock();
+        fail('a service update is pending recovery for this home; run dalan service recover before uninstalling');
+      }
+    }
+    try { return await uninstallServiceLocked({ home, confirmRouteStop, revoke: [...new Set(revoke)] }, seams); }
+    finally { releaseUpdateLock?.(); }
+  });
 }
 
 async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams) {

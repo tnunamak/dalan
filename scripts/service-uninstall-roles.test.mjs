@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import { installService, uninstallService, serviceMain } from '../src/service.mjs';
+import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { AsStore } from '../src/as-store.mjs';
 import { LOST_KEYS_SENTENCE, findLostKeys } from '../src/lost-keys.mjs';
 
@@ -165,4 +166,22 @@ test('a missing key with an unreadable database refuses instead of passing', () 
   const found = findLostKeys({ dataRoot: data, configRoot: config });
   assert.equal(found.lost, false);
   assert.match(found.detail, /^cannot verify the authorization storage key: the database is unreadable/);
+});
+
+test('uninstall refuses while an update runs or a journal is pending, stopping nothing', async () => {
+  const calls = [];
+  const recordingSpawn = (command, args) => { calls.push([command, ...args]); return spawn(command, args); };
+  const journalHome = await installedHome('journal');
+  fs.writeFileSync(path.join(journalHome, 'update-transaction.json'), JSON.stringify({ phase: 'switched' }), { mode: 0o600 });
+  await assert.rejects(uninstallService({ home: journalHome }, { env, platform: 'linux', spawn: recordingSpawn }), /update is pending recovery/);
+  assert.ok(fs.existsSync(journalHome), 'home with a pending journal is not moved aside');
+  const lockedHome = await installedHome('updating');
+  const release = acquireUpdateLock(lockedHome);
+  try {
+    await assert.rejects(uninstallService({ home: lockedHome }, { env, platform: 'linux', spawn: recordingSpawn }), /another service update is already running/);
+  } finally { release(); }
+  assert.ok(fs.existsSync(lockedHome), 'home is not moved aside while an update runs');
+  assert.ok(!calls.some(call => call.includes('disable')), 'no units are stopped on refusal');
+  const result = await uninstallService({ home: lockedHome }, { env, platform: 'linux', spawn });
+  assert.ok(result.moved_to, 'uninstall proceeds once the update lock is free');
 });
