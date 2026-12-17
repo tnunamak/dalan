@@ -71,6 +71,21 @@ test('a scope that only excludes sensitive paths gets the new reason; a narrowed
   assert.equal(workspace.ownerVerificationScopeReason('resource_limits_unavailable: fixture', whole), 'host_execution_unavailable');
 });
 
+// A refusal that already names what the owner must fix keeps that reason; only unnamed host limits are host_execution_unavailable (v3 W5.4, lines 686-687).
+test('owner-leg refusals with a typed reason keep it', () => {
+  const whole = { execution_scope: 'implementation', scope_paths: ['.'] };
+  const reason = refusal => workspace.ownerVerificationScopeReason(refusal, whole);
+  assert.equal(reason('host_check_not_allowlisted: owner allowlist does not permit this repository/check pair'), 'check_not_allowlisted');
+  assert.equal(reason('host_check_definition_changed: owner definition changed after resolution'), 'verification_definition_changed');
+  assert.equal(reason('first_party_build_authority_changed'), 'verification_definition_changed');
+  assert.equal(reason('sensitive_policy_unavailable: The owner\'s sensitive-path policy is unavailable'), 'sensitive_policy_unavailable');
+  assert.equal(reason('credential_isolation_unavailable: fixture'), 'credential_isolation_unavailable');
+  assert.equal(reason('constructor: fixture'), 'host_execution_unavailable');
+  for (const typed of ['check_not_allowlisted', 'verification_definition_changed', 'sensitive_policy_unavailable', 'credential_isolation_unavailable'])
+    assert.ok(typedReasons.has(typed), typed);
+  assert.match(notRunFix('sensitive_policy_unavailable', { id: 'req_x', repo: 'o/r' })[0], /sensitive-paths policy/);
+});
+
 test('the reason settles the owner leg typed not run, and its fix covers both causes without a repository-wide read', () => {
   assert.ok(typedReasons.has(REASON));
   for (const workerChecked of [false, true]) {

@@ -681,8 +681,13 @@ export async function restoreOutsideWritable({dir,scratch,preTree,writable}) {
 // v1 owner verification runs with no masks, so a checkout that tracks sensitive paths (hard-sensitive files, or paths in the
 // owner's sensitive-paths policy) cannot be verified, and no read grant changes that. Such a refusal has its own reason (v3 Amendment 3 item 4).
 // Masked owner verification is an open row after v1.
+// A refusal that already names what the owner must fix keeps a typed reason; only an unnamed host limit is
+// host_execution_unavailable (v3 W5.4: a typed refusal or not run naming the missing prerequisite).
+const OWNER_REFUSAL_REASONS=new Map([['host_check_not_allowlisted','check_not_allowlisted'],['host_check_definition_changed','verification_definition_changed'],
+  ['first_party_build_authority_changed','verification_definition_changed'],['sensitive_policy_unavailable','sensitive_policy_unavailable'],
+  ['credential_isolation_unavailable','credential_isolation_unavailable']]);
 export function ownerVerificationScopeReason(refusal,assignment) {
-  if(!refusal.startsWith('scope_paths')) return 'host_execution_unavailable';
+  if(!refusal.startsWith('scope_paths')) return OWNER_REFUSAL_REASONS.get(refusal.split(':')[0])??'host_execution_unavailable';
   // A scope that is not narrowed was refused for its scope_excluded entries, which the bridge adds only for sensitive paths.
   return readScopeNarrowed(assignment)?'scope_paths_read_isolation_unavailable':OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT;
 }
@@ -2373,6 +2378,9 @@ export class Workspace {
     catch(error) {for(const cleanup of rollback)cleanup();throw error;}
   }
   verifyCommittedMaterialization(requestId,reportId,candidate) {
+    // Typed failures thrown while the environment is prepared; each has its own fix in src/forge-verification.mjs.
+    const OWNER_PREPARATION_REFUSALS=new Set(['companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid',
+      'owner_verification_config_unavailable','setup_cancelled','host_busy']);
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
     const canConsumeReceipts=checkIds=>{
@@ -2419,8 +2427,15 @@ export class Workspace {
           } catch { Object.assign(facts,{phase}); } // Losing the output must not change what the check showed.
         };
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
+        // A refusal thrown at a launch step keeps its typed reason; any other error stays bridge_check_not_run.
+        const typedRefusal=error=>{
+          const reason=ownerVerificationScopeReason(String(error?.message),assignment);
+          if(reason==='host_execution_unavailable') throw error;
+          return notRun(reason);
+        };
         try {
-          const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
+          let mask;
+          try {mask=sensitiveMasks(materialized_path,frozen.repo,scratch);} catch(error) {return typedRefusal(error);}
           const maskReason=ownerVerificationMaskReason(mask);
           if(maskReason) return notRun(maskReason);
           const cancelled=()=>!stillPermitted(check_id)||
@@ -2434,6 +2449,8 @@ export class Workspace {
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
+            // A typed refusal names its own cause and fix, so it is not called a setup failure (v3 Amendment 3 items 2 and 5).
+            if(OWNER_PREPARATION_REFUSALS.has(error?.code)) return notRun(error.code);
             keepOutput('setup',Buffer.from(String(error?.message??error)),Math.min(spec.output_bytes??budgets.output_bytes,budgets.output_bytes));
             return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
           }
@@ -2443,10 +2460,7 @@ export class Workspace {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
-          } catch(error) {
-            if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
-            throw error;
-          }
+          } catch(error) {return typedRefusal(error);}
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;

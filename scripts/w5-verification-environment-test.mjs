@@ -177,3 +177,39 @@ test('the frozen owner plan includes the setup command, so a setup check is not 
   const plain = freezeRequirements(assignment, config(null));
   assert.equal(isCheckStillPermitted(plain, config(null), 'unit'), true);
 });
+
+// A companion refusal names itself and its fix; before this the owner leg called it a setup failure (v3 Amendment 3 items 2 and 5).
+for (const [reason, companionPath, words] of [
+  ['companion_declaration_missing', 'deps/companion.json', /not in the job's base commit/],
+  ['companion_digest_mismatch', 'deps.lock', /approve the new digest/]]) {
+  test(`CompanionRefusalKeepsItsReason: ${reason} settles the owner leg with that reason, before any setup runs`, { skip: sandbox, timeout: 300000 }, async t => {
+    const { verification, run, id } = await verifyWith(t, {
+      companion: { repo: 'fixture/companion', path: companionPath, digest: 'a'.repeat(64) },
+      setup: { argv: ['/usr/bin/sh', '-c', 'echo SETUP_SHOULD_NOT_RUN; exit 3'], inputs: ['deps.lock'] },
+      argv: ['/usr/bin/sh', '-c', 'echo CHECK_SHOULD_NOT_RUN'] });
+    assert.equal(verification.state, 'not_run', JSON.stringify({ verification, run }));
+    assert.equal(verification.reason, reason);
+    assert.equal(verification.checks[0].reason, reason);
+    assert.equal(run.reason, reason);
+    assert.equal(run.exit_code, null);
+    const fix = notRunFix(reason, { id, repo: 'o/r' }).join('\n');
+    assert.match(fix, words);
+    assert.doesNotMatch(fix, /setup command or a tool failed|Dalan did not check it/);
+  });
+}
+
+// A check that exits 0 but runs no tests did not check the change, and it is not a test failure (v3 W5.4, line 672).
+test('NoTestsRanIsNotRun: a check that exits 0 with a zero test count is not run with no_tests_ran, never failed or passed', { skip: sandbox, timeout: 300000 }, async t => {
+  const { verification, run, job, id } = await verifyWith(t, {
+    argv: ['/usr/bin/sh', '-c', 'printf "ℹ tests 0\\nℹ suites 0\\nℹ pass 0\\nℹ fail 0\\nℹ cancelled 0\\nℹ skipped 0\\nℹ todo 0\\n"'] });
+  assert.equal(verification.state, 'not_run', JSON.stringify({ verification, run }));
+  assert.equal(verification.reason, 'no_tests_ran');
+  assert.equal(verification.checks[0].state, 'not_run');
+  assert.equal(verification.checks[0].reason, 'no_tests_ran');
+  assert.equal(run.state, 'not_run');
+  assert.equal(run.exit_code, 0, 'the observed exit is kept');
+  const text = formatGetSummary(job, { id, cli: 'dalan' });
+  assert.doesNotMatch(text, /exited with an error|required_check_failed/);
+  assert.match(notRunFix('no_tests_ran', { id, repo: 'o/r' })[0], /ran no tests/);
+});
+
