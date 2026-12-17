@@ -8,6 +8,9 @@ import { UNNAMED_LEGACY } from './consumer.mjs';
 // W1 go-live switch (docs/w1-go-live.md). Off unless DALAN_W1_LIVE=1: claims keep the previous order and the existing
 // worker limits apply. On: the W1 chooser, the pool cap and the route-width cap all apply.
 export const w1Live = () => process.env.DALAN_W1_LIVE === '1';
+// M-006: until the DALAN_W1_LIVE=1 release suite is green and W1 is the default, status must say
+// plainly that the fair order, pool cap K and route width are not enforced.
+export const w1Status = () => { const live = w1Live(); return { live, enforced: live, notice: live ? null : 'W1 order and caps are not enforced (DALAN_W1_LIVE is not 1)' }; };
 
 // Amendment 6 W1-10: H is ordinary work (priority 'normal'), L is 'background'.
 export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });

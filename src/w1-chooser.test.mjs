@@ -11,11 +11,19 @@ import { admissionConsumer, UNNAMED_LEGACY } from './consumer.mjs';
 import { withConsumer } from './test-support/fixture-consumer.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
 import * as chooser from './w1-chooser.mjs';
-import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1ClassCompare, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1ClassCompare, w1Domain, w1LegacyAdmissionClosed, w1Status } from './w1-chooser.mjs';
 import { W1_LEGACY_CLAIMS_COUNT_AGAINST_K } from './w1-pool.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
+test('M-006: status reports W1 order and caps not enforced while the switch is off', t => {
+  const before = process.env.DALAN_W1_LIVE;
+  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+  delete process.env.DALAN_W1_LIVE;
+  assert.deepEqual(w1Status(), { live: false, enforced: false, notice: 'W1 order and caps are not enforced (DALAN_W1_LIVE is not 1)' });
+  process.env.DALAN_W1_LIVE = '1';
+  assert.deepEqual(w1Status(), { live: true, enforced: true, notice: null });
+});
 const subject = 'local-principal', worker = 'dot', claimant = 'w1-fixture';
 const start = Date.parse('2026-12-14T00:00:00Z');
 const limits = { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, leaseMs: 3600000, laneCapacity: 10 };
