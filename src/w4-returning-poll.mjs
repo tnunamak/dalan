@@ -71,7 +71,7 @@ export function pollGeneration(principal) {
 // offered no held claim (false) rather than refused after its call already committed.
 export const hintGeneration = principal => pollGeneration(principal) ?? false;
 // The generation a claim was granted under, from the claim row.
-export const claimGeneration = claim => generationOf(claim.connection_id || null, claim.subject, claim.credential_generation);
+export const claimGeneration = claim => generationOf(claim.connection_id ?? null, claim.subject, claim.credential_generation);
 // The generation of a claim call: Store claim paths take (subject, connectionId), connectionId null when not built-in.
 // An external principal's generation is the one admitted for this request (the same normalizer as the poll).
 export const commitGeneration = (subject, connectionId) => generationOf(connectionId ?? null, subject, connectionId == null ? currentCredentialGeneration() : null);
