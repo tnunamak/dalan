@@ -261,6 +261,36 @@ try {
   }
   pass('a migrated claim with no recorded worker counts against the pool its job targets');
 
+  // M-400: a legacy claim whose job has no recorded target (the empty migration default; the column is NOT NULL, so a
+  // NULL target cannot be stored) still holds a seat: it counts against the default (first configured) pool, once.
+  {
+    const s=open('migration-no-target');
+    submit(s,'n1','n2');
+    s.setPoolCap('dot',1,pool(s).generation,'operator');
+    s.claim('n1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    for(const [table,column] of [['claims','worker'],['assignments','target_worker']]) {
+      const guard=s.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(`${table}_${column}_immutable`).sql;
+      s.db.exec(`DROP TRIGGER ${table}_${column}_immutable`);
+      fixtureEdit(s.db,()=>s.db.prepare(`UPDATE ${table} SET ${column}=? WHERE request_id='n1'`).run(column==='worker'?'unknown':''));
+      s.db.exec(guard);
+    }
+    assert.equal(pool(s).charges,1,'a legacy claim with no recorded target counts once against the default pool');
+    assert.throws(()=>s.claim('n2','dot-run-2','subject_b',CAP,null,'dot','run-2'),refused('capacity_unavailable'),'the untargeted legacy seat still counts toward K');
+    s.db.close();
+  }
+  pass('a legacy claim with no recorded target counts against the default pool');
+
+  // M-401: with no finite live limit, K falls back to W1_DEFAULT_POOL_CAP_K instead of becoming Infinity or NaN.
+  {
+    const s=open('no-live-limit');
+    for(const limit of [Infinity,NaN]) {
+      s.workerClaimLimit=()=>limit;
+      assert.equal(pool(s).cap_k,W1_DEFAULT_POOL_CAP_K,`a ${limit} live limit gives K = ${W1_DEFAULT_POOL_CAP_K}`);
+    }
+    s.db.close();
+  }
+  pass('K falls back to the default pool cap when the live limit is not finite');
+
   // W1 off: the pool cap K is not enforced, so claims keep today's worker limits (the gate is behind w1Live: assertPoolCapacity, poolRoom).
   setW1(false);
   {

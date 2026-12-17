@@ -68,8 +68,9 @@ function poolCharges(store,pool,stops=null) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
   // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
-  // 'unknown'. It is still a held seat, so it counts against the pool its job targets, with the same lease rule as a live claim.
-  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND a.target_worker=?").all(pool))
+  // 'unknown'. It is still a held seat, so it counts against the pool its job targets (the default, first configured
+  // pool when no target is recorded: NULL or the empty migration default), with the same lease rule as a live claim.
+  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
     if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of stops??store.chargesWithoutStopProof(pool))
@@ -86,8 +87,8 @@ function readPool(store,pool) {
   const tenants=store.db.prepare('SELECT tenant,cap_c,generation FROM w1_tenants WHERE pool=? ORDER BY tenant').all(pool);
   const base=row?{...row,recorded:true,tenants}:{pool,cap_k:null,enrolled_tenants:W1_ENROLLED_TENANTS,generation:0,profile:poolProfile(pool),
     updated_by:'default',updated_at:null,recorded:false,tenants:[{tenant:DEFAULT_TENANT,cap_c:null,generation:0}]};
-  const configured=base.cap_k;
-  return {...base,cap_k_configured:configured,cap_k:configured??store.workerClaimLimit(pool),cap_k_source:configured===null?'worker_limit':'configured'};
+  const configured=base.cap_k,live=store.workerClaimLimit(pool);
+  return {...base,cap_k_configured:configured,cap_k:configured??(Number.isFinite(live)?live:W1_DEFAULT_POOL_CAP_K),cap_k_source:configured===null?'worker_limit':'configured'};
 }
 // W1 v3-silent: the pool's approved compatibility profile is its worker; the per-job profile (execution and required
 // capabilities) is the chooser's fairness domain, not a separate cap.
