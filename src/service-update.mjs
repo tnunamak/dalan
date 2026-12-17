@@ -344,7 +344,7 @@ function savedHistoryState(saved) {
   try { return historyState(saved); }
   finally {
     for (const file of sidecars) {
-      try { if (file.endsWith('-shm') || fs.statSync(file).size === 0) fs.rmSync(file, { force: true }); } catch { /* not created */ }
+      try { fs.rmSync(file, { force: true }); } catch { /* not created */ }
     }
   }
 }
