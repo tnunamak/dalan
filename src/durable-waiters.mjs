@@ -169,14 +169,29 @@ export function createDurableWaiters({ db, authorize, readEvents, predicates, cl
       previousSeq = event.seq;
       if (seenIds.has(event.id)) fail('native_event_conflict');
       seenIds.add(event.id);
-      // Validate even filtered-out facts before advancing beyond them.
-      const fact = serialize(event);
+      // Validate even filtered-out facts before advancing beyond them. A
+      // malformed fact is parked as a visible delivery with a typed reason
+      // instead of blocking every later event for this waiter forever.
+      let fact;
+      let parkedReason = null;
+      try {
+        fact = serialize(event);
+      } catch (error) {
+        if (error.code !== 'invalid_native_event') throw error;
+        parkedReason = error.code;
+      }
       if (event.seq <= row.scan_seq) continue;
       scanned = event.seq;
 
-      const matchesPredicate = predicates[row.predicate](event);
-      if (typeof matchesPredicate !== 'boolean') fail('invalid_predicate_result');
-      if (!matchesPredicate) continue;
+      if (parkedReason) {
+        fact = serialize({
+          parked: true, reason: parkedReason, eventId: event.id, eventSeq: event.seq, job,
+        });
+      } else {
+        const matchesPredicate = predicates[row.predicate](event);
+        if (typeof matchesPredicate !== 'boolean') fail('invalid_predicate_result');
+        if (!matchesPredicate) continue;
+      }
 
       const prior = find.get(job, owner, waiter, event.id);
       if (prior) {

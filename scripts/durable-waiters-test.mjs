@@ -113,6 +113,21 @@ try {
   assert.equal(transaction(() => waiters.materialize(inputWaiter)).added, 1, 'predicate selects matching event after its cursor');
   assert.equal(waiters.inbox(inputWaiter)[0].eventId, 'job-1:4');
 
+  const parkedWaiter = { ...first, waiter: 'waiter-parked', key: 'key-parked', afterSeq: 4 };
+  transaction(() => waiters.register(parkedWaiter));
+  nativeEvents.push(
+    { id: 'job-1:5', job: 'job-1', seq: 5, type: 'finished', state: 'finished', value: Number.POSITIVE_INFINITY },
+    { id: 'job-1:6', job: 'job-1', seq: 6, type: 'finished', state: 'finished' },
+  );
+  assert.equal(transaction(() => waiters.materialize(parkedWaiter)).added, 2, 'malformed event is parked and later events still materialize');
+  const parkedInbox = waiters.inbox(parkedWaiter);
+  assert.equal(parkedInbox[0].eventId, 'job-1:5');
+  assert.deepEqual(parkedInbox[0].fact, {
+    parked: true, reason: 'invalid_native_event', eventId: 'job-1:5', eventSeq: 5, job: 'job-1',
+  }, 'parked delivery carries a typed reason');
+  assert.equal(parkedInbox[1].eventId, 'job-1:6');
+  assert.equal(transaction(() => waiters.materialize(parkedWaiter)).added, 0, 'scan_seq advanced past the malformed event');
+
   now = 100;
   const expired = { ...first, waiter: 'waiter-expired', key: 'key-expired', expiresAt: 100 };
   code('waiter_expired', () => transaction(() => waiters.register(expired)));
