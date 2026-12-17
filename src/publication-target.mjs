@@ -27,37 +27,19 @@ export function readPublicationTarget(gh, { repo, branch }) {
     branchState = 'absent';
   }
   if (!['true','false','absent'].includes(branchState)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub gave no readable protected field for ' + branch } };
-  // Classic branch protection is separate from rulesets and the rules read above cannot see it (v3:561).
-  // The branch's own protection: an object, so its length counts its keys; GitHub answers 404 when there is none. It needs admin read,
-  // which the publisher token (contents and pull requests only) does not have: a 403 means "cannot read", not "protected", so it is
-  // unknown and publication goes on; the push itself is then the check (an unreadable rule never refuses every publication).
-  // A pattern rule (say `dalan/**`) does not show on that read for a branch that does not exist yet, so the repository's patterns are read too.
-  let classic = '0', unreadable = false;
-  const unknown = error => /\b403\b|resource not accessible|forbidden/i.test(String(error?.message ?? error));
-  try {
-    classic = api(`repos/${repo}/branches/${branch}/protection`, 'length', 'read classic branch protection for the publication namespace');
-  } catch (error) {
-    if (unknown(error) || !/\b404\b|branch not protected/i.test(String(error?.message ?? error))) unreadable = true;
-  }
-  let patterns = '';
-  try {
-    const [owner, name] = repo.split('/');
-    patterns = gh(['api', 'graphql', '-f', 'query=query($o:String!,$n:String!){repository(owner:$o,name:$n){branchProtectionRules(first:100){pageInfo{hasNextPage} nodes{pattern}}}}', '-f', 'o=' + owner, '-f', 'n=' + name,
-      '--jq', '[.data.repository.branchProtectionRules | (if .pageInfo.hasNextPage then "~" else empty end), (.nodes[].pattern)] | join(" ")'], 'read classic branch protection patterns for the repository');
-  } catch (error) {
-    unreadable = true;
-  }
+  // R-122: publication protection is certified from the two reads above only -- the rulesets that reach this exact
+  // branch name (readable before the branch exists) and the branch endpoint's own protected flag. Classic protection
+  // reads need admin read, which the publisher token (contents and pull requests only) does not have, so they are not
+  // attempted: an unreadable classic pattern (say `dalan/**` on a branch that does not exist yet) is not certified
+  // here and must not be reported as read; the push itself remains the backstop for that case. Failing closed on
+  // the admin-gated classic reads would refuse every publication, which R-122 rules out.
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
   if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
-  if (!/^\d{1,6}$/.test(classic)) unreadable = true;
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
-  const patternList = patterns.split(/\s+/).filter(Boolean);
-  if (patternList.includes('~')) unreadable = true;
-  const byPattern = patternList.some(pattern => pattern !== '~' && patternMatches(pattern, branch));
-  return { visibility, rules: Number(rules), classic_protection: branchState === 'true' || Number(classic) > 0 || byPattern, classic_unreadable: unreadable,
-    protection_sources: { rulesets: 'read', branch: branchState, classic: unreadable ? 'partial_or_unreadable' : 'read' }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  return { visibility, rules: Number(rules), classic_protection: branchState === 'true',
+    protection_sources: { rulesets: 'read', branch: branchState }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
 }
 
 // GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash.
