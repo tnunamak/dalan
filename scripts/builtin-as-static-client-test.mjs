@@ -449,7 +449,7 @@ try {
     const sendEvent = async () => {
       const id = `event_${randomUUID().replaceAll('-', '')}`;
       const body = { schema_version: 1, request_id: id, brief: 'subscription event', inputs: [], expected_output: 'result', execution_scope: 'read-only', scope_paths: [] };
-      assert.equal(bridge.cli(['submit', '--worker', 'lark', '--execution', 'none', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(body)).code, 0);
+      assert.equal(bridge.cli(['submit', '--worker', 'lark', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--stdin', '--json'], JSON.stringify(body)).code, 0);
       queuedIds.push(id);
       const before = receiver.events.length;
       for (let n=0; n<100 && receiver.events.length === before; n++) await sleep(100);
