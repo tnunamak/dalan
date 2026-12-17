@@ -131,9 +131,11 @@ async function bridgeRefusesFreshIds(signal) {
   }
 }
 // The stored row for this request id with our token: null when the bridge has no such row, a Refusal when it is not ours.
-async function readRow(rid, signal, admission = false, matchingWorkerOnly = false) {
+// With readers, the read also takes a finished result in for whichever of those names the job stores as its consumer.
+async function readRow(rid, signal, admission = false, matchingWorkerOnly = false, readers = null) {
   try {
-    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}`, rid, { signal });
+    const receive = readers ? `&receive=recover&reader=${encodeURIComponent(readers.join(','))}` : '';
+    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}${receive}`, rid, { signal });
     if (WORKER !== null && row.target_worker !== WORKER && matchingWorkerOnly) return null;
     if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
     return row;
@@ -228,6 +230,11 @@ function rememberKeyedWithdrawal(s,ctl,rid) {
   ctl.pending=null;
   publishPending(s,ctl);
 }
+
+// The consumer names this session takes results in as (acquire names one at admission), and subagent:acp-<session>,
+// the name earlier adapters gave work without continuation.
+const sessionReaders = s => [`subagent:${nativeContinuingHandle(s.id)}`, 'owner-digest',
+  `subagent:acp-${String(s.id).replace(/[^A-Za-z0-9._%-]/g,'-').slice(0,200)}`];
 
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
@@ -353,8 +360,10 @@ async function acquire(s, parsed, ctl) {
         body.command_key??='acp-continuing:'+rid;
       }
       if(ctl.followup)body.follows={prior_id:ctl.followup.prior,prior_token:tokenFor(ctl.followup.prior)};
-      // The editor session takes the result in, under the handle it already uses for continuing work.
-      body.consumer=`subagent:${continuing?.id??`acp-${String(s.id).replace(/[^A-Za-z0-9._%-]/g,'-').slice(0,200)}`}`;
+      // The editor session takes the result in. Continuing work names its continuing handle, which the bridge admits on
+      // that offer. Other work names owner-digest: no subagent offer carries any other handle, and the session waits and
+      // reads the result for the owner.
+      body.consumer=continuing?`subagent:${continuing.id}`:'owner-digest';
       body.action='show the result to the editor session that asked for it';
       const subagentOwner=continuing&&continuing.root_rid!==rid?tokenFor(continuing.root_rid):undefined;
       // max_queued makes admission atomic; the bridge counts only this worker's waiting callers of the same priority.
@@ -384,8 +393,9 @@ async function acquire(s, parsed, ctl) {
     const originalIntent=priorSubmitUncertain&&ctl.pending?.rid===rid?ctl.pending:null;
     const intent = originalIntent??{ root: parsed.requestRoot, rid, attempt, briefHash, validUntil, repositoryContext: prepared.repositoryContext,
       priority: parsed.priority, requirements: parsed.requirements, notes: ctl.pending?.notes ?? [],
-      ...(ctl.correction ? { revises:ctl.correction.prior.rid, correctionPrior:ctl.correction.prior,
-        admitUntil:body.facade_submit_until } : {}),
+      // The bridge refuses this submit after facade_submit_until, so an unconfirmed one is settled then, not at validUntil.
+      admitUntil: body.facade_submit_until,
+      ...(ctl.correction ? { revises:ctl.correction.prior.rid, correctionPrior:ctl.correction.prior } : {}),
       ...(continuing?{continuing}:{}), ...(ctl.followup?{follows:ctl.followup.prior}:{}),
       work_id: rid, original_host_task_id: ctl.hostTaskId ?? null, original_prompt_request_id: ctl.promptRequestId,
       later_prompt_request_ids: [], later_host_task_ids: [], startedAt: Date.now(), submission_pending: true };
@@ -731,9 +741,11 @@ async function runTurn(s, ctl, text, say, client) {
         if (ctl.withdrawWork) ctl.cancelDone = Promise.resolve(ctl.cancelDone).then(() => cancelPending(s, ctl));
         return { cancelled: true };
       }
-      if(ctl.pending.decisionAttachment?.handle)throw new Refusal('The observed decision expired. This session did not submit replacement work.');
-      if(ctl.pending.revises) throw refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
-      if (expiries + 1 >= MAX_EXPIRIES) throw refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'});
+      // An expiry that ends the turn also releases the session: the next prompt is new intent, not this expired work again.
+      const release = error => { ctl.pending = null; publishPending(s, ctl); return error; };
+      if(ctl.pending.decisionAttachment?.handle)throw release(new Refusal('The observed decision expired. This session did not submit replacement work.'));
+      if(ctl.pending.revises) throw release(refuse(`correction ${ctl.pending.rid} expired before it was claimed`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'}));
+      if (expiries + 1 >= MAX_EXPIRIES) throw release(refuse(`assignment ${ctl.pending.rid} expired ${MAX_EXPIRIES} times before the worker claimed it`,{failure_type:'expired',failure_type_source:'bridge_observed_transition'}));
       await say('agent_thought_chunk', `${ctl.pending.rid} expired unclaimed; resubmitting\n`);
       ctl.pending = null;
       publishPending(s, ctl);
@@ -788,6 +800,10 @@ async function waitLoop(s, ctl, say, client) {
       if (ctl.cancelled) return { cancelled: true };
       if (ctl.pending.decisionAttachment||r.status !== 'progress' && r.status !== 'ack_message') {
         row = await readRowOrThrow(ctl.pending.rid, signal);
+        // The read that produces the turn's text takes the result in once. The bridge keeps one receipt per job and
+        // consumer, so a replay adds none. An observed decision belongs to another continuation and is not taken in.
+        if (row.status === 'finished' && !ctl.pending.decisionAttachment?.handle)
+          row = await readRow(ctl.pending.rid, signal, false, false, sessionReaders(s)) ?? row;
         if(ctl.pending.decisionAttachment)assertDecisionMembership(ctl.pending.decisionAttachment,row);
       }
       // A successful /wait alone is not recovery if its follow-up read still fails.
