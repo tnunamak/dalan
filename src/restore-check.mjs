@@ -151,10 +151,8 @@ try {
     schema: version,
     // This command checks only what is present in the copy. Its own report
     // cannot attest the latest external history or fence a previous writer.
-    // Label it so a successful restore gated on this check does not read as
-    // though the restored home were qualified only as an archive.
     restore_qualification: {
-      status: 'not assessed by this check',
+      status: 'archive-only',
       independent_latest_history: 'not-verified',
       previous_writer_stop: 'not-verified',
       target_requalification: 'not-verified',
