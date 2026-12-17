@@ -13,7 +13,10 @@ export const ROUTE_UNRECORDED = 'unrecorded';
 export const ENTRY_ROUTE_HEADER = 'x-dalan-entry-route';
 // Only entry points that carry no other proof may declare themselves with the header.
 const SIGNED_ROUTES = Object.freeze(['cli', 'mcp_stdio']);
-const ACP_ID = /^(?:acp-[a-f0-9]{24}(?:_r[2-6])?|dec_[A-Za-z0-9_-]{4,124})$/;
+// Every id the ACP facade derives a token for: a keyed [dot-decision:<id>] root kept as-is, an anonymous acp- id,
+// a dec_ id, or an attempt suffix on any of those (attemptId falls back to acp- past 128 chars). The token itself
+// is the proof; this shape only bounds which ids that proof may label.
+const ACP_ID = /^[-\w]{8,128}$/;
 
 const sign = (secret, route, requestId) =>
   createHmac('sha256', secret).update('dalan:entry-route:v1\0' + route + '\0' + requestId).digest('hex');
