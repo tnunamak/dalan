@@ -8,9 +8,10 @@
 //   artifact  artifacts, kind 'patch', sealed=1 (workspace.mjs seals it at finish).
 //   selector  assignments.target_worker (immutable) with required_capabilities; no host run is owed when execution='none'.
 //   run       claims (one row per job, claimed_at, worker).
-//   verified  reports -> delegated_results.fields.verification.state='passed' (check_runs has no request_id index, so the
-//             check run ids come from that field), or integration_verifications status 'verified' through
-//             integration_candidates.
+//   verified  integration_verifications status 'verified' through integration_candidates (receipt-backed).
+//             A report's delegated_results.fields.verification.state='passed' alone is weaker proof than the
+//             per-check receipts publication requires (patch-apply checkReceiptProblem), so it is labelled
+//             verification_state_passed, never verified (M-270, v3 T11).
 //   push      publication_operations observed branch or draft, else a delegated landing obligation that is done.
 //   use       owner_use_receipts, else the first lifecycle 'integrated' event, else a requester_use_receipts row whose use
 //             is accepted or applied. consumption_receipts is a read, not a use, and is reported apart.
@@ -92,9 +93,11 @@ function joinJob(run, id) {
   const checks = fields?.verification?.state === 'passed' ? fields.verification : null;
   const host = patchJob ? run.hostVerified.get(id) : null;
   if (!patchJob) links.verified = none('no patch expected');
-  else if (checks) links.verified = { ...present('report_verification', report.receipt_id, report.created_at), check_run_ids: [...new Set((checks.checks ?? []).map(c => c.check_run_id).filter(Boolean))] };
   else if (host) links.verified = present('host_verification', host.verification_id, host.recorded_at);
   else links.verified = missing();
+  links.verification_state_passed = !patchJob ? none('no patch expected')
+    : checks ? { ...present('report_verification', report.receipt_id, report.created_at), check_run_ids: [...new Set((checks.checks ?? []).map(c => c.check_run_id).filter(Boolean))] }
+      : missing();
 
   const pub = patchJob ? run.publication.get(id) : null;
   const landing = patchJob && !pub ? run.landing.get(id) : null;
