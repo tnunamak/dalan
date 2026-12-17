@@ -10,8 +10,9 @@ const filePath=value=>typeof value==='string'&&value.length>0&&value.length<=512
   &&!/[\\\u0000-\u001f\u007f]/u.test(value)
   &&value.split('/').every(segment=>segment&&segment!=='.'&&segment!=='..'&&segment.toLowerCase()!=='.git');
 
-// The name a case-insensitive, normalization-insensitive filesystem (APFS, NTFS) would give a path: Unicode-normalized, then case-folded.
-const folded=value=>value.normalize('NFD').toLowerCase().normalize('NFD');
+// A conservative collision key for case/normalization-insensitive targets. Upcase the prior normalized lowercase key
+// so names such as final sigma and ordinary sigma cannot become separate paths on an upcasing filesystem.
+const folded=value=>value.normalize('NFD').toLowerCase().normalize('NFD').toUpperCase().normalize('NFD');
 // A path collides with another when their folded names are the same, or when one is a directory prefix of the other (a file `A` beside `a/b`).
 const collides=names=>{
   const all=new Set(names);
