@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {transient} from './admin-http-client.mjs';
 import {TaskState} from '@a2a-js/sdk';
 import {TaskNotFoundError,TaskNotCancelableError,UnsupportedOperationError,RequestMalformedError} from '@a2a-js/sdk/errors';
 import {JsonRpcTransportHandler,ServerCallContext} from '@a2a-js/sdk/server';
@@ -63,7 +64,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
     catch(error){
       if(!row.submitted)return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'unconfirmed'});
       // Preserve the admitted task ID when only its latest status is unavailable.
-      if(error?.kind==='transport')return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'confirmed',status_unavailable:true});
+      if(transient(error))return view(row,TaskState.TASK_STATE_SUBMITTED,null,{acceptance:'confirmed',status_unavailable:true});
       throw new TaskNotFoundError();
     }
     if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
@@ -75,8 +76,11 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
       if(!rep||rep.late||typeof rep.result!=='string'||typeof rep.receipt_id!=='string')return view(row,TaskState.TASK_STATE_FAILED);
       return view(row,rep.outcome==='completed'?TaskState.TASK_STATE_COMPLETED:TaskState.TASK_STATE_FAILED,rep);
     }
-    if(got.status==='blocker')return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,{reason:'worker_question'});
-    if(got.status==='worker_break')return view(row,TaskState.TASK_STATE_WORKING,null,{reason:'worker_break'});
+    // /get returns the raw assignment status; 'blocker' and 'worker_break' are /wait statuses only. An open worker question is the
+    // latest lifecycle event: a 'waiting' event whose reason is question:ask:<id>. An answer or its consumption is a later event.
+    const lastEvent=Array.isArray(got.lifecycle_events)?got.lifecycle_events.at(-1):null;
+    if(got.status==='claimed'&&lastEvent?.type==='waiting'&&typeof lastEvent.reason==='string'&&lastEvent.reason.startsWith('question:ask:'))
+      return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,{reason:'worker_question'});
     return view(row,got.status==='claimed'?TaskState.TASK_STATE_WORKING:TaskState.TASK_STATE_SUBMITTED);
   }
   async function inspectFor(ctx,row){

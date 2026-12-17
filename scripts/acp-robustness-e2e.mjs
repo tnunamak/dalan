@@ -87,7 +87,7 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
       sleep: async ms => { assert.equal(ms, 1000); now += ms; },
       refuse: (msg, data) => Object.assign(new Error(msg), data),
       readRowOrThrow: async () => ({}), relayProgress: async () => {},
-      resultText: async () => 'done', trackBuild: () => {}, publishPending: () => {},
+      resultText: async () => 'done', trackBuild: () => {}, publishPending: () => {}, takeIn: async () => null,
     });
     const ctl = { cancelled: false, abort: new AbortController(), pending: { rid: 'fixture' } };
     const run = waitLoop({}, ctl, async (_kind, message) => { thoughts.push(message); });

@@ -49,7 +49,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
     },
     safeRequesterAdvice,
     refuse: (message, details) => Object.assign(new Error(message), details),
-    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
+    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', takeIn: async () => null, trackBuild: () => {},
   });
   const say=async (channel,text)=>{
     seen.push([channel,text]);

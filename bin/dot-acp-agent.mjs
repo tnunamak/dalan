@@ -236,6 +236,10 @@ function rememberKeyedWithdrawal(s,ctl,rid) {
 const sessionReaders = s => [`subagent:${nativeContinuingHandle(s.id)}`, 'owner-digest',
   `subagent:acp-${String(s.id).replace(/[^A-Za-z0-9._%-]/g,'-').slice(0,200)}`];
 
+// Takes a finished result in for this session once its text is built: the bridge keeps one receipt per job and consumer, so a replay
+// adds none. An observed decision belongs to another continuation and is not taken in. Returns the row the read saw, or null.
+const takeIn = (s, rid, signal, decisionHandle) => decisionHandle ? Promise.resolve(null) : readRow(rid, signal, false, false, sessionReaders(s));
+
 // Find the assignment for this brief, or submit one. A retried or restarted task attaches to the row it already
 // submitted, so the worker never gets the same brief twice:
 //   no row                     -> check eligibility, submit
@@ -464,7 +468,7 @@ async function acquire(s, parsed, ctl) {
     return { root: parsed.requestRoot, rid, attempt, briefHash, admission: prepared.admission, validUntil, repositoryContext: prepared.repositoryContext,
       ...(ctl.correction ? { revises:ctl.correction.prior.rid } : {}),
       ...(continuing?{continuing}:{}),...(ctl.followup?{follows:ctl.followup.prior}:{}),
-      expectedWaitLine: prepared.joined ? '' : withExpectedWait('', status, WORKER, { includeSelf: true }).trimStart(), notes: [], startedAt: Date.now() };
+      expectedWaitLine: prepared.joined ? '' : withExpectedWait('', status, WORKER).trimStart(), notes: [], startedAt: Date.now() };
   }
   throw new Refusal(`no usable assignment after ${MAX_ATTEMPTS} attempts for ${parsed.requestRoot}`);
 }
@@ -613,6 +617,8 @@ async function runTurn(s, ctl, text, say, client) {
     if(!ctl.continuingSupported)throw new Refusal('This bridge does not support native follow-up. No work was submitted.');
     if(!s.continuing)throw new Refusal('This native session does not own the named completed work. No work was submitted.');
     const completed=s.completed.find(item=>item.rid===follow.prior&&item.continuing?.id===s.continuing.id);
+    // Work kept after a withdrawal that lost the race has no delivered result yet: Recover shows it, and then it can be followed.
+    if(completed&&!completed.terminal)throw new Refusal(`The result of ${follow.prior} has not been shown in this session yet. Send "Recover ${follow.prior}" first, then send the follow-up. No work was submitted.`);
     if(!completed?.terminal?.report_receipt_id)throw new Refusal('This native session does not own the named completed work. No work was submitted.');
     const original=await readRow(follow.prior,ctl.abort.signal);
     if(original?.status!=='finished'||original.subagent_id!==s.continuing.id||
@@ -800,10 +806,7 @@ async function waitLoop(s, ctl, say, client) {
       if (ctl.cancelled) return { cancelled: true };
       if (ctl.pending.decisionAttachment||r.status !== 'progress' && r.status !== 'ack_message') {
         row = await readRowOrThrow(ctl.pending.rid, signal);
-        // The read that produces the turn's text takes the result in once. The bridge keeps one receipt per job and
-        // consumer, so a replay adds none. An observed decision belongs to another continuation and is not taken in.
-        if (row.status === 'finished' && !ctl.pending.decisionAttachment?.handle)
-          row = await readRow(ctl.pending.rid, signal, false, false, sessionReaders(s)) ?? row;
+        // The result is taken in below, after its text is built and the turn is known not to be cancelled (R-101).
         if(ctl.pending.decisionAttachment)assertDecisionMembership(ctl.pending.decisionAttachment,row);
       }
       // A successful /wait alone is not recovery if its follow-up read still fails.
@@ -882,6 +885,15 @@ async function waitLoop(s, ctl, say, client) {
       const text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
         + advice.map(item=>`\n\n${item.cause} Next: ${item.fix}`).join('');
       if (ctl.cancelled) return { cancelled: true };
+      // Taken in only now: a failed text build or a cancel in the window above leaves the result unconsumed.
+      try { row = await takeIn(s, ctl.pending.rid, signal, !!ctl.pending.decisionAttachment?.handle) ?? row; }
+      catch (e) {
+        if (ctl.cancelled) return { cancelled: true };
+        if (e instanceof acp.RequestError || e instanceof Refusal || !transient(e)) throw e;
+        await say('agent_thought_chunk', `bridge unreachable (${e.message}); retrying\n`);
+        await sleep(Math.min(2000, HEARTBEAT_MS), signal);
+        continue;
+      }
       trackBuild(s, row);
       const terminal = row.delivery?.findLast(e => ['result','t3','wait'].includes(e.kind) && !e.terminal_reason?.includes('question'));
       ctl.pending.terminal_event_id = terminal?.id ?? row.report?.receipt_id ?? null;
@@ -1182,6 +1194,10 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         saveSession(s);
         // Replay what the first delivery sent, notes included.
         await say('agent_message_chunk', replay.terminal.text + (replay.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join(''));
+        // A result kept after a withdrawal, or built by Recover, is consumed only now that its text is shown. Without this read the
+        // bridge keeps listing the job as unread. A failed read leaves it listed; the next Recover or Continue repeats it.
+        try { await takeIn(s, replay.rid, ctl.abort.signal, !!replay.decisionAttachment?.handle); }
+        catch (error) { log(`result of ${replay.rid} was shown but not taken in: ${error.message}`); }
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
@@ -1208,7 +1224,9 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       if (outcome.cancelled) {
         await Promise.race([ctl.cancelDone, sleep(CANCEL_CLEANUP_MS)]);
         await say('agent_message_chunk', `requester_interrupted: true; worker_state: ${ctl.workerState ?? 'still_running'}; work_id: ${ctl.pending?.rid ?? ctl.cancelledWorkId ?? 'not yet assigned'}; compute_stopped: ${ctl.computeStopped === true ? 'true' : ctl.computeStopped === false ? 'false' : 'unknown'}\n`);
-        if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
+        if (ctl.graceNotRecorded)
+          await say('agent_message_chunk', 'withdrawal_confirmed: false; the cancellation could not be recorded, so no withdrawal is running and the work may still be running. The saved session state is unreadable; start a new session or restore it.\n');
+        else if (ctl.graceUnconfirmed || ctl.withdrawWork && ctl.pending?.cancel_requested)
           await say('agent_message_chunk', 'withdrawal_confirmed: false; Cancellation requested; bridge withdrawal not yet confirmed. Retrying in the background.\n');
         return { stopReason: 'cancelled' };
       }
@@ -1290,8 +1308,10 @@ async function armWithdrawalGrace(s, rid, ctl) {
     }
   } catch (error) {
     if (!intent) {
-      // The saved intent could not be read or written; the next prompt in this session reports it.
+      // The saved intent could not be read or written, so no retry is scheduled: the next prompt in this session reports it.
+      // The prompt handler must not claim a background retry is running (R-103).
       log(`grace withdrawal was not recorded for ${rid}: ${error.message}`);
+      if (ctl) { ctl.graceUnconfirmed=false; ctl.graceNotRecorded=true; }
       return;
     }
     try {

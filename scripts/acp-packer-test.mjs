@@ -354,6 +354,35 @@ try {
   git('worktree', 'remove', '--force', recreatedCheckout);git('reset', '--hard', 'HEAD');
   pass('a staged deletion recreated as an untracked file reconstructs the requester state');
 
+  // A name scope paths cannot hold is omitted without echoing it or calling it sensitive (R-106); a name that is not UTF-8 is
+  // counted, never dropped without a trace (R-107).
+  write('star*name.txt', 'STAR_NAME_BODY\n');write('line\nbreak.txt', 'LINE_BREAK_BODY\n');
+  fs.writeFileSync(Buffer.concat([Buffer.from(work + '/bad-'), Buffer.from([0xff]), Buffer.from('.txt')]), 'BAD_NAME_BODY\n');
+  write('a.txt', 'dirty beside odd names\n');
+  const odd = await pack();
+  assert.ok(odd.brief.includes('omitted: (unrepresentable file name)'), 'unrepresentable name is labelled as such');
+  assert.ok(!odd.brief.includes('star*name.txt') && !odd.brief.includes('line\nbreak.txt'), 'the raw name is not echoed');
+  assert.doesNotMatch(odd.brief, /omitted: [^\n]*\(sensitive\)/, 'an invalid name is not called sensitive');
+  assert.ok(!/STAR_NAME_BODY|LINE_BREAK_BODY|BAD_NAME_BODY/.test(odd.brief), 'omitted files carry no content');
+  assert.ok(odd.brief.includes('omitted: 1 file names not representable'), 'the non-UTF-8 name is counted');
+  admitted(odd);
+  for (const name of ['star*name.txt', 'line\nbreak.txt']) fs.rmSync(join(work, name));
+  fs.rmSync(Buffer.concat([Buffer.from(work + '/bad-'), Buffer.from([0xff]), Buffer.from('.txt')]));
+  git('checkout', '--', 'a.txt');
+  pass('invalid and non-UTF-8 file names are omitted visibly, never echoed raw or labelled sensitive');
+
+  // A pushed base holding a non-UTF-8 name cannot be scanned in full, so no diff is sent.
+  const oddPath = Buffer.concat([Buffer.from(work + '/tree-'), Buffer.from([0xfe]), Buffer.from('.txt')]);
+  const preOdd = git('rev-parse', 'HEAD');
+  fs.writeFileSync(oddPath, 'TREE_BODY\n');
+  git('add', '-A');git('commit', '-qm', 'non-UTF-8 name');git('push', '-q', 'origin', 'main');
+  write('a.txt', 'dirty over odd base\n');
+  const oddBase = await pack();
+  assert.match(oddBase.brief, /Context not packed: the pinned base has file names that cannot be scanned/);
+  assert.ok(!oddBase.brief.includes('dirty over odd base'));
+  git('reset', '-q', '--hard', preOdd);git('push', '-qf', 'origin', 'main');
+  pass('a pinned base holding a non-UTF-8 file name sends no diff');
+
   // A newer pushed side-branch ancestor wins over an older main ref. An unrelated remote must not qualify.
   git('update-ref', 'refs/remotes/origin/side', 'HEAD');const newest = git('rev-parse', 'HEAD');
   write('a.txt', 'ahead again\n');git('commit', '-qam', 'ahead again');

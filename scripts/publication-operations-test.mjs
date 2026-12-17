@@ -1061,6 +1061,10 @@ test('W3-45 the owner records the provider evidence with dalan publication nonap
     assert.equal(recorded.status, 0, recorded.err);
     assert.deepEqual(seen[0], ['/publication/observe', 't'.repeat(64), { op_id: opId, kind: 'provider_nonapplication', stage: 'branch', evidence: 'audit log shows no push by the publisher' }]);
     assert.equal(JSON.parse(recorded.out).observations.at(-1).kind, 'provider_nonapplication');
+    // The plain listing says the evidence is the owner's own statement (R-111).
+    const plain = await cli('publication', 'nonapplication', opId, 'branch', '--evidence', 'audit log shows no push by the publisher');
+    assert.equal(plain.status, 0, plain.err);
+    assert.match(plain.out, /provider_nonapplication .*\[owner-stated: Dalan did not read this from GitHub\]/);
     const resolved = await cli('publication', 'resolve', opId, 'proved_nonapplication', '--reason', 'GitHub says nothing was pushed', '--json');
     assert.equal(resolved.status, 0, resolved.err);
     assert.equal(JSON.parse(resolved.out).terminal, 'refused_before_write');

@@ -184,7 +184,7 @@ try {
   for (const draftBody of draftBodies) assert.match(draftBody,/Dalan verification \(bridge_verified/,'every draft pull request names the owner check it was gated on');
   // M-509: a build started from an editor session on branch feature/x carries that branch as its explicit target. The bridge freezes it
   // at admission (base_ref -> pr_base), and publication sends the pull request to it, never to main and never via a default branch.
-  git(work,'push',bare,'HEAD:refs/heads/feature/x'); git(work,'checkout','-q','-b','feature/x');
+  git(work,'push',bare,'HEAD:refs/heads/feature/x'); git(work,'update-ref','refs/remotes/origin/feature/x','HEAD'); git(work,'checkout','-q','-b','feature/x'); // origin holds the session branch too (R-090)
   const producer=path.join(root,'producer.json'); fs.writeFileSync(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
   const prepared=await bridge.prepareAssignmentWithContext({cwd:work,requestId:'materialize_acp_session',brief:'[dot-build]\nChange a.txt',validUntil:'2099-01-01T00:00:00Z'},{},
     {DALAN_ACP_BUILD_OWNERS:'example-owner',DALAN_ACP_REPO_CONFIG:producer});

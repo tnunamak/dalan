@@ -1019,3 +1019,58 @@ test('classic branch protection alone protects the publication namespace (M-142)
   assert.equal(patternMatches('dalan/v1/*', v1), true);
   assert.equal(patternMatches('dalan/*', v1), false, '`*` stops at a slash');
 });
+
+// R-112: a resumed apply of an artifact with no recorded digest is not refused for it. The first run wrote the files without a
+// digest to compare (applyPatch skips the check), so the resume must not fail on a missing one and strand a partly applied tree.
+test('a resumed apply confirms an already-present patch whose artifact records no sha256', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8')
+    .replaceAll("'../src/patch-apply.mjs'", JSON.stringify(new URL('../src/patch-apply.mjs', import.meta.url).href));
+  const apply = source.indexOf("    case 'apply':"), end = source.indexOf("    case 'integrate':", apply);
+  assert.ok(apply >= 0 && end > apply);
+  const AsyncFunction = (async () => {}).constructor;
+  const cli = new AsyncFunction('command', 'args', 'fakes', `const {
+    fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash,
+  } = fakes;
+  const json = true;
+  let result, plainOutput = false;
+  switch (command) {
+    ${source.slice(apply, end)}
+  }
+  return result;`);
+  const checkout = path.join(fixture, 'resumed');
+  fs.mkdirSync(checkout);
+  const inCheckout = (...argv) => spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...argv], { encoding: 'utf8' });
+  assert.equal(inCheckout('init', '-q', '-b', 'main').status, 0);
+  fs.writeFileSync(path.join(checkout, 'item.txt'), 'one\n');
+  assert.equal(inCheckout('add', '.').status, 0);
+  assert.equal(inCheckout('commit', '-qm', 'base').status, 0);
+  const base = inCheckout('rev-parse', 'HEAD').stdout.trim();
+  const id = 'resume_fixture_1', events = [];
+  const got = {
+    request_id: id, apply: { state: 'applying' }, publication_authority: null,
+    report: { workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'artifact_fixture', size: 5 } } },
+  };
+  const fakes = {
+    fs, os, path, createHash, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
+    refuseUnknownOptions: () => id, indexArtifacts: () => {},
+    download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
+    resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
+    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => [],
+    applyPatch: () => assert.fail('an already-present tree is confirmed, never rewritten'),
+    request: async (route, method, body) => {
+      if (route === '/get?id=' + id) return got;
+      assert.equal(route, '/decide');
+      events.push(body.phase);
+      return body.phase === 'reserve' ? { state: 'applying', attempt: 'fixture-attempt' } : { decision: 'applied' };
+    },
+  };
+  const result = await cli('apply', [id, '--dir', checkout], fakes);
+  assert.deepEqual(events, ['reserve', 'confirm']);
+  assert.equal(result.already_present, true);
+  assert.equal(result.decision, 'applied');
+  // A recorded digest that does not match is still refused.
+  got.report.workspace_evidence.patch_artifact.sha256 = 'f'.repeat(64);
+  await assert.rejects(cli('apply', [id, '--dir', checkout], fakes), /sha256 does not match the recorded digest/);
+});
