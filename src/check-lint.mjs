@@ -1,7 +1,7 @@
 // Owner-side drift lint for check definitions: what each check's argv names, and ids that sound like a test file the argv leaves out.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { ownerChecks, normalizeCheck, argvTestFiles, testFileName, mirrorPath } from './projects.mjs';
+import { ownerChecks, normalizeOwnerCheck, argvTestFiles, testFileName, mirrorPath } from './projects.mjs';
 import { gitEnv } from './git-env.mjs';
 
 const stemTokens = file => {
@@ -29,7 +29,18 @@ export function argvCovers(argv, file) {
     const w = raw.replace(/^(?:\.\.?\/)+/, '');
     if (!w || w.startsWith('-')) continue;
     if (!w.includes('*')) { if (w === file || file.endsWith(`/${w}`) || w.split('/').pop() === base) return true; continue; }
-    const re = new RegExp(`(?:^|/)${w.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')}$`);
+    // `*` stays inside one path segment; a whole-segment `**` crosses directories (and matches zero of them mid-pattern).
+    const escape = x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+    const segments = w.split('/');
+    let pattern = '(?:^|/)';
+    segments.forEach((segment, i) => {
+      if (segment === '**') pattern += i === segments.length - 1 ? '.*' : '(?:.*/)?';
+      else {
+        pattern += segment.split('*').map(escape).join('[^/]*');
+        if (i < segments.length - 1) pattern += '/';
+      }
+    });
+    const re = new RegExp(`${pattern}$`);
     if (re.test(file)) return true;
   }
   return false;
@@ -40,13 +51,13 @@ export function mirrorTree(repo) {
   let mirror;
   try { mirror = mirrorPath(repo); } catch { return null; }
   if (!fs.existsSync(mirror)) return null;
-  const git = args => spawnSync('git', ['-C', mirror, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: gitEnv() });
-  const newest = git(['for-each-ref', '--count=1', '--sort=-committerdate', '--format=%(refname)']).stdout.trim();
+  const git = args => spawnSync('git', ['-C', mirror, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: gitEnv(), timeout: 30_000 });
+  const newest = (git(['for-each-ref', '--count=1', '--sort=-committerdate', '--format=%(refname)']).stdout ?? '').trim();
   const files = new Set();
   let ok = false;
   for (const ref of ['HEAD', newest].filter(Boolean)) {
     const out = git(['ls-tree', '-r', '--name-only', ref]);
-    if (out.status === 0) { ok = true; for (const f of out.stdout.split('\n')) if (f) files.add(f); }
+    if (out.status === 0) { ok = true; for (const f of (out.stdout ?? '').split('\n')) if (f) files.add(f); }
   }
   return ok ? [...files] : null;
 }
@@ -59,7 +70,7 @@ export function lintChecksFile({ tree = mirrorTree } = {}) {
     for (const [id, def] of Object.entries(source?.checks || {})) {
       const entry = { id, test_files: [], warnings: [], errors: [] };
       try {
-        const spec = normalizeCheck(def, id);
+        const spec = normalizeOwnerCheck(def, id);
         entry.test_files = spec.test_paths ?? argvTestFiles(spec.argv);
         // A check whose argv names no test file runs a whole suite (go test, npm test, make): there is nothing to compare.
         if (treeFiles && entry.test_files.length && id !== 'default')

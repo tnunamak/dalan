@@ -16,7 +16,7 @@ process.env.DOT_BRIDGE_WORKSPACE_ROOT = path.join(home, 'work');
 const checksFile = path.join(home, 'checks.json');
 process.env.DOT_BRIDGE_CHECKS_FILE = path.join(home, 'none.json');
 const { availableChecks, detectCheck, argvNamesPath, argvTestFiles, normalizeCheck, selectCheckTestFiles } = await import('../src/projects.mjs');
-const { filesNamedById } = await import('../src/check-lint.mjs');
+const { filesNamedById, argvCovers, lintChecksFile } = await import('../src/check-lint.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Workspace } = await import('../src/workspace.mjs');
 const run = (cmd, args, cwd, env) => { const x = spawnSync(cmd, args, { cwd, encoding: 'utf8', env: env ?? process.env }); if (x.status !== 0) throw new Error(x.stderr || x.stdout); return x.stdout.trim(); };
@@ -24,6 +24,24 @@ const NODE = '/runtime/node';
 
 function checkFocusedSelection() {
   // Load: a test_path must be named in argv, as an element or a word inside a bash -c script.
+  // `**` in an argv glob crosses directories (zero or more); a single `*` does not.
+  assert.equal(argvCovers(['node', '--test', 'tests/**/*.test.mjs'], 'tests/deep/nested/a.test.mjs'), true);
+  assert.equal(argvCovers(['node', '--test', 'tests/**/*.test.mjs'], 'tests/a.test.mjs'), true);
+  assert.equal(argvCovers(['node', '--test', 'tests/*.test.mjs'], 'tests/deep/a.test.mjs'), false);
+  assert.equal(argvCovers(['node', '--test', 'tests/**'], 'tests/deep/a.test.mjs'), true);
+  // The lint uses the full owner normalizer, so companion/setup errors are reported, not silently accepted.
+  const lintFile = path.join(home, 'lint-checks.json');
+  fs.writeFileSync(lintFile, JSON.stringify({ 'o/r': { checks: {
+    badsetup: { argv: [NODE, '--test', 'tests/a.test.mjs'], setup: { argv: [NODE, 'setup.mjs'], inputs: [], bogus: true } },
+    badcompanion: { argv: [NODE, '--test', 'tests/a.test.mjs'], companion: 42 },
+  } } }), { mode: 0o600 });
+  process.env.DALAN_CHECKS_FILE = lintFile;
+  try {
+    const linted = lintChecksFile({ tree: () => null });
+    const errors = Object.fromEntries(linted[0].checks.map(c => [c.id, c.errors]));
+    assert.ok(errors.badsetup.length, 'invalid setup is a lint error');
+    assert.ok(errors.badcompanion.length, 'invalid companion is a lint error');
+  } finally { delete process.env.DALAN_CHECKS_FILE; }
   assert.equal(argvNamesPath(['node', '--test', 'tests/a.test.mjs'], 'tests/a.test.mjs'), true);
   assert.equal(argvNamesPath(['bash', '-c', 'node --test tests/a.test.mjs tests/b.test.mjs'], 'tests/b.test.mjs'), true);
   assert.equal(argvNamesPath(['node', '--test', 'tests/a.test.mjs'], 'a.test.mjs'), false, 'a suffix of another path is not the path');
