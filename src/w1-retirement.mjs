@@ -376,7 +376,13 @@ export function retire(store,reviewId,{actor,generation,issuer}) {
   try {
     return store.transaction(()=>{
       const review=store.db.prepare('SELECT * FROM w1_debt_reviews WHERE review_id=?').get(reviewId);
-      if(review?.state==='retired_risk_accepted') return {replay:true,review:publicReview(review)};
+      if(review?.state==='retired_risk_accepted'&&review.policy_generation===generation)
+        return {replay:true,review:publicReview(review)};
+      if(review?.state==='retired_risk_accepted') {
+        if(!verified) throw unverified();
+        throw refuse('stale_generation','A decided retirement can only be replayed with the generation it recorded.',
+          {review_id:reviewId,generation:review.policy_generation});
+      }
       if(!verified) throw unverified();
       if(!review) throw refuse('review_not_found',`No review ${reviewId}.`);
       if(review.state==='retained') throw refuse('review_retained',`Review ${reviewId} was retained (${review.reason}). Open a linked re-review to try again.`,{review_id:reviewId});

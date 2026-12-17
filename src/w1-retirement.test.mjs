@@ -605,6 +605,8 @@ test('R-063: an exact replay of a decided retirement is returned after the opera
   s.ownerIssuer=ownerIssuerFingerprint('rotated-operator-key');
   const again=decide(s,a,1,ISSUER);
   assert.equal(again.replay,true); assert.equal(again.review.decided_at,first.review.decided_at);
+  assert.equal(typed(()=>decide(s,a,2,ISSUER)),'issuer_unverified','a mismatched generation cannot replay after rotation');
+  assert.equal(typed(()=>decide(s,a,2,s.ownerIssuer)),'stale_generation','a new issuer cannot read a different generation as an exact replay');
   assert.equal(typed(()=>s.retire(a,{actor:'worker:local-principal',generation:1,issuer:ISSUER})),'not_owner','a replay still needs an owner actor');
   assert.equal(typed(()=>decide(s,b,1,ISSUER)),'issuer_unverified','an undecided review is not decided on the stale issuer');
   assert.equal(hold(s,'b').resolved_at,null);
