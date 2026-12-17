@@ -42,9 +42,12 @@ export function createW1ExchangeFixture({enabled=false,allocate,time}={}) {
       if(p.take) {
         if(!identity) return zero(shape('continuity-unverified'));
         const current=f.authorized===true&&f.qualified===true&&f.configGeneration===allocate.observe().configGeneration;
-        const open=current&&time.window(p.readyAt,p.endsAt).status==='within';
+        const windowStatus=time.window(p.readyAt,p.endsAt).status;
+        const open=current&&windowStatus==='within';
+        const windowReason=['before','not-yet-open','pending'].includes(windowStatus)?'window-not-yet-open'
+          :['after','ended','expired','closed'].includes(windowStatus)?'window-ended':`window-${windowStatus}`;
         return open?shape('exchanged',{take:structuredClone(p.take)})
-          :zero(shape('replayed',{take:structuredClone(p.take),live:false,reason:current?'window-ended':'continuity-changed'}));
+          :zero(shape('replayed',{take:structuredClone(p.take),live:false,reason:current?windowReason:'continuity-changed'}));
       }
       if(!identity ||
         f.authorized!==true || f.qualified!==true || f.configGeneration!==allocate.observe().configGeneration ||
