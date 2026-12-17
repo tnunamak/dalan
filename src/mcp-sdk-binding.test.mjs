@@ -164,6 +164,37 @@ test('native continuing offer and follow advertise the full assignment and refus
   assert.deepEqual(submits()[2].payload.assignment,structured);
 });
 
+test('a follow-up is sent as written and relays the bridge carry; a lost withdraw reply names its safe retry',async()=>{
+  const action=(id,name,args)=>rpc(id,'tools/call',{name,arguments:args});
+  const prior='fixture-carry-prior',handle='sg_'+'b'.repeat(22);
+  const successor={request_id:'fixture-carry-follow',schema_version:1,brief:'Fix what the report found.',inputs:[],
+    expected_output:'One receipt.',execution_scope:'read-only'};
+  const calls=[];
+  const route=createRequesterWorkRoute({credential:()=>'inert owner',
+    call:async(endpoint,{payload})=>{
+      calls.push({endpoint,payload});
+      if(endpoint==='/submit')return {subagent_id:payload.subagent_id,request_id:payload.assignment.request_id,status:'queued',
+        selected_worker:'fixture-worker',prior_result_carried:true};
+      if(endpoint.startsWith('/subagent'))return {subagent_id:handle,work:[]};
+      if(endpoint.startsWith('/get'))return {request_id:new URL(endpoint,'http://fixture.invalid').searchParams.get('id'),subagent_id:handle,
+        status:'finished',offer:{},report:{outcome:'completed',summary:'Prior summary.',result:'Prior finding.'}};
+      if(endpoint==='/cancel-if-queued')throw Object.assign(new Error('socket hang up'),{code:'ECONNRESET'});
+      throw Error('unexpected '+endpoint);
+    }});
+  // The bridge carries the prior result at admission for every route, so the requester neither reads the predecessor nor
+  // changes the brief: a retry after a lost reply is the same offer.
+  const [follow]=await stdio([action(1,'dalan_work_follow',{subagent_id:handle,prior_request_id:prior,assignment:successor})],{requesterWork:route});
+  assert.equal(follow.result.isError,undefined,JSON.stringify(follow.result));
+  assert.equal(follow.result.structuredContent.prior_result_carried,true);
+  assert.deepEqual(calls.find(c=>c.endpoint==='/submit').payload.assignment,successor);
+  assert.equal(calls.some(c=>c.endpoint.startsWith('/get')),false);
+  const key={subagent_id:handle,request_id:successor.request_id,command_key:'withdraw-fixture-1'};
+  const [withdraw]=await stdio([action(2,'dalan_work_withdraw',key)],{requesterWork:route});
+  assert.equal(withdraw.result.isError,true);
+  assert.equal(withdraw.result.structuredContent.request_certainty,'unconfirmed');
+  assert.deepEqual(withdraw.result.structuredContent.recovery,{tool:'dalan_work_withdraw',arguments:key});
+});
+
 test('continuing worker selection considers only eligible candidates and is deterministic',()=>{
   const a={worker:'alpha',free_lanes:1,admission_ms:200,ahead:1};
   const b={worker:'beta',free_lanes:2,admission_ms:600,ahead:0};
