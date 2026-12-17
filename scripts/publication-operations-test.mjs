@@ -383,12 +383,15 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     clock.t += PUBLICATION_CLAIM_MS + 1000;
     assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
     assert.equal(store.publication.show(held.op_id).uncertain_stage, 'branch');
-    await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
-    assert.equal(f.pushes(), 1, 'read-only: no second push'); assert.equal(f.creates(), 0, 'read-only: no pull request');
+    await f.publish(f.makeRow('ledger_crash_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
+    // M-064 (v3:596): the read-back proves the branch, and no draft was ever claimed, so the draft gets its one create under a claim.
+    assert.equal(f.pushes(), 1, 'read-only for the branch: no second push'); assert.equal(f.creates(), 1, 'one draft, after the branch proof');
     const after = store.publication.show(held.op_id);
     assert.ok(after.observations.some(o => o.kind === 'dispatch_uncertain'), 'the uncertain dispatch is on the record');
     assert.ok(after.observations.some(o => o.kind === 'branch_head' && o.data.exact === true), 'the exact head read back is on the record');
-    assert.equal(after.stage, 'observed_branch', 'the read-back settles the stage');
+    assert.equal(after.stage, 'observed_draft', 'the read-back settles the branch stage, then the draft is seen');
+    await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 1, 'never a second draft');
     // The other half: the remote shows nothing. The refusal is the answer; the absence decides nothing and is recorded.
     const g = fixture(tmp('w3-43b-')); const s2 = openStore(g.root, clock);
     const lost = ledgerOver(s2, { trace: g.trace, hooks: { reserve: () => { throw new Error('reply lost'); } } });
@@ -515,6 +518,103 @@ test('W3-44 an unresolved intent becomes indeterminate at its bound with no call
     assert.equal(none.op.observations.at(-1).notice, 'undeliverable');
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM continuing_events').get().n, before, 'no event anywhere');
     assert.equal(events('ledger_sweep_3').length, 0);
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-024 a row left at a sent or seen stage with no claim still gets its one terminal at the bound, by the effect it reached', async () => {
+  const root = tmp('m024-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const store = openStore(root, clock);
+    const terminalOf = opId => store.db.prepare('SELECT terminal,terminal_detail FROM publication_operations WHERE op_id=?').get(opId);
+    // Branch pushed and settled sent; the read-back failed, so the row stays at dispatched_branch (the finding's sequence B).
+    const sent = reserveBranch(store, 'm024_branch_sent'); store.publication.settle({ op_id: sent.op.op_id, claim: sent.claim, outcome: 'sent' });
+    // Branch seen exactly; nothing more happened (no draft claimed).
+    const seen = reserveBranch(store, 'm024_branch_seen'); store.publication.settle({ op_id: seen.op.op_id, claim: seen.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: seen.op.op_id, kind: 'branch_head', head: seen.op.commit_oid });
+    // Draft created and settled sent, but its read-back did not match, so the row stays at dispatched_draft (sequence A).
+    const draft = reserveBranch(store, 'm024_draft_sent'); store.publication.settle({ op_id: draft.op.op_id, claim: draft.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: draft.op.op_id, kind: 'branch_head', head: draft.op.commit_oid });
+    const d = store.publication.reserve({ stage: 'draft', request_id: 'm024_draft_sent', repo: REPO, fields: draft.op.intent_fields });
+    store.publication.settle({ op_id: draft.op.op_id, claim: d.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: draft.op.op_id, kind: 'draft', exact: false, state: 'open' });
+    // Draft read back exactly, then the complete call was lost (sequence C).
+    const full = reserveBranch(store, 'm024_draft_seen'); store.publication.settle({ op_id: full.op.op_id, claim: full.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: full.op.op_id, kind: 'branch_head', head: full.op.commit_oid });
+    const fd = store.publication.reserve({ stage: 'draft', request_id: 'm024_draft_seen', repo: REPO, fields: full.op.intent_fields });
+    store.publication.settle({ op_id: full.op.op_id, claim: fd.claim, outcome: 'sent' });
+    store.publication.observe({ op_id: full.op.op_id, kind: 'draft', exact: true, pr_url: 'https://github.com/example-owner/example-repo/pull/4', state: 'open' });
+    const ids = [sent, seen, draft, full].map(r => r.op.op_id);
+    clock.t += PUBLICATION_RECONCILE_MS - 1000;
+    assert.equal(store.sweepPublications(), 0, 'not yet at the bound');
+    assert.ok(ids.every(id => terminalOf(id).terminal === null));
+    clock.t += 1000;
+    assert.equal(store.sweepPublications(), 2, 'the two unread stages end indeterminate');
+    assert.deepEqual(ids.map(id => terminalOf(id).terminal), ['publication_indeterminate', 'published', 'publication_indeterminate', 'published']);
+    assert.deepEqual(JSON.parse(terminalOf(sent.op.op_id).terminal_detail), { stage: 'branch', target: sent.op.branch_ref, prior_effect: 'none', fence: 'retained' });
+    assert.deepEqual(JSON.parse(terminalOf(draft.op.op_id).terminal_detail), { stage: 'draft', target: draft.op.branch_ref, prior_effect: 'branch_observed', fence: 'retained' });
+    assert.equal(JSON.parse(terminalOf(full.op.op_id).terminal_detail).stage, 'observed_draft');
+    assert.equal(store.sweepPublications(), 0, 'ends once');
+    // The indeterminate draft is the owner's to resolve, as any other uncertain stage, so a later selection is not blocked for ever.
+    const abandoned = store.publication.resolve({ op_id: draft.op.op_id, action: 'abandon_with_tombstone', reason: 'the reviewer marked it ready' });
+    assert.equal(abandoned.ok, true, JSON.stringify(abandoned));
+    assert.equal(abandoned.op.terminal, 'publication_indeterminate', 'still one terminal');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-024 a publication whose complete is refused says so in its result, and the sweep still ends it as published', async () => {
+  const root = tmp('m024b-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock);
+    const inner = ledgerOver(store, { trace: f.trace });
+    const result = await f.publish(f.makeRow('m024_complete_1'), { ledger: { ...inner, complete: async () => ({ ok: false, code: 'not_complete' }) } });
+    assert.ok(result.pr_url, JSON.stringify(result));
+    assert.ok((result.warnings ?? []).some(w => /did not record this publication as published \(not_complete\)/.test(w)), JSON.stringify(result.warnings));
+    const [op] = store.publication.forRequest('m024_complete_1');
+    assert.equal(op.stage, 'observed_draft'); assert.equal(op.terminal, null);
+    clock.t += PUBLICATION_RECONCILE_MS + 1; store.sweepPublications();
+    assert.equal(store.publication.forRequest('m024_complete_1')[0].terminal, 'published');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-064 a branch pushed by an earlier run that never claimed its draft gets its one draft on the next run, and only one', async () => {
+  const root = tmp('m064-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock), row = f.makeRow('m064_rerun_1');
+    // Run 1 pushes the branch and stops before the draft is claimed (killed, timed out): no create, the row at observed_branch.
+    const killed = ledgerOver(store, { trace: f.trace, before: { reserve: p => { if (p.stage === 'draft') throw new Error('process gone'); } } });
+    await refused(f.publish(row, { ledger: killed }));
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
+    assert.equal(store.publication.forRequest('m064_rerun_1')[0].stage, 'observed_branch');
+    // Run 2 sees the exact branch: it claims the draft through the ledger and creates it once.
+    const second = await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
+    assert.equal(f.pushes(), 1, 'no second push'); assert.equal(f.creates(), 1, 'one draft create');
+    assert.match(second.pr_url ?? '', new RegExp('^https://github.com/' + REPO + '/pull/[1-9]\\d*$'), JSON.stringify(second));
+    const [op] = store.publication.forRequest('m064_rerun_1');
+    assert.equal(op.stage, 'observed_draft'); assert.equal(op.terminal, 'published');
+    // A later run never creates a second one: the operation ended.
+    await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.creates(), 1, 'still one draft create');
+    store.db.close();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('M-064 a branch whose draft was claimed before is only read back on the next run, never created again', async () => {
+  const root = tmp('m064b-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  try {
+    const f = fixture(root), store = openStore(root, clock), row = f.makeRow('m064_claimed_1');
+    // Run 1 claims the draft and dies before the create: the claim lapses to an uncertain draft stage.
+    const killed = ledgerOver(store, { trace: f.trace, before: { check: p => { if (store.publication.show(p.op_id).stage === 'reserved_draft') throw new Error('process gone'); } } });
+    await refused(f.publish(row, { ledger: killed }));
+    assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
+    clock.t += PUBLICATION_CLAIM_MS + 1000;
+    const [held] = store.publication.forRequest('m064_claimed_1');
+    assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
+    await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
+    assert.equal(f.creates(), 0, 'read-only: no create after a claimed draft');
+    assert.ok(f.calls(/^\["gh","pr","list"/).length >= 1, 'the next run looked for the draft');
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -692,7 +792,7 @@ test('W3-45 the owner settles an uncertain stage with three commands, each with 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('W3-48 a process killed between the push and the settle can never lead to a second push or a pull request', async () => {
+test('W3-48 a process killed between the push and the settle can never lead to a second push, or to more than the one draft the branch proof allows', async () => {
   const root = tmp('w3-48-'), clock = { t: Date.now() };
   try {
     const f = fixture(root);
@@ -709,10 +809,11 @@ test('W3-48 a process killed between the push and the settle can never lead to a
     const [opOne] = store.publication.forRequest('ledger_kill_1');
     assert.equal(opOne.stage, 'reserved_branch', 'the dead process left a claim and no receipt');
     clock.t += PUBLICATION_CLAIM_MS + 5000;
+    // M-064 (v3:596): the rerun reads the exact branch back; no draft was ever claimed, so it opens the one draft under a claim.
+    await f.publish(one, { ledger: ledgerOver(store, { trace: f.trace }) });
     await refused(f.publish(one, { ledger: ledgerOver(store, { trace: f.trace }) }));
-    await refused(f.publish(one, { ledger: ledgerOver(store, { trace: f.trace }) }));
-    assert.equal(f.pushes(), 1, 'rerun: zero further pushes'); assert.equal(f.creates(), 0, 'rerun: zero pull requests');
-    assert.equal(store.publication.show(opOne.op_id).stage, 'observed_branch');
+    assert.equal(f.pushes(), 1, 'rerun: zero further pushes'); assert.equal(f.creates(), 1, 'rerun: one draft in all, never a second');
+    assert.equal(store.publication.show(opOne.op_id).stage, 'observed_draft');
     // Case 2: the remote shows nothing after the kill (a lost push, or a deleted branch). No receipt is not permission.
     const two = f.makeRow('ledger_kill_2');
     clock.t = Date.now();
@@ -726,7 +827,7 @@ test('W3-48 a process killed between the push and the settle can never lead to a
     const final = await refused(f.publish(two, { ledger: ledgerOver(store, { trace: f.trace }) }));
     assert.equal(final.publicationCode, 'uncertain');
     assert.equal(store.publication.show(opTwo.op_id).terminal, 'publication_indeterminate');
-    assert.equal(f.pushes(), 2, 'no push after the kill, with or without a receipt'); assert.equal(f.creates(), 0);
+    assert.equal(f.pushes(), 2, 'no push after the kill, with or without a receipt'); assert.equal(f.creates(), 1, 'no draft for the lost branch (the one is case 1)');
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

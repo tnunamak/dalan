@@ -2,7 +2,7 @@
 // must never be stored as the reader of a job. Real work route with a recording bridge stub; no process is spawned.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {resolveExplicitConsumer,consumerPlaceholder} from '../src/consumer.mjs';
+import {resolveExplicitConsumer,consumerPlaceholder,admissionConsumer} from '../src/consumer.mjs';
 import {createRequesterWorkRoute,callTool,handleFrame} from '../src/mcp-stdio.mjs';
 
 const SESSION='11111111-2222-4333-8444-555555555555', OTHER='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -97,4 +97,13 @@ test('dalan_work_follow and dalan_work_recover resolve the consumer too',async()
 test('the placeholder test names placeholders and not real ids',()=>{
   for(const p of ['session:claude:current','session:claude:ID','t3:<thread>','session:codex:','t3:THREAD','subagent:HANDLE']) assert.ok(consumerPlaceholder(p),p);
   for(const p of [DETECTED,'t3:thread-0a1b2c3d','owner-digest','steward','subagent:sg_abc']) assert.ok(!consumerPlaceholder(p),p);
+});
+
+test('M-147 admission refuses a placeholder consumer sent from the CLI or HTTP as invalid_consumer, and keeps real names',()=>{
+  // Each of these matches the name pattern, so before M-147 it was admitted.
+  for(const p of ['session:claude:current','t3:THREAD','t3:thread','subagent:HANDLE','session:codex:id']) {
+    assert.throws(()=>admissionConsumer(p,2),e=>e.code==='invalid_consumer'&&/placeholder/.test(e.message)&&e.fix.join(' ').includes('session:claude:<session id>'),p);
+  }
+  assert.throws(()=>admissionConsumer('t3:<thread>',2),{code:'invalid_consumer'},'a malformed name stays refused');
+  for(const real of [DETECTED,'t3:thread-0a1b2c3d','owner-digest','steward','subagent:sg_'+'x'.repeat(22)]) assert.equal(admissionConsumer(real,2),real);
 });

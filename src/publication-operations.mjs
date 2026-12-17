@@ -124,6 +124,20 @@ export function createPublicationOperations({ db, clock, transaction }) {
       appendObservation(op, 'dispatch_uncertain', op.claim_stage, { reason: 'claim_not_settled' });
       op = get(op.op_id);
     }
+    // M-024 (v3:575, v3:600, v3:608): every row ends by its reconciliation bound, whatever stage a run left it at. A read-back effect with
+    // nothing pending (an observed branch with no draft claimed, an observed draft) ends published. A stage sent or reserved and never read
+    // back is the uncertain stage it is, so it ends publication_indeterminate just below and the owner can resolve it.
+    if (!op.claim_id && op.stage !== 'dispatch_uncertain' && now >= op.reconcile_deadline_ms) {
+      if (op.stage === 'observed_branch' || op.stage === 'observed_draft') {
+        const wanted = op.binding ? JSON.parse(op.binding).effect?.selected : null;
+        setTerminal(op, 'published', { stage: op.stage, bound: 'reconcile_deadline', ...(op.stage === 'observed_branch' && wanted === 'draft' ? { draft: 'not_created' } : {}) });
+      } else {
+        const pending = op.stage.endsWith('_draft') ? 'draft' : 'branch';
+        db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=? WHERE op_id=?").run(pending, op.op_id);
+        appendObservation(op, 'dispatch_uncertain', pending, { reason: 'reconcile_deadline', was: op.stage });
+      }
+      op = get(op.op_id);
+    }
     if (op.stage === 'dispatch_uncertain' && now >= op.reconcile_deadline_ms) {
       setTerminal(op, 'publication_indeterminate', { stage: op.uncertain_stage, target: op.branch_ref, prior_effect: priorEffect(op), fence: 'retained' });
       op = get(op.op_id);
@@ -187,10 +201,11 @@ export function createPublicationOperations({ db, clock, transaction }) {
     peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
     // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
+    // M-024: any row past its reconciliation bound is due, in every stage, not only an uncertain one; sweep gives it its one terminal.
     // Returns how many operations ended as publication_indeterminate in this pass.
     sweepDue: () => transaction(() => {
       const now = clock(), due = db.prepare(`SELECT op_id FROM publication_operations WHERE terminal IS NULL AND
-        ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR (stage='dispatch_uncertain' AND reconcile_deadline_ms<=?)) LIMIT 200`).all(now, now);
+        ((claim_id IS NOT NULL AND claim_expires_ms<=?) OR reconcile_deadline_ms<=?) LIMIT 200`).all(now, now);
       let ended = 0;
       for (const { op_id } of due) if (sweep(get(op_id)).terminal === 'publication_indeterminate') ended++;
       return ended;

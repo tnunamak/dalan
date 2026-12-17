@@ -276,7 +276,8 @@ test('the bridge records the binding, answers where the result waits, and never 
 
     // W2cont-R8: a resume route for a session with no record here is not kept; the receipt says why at submit time.
     const ghost = '6c936625-78c8-4f4a-885d-0691534db2e4', unrecorded = job();
-    const u = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
+    // M-062: the downgraded route reaches nobody, so the session must wait to be admitted (reachability is on for sessions).
+    const u = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}`, consumer_waits: true }));
     assert.equal(u.status, 200, JSON.stringify(u.body));
     assert.deepEqual(stored(unrecorded.request_id), { delivery: 'none', consumer: `session:claude:${ghost}` }, 'uninspectable route is not stored');
     assert.deepEqual(u.body.return_binding, { route: null, reason: 'session_not_resumable', result_waits: { inbox: true, consumer: `session:claude:${ghost}` } });
@@ -295,7 +296,7 @@ test('the bridge records the binding, answers where the result waits, and never 
     assert.deepEqual(s.body.return_binding, { route: null, reason: 'native_follower_exclusive', result_waits: { inbox: true, consumer: `session:claude:${sdkId}` } });
     assert.equal(s.body.return_record?.mode, 'native_followed', 'the sealed disposition matches the clients');
     const codex = job();
-    const cx = await bridge.call('/submit', 'POST', body(codex, { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9' }));
+    const cx = await bridge.call('/submit', 'POST', body(codex, { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9', consumer_waits: true }));
     assert.equal(cx.status, 200, JSON.stringify(cx.body));
     assert.equal(stored(codex.request_id).delivery, 'none', 'a harness with no inspector is inbox-only');
     assert.equal(cx.body.return_binding.reason, 'session_not_resumable');

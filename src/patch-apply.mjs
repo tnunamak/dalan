@@ -1100,8 +1100,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
+      let draftNeverClaimed=false;
       if(ledger) {
-        const stored=(await evidence('peek',{}))?.op?.binding?.publisher?.principal;
+        const held=(await evidence('peek',{}))?.op, stored=held?.binding?.publisher?.principal;
+        // M-064 (v3:596, v3:610): a branch that exists from an earlier run, read back exactly, whose record shows no draft stage ever
+        // claimed or seen, still gets its one draft create. The ledger claim below guards against a second one.
+        draftNeverClaimed=held?.terminal===null&&held?.stage==='observed_branch'&&Array.isArray(held.observations)&&!held.observations.some(o=>o.stage==='draft');
         if(typeof stored==='string') {
           if(stored.toLowerCase()!==publisher.attestation.principal.toLowerCase()) {
             throw publicationError('attribution','the publisher principal is '+publisher.attestation.principal+', but this publication was reserved under '+stored+'; no pull request is adopted and no second one is opened');
@@ -1109,7 +1113,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           adoptAs=stored;
         }
       }
-      if(tip) {
+      if(tip&&!draftNeverClaimed) {
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
       } else {
@@ -1168,7 +1172,11 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    if(ledger) await evidence('complete',{});
+    // M-024: a record that refuses to end the publication is not silence: the result says so, and the bridge sweep ends it at its bound.
+    if(ledger) {
+      const completed=await evidence('complete',{});
+      if(completed&&completed.ok!==true) warnings.push('the publication record did not record this publication as published ('+String(completed.code??'no reply').slice(0,60)+'); it ends by its reconciliation bound');
+    }
     return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.

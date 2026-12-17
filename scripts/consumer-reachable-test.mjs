@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
-import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY } from '../src/consumer.mjs';
+import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY, REACHABILITY_ENFORCED } from '../src/consumer.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { recordSession } from '../src/wake.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
@@ -150,14 +150,45 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
   } finally { await bridge.stop(); }
 });
 
-test('with the switch off the bridge refuses nothing new (admission is as before the check)', async () => {
-  const bridge = await bridgeUp('http-switch-off', { enforced: false });
+test('M-062 by default (production) the bridge refuses unreachable steward, session and subagent consumers, and keeps t3 ungated until a T3 route is qualified', async () => {
+  assert.deepEqual({ ...REACHABILITY_ENFORCED }, { steward: true, session: true, subagent: true, t3: false });
+  assert.throws(() => assertConsumerReachable(`subagent:${OTHER_HANDLE}`, {}), e => e.code === 'consumer_unreachable', 'the default refuses a subagent with no matching offer');
+  assert.equal(assertConsumerReachable('t3:thread-1234567890', {}), 't3:thread-1234567890', 'the default leaves t3 to its qualified route');
+  assert.equal(assertConsumerReachable(`subagent:${OTHER_HANDLE}`, { enforced: false }), `subagent:${OTHER_HANDLE}`, 'enforced false turns every kind off');
+  const bridge = await bridgeUp('http-default', { enforced: false });
   try {
-    for (const extra of [{ consumer: 'steward' }, { consumer: 't3:thread-1234567890' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }]) {
+    for (const extra of [{ consumer: 'steward' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }]) {
+      const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
+      assert.equal(out.status, 400, `${extra.consumer}: ${JSON.stringify(out.body)}`);
+      assert.equal(out.body.code, 'consumer_unreachable', extra.consumer);
+    }
+    // M-147: a placeholder name is refused at admission, before reachability, and stores nothing.
+    const placeholder = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'session:claude:current', caller_waiting: true }));
+    assert.equal(placeholder.status, 400, JSON.stringify(placeholder.body));
+    assert.equal(placeholder.body.code, 'invalid_consumer', JSON.stringify(placeholder.body));
+    assert.equal(bridge.count(), 0, 'a refusal stores nothing');
+    for (const extra of [{ consumer: 't3:thread-1234567890' }, { consumer: `subagent:${HANDLE}`, subagent_id: HANDLE }, { consumer: `session:claude:${CLAUDE_ID}`, caller_waiting: true }]) {
       const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
       assert.equal(out.status, 200, `${extra.consumer}: ${JSON.stringify(out.body)}`);
     }
-    assert.equal(bridge.count(), 4);
+    assert.equal(bridge.count(), 3);
+  } finally { await bridge.stop(); }
+});
+
+test('M-062 a session its own Claude host follows (native_followed) is reachable, whether the client sealed it or the bridge decided it', async () => {
+  const bridge = await bridgeUp('http-native-followed', { enforced: false });
+  try {
+    const sent = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: `session:claude:${CLAUDE_ID}`, return_mode: 'native_followed', return_route: 'claude-transcript', return_binding_reason: 'native_follower_exclusive' }));
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    // A resume route to a recorded session that was not started at the terminal (an SDK host follows it): the bridge seals native_followed.
+    const cfg = path.join(bridge.home, 'claude-sdk'), proj = path.join(cfg, 'projects', 'p'); fs.mkdirSync(proj, { recursive: true });
+    const transcriptPath = path.join(proj, `${CLAUDE_ID}.jsonl`);
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'user', entrypoint: 'sdk-cli', timestamp: '2026-01-01T00:00:00.000Z' }) + '\n');
+    recordSession(defaultPath(bridge.home, '.local/share/dot-bridge'), { pid: 2_000_000_302, sessionId: CLAUDE_ID, transcriptPath, configDir: cfg });
+    const decided = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: `session:claude:${CLAUDE_ID}`, delivery: `resume:claude:${CLAUDE_ID}` }));
+    assert.equal(decided.status, 200, JSON.stringify(decided.body));
+    assert.equal(decided.body.return_record?.mode, 'native_followed', JSON.stringify(decided.body));
+    assert.equal(bridge.count(), 2);
   } finally { await bridge.stop(); }
 });
 

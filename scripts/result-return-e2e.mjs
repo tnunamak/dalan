@@ -34,7 +34,7 @@ try {
   // Submit from session A and finish it as the worker.
   async function finished(brief='result return fixture') {
     const request_id=`req_${randomUUID()}`;
-    const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--stdin','--json'],{extra:sessionA,input:JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only'})});
+    const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--consumer-waits','--stdin','--json'],{extra:sessionA,input:JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only'})});
     assert.equal(r.code,0,r.stderr);
     const {claim_id}=await rpc('claim',{request_id,claimant:'result-return-test'});
     await rpc('finish',{request_id,claim_id,outcome:'completed',summary:'done',result:'the finished answer'});
