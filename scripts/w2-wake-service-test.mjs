@@ -12,7 +12,7 @@ import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,migrateW2Installatio
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
-import {W24_PARTS,recordW24Receipt} from '../src/w2-route-qualification.mjs';
+import {W24_CURRENT,W24_PARTS,migrateW2RouteQualification,recordW24Receipt,w24Receipt} from '../src/w2-route-qualification.mjs';
 import {continuationPartsLive,createWakeGate} from '../src/wake.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0);
@@ -812,6 +812,57 @@ test('a session certificate is not honoured once no W2.4 pass is recorded, as on
   assert.deepEqual(await deliver('req-pre2','n-pre2'),{state:'held',reason:'inbox_only:route_unqualified',detail:'w24_receipt_missing'});
   assert.equal(runner.calls.ownerTurns,1,'no second start');
   assert.equal(wake.live().ok,false);
+});
+
+// M-510 (v3:60, W2.4 P3 at v3:527): the owner records each W2.4 pass through the wake service (`dalan wake w24 record`), bound to
+// the running release and host-receipt protocol. A pass recorded under another release or protocol does not count.
+test('W2.4 passes recorded through the wake service open the gate, bind to the running versions and show in status', async t => {
+  const {wake,db,deliver,runner}=bridge(t,{},{w24:false});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const route=`resume:claude:${SESSION}`;
+  assert.deepEqual(wake.status().w24.parts.map(p=>[p.part,p.counts,p.reason]),W24_PARTS.map(part=>[part,false,'w24_receipt_missing']));
+  const bad=wake.w24Record({part:'presence',evidenceRef:'run-1'});
+  assert.deepEqual([bad.ok,bad.reason],[false,'w24_record_invalid'],'only the three W2.4 parts can be recorded');
+  assert.equal(wake.w24Record({part:'host_receipt',evidenceRef:''}).ok,false,'a record names its run');
+  for(const part of W24_PARTS) assert.equal(wake.w24Record({part,evidenceRef:`w24-run-${part}`}).ok,true);
+  const status=wake.status().w24;
+  assert.deepEqual([status.ok,status.release_version,status.protocol_version],[true,W24_CURRENT.release,W24_CURRENT.protocol]);
+  assert.deepEqual(status.parts.map(p=>[p.part,p.evidence_ref,p.counts,p.release_version,p.protocol_version]),
+    W24_PARTS.map(part=>[part,`w24-run-${part}`,true,W24_CURRENT.release,W24_CURRENT.protocol]));
+  assert.equal(wake.on().ok,true,'every part recorded through the service: wake on proceeds');
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+  assert.equal((await deliver('req-w24r','n-w24r')).state,'delivered');
+  // A pass recorded under another release, as after an upgrade, is stale: the binding refuses and names why.
+  recordW24Receipt(db,{part:'installation',evidenceRef:'old-run',now:T0,release:'0.0.1-other'});
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'host_receipt_not_live',detail:'w24_receipt_stale_release'});
+  assert.deepEqual(wake.parts.w24_receipt(route),{ok:false,reason:'w24_receipt_stale_release',stale:['installation']});
+  assert.match(createWakeGate({wakeOn:wake.isOn,parts:wake.parts}).check({delivery_mode:route}).reason,/w24_receipt_stale_release/);
+  assert.deepEqual(await deliver('req-w24s','n-w24s'),{state:'held',reason:'inbox_only:route_unqualified',detail:'w24_receipt_stale_release'});
+  const stale=wake.on();
+  assert.deepEqual([stale.ok,stale.detail],[false,'w24_receipt_stale_release']); assert.match(stale.fix,/dalan wake w24 record/);
+  const row=wake.status().w24.parts.find(p=>p.part==='installation');
+  assert.deepEqual([row.counts,row.reason,row.release_version],[false,'w24_receipt_stale_release','0.0.1-other']);
+  // So is one recorded under another host-receipt protocol.
+  recordW24Receipt(db,{part:'installation',evidenceRef:'proto-run',now:T0,protocol:'w2-host-receipt-v0'});
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'host_receipt_not_live',detail:'w24_receipt_stale_protocol'});
+  assert.equal(runner.calls.ownerTurns,1,'no start on a stale pass');
+  // Recording the part again under the running versions restores the gate.
+  assert.equal(wake.w24Record({part:'installation',evidenceRef:'new-run'}).ok,true);
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+});
+
+test('a W2.4 row written before passes were version-bound migrates once and counts as stale', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`CREATE TABLE w2_w24_receipts(part TEXT PRIMARY KEY CHECK(part IN ('host_receipt','installation','quiet_hours')),
+    evidence_ref TEXT NOT NULL CHECK(length(evidence_ref) BETWEEN 1 AND 512), recorded_at_ms INTEGER NOT NULL)`);
+  for(const part of W24_PARTS) db.prepare('INSERT INTO w2_w24_receipts VALUES (?,?,?)').run(part,`hand-${part}`,T0);
+  migrateW2RouteQualification(db); migrateW2RouteQualification(db);
+  const columns=db.prepare("SELECT name FROM pragma_table_info('w2_w24_receipts')").all().map(c=>c.name);
+  assert.deepEqual(columns.filter(c=>c.endsWith('_version')),['release_version','protocol_version'],'each column added once');
+  recordW24(db,['host_receipt','quiet_hours']);
+  const row=db.prepare("SELECT release_version r,protocol_version p FROM w2_w24_receipts WHERE part='installation'").get();
+  assert.deepEqual({...row},{r:'',p:''});
+  assert.deepEqual(w24Receipt(db),{ok:false,reason:'w24_receipt_stale_release',stale:['installation']});
 });
 
 test('the per-binding gate names the first part that is not live for the route, and a missing or throwing part is not live', async t => {

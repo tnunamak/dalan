@@ -3861,7 +3861,9 @@ const adminServer=http.createServer(async(req,res)=>{
       adminOperator(req);
       const action=url.pathname.slice('/w2/wake/'.length);
       if(action==='status'&&req.method==='GET') return json(res,200,w2Wake.status());
+      if(action==='w24'&&req.method==='GET') return json(res,200,w2Wake.w24Status());
       if(req.method!=='POST') return json(res,405,{error:'method not allowed'});
+      if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref}));
       if(action==='pair') return json(res,200,await w2Wake.pair({isolation:body.isolation}));
       if(action==='depair') return json(res,200,w2Wake.depair());
       if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required===true}));

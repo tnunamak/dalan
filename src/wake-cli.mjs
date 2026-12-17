@@ -17,7 +17,7 @@ export function wakeStatus(bridge=null) {
   return {enabled:live&&on,qualified,
     ...(bridge&&!live?{reason:bridge.reason??'unknown',...(bridge.detail?{detail:bridge.detail}:{})}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
     installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:on?{claude:{enabled:true}}:{},
-    ...(bridge?.qualification?{qualification:bridge.qualification}:{}),
+    ...(bridge?.qualification?{qualification:bridge.qualification}:{}),...(bridge?.w24?{w24:bridge.w24}:{}),
     caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
 }
 
@@ -26,10 +26,11 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
+const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
-/** `dalan wake on|off|status|pair|depair|policy|present|record`. Everything but `record` asks the bridge, which holds the
+/** `dalan wake on|off|status|pair|depair|policy|present|w24|record`. Everything but `record` asks the bridge, which holds the
  *  owner's switch, policy and paired installation in its Store. `request(path,method,body)` reaches the owner routes. */
 export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   const [action,...rest]=args.filter(a=>a!=='--json');
@@ -53,6 +54,16 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     if(!zone) throw new Error('usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required]');
     return ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required')});
   }
+  if(action==='w24') {
+    // The owner records a passing W2.4 run for one part; the bridge binds it to its running release and host-receipt protocol.
+    const [sub,part]=rest;
+    if(sub==='status'&&rest.length===1) return ask('w24','GET');
+    const evidence=value('--evidence');
+    if(sub!=='record'||!part||part.startsWith('--')||!evidence) throw new Error(W24_USAGE);
+    const result=await ask('w24','POST',{part,evidence_ref:evidence});
+    if(!result?.ok) throw Object.assign(new Error(`${result?.reason??'bridge_refused'}: ${result?.detail??'the bridge did not record the W2.4 pass'}`),{code:result?.reason??'bridge_refused'});
+    return result;
+  }
   if(action==='present') {
     // Run by the Claude Code UserPromptSubmit hook: the owner typed, so they are present for five minutes. Never fails the prompt.
     try { return await ask('present','POST',{surface:'user-prompt-hook'}); } catch { return {ok:false,reason:'bridge_unavailable'}; }
@@ -65,7 +76,7 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       configDir:env.CLAUDE_CONFIG_DIR||undefined});
     return {recorded:true,session_id:record.session_id};
   }
-  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present');
+  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|w24 record PART --evidence REF|w24 status');
 }
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';

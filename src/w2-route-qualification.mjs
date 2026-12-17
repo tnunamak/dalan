@@ -2,6 +2,8 @@ import {routeDecision} from '../qualification/route-decision.mjs';
 // W2.6 records evidence about a route, not authority to start a requester.
 // The caller must still apply the release, policy and effect fences.
 import {createHash,randomUUID} from 'node:crypto';
+import {DALAN_VERSION} from './contract-versions.mjs';
+import {W2_HOST_RECEIPT_PROTOCOL_VERSION} from './w2-host-receipt.mjs';
 
 export const ROUTE_CERT_MAX_MS=30*24*60*60*1000;
 const fields=['release','protocol','permission'];
@@ -32,31 +34,66 @@ export function migrateW2RouteQualification(db) {
       evidence_ref TEXT NOT NULL CHECK(length(evidence_ref) BETWEEN 1 AND 512), recorded_at_ms INTEGER NOT NULL);
   `);
   addPairedRoute(db);
+  addW24Versions(db);
 }
 
 /** v3 Amendment 5 items 2 and 5 (v3:60, v3:63): a session binding may start a turn only once host receipt, installation and
- *  incarnation, and quiet hours have passed their W2.4 rows. The operator records one row per part when a W2.4 run passes;
- *  the bridge never writes one by itself. Until all three exist no session certificate is issued or honoured. */
+ *  incarnation, and quiet hours have passed their W2.4 rows. The owner records one row per part when a W2.4 run passes
+ *  (`dalan wake w24 record`); the bridge never writes one by itself. Until all three count no session certificate is issued or
+ *  honoured. A row counts only under the release and host-receipt protocol it was recorded under (W2.4 P3: a certification is
+ *  void on release or protocol drift), so an upgrade asks for a new pass. */
 export const W24_PARTS=Object.freeze(['host_receipt','installation','quiet_hours']);
 export const W24_RECEIPT_MISSING='w24_receipt_missing';
-/** The recorded W2.4 passes. `ok` only when every part has a row; otherwise the missing parts, in order. Never throws. */
-export function w24Receipt(db) {
+export const W24_RECEIPT_STALE_RELEASE='w24_receipt_stale_release';
+export const W24_RECEIPT_STALE_PROTOCOL='w24_receipt_stale_protocol';
+/** True for any W2.4 refusal reason (missing, or recorded under another release or protocol). */
+export const isW24Refusal=reason=>typeof reason==='string'&&reason.startsWith('w24_receipt_');
+/** The versions a W2.4 pass is bound to: this bridge's running release and its host-receipt protocol. */
+export const W24_CURRENT=Object.freeze({release:DALAN_VERSION,protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`});
+// Rows from before the versions were recorded read '' for both, so they count as stale and never as passed.
+const addW24Versions=db=>{
+  for(const column of ['release_version','protocol_version'])
+    if(!db.prepare("SELECT 1 FROM pragma_table_info('w2_w24_receipts') WHERE name=?").get(column))
+      db.exec(`ALTER TABLE w2_w24_receipts ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+};
+/** Each part's recorded pass and whether it counts under `current`. Never throws. */
+export function w24Parts(db,current=W24_CURRENT) {
   let rows=[];
-  try { migrateW2RouteQualification(db); rows=db.prepare('SELECT part,evidence_ref,recorded_at_ms FROM w2_w24_receipts').all(); } catch { rows=[]; }
-  const missing=W24_PARTS.filter(part=>!rows.some(row=>row.part===part&&text(row.evidence_ref)));
-  return missing.length?{ok:false,reason:W24_RECEIPT_MISSING,missing}:{ok:true,receipts:W24_PARTS.map(part=>({...rows.find(row=>row.part===part)}))};
+  try { migrateW2RouteQualification(db); rows=db.prepare('SELECT part,evidence_ref,recorded_at_ms,release_version,protocol_version FROM w2_w24_receipts').all(); } catch { rows=[]; }
+  return W24_PARTS.map(part=>{
+    const row=rows.find(r=>r.part===part&&text(r.evidence_ref));
+    if(!row) return {part,counts:false,reason:W24_RECEIPT_MISSING};
+    const reason=row.release_version!==current.release?W24_RECEIPT_STALE_RELEASE:row.protocol_version!==current.protocol?W24_RECEIPT_STALE_PROTOCOL:null;
+    return {...row,counts:reason===null,...(reason?{reason}:{})};
+  });
+}
+/** The recorded W2.4 passes. `ok` only when every part has a row made under the current release and protocol; otherwise the
+ *  first reason (missing before stale release before stale protocol) and the parts it names, in order. Never throws. */
+export function w24Receipt(db,current=W24_CURRENT) {
+  const parts=w24Parts(db,current);
+  const reason=[W24_RECEIPT_MISSING,W24_RECEIPT_STALE_RELEASE,W24_RECEIPT_STALE_PROTOCOL].find(r=>parts.some(p=>p.reason===r));
+  if(reason) return {ok:false,reason,...(reason===W24_RECEIPT_MISSING?{missing:parts.filter(p=>p.reason===reason).map(p=>p.part)}:{stale:parts.filter(p=>p.reason===reason).map(p=>p.part)})};
+  return {ok:true,receipts:parts.map(({part,evidence_ref,recorded_at_ms})=>({part,evidence_ref,recorded_at_ms}))};
+}
+/** What `dalan wake status` shows: the versions a pass must match, and each part's record and whether it counts. */
+export function describeW24Receipts(db,current=W24_CURRENT) {
+  const passed=w24Receipt(db,current);
+  return {ok:passed.ok,...(passed.ok?{}:{reason:passed.reason}),release_version:current.release,protocol_version:current.protocol,parts:w24Parts(db,current)};
 }
 // The W2.4 passes a session certificate rests on, as one digest of the recorded evidence.
 const w24Digest=receipts=>createHash('sha256').update(JSON.stringify(receipts.map(r=>[r.part,r.evidence_ref]))).digest('hex').slice(0,32);
-/** Record that one part passed its W2.4 rows, naming the run that shows it. A later pass replaces the earlier evidence. */
-export function recordW24Receipt(db,{part,evidenceRef,now}={}) {
+/** Record that one part passed its W2.4 rows, naming the run that shows it, under the running release and protocol. A later
+ *  pass replaces the earlier evidence and versions. */
+export function recordW24Receipt(db,{part,evidenceRef,now,release=W24_CURRENT.release,protocol=W24_CURRENT.protocol}={}) {
   if(!W24_PARTS.includes(part)) throw new Error(`part must be one of ${W24_PARTS.join(', ')}`);
   if(!text(evidenceRef)) throw new Error('evidenceRef must name the passing W2.4 run');
   if(!ms(now)) throw new Error('now must be a time in milliseconds');
+  if(!observed(release)||!observed(protocol)) throw new Error('release and protocol must name the versions the pass ran under');
   migrateW2RouteQualification(db);
-  db.prepare(`INSERT INTO w2_w24_receipts(part,evidence_ref,recorded_at_ms) VALUES (?,?,?)
-    ON CONFLICT(part) DO UPDATE SET evidence_ref=excluded.evidence_ref,recorded_at_ms=excluded.recorded_at_ms`).run(part,evidenceRef,now);
-  return w24Receipt(db);
+  db.prepare(`INSERT INTO w2_w24_receipts(part,evidence_ref,recorded_at_ms,release_version,protocol_version) VALUES (?,?,?,?,?)
+    ON CONFLICT(part) DO UPDATE SET evidence_ref=excluded.evidence_ref,recorded_at_ms=excluded.recorded_at_ms,
+      release_version=excluded.release_version,protocol_version=excluded.protocol_version`).run(part,evidenceRef,now,release,protocol);
+  return describeW24Receipts(db,{release,protocol});
 }
 
 const current=(db,route,installation)=>db.prepare(`
@@ -156,13 +193,13 @@ export function qualifyRoute(db,{route,installation,paired_route,serving_release
 export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeSource='settlement.clock'}={}) {
   const input={route,installation,paired_route:SESSION_PAIRED_ROUTE,fingerprint,now};
   const first=routeQualification(db,input);
-  // With no recorded W2.4 pass (v3:60) the certificate is never issued; routeQualification has already refused with that reason.
-  if(first.ok||first.detail===W24_RECEIPT_MISSING||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
+  // With no counting W2.4 pass (v3:60) the certificate is never issued; routeQualification has already refused with that reason.
+  if(first.ok||isW24Refusal(first.detail)||!text(route)||!pairing(installation)||!verifiedTime(now)) return first;
   const missing=fields.find(field=>!observed(fingerprint?.[field]));
   if(missing) return refuse(missing+'_drift');
   return write(db,()=>{
     const passed=w24Receipt(db);
-    if(!passed.ok) return refuse(W24_RECEIPT_MISSING);
+    if(!passed.ok) return refuse(passed.reason);
     const prior=current(db,route,installation);
     if(prior) {
       if(prior.paired_route!==SESSION_PAIRED_ROUTE||prior.expires_at_ms>now.U) return first;
@@ -185,7 +222,7 @@ export function routeQualification(db,{route,installation,paired_route,fingerpri
   if(!text(route)) return refuse('no_certificate');
   migrateW2RouteQualification(db);
   // A session certificate counts only while the W2.4 passes are recorded, so one issued before that rule is not honoured (v3:63).
-  if(paired_route===SESSION_PAIRED_ROUTE&&!w24Receipt(db).ok) return refuse(W24_RECEIPT_MISSING);
+  if(paired_route===SESSION_PAIRED_ROUTE) { const passed=w24Receipt(db); if(!passed.ok) return refuse(passed.reason); }
   const row=current(db,route,installation);
   if(!row) {
     const other=db.prepare('SELECT 1 FROM w2_route_certificates WHERE route=? LIMIT 1').get(route);
