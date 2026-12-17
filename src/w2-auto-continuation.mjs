@@ -9,7 +9,7 @@ export const AUTO_CONTINUATION_ENABLED = true;
 
 export const AUTO_CONTINUATION_REFUSAL = 'auto_continuation_not_enabled';
 
-// binding: what the caller would continue, echoed only as its kind ('resume' for a finished result, 'blocker' for a worker's question).
+// binding: what the caller would continue, echoed only as its kind ('resume' for a finished result, 'blocker' for a worker's question, 't3' for a T3 thread turn).
 export function assertAutoContinuationEnabled(binding = null, { enabled = AUTO_CONTINUATION_ENABLED } = {}) {
   if (enabled === true) return true;
   const kind = typeof binding?.kind === 'string' ? binding.kind : null;
