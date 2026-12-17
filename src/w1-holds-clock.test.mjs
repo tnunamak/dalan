@@ -44,16 +44,23 @@ test('a verified 300 s hold still refuses an ordinary claim at +130 s after a 12
 
 test('a hold on realm A never refuses realm B',t=>{
   const {store,claim,capability}=fixture(t,['b1']);
-  hold(store,{realm:'realm-a',capability:capability('b1')});
+  // No grant path names realm-a (a worker's realm is its own name), so recording that hold is refused outright
+  // rather than left unenforced in status.
+  assert.equal(refusal(()=>hold(store,{realm:'realm-a',capability:capability('b1')})).error,'hold_realm_unknown');
   assert.equal(claim('b1').request_id,'b1');
   assert.equal(store.allocatorHoldFor(worker,'realm-b',capability('b1')),null);
-  assert.ok(store.allocatorHoldFor(worker,'realm-a',capability('b1')));
-  // No grant path names realm-a (a worker's realm is its own name), so status must not call this hold active.
-  const [shown]=store.status().allocator_holds;
-  assert.equal(shown.state,'unenforced',JSON.stringify(shown));
-  assert.match(shown.unenforced_reason,/^realm_not_mapped/);
   hold(store,{capability:'other-cap'});
   assert.equal(store.status().allocator_holds.find(h=>h.capability==='other-cap').state,'active','a hold on the worker realm is enforced');
+});
+
+test('a hold whose realm names no configured worker is refused at record time',t=>{
+  const {store}=fixture(t,['u1']);
+  const r=refusal(()=>hold(store,{realm:'no-such-worker'}));
+  assert.equal(r?.error,'hold_realm_unknown',JSON.stringify(r));
+  assert.match(r.message,/no-such-worker/);
+  assert.match(r.message,/configured worker/);
+  assert.equal(store.openAllocatorHolds().length,0,'the refused hold is not recorded');
+  assert.equal(hold(store).realm,worker,'a hold on a known realm still records');
 });
 
 test('only the issuer under the same authority clears a hold; maintenance never expires it early',t=>{
@@ -165,7 +172,7 @@ test('a wall clock stepped below the high-water refuses new grants and releases 
   const {store,c,submit,claim,code}=armed(t);
   submit('e1');submit('e2');
   const first=claim('e1');
-  const h=hold(store,{realm:'other'});
+  const h=hold(store,{capability:'other-cap'});
   for(let i=0;i<10;i++){c.wall+=MIN;c.mono+=MIN;store.settlement.drain();}
   c.wall-=60*MIN;
   assert.equal(store.assessClock().reason,'wall_below_high_water');
@@ -207,7 +214,7 @@ test('slow wall-clock drift trips the W4 clock: new grants are refused and a hol
   assert.equal(store.liveAllocatorHolds().map(x=>x.id).join(),String(h.id));
   assert.equal(code(()=>store.assertAllocatorGrant(worker,cap==='none'?null:cap)),'clock_unverified');
   assert.equal(code(()=>claim('f2')),'clock_unverified');
-  assert.equal(code(()=>hold(store,{realm:'third'})),'clock_unverified');
+  assert.equal(code(()=>hold(store,{capability:'third-cap'})),'clock_unverified');
   assert.deepEqual(store.sweepStaleLeases(),[],'no lease is released on a drifted clock');
 });
 

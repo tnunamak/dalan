@@ -63,6 +63,10 @@ export const allocatorHoldMethods={
   },
   recordAllocatorHold({pool,realm,capability,issuer,authority,until,provenance='verified'}) { return this.transaction(()=>{
     text(pool,'pool');text(realm,'realm');text(capability,'capability');text(issuer,'issuer');text(authority,'authority');
+    // A worker's realm is its own name (allocatorKey), so a realm naming no configured worker can never match a
+    // grant path and would sit unenforced; refuse it here instead of recording a hold that does nothing.
+    if(this.workers?.workers&&!this.workers.workers.has(realm))
+      throw typed('hold_realm_unknown',{message:`Realm "${realm}" names no configured worker, so this hold would never be enforced; record it under a configured worker's name or configure that worker first.`,pool,realm,capability});
     if(!HOLD_PROVENANCE.has(provenance)) throw Object.assign(new Error('invalid provenance'),{code:'invalid_hold'});
     const untilMs=Date.parse(until);
     if(!Number.isFinite(untilMs)) throw Object.assign(new Error('until must be an RFC 3339 time'),{code:'invalid_hold'});
@@ -115,7 +119,7 @@ export const allocatorHoldMethods={
       pool,realm,capability,until:hold.until,hold_id:hold.id,path});
   },
   // W1 v3-silent: the product has no provider-realm field on a worker profile, so the realm is the worker's
-  // own name and the capability is the job's execution kind. A hold can be recorded under any other names.
+  // own name and the capability is the job's execution kind. recordAllocatorHold refuses a realm naming no configured worker.
   allocatorKey(worker,execution) { return {pool:worker,realm:worker,capability:execution??'none'}; },
   // Grant gate for one job: the clock first (refuse new rights on an untrusted clock), then the typed hold.
   assertAllocatorGrant(worker,execution,path='claim') {
