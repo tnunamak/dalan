@@ -109,7 +109,7 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
     case 't3_thread_send':
       return withIds(await call(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
     case 't3_thread_wait': {
-      const budgetMs=waitBudgetMs(a.timeoutMs), timeout=Math.ceil(budgetMs/1000);
+      const budgetMs=waitBudgetMs(a.timeoutMs);
       // One end-to-end deadline from here (R-082): session setup, the wait, its cleanup and the partial read all draw on it, and the
       // partial read gets only what is left, never a fresh budget.
       const startedMs=monotonicMs(), remainingMs=()=>Math.max(0,budgetMs-(monotonicMs()-startedMs));
@@ -118,7 +118,11 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
       // outer kill cannot fire before THREAD_WAIT_TIMEOUT and the fallback
       // read gets a realistic budget (a plain read defaults to 15 s in callT3,
       // and session setup alone can exceed the old 5 s).
-      const inner=timeout>30?timeout-25:Math.max(1,Math.ceil(timeout/2));
+      // Derive the inner wait from the raw (clamped) millisecond budget, flooring
+      // to whole seconds for the CLI, so rounding never extends it past the
+      // caller's limit or eats the reserve (e.g. 2500ms -> 1s, 30500ms -> 5s).
+      const innerMs=budgetMs>30000?budgetMs-25000:Math.floor(budgetMs/2);
+      const inner=Math.max(1,Math.floor(innerMs/1000));
       try {
         return withIds(await call(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:budgetMs}));
       } catch(error) {

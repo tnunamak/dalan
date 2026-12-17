@@ -3,7 +3,7 @@
 // entries, compact fields only, total/shown/truncated, per-project counts (capped), and a large synthetic
 // response under 20 KB on the wire.
 import assert from 'node:assert/strict';
-import { compactThreadList, THREAD_LIST_LIMIT, THREAD_LIST_BUDGET } from '../src/t3-control.mjs';
+import { compactThreadList, runT3Tool, THREAD_LIST_LIMIT, THREAD_LIST_BUDGET } from '../src/t3-control.mjs';
 import { syntheticThreadList } from './fixtures/t3-threads.mjs';
 
 const wire=result=>Buffer.byteLength(JSON.stringify({jsonrpc:'2.0',id:'00000000-0000-4000-8000-000000000006',result:{content:[{type:'text',text:JSON.stringify(result)}],isError:false}}));
@@ -47,3 +47,13 @@ assert.equal(two.pendingRuntimeRequest,false);assert(!('activityRunStatus' in JS
 const many=compactThreadList({threads:Array.from({length:30},(_,i)=>({id:`m${i}`,projectId:`proj${i}`,updatedAt:'2000-01-01T00:00:00.000Z'}))});
 assert.equal(many.projects.length,20);assert.equal(many.projects_total,30);
 console.log('PASS compact list: limit 50 (overridable), byte budget, sort desc, field mapping, projects with counts capped at 20, total/shown/truncated');
+
+// Wait budget: the deadline is the raw clamped timeoutMs, and the inner CLI
+// wait (whole seconds) is floored from it, never rounded up past the limit.
+for (const [timeoutMs,inner] of [[100,1],[2500,1],[30500,5],[115000,90]]) {
+  let seen;
+  await runT3Tool('t3_thread_wait',{threadId:'t',timeoutMs},{},{callT3:async(args,input,opts)=>{seen={args,opts};return {thread:{id:'t'}};},monotonicMs:()=>0});
+  assert.equal(String(seen.args[seen.args.indexOf('--timeout')+1]),String(inner),`timeoutMs=${timeoutMs} inner wait`);
+  assert.equal(seen.opts.timeoutMs,timeoutMs,`timeoutMs=${timeoutMs} outer deadline is raw, not rounded up`);
+}
+console.log('PASS wait budget: raw-ms deadline, inner CLI wait floored from it');
