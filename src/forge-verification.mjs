@@ -100,7 +100,7 @@ export function headObservation(publication, readHead, now = Date.now()) {
   return current === publication.head_sha ? { state: 'current', ...base, current } : { state: 'stale', ...base, current };
 }
 
-const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped']);
+const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped', 'stale']);
 // The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
 export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
   const headSha = publication.head_sha;
@@ -112,12 +112,14 @@ export function forgeVerdict({ checkRuns, status }, { publication, now = Date.no
     ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
-  const incomplete = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
+  const incompleteRuns = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
+  const incompleteStatuses = status?.sha === headSha && Number.isSafeInteger(status?.total_count) && status.total_count > statuses.length;
+  const incomplete = incompleteRuns || incompleteStatuses;
   const has = state => checks.some(check => check.state === state);
   const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
   const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };
   if (state) return { entry: { label: 'forge_ci', state, by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks } };
-  if (incomplete) return { reason: 'forge_ci_unreadable', detail: `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page`, ...base };
+  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incompleteRuns ? `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page` : `more than ${statuses.length} statuses; Dalan read only the first page`, ...base };
   const age = now - Date.parse(publication.at);
   // Nothing has reported yet on a fresh draft: CI may not have started. Say pending, not "no CI".
   if (!checks.length && Number.isFinite(age) && age >= 0 && age < FORGE_START_GRACE_MS)

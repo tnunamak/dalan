@@ -78,6 +78,12 @@ test('the forge state follows only the checks on the bound head SHA', () => {
   // A page Dalan did not read can hide a failure: no pass.
   const partial = forgeVerdict({ checkRuns: { total_count: 101, check_runs: [run(NEW, 'a', 'success')] }, status: { sha: NEW, statuses: [] } }, { publication: pub, now: NOW });
   assert.equal(partial.reason, 'forge_ci_unreadable');
+  // A stale (superseded) run is skipped, not a failure; alone it is not a pass.
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'stale'), run(NEW, 'b', 'success')]), { publication: pub, now: NOW }).entry.state, 'passed');
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'stale')]), { publication: pub, now: NOW }).reason, 'forge_ci_none');
+  // An unread page of statuses can also hide a failure: no pass.
+  const partialStatuses = forgeVerdict({ checkRuns: { total_count: 0, check_runs: [] }, status: { sha: NEW, total_count: 101, statuses: [{ context: 'ci/legacy', state: 'success' }] } }, { publication: pub, now: NOW });
+  assert.equal(partialStatuses.reason, 'forge_ci_unreadable');
 });
 
 test('the head-SHA binding holds: a new push reads only the new SHA, and another patch is not this result', () => {
