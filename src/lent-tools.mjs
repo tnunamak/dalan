@@ -101,10 +101,18 @@ export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chun
   } finally { fs.closeSync(fd); }
 }
 const tailText = (file, lines, secrets, lookahead = 0) => {
-  const size = fs.existsSync(file) ? Math.max(0, fs.statSync(file).size - lookahead) : 0;
-  if (!size) return { text: '', next: 0, size: 0 };
-  const fd = fs.openSync(file, 'r');
+  // One descriptor, opened without following a link: the command can replace out.log with a link to any bridge file.
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) {
+    if (error.code === 'ENOENT') return { text: '', next: 0, size: 0 };
+    if (error.code === 'ELOOP') throw new RegistryError('invalid_path', 'the run output is not a regular file');
+    throw error;
+  }
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
+    const size = Math.max(0, stat.size - lookahead);
+    if (!size) return { text: '', next: 0, size: 0 };
     const start = Math.max(0, size - 65536);
     const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
     if (text.at(-1) === '') text.pop();
@@ -171,7 +179,12 @@ export function createLentTools({ store, lent, environments, source, claimSource
   const outRoot = r => path.join(r.dir, 'out');
   function resolveOut(r, rel) {
     if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new RegistryError('invalid_path', 'path must be relative to out/ and stay inside it');
-    const root = fs.realpathSync(outRoot(r));
+    // The root is the run directory's own out/, never where out/ points: the command can replace out/ with a link.
+    // A swap after this check moves the resolved file outside root, so the containment test below refuses it.
+    const root = path.join(fs.realpathSync(r.dir), 'out');
+    let top;
+    try { top = fs.lstatSync(root); } catch { throw new RegistryError('file_not_found', 'no such file'); }
+    if (!top.isDirectory()) throw new RegistryError('invalid_path', 'out/ is not a directory');
     let real;
     try { real = fs.realpathSync(path.join(root, rel)); } catch { throw new RegistryError('file_not_found', 'no such file'); }
     if (real !== root && !real.startsWith(root + path.sep)) throw new RegistryError('invalid_path', 'path must stay inside out/');
