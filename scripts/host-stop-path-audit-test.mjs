@@ -126,7 +126,7 @@ test('pidfd signalling rejects a process whose recorded start time differs', { s
 });
 
 test('one signal call kills every process of a large sandbox (R-150)', { skip: process.platform !== 'linux' && 'pidfd and /proc are Linux-specific' }, async () => {
-  const group = spawn('/bin/sh', ['-c', 'i=0; while [ $i -lt 150 ]; do /usr/bin/sleep 60 & i=$((i+1)); done; wait'], { detached: true, stdio: 'ignore' });
+  const group = spawn('/bin/sh', ['-c', 'i=0; while [ $i -lt 150 ]; do /usr/bin/sleep infinity & i=$((i+1)); done; wait'], { detached: true, stdio: 'ignore' });
   try {
     const scope = { nsInode: null, pgid: group.pid };
     let found = [];
