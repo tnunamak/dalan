@@ -1192,37 +1192,39 @@ test('a preview, a check and a status cannot write to the record', async () => {
 
 // ---------------------------------------------------------------- GitHub helpers on a stand-in gh
 
-const publisherOf = principal => ({ attestation: { principal } });
+const publisherOf = principal => ({ dir: '/publisher-gh', attestation: { principal } });
 function fakeGh(replies) {
   const dir = scratch('gh'), trace = path.join(dir, 'trace.log'), file = path.join(dir, 'gh');
   fs.writeFileSync(file, `#!${process.execPath}
-const fs=require('node:fs'); const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
+const fs=require('node:fs'); const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify({args,config:process.env.GH_CONFIG_DIR??null})+'\\n');
 const replies=${JSON.stringify(replies)};
 const hit=replies.find(r=>r.match.every(token=>args.includes(token)));
 if(!hit){ process.stderr.write('no reply for '+args.join(' ')); process.exit(9); }
 if(hit.stderr) process.stderr.write(hit.stderr);
 if(hit.stdout!==undefined) fs.writeSync(1,typeof hit.stdout==='string'?hit.stdout:JSON.stringify(hit.stdout));
 process.exit(hit.status??0);`, { mode: 0o700 });
-  const calls = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  const traced = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  const calls = () => traced().map(entry => entry.args);
+  const configs = () => traced().map(entry => entry.config);
   const use = async work => {
     const previous = process.env.DALAN_GH;
     process.env.DALAN_GH = file;
     try { return await work(); } finally { if (previous === undefined) delete process.env.DALAN_GH; else process.env.DALAN_GH = previous; }
   };
-  return { calls, use };
+  return { calls, configs, use };
 }
 
 test('every open pull request is listed, then the recently closed and merged ones', async () => {
   const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false });
   const open = Array.from({ length: 450 }, (_, i) => row(i + 1));
   const gh = fakeGh([
-    { match: ['api', 'user'], stdout: 'owner-ambient\n' },
+    { match: ['api', 'user'], stdout: 'acme\n' },
     { match: ['open'], stdout: [...open, { ...row(9999), headRefName: 'feature/not-ours' }] },
     { match: ['closed'], stdout: [row(500, 'CLOSED'), row(1, 'CLOSED')] },
     { match: ['merged'], stdout: [row(501, 'MERGED')] },
   ]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  const pulls = await gh.use(() => listDalanPulls(REPO, publisherOf('acme')));
+  const pulls = await gh.use(() => listDalanPulls(REPO, publisherOf('Acme Publisher')));
   assert.equal(pulls.length, 452, 'older open pull requests are not dropped; a number seen twice counts once');
   assert.deepEqual(pulls.filter(item => item.number > 450).map(item => [item.number, item.state, item.merged]), [[500, 'closed', false], [501, 'merged', true]]);
   assert.equal(pulls.find(item => item.number === 1).state, 'open');
@@ -1237,14 +1239,16 @@ test('pull requests on the old name and on a content-addressed name are both fou
   // The listing keeps both shapes and drops a name that is neither.
   const row = (number, name, extra = {}) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false, ...extra });
   // A fork or another author can reuse a visible Dalan branch name: only same-repository publisher pull requests are listed.
-  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'owner-ambient\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
+  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'acme\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
   assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('acme')))).map(item => item.number).sort(), [1, 2]);
-  // R-125: the pull requests are the publisher login's, not the ambient gh login's; the login is the attestation's principal, case aside.
+  // R-125: the pull requests are the publisher login's, not the ambient gh login's. The login comes from the publisher
+  // credential itself (gh api user in its environment), never the attestation principal, which may be a display name.
   assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('ACME')))).map(item => item.number).sort(), [1, 2]);
-  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, publisherOf('owner-ambient'))), [], 'the owner login opened none of them');
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('Acme Publisher')))).map(item => item.number).sort(), [1, 2], 'a display-name principal still lists the publisher pull requests');
   assert.deepEqual(await gh.use(() => listDalanPulls(REPO, null)), [], 'no publisher credential, no Dalan pull requests');
-  assert.equal(gh.calls().filter(args => args[0] === 'api').length, 0, 'the ambient login is not even read');
+  assert.ok(gh.calls().filter(args => args[0] === 'api').length > 0, 'the publisher login is read from its credential');
+  assert.ok(gh.configs().every(config => config === '/publisher-gh'), 'every gh call reads only the publisher folder, never the ambient login');
 
   // A content-addressed branch belongs to the job the steward published it for.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });

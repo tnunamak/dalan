@@ -2,6 +2,7 @@
 // which checks already fail on the base branch. Everything is parsed here into plain shapes so the pass never sees gh output.
 import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
+import { publisherGhEnv } from './publisher-credential.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { checkKey } from './steward.mjs';
 import { isDalanBranch } from './publication-ref.mjs';
@@ -54,14 +55,19 @@ export function pullByNumber(repo, number) {
 export function listDalanPulls(repo, publisher = null) {
   // A branch name is visible to anyone, so the name alone proves nothing: a fork (or another author) can open a pull request
   // whose head branch is literally a published Dalan branch. Keep only same-repository pull requests opened by the publisher
-  // credential (its attestation names the login; the owner's own gh login opened none of them). No credential, no Dalan pull requests.
-  // Missing identity fields fail closed.
-  const login = String(publisher?.attestation?.principal ?? '').trim().toLowerCase();
+  // credential (the owner's own gh login opened none of them). No credential, no Dalan pull requests.
+  // The login is the credential's own, read through the publisher gh environment: the attestation's principal is a commit
+  // identity, which may be a display name (publisherCommitIdentity allows one when commit_email is set) or go stale, and
+  // trusting it as the login would filter out every Dalan pull request. Missing identity fields fail closed.
+  if (typeof publisher?.dir !== 'string' || publisher.dir === '') return [];
+  const env = publisherGhEnv(publisher);
+  const login = gh(['api', 'user', '--jq', '.login'], { env }).trim().toLowerCase();
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,38})(?:\[bot\])?$/.test(login)) throw new Error('publisher gh login is not a GitHub login');
   const owner = String(repo).split('/')[0].toLowerCase();
   const own = row => isDalanBranch(row.headRefName) && row.isCrossRepository === false && login !== '' &&
     String(row.headRepositoryOwner?.login ?? '').toLowerCase() === owner &&
     String(row.author?.login ?? '').toLowerCase() === login;
-  const ask = (state, limit, fields) => json(['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', fields], { timeout: 180000 }) ?? [];
+  const ask = (state, limit, fields) => json(['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', fields], { timeout: 180000, env }) ?? [];
   const byNumber = new Map();
   for (const row of [...ask('open', 1000, PULL_FIELDS), ...ask('closed', 200, LIST_FIELDS), ...ask('merged', 200, LIST_FIELDS)]) {
     if (own(row) && !byNumber.has(row.number)) byNumber.set(row.number, normalizePull(row));
