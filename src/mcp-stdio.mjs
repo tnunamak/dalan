@@ -1122,7 +1122,10 @@ const tasks = createTaskRoute({
   // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
   // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
   submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--consumer-waits', '--native-tasks']), readJob, readQuestions,
-  answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
+  answer: args => callTool('dalan_answer', args),
+  // A declined form ends the question (v3 W2.3); tasks/cancel withdraws only unaccepted work, keyed so a requeued job that was accepted before stays.
+  decline: (requestId, questionId) => cliMutation('decline', [requestId, questionId], requestId),
+  withdraw: requestId => cliMutation('cancel-if-queued', [requestId, '--command-key', 'mcp-tasks-cancel'], requestId), asResult,
 });
 
 async function invokeTool(tool, rawArgs, call) {

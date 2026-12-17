@@ -90,7 +90,7 @@ const terminal = row => ['finished', 'cancelled'].includes(row.status);
 
 // A native follow never starts a turn here and never takes a ledger permit; its submit is marked `return_to: none` by the caller
 // so the bridge arms no receiver continuation for the same events (v3:434, exclusive native compatibility).
-export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel, asResult }) {
+export function createTaskRoute({ submit, readJob, readQuestions, answer, decline, withdraw, asResult }) {
   // liveClaimQuestions applies the claim rule; a parked question (v3 W2.3) is live after its asking claim has ended.
   const questionsFor = async row => row.claim
     ? liveClaimQuestions(row, checkRead(await readQuestions(row.request_id)).questions) : [];
@@ -145,7 +145,8 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
         if (task.status === 'completed') {
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.
           const { request_id, status, target_worker, report, ...history } = row;
-          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history } }) } };
+          // The same owner-exact read as dalan_result (v3:405, v3:407); capped() keeps its over-frame pointer.
+          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history }, allowOwnerExact: true }) } };
         }
         if (task.status === 'cancelled' || !questions.length) return task;
         const inputRequests = Object.fromEntries(questions
@@ -163,10 +164,21 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
 
       const row = checkRead(await readJob(requestId, { peek: true }));
       if (method === 'tasks/cancel') {
-        if (terminal(row) || !(await cancel(requestId)).isError) return complete;
-        // The worker can finish between the read and the cancel. Keep the report in that case.
+        // v3:406: only unaccepted work is withdrawn here. Accepted work needs the owner's choice of wait or stop, and
+        // the task reads cancelled only once the bridge records it (v3:409).
+        const accepted = () => ({ ...complete, ...describeJob(row, params.taskId), status: 'working',
+          statusMessage: `Work ${requestId}: a worker already accepted this job, so it was not cancelled. Choose one: wait for the result `
+            + `(keep reading this task), or withdraw it with dalan_cancel request_id ${requestId}. A withdrawal does not prove the worker `
+            + 'stopped; the task shows cancelled only after the bridge records it.' });
+        if (terminal(row)) return complete;
+        if (row.status === 'claimed') return accepted();
+        const reply = await withdraw(requestId);
+        const disposition = reply.isError ? undefined : reply.structuredContent?.disposition;
+        if (disposition === 'withdrawn_while_queued') return complete;
+        if (disposition === 'already_accepted' || disposition === 'acceptance_unresolved') return accepted();
+        // The worker can finish between the read and the withdrawal. Keep the report in that case.
         if (terminal(checkRead(await readJob(requestId, { peek: true })))) return complete;
-        throw new TaskError(-32603, 'Dalan could not cancel the task. Check the job state before retrying.');
+        throw new TaskError(-32603, 'Dalan could not withdraw the task. Check the job state before retrying.');
       }
 
       const responses = params.inputResponses;
@@ -174,16 +186,43 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, cancel
         throw new TaskError(-32602, 'inputResponses must be an object');
       }
       if (terminal(row)) return complete;
-      for (const question of await questionsFor(row)) {
-        if ((question.purpose ?? 'clarification') !== 'clarification' || !Object.hasOwn(responses, question.question_id)) continue;
-        const response = responses[question.question_id];
-        if (response?.action === 'decline' || response?.action === 'cancel') continue;
-        const text = response?.content?.answer;
-        if (response?.action !== 'accept' || typeof text !== 'string') {
-          throw new TaskError(-32602, 'A question response needs action accept and a text answer');
+      const all = row.claim ? checkRead(await readQuestions(requestId)).questions : [];
+      const live = new Set(liveClaimQuestions(row, all).map(question => question.question_id));
+      // Check every response before any write, so a refused update applies nothing.
+      const plan = Object.entries(responses).map(([questionId, response]) => {
+        const question = all.find(item => item.question_id === questionId);
+        if (!question) throw new TaskError(-32602, `Work ${requestId} has no question ${questionId}`);
+        const action = response?.action, text = response?.content?.answer;
+        if (!['accept', 'decline', 'cancel'].includes(action) || (action === 'accept' && typeof text !== 'string')) {
+          throw new TaskError(-32602, 'A question response needs action accept with a text answer, decline or cancel');
         }
-        const reply = await answer({ id: requestId, question_id: question.question_id, text });
+        // A human-only decision is never answered through a form (it has no inputRequest).
+        if ((question.purpose ?? 'clarification') !== 'clarification') return null;
+        if (live.has(questionId)) return { questionId, action, text };
+        if (action === 'cancel') return null;
+        // A resend after a lost reply is acknowledged when the bridge already holds exactly that outcome.
+        if (action === 'accept' && question.answer === text && question.disposition !== 'declined') return null;
+        if (action === 'decline' && question.disposition === 'declined') return null;
+        throw new TaskError(-32602, `Work ${requestId}: question ${questionId} is no longer open. Read tasks/get for the open questions.`);
+      }).filter(Boolean);
+      const dismissed = [];
+      for (const { questionId, action, text } of plan) {
+        if (action === 'cancel') { dismissed.push(questionId); continue; }
+        const reply = action === 'accept'
+          ? await answer({ id: requestId, question_id: questionId, text })
+          : await decline(requestId, questionId);
         if (reply.isError) throw new TaskError(-32603, reply.content[0].text);
+        // Only a committed receipt is applied (v3:64): a stale or conflict disposition is not.
+        const receipt = reply.structuredContent;
+        const applied = action === 'accept' ? receipt?.answered === true : receipt?.disposition === 'declined';
+        if (receipt?.request_id !== requestId || receipt?.question_id !== questionId || !applied) {
+          throw new TaskError(-32603, `Work ${requestId}: the ${action === 'accept' ? 'answer' : 'decline'} for question ${questionId} was not applied`
+            + ` (${receipt?.disposition ?? 'no receipt'}). Read tasks/get for the open questions.`);
+        }
+      }
+      if (dismissed.length) {
+        return { ...complete, statusMessage: `Work ${requestId}: question ${dismissed.join(', ')} was dismissed and stays open. `
+          + 'Answer it here, or decline it to end it, or use dalan_questions and dalan_answer.' };
       }
       return complete;
     },

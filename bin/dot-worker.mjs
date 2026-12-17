@@ -1399,6 +1399,12 @@ async function main() {
             answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
         readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
       break; }
+    case 'decline': {
+      const usage='usage: dalan decline ID QUESTION_ID [--json]', rest=args.filter(a=>a!=='--json');
+      if(rest.length!==2||!positionalRequestId(rest[0])||!rest[1]||rest[1].startsWith('-')) throw new Error(usage);
+      const [id,questionId]=rest;
+      result=await request('/continuing/decline','POST',{id,question_id:questionId},{'x-owner-capability':receipt(id).token});
+      break; }
     case 'tell': {
       const worker=option('--worker'), work=option('--work'), valued=new Set(['--worker','--work']);
       if((args.includes('--worker')&&!worker)||(args.includes('--work')&&!work)) throw new Error('tell options require a value');

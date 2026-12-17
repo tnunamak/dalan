@@ -148,7 +148,7 @@
       "live": "not_run"
     },
     "unresolved_assumptions": [
-      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1202-1203#8f06b0ab379c); the ordinary tools carry the route.",
+      "Without negotiated Tasks the server refuses dalan_delegate with -32021 (src/mcp-stdio.mjs:1205-1206#8f06b0ab379c); the ordinary tools carry the route.",
       "Activation is not claimed: a stdio server cannot wake its client."
     ]
   },

@@ -931,12 +931,18 @@ try {
     const { _meta, ...ack } = result;
     assert.deepEqual(ack, { resultType: 'complete' });
   };
-  const answer = { taskId: handle, inputResponses: {
+  // An ID that is not a question of this job is refused before anything is written.
+  const unknownQuestion = await modernRpc('tasks/update', { taskId: handle, inputResponses: {
     'not-outstanding': { action: 'accept', content: { answer: 'ignore this' } },
     'task.question': { action: 'accept', content: { answer: 'native task report' } },
-  } };
+  } });
+  assert.equal(unknownQuestion.error?.code, -32602);
+  assert.equal(textOf(await call('dalan_questions', { id: delegatedId })).questions[0].answer, null);
+  const answer = { taskId: handle, inputResponses: { 'task.question': { action: 'accept', content: { answer: 'native task report' } } } };
   assertAck(await modernRpc('tasks/update', answer));
+  // A resend after a lost reply is acknowledged; a different answer is not.
   assertAck(await modernRpc('tasks/update', answer));
+  assert.equal((await modernRpc('tasks/update', { taskId: handle, inputResponses: { 'task.question': { action: 'accept', content: { answer: 'other' } } } })).error?.code, -32602);
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
   const { claim_id: delegatedNext } = await claimAsNext(delegatedId);
   await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedNext, question_id: 'task.question' });
@@ -963,9 +969,54 @@ try {
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
   assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
   assert.equal(textOf(await call('dalan_questions', { id: stoppingId })).questions[0].answer, null);
-  assertAck(await modernRpc('tasks/cancel', stoppingHandle));
+  // Accepted work is not cancelled by tasks/cancel: the reply names wait and stop, and the job keeps running.
+  const acceptedCancel = (await modernRpc('tasks/cancel', stoppingHandle)).result;
+  assert.equal(acceptedCancel.status, 'working');
+  assert.match(acceptedCancel.statusMessage, /wait/);
+  assert.match(acceptedCancel.statusMessage, new RegExp(`dalan_cancel request_id ${stoppingId}`));
+  // The question parked the run, so the job reads queued, but it was accepted once and is not withdrawn.
+  assert.notEqual(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
+  assert.notEqual((await call('dalan_cancel', { request_id: stoppingId })).isError, true);
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.status, 'cancelled');
   assert.equal(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
+
+  // Queued work is withdrawn atomically.
+  const queuedId = `req_${randomUUID()}`;
+  const queuedHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: queuedId } } })).result.taskId };
+  assertAck(await modernRpc('tasks/cancel', queuedHandle));
+  assert.equal((await modernRpc('tasks/get', queuedHandle)).result.status, 'cancelled');
+
+  // A declined form ends the question, so the host is not asked again; a dismissed one stays open.
+  const declineId = `req_${randomUUID()}`;
+  const declineHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: declineId } } })).result.taskId };
+  const { claim_id: declineClaim } = await claimAsNext(declineId);
+  await workerCall('ask_question', { request_id: declineId, claim_id: declineClaim, question_id: 'decline.question', text: 'Which file?' });
+  const dismissed = (await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'cancel' } } })).result;
+  assert.match(dismissed.statusMessage, /stays open/);
+  assert.equal((await modernRpc('tasks/get', declineHandle)).result.status, 'input_required');
+  assertAck(await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'decline' } } }));
+  assertAck(await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'decline' } } }));
+  const afterDecline = (await modernRpc('tasks/get', declineHandle)).result;
+  // The question parked the run, so the decline ends the job blocked as question_declined (v3 W2.3).
+  assert.notEqual(afterDecline.status, 'input_required');
+  assert.equal(textOf(await call('dalan_result', { request_id: declineId })).status, 'finished');
+  assert.equal(afterDecline.inputRequests, undefined);
+  assert.equal(textOf(await call('dalan_questions', { id: declineId })).questions[0].disposition, 'declined');
+
+  // A large report with token-shaped text reads back through tasks/get exactly as dalan_result returns it (v3:405, v3:407).
+  const taskExactId = `req_${randomUUID()}`;
+  const taskExactHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: taskExactId } } })).result.taskId };
+  const { claim_id: taskExactClaim } = await claimAsNext(taskExactId);
+  const taskExactReport = `owner key sk-live-TaskExactToken0123456789abcdef\n${'exact report line\n'.repeat(2400)}`;
+  await workerCall('finish', { request_id: taskExactId, claim_id: taskExactClaim, outcome: 'completed', summary: 'exact', result: taskExactReport });
+  const taskExactTask = (await modernRpc('tasks/get', taskExactHandle)).result;
+  assert.equal(taskExactTask.status, 'completed');
+  assert.equal(taskExactTask.result.structuredContent.report.result, taskExactReport);
+  // The first read marks the result consumed, so delivery bookkeeping differs between two reads; the report text does not.
+  const ownerRead = (await call('dalan_result', { request_id: taskExactId })).structuredContent;
+  const reportText = ({ summary, result }) => ({ summary, result });
+  assert.deepEqual(reportText(taskExactTask.result.structuredContent.report), reportText(ownerRead.report));
+  assert.equal(ownerRead.report.result, taskExactReport);
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.
   const cancelId = `req_${randomUUID()}`;
