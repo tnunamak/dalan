@@ -846,5 +846,8 @@
   "node --test src/a2a-owner-reconcile.test.mjs",
   "node --test src/lifecycle-rebuild-fk.test.mjs",
   "node --test src/owner-capability-secret.test.mjs",
-  "node --test scripts/worker-readd-bridge.test.mjs"
+  "node --test scripts/worker-readd-bridge.test.mjs",
+  "node --test src/acp-wait-estimate.test.mjs",
+  "node --test src/record-use.test.mjs",
+  "node --test src/route-publication.test.mjs"
 ]

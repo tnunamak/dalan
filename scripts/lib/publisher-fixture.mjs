@@ -22,5 +22,6 @@ const _jq=_a.includes('--jq')?_a[_a.indexOf('--jq')+1]:'',_say=v=>{if(_t.fail){c
 if(_a[1]==='user'&&_jq==='.login')_say(_t.user??'fixture');
 if(/^repos\\/[^/]+\\/[^/]+$/.test(_a[1])&&_jq.startsWith('.visibility'))_say((_t.visibility??'public')+' '+(_t.repo_id??1001)+' '+(_t.owner_id??2002));
 if(/^repos\\/[^/]+\\/[^/]+\\/rules\\/branches\\//.test(_a[1])&&_jq==='length')_say(_t.rules??0);
+if(/^repos\\/[^/]+\\/[^/]+\\/branches\\/.+\\/protection$/.test(_a[1])&&_jq==='length'){if(_t.classic==null){console.error('gh: Branch not protected (HTTP 404)');process.exit(1)}_say(_t.classic)}
 if(/\\/pulls\\/\\d+$/.test(_a[1])&&_jq==='.user.login')_say(_t.author??'fixture');}}
 `;
