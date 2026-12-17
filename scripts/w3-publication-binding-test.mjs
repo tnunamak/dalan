@@ -15,6 +15,13 @@ import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
+import { plainBranchName } from '../src/publication-binding.mjs';
+
+test('publication base names reject forbidden interior path components', () => {
+  for (const bad of ['topic.lock/review', 'topic./review', '.topic/review', 'topic//review']) assert.equal(plainBranchName(bad), false, bad);
+  assert.equal(plainBranchName('topic/review'), true);
+});
+
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
 const lines = n => Array.from({ length: n }, (_, i) => 'line ' + (i + 1)).join('\n') + '\n';
