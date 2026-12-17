@@ -133,3 +133,45 @@ test('W1-12: w1AllocationStatus reuses a settlement snapshot instead of reading 
   f.store.w1AllocationStatus();
   assert.equal(reads, 1, 'without one it reads the settlement itself');
 });
+
+// M-166/M-167 (fw-W1-5b): a persisted discovery pass keeps its high-water when a found head goes
+// stale, and its candidates are not trusted under another route's selectable rules. Driven directly
+// through w1DiscoverInTransaction with in-memory sources; the w1_scan row is the persisted pass.
+function discoverFixture(t, scan) {
+  const f = fixture(t, 3);
+  const key = JSON.stringify(['dot', 'p_test']);
+  f.store.db.prepare('INSERT INTO w1_scan(domain,high_water,cursor,best_h,best_l,slices,pass_started_at) VALUES(?,?,?,?,?,?,?)')
+    .run(key, scan.high_water, scan.cursor, scan.best_h ?? null, scan.best_l ?? null, 1, scan.pass_started_at);
+  return { store: f.store, key };
+}
+const row = (request_id, service_sequence, priority = 'normal') => ({ request_id, service_sequence, priority });
+
+test('M-166: a stale found head rescans inside the same high-water instead of capturing a new one', t => {
+  const { store, key } = discoverFixture(t, { high_water: 5000, cursor: 2100, best_l: 'stale-l', pass_started_at: '2026-12-15T00:00:00.000Z#route:single' });
+  const rows = [row('early-l', 100, 'background'), row('stale-l', 2100, 'background'), row('arrival', 5100, 'background')];
+  const pages = [];
+  const found = store.w1DiscoverInTransaction(key, 3, { // pointer 3: the ring class is L
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => { pages.push([after, high]); return rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit); },
+    highWater: () => 5200,
+    selectable: r => r.request_id !== 'stale-l',
+    routeKey: 'single',
+  });
+  assert.equal(found.best.L.request_id, 'early-l', 'the rescan finds the next selectable L head in the prefix');
+  assert.ok(pages.length > 0 && pages.every(([, high]) => high === 5000), 'no page reads past the persisted high-water; the arrival at 5100 does not join the pass');
+});
+
+test('M-167: a pass persisted under one route is rescanned, not trusted, under another route', t => {
+  const { store, key } = discoverFixture(t, { high_water: 5000, cursor: 2100, best_h: 'newer-y', pass_started_at: '2026-12-15T00:00:00.000Z#route:single+handoff' });
+  // Under the handoff route older-x was excluded and newer-y was persisted as the H head; on the
+  // ordinary route older-x is selectable and must be served first.
+  const rows = [row('older-x', 100), row('newer-y', 2000)];
+  const found = store.w1DiscoverInTransaction(key, 0, {
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit),
+    highWater: () => 5200,
+    selectable: () => true,
+    routeKey: 'single',
+  });
+  assert.equal(found.best.H.request_id, 'older-x', 'the ordinary route rescans the prefix instead of granting the handoff route head');
+});

@@ -5954,7 +5954,8 @@ export class Store {
       return {domain:domain.key,index:w1RingPick(pointer,cls=>cls===w1ClassOf(reserved)),service_sequence:a.service_sequence};
     }
     const found=this.w1DiscoverInTransaction(domain.key,pointer,{one:id=>one.get(id,...keys),page:(after,high,limit)=>page.all(...keys,after,high,limit),
-      highWater:()=>this.db.prepare(`SELECT max(service_sequence) n FROM assignments WHERE ${inDomain}`).get(...keys).n,selectable});
+      highWater:()=>this.db.prepare(`SELECT max(service_sequence) n FROM assignments WHERE ${inDomain}`).get(...keys).n,selectable,
+      routeKey:`${route.batch?'batch':'single'}${route.handoff?'+handoff':''}${route.requeuedId?'+requeued:'+route.requeuedId:''}`});
     if(found.w1_scan)return found;
     const {best}=found;
     const index=w1RingPick(pointer,cls=>!!best[cls]);
@@ -6025,7 +6026,7 @@ export class Store {
   // v3 W1.1 persisted discovery pass for one domain (high-water H, strict forward cursor, at most `slices` windows of m
   // positions per call). Sources: one(id) rereads a candidate, page(after,high,m) reads the next window in service order,
   // highWater() captures H. Returns {best:{H,L}} (each class's head, as far as the pass needs) or {w1_scan} to call again.
-  w1DiscoverInTransaction(key,pointer,{one,page,highWater,selectable}) {
+  w1DiscoverInTransaction(key,pointer,{one,page,highWater,selectable,routeKey=''}) {
     // Rows are read in service order, so the first selectable row of a class is that class's head.
     // Discovery stops once the class at the stored pointer has its head; only when that class has
     // none does the pass continue to its end to find the next class's head.
@@ -6034,12 +6035,27 @@ export class Store {
     let scan=this.db.prepare('SELECT * FROM w1_scan WHERE domain=?').get(key)??null, persisted=!!scan;
     let best={H:null,L:null};
     if(scan) {
-      // Revalidate what the earlier slices found; a candidate that left or became ineligible restarts the pass.
-      for(const [cls,id] of [['H',scan.best_h],['L',scan.best_l]]) if(id!==null) {
-        const row=one(id);
-        if(row&&selectable(row))best[cls]=row; else scan=null;
+      // M-167: the persisted candidates were judged under one route's selectable rules, so the pass
+      // records that route (in pass_started_at, the only free text column) and a call on another
+      // route restarts the scan inside the same high-water instead of trusting them. A row written
+      // before routes were recorded has no mark and is likewise not trusted.
+      const mark=scan.pass_started_at.lastIndexOf('#route:');
+      if(mark<0||scan.pass_started_at.slice(mark+7)!==routeKey) {
+        scan={...scan,cursor:0,best_h:null,best_l:null,
+          pass_started_at:`${mark<0?scan.pass_started_at:scan.pass_started_at.slice(0,mark)}#route:${routeKey}`};
+      } else {
+        // M-166: revalidate what the earlier slices found. A candidate that left or became
+        // ineligible clears only its own class; the pass keeps its high-water (arrivals beyond it
+        // do not join) and rescans from the start in the usual bounded slices, keeping any class
+        // head that is still selectable. Only a stale head of the pointer's class needs the rescan:
+        // a still-valid one is already that class's earliest selectable row in the scanned prefix.
+        let stale=false;
+        for(const [cls,id] of [['H',scan.best_h],['L',scan.best_l]]) if(id!==null) {
+          const row=one(id);
+          if(row&&selectable(row))best[cls]=row; else stale=true;
+        }
+        if(stale&&!best[first])scan={...scan,cursor:0};
       }
-      if(!scan)best={H:null,L:null};
     }
     for(let slice=0,passes=0;!best[first];slice++) {
       if(scan&&scan.cursor>=scan.high_water&&!best.H&&!best.L&&passes++===0) {
@@ -6048,7 +6064,7 @@ export class Store {
       }
       if(!scan) {
         const high=highWater();
-        scan={domain:key,high_water:high??0,cursor:0,best_h:null,best_l:null,slices:0,pass_started_at:this.stamp()};
+        scan={domain:key,high_water:high??0,cursor:0,best_h:null,best_l:null,slices:0,pass_started_at:`${this.stamp()}#route:${routeKey}`};
       }
       if(scan.cursor>=scan.high_water)break;
       if(slice>=slices) {
@@ -6062,8 +6078,9 @@ export class Store {
       let examined=rows.length<m?scan.high_water:rows.at(-1)?.service_sequence;
       for(const row of rows) {
         const cls=w1ClassOf(row);
-        // Only a class whose head is still unknown needs the (possibly costly) selectable check.
-        if(best[cls]||!selectable(row))continue;
+        // Only a row that could beat the known head of its class needs the (possibly costly)
+        // selectable check; on a rescan an earlier row may replace a kept head.
+        if((best[cls]&&row.service_sequence>=best[cls].service_sequence)||!selectable(row))continue;
         if(better(cls,row,best[cls]))best[cls]=row;
         if(best[first]) { examined=row.service_sequence; break; }
       }
