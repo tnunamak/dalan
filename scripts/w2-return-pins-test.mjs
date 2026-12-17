@@ -106,7 +106,8 @@ test('an MCP task handle can read, update and cancel but never admit a job or st
   const route=createTaskRoute({
     submit:async()=>{admissions++;return {isError:false,value:{request_id:row.request_id,duplicate:false,status:'queued'}};},
     readJob:async()=>({isError:false,value:row}),readQuestions:async()=>({isError:false,value:{questions:[]}}),
-    answer:async()=>({isError:false}),cancel:async id=>{cancelled.push(id);return {isError:false};},
+    answer:async()=>({isError:false}),cancel:async()=>{throw new Error('tasks/cancel must not stop work');},
+    withdraw:async id=>{cancelled.push(id);return {structuredContent:{request_id:id,cancelled:true,disposition:'withdrawn_while_queued'}};},
     asResult:value=>({content:[{type:'text',text:JSON.stringify(value)}]}),
   });
   const handle=(await route.delegate({assignment:{request_id:row.request_id}})).taskId;
@@ -122,6 +123,89 @@ test('an MCP task handle can read, update and cancel but never admit a job or st
   // The handler that takes a handle holds no admission seam in its source.
   const source=readFileSync(new URL('mcp-tasks.mjs',src),'utf8');
   assert.doesNotMatch(source.slice(source.indexOf('async request(')),/\bsubmit\s*\(/);
+});
+
+// tasks/update and tasks/cancel against a fake bridge: every reply is checked, nothing is assumed applied.
+function taskFixture(t,{status='claimed',questions=[],answerReply,withdrawReply,declineReply}={}) {
+  const home=mkdtempSync(join(tmpdir(),'w2-return-pins-tasks-'));
+  const priorHome=process.env.DALAN_HOME;process.env.DALAN_HOME=home;
+  t.after(()=>{if(priorHome===undefined)delete process.env.DALAN_HOME;else process.env.DALAN_HOME=priorHome;rmSync(home,{recursive:true,force:true});});
+  const lease=new Date(Date.now()+3_600_000).toISOString();
+  const row={request_id:'task-pin-0002',status,created_at:'2034-01-01T00:00:00.000Z',target_worker:'worker',
+    ...(status==='claimed'?{claim:{state:'active',claim_id:'c1',epoch:1,lease_expires_at:lease}}:{})};
+  const file=ownerReceiptFile(defaultPath(home,'.local/share/dot-bridge/receipts'),row.request_id);
+  mkdirSync(dirname(file),{recursive:true});
+  writeFileSync(file,JSON.stringify({request_id:row.request_id,token:'task-pin-owner-token-2'}));
+  const calls={answer:[],decline:[],withdraw:[],cancel:[],asResult:[]};
+  const route=createTaskRoute({
+    submit:async()=>({isError:false,value:{request_id:row.request_id,duplicate:true,status:row.status}}),
+    readJob:async()=>({isError:false,value:row}),
+    readQuestions:async()=>({isError:false,value:{questions:questions.map(q=>({claim_id:'c1',epoch:1,answer:null,answered_at:null,...q}))}}),
+    answer:async args=>{calls.answer.push(args);return answerReply?.(args)??{structuredContent:{request_id:row.request_id,question_id:args.question_id,answered:true}};},
+    decline:async(id,questionId)=>{calls.decline.push([id,questionId]);return declineReply?.(id,questionId)??{structuredContent:{request_id:id,question_id:questionId,disposition:'declined'}};},
+    withdraw:async id=>{calls.withdraw.push(id);return withdrawReply?.(id)??{structuredContent:{request_id:id,cancelled:true,disposition:'withdrawn_while_queued'}};},
+    cancel:async id=>{calls.cancel.push(id);return {isError:false};},
+    asResult:args=>{calls.asResult.push(args);return {content:[{type:'text',text:JSON.stringify(args.value)}],structuredContent:args.value};},
+  });
+  return {row,route,calls,ready:async()=>(await route.delegate({assignment:{request_id:row.request_id}})).taskId};
+}
+const accept=answer=>({action:'accept',content:{answer}});
+
+// M-047 (v3:64, T7): a stale or conflicting answer is not acknowledged as applied.
+test('tasks/update refuses to acknowledge an answer the bridge did not apply',async t=>{
+  const stale=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'}],
+    answerReply:args=>({structuredContent:{request_id:'task-pin-0002',question_id:args.question_id,disposition:'stale'}})});
+  const handle=await stale.ready();
+  await assert.rejects(stale.route.request('tasks/update',{taskId:handle,inputResponses:{q1:accept('yes')}},{}),
+    error=>error.code===-32603&&/not applied/.test(error.message)&&/stale/.test(error.message));
+  const applied=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'}]});
+  assert.deepEqual(await applied.route.request('tasks/update',{taskId:await applied.ready(),inputResponses:{q1:accept('yes')}},{}),{resultType:'complete'});
+  assert.deepEqual(applied.calls.answer,[{id:'task-pin-0002',question_id:'q1',text:'yes'}]);
+});
+
+// M-172: a declined form ends the question, a dismissed form says so, and an unknown question ID is refused before any effect.
+test('tasks/update maps decline, reports cancel and refuses question IDs that are not open',async t=>{
+  const f=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'},{question_id:'q2',text:'Where?'},
+    {question_id:'old',text:'Before?',answer:'kept',answered_at:'2034-01-01T00:00:01.000Z'}]});
+  const taskId=await f.ready();
+  assert.deepEqual(await f.route.request('tasks/update',{taskId,inputResponses:{q1:{action:'decline'}}},{}),{resultType:'complete'});
+  assert.deepEqual(f.calls.decline,[['task-pin-0002','q1']]);
+  const dismissed=await f.route.request('tasks/update',{taskId,inputResponses:{q2:{action:'cancel'}}},{});
+  assert.equal(dismissed.resultType,'complete');
+  assert.match(dismissed.statusMessage,/q2/);assert.match(dismissed.statusMessage,/open/);
+  await assert.rejects(f.route.request('tasks/update',{taskId,inputResponses:{q2:accept('here'),ghost:accept('x')}},{}),error=>error.code===-32602&&/ghost/.test(error.message));
+  await assert.rejects(f.route.request('tasks/update',{taskId,inputResponses:{old:accept('different')}},{}),error=>error.code===-32602&&/old/.test(error.message));
+  // The same answer sent again after a lost reply is acknowledged without a second write.
+  assert.deepEqual(await f.route.request('tasks/update',{taskId,inputResponses:{old:accept('kept')}},{}),{resultType:'complete'});
+  assert.deepEqual(f.calls.answer,[],'a refused update applied nothing');
+  assert.equal(f.calls.decline.length,1);
+  const refused=taskFixture(t,{questions:[{question_id:'q1',text:'Which?'}],declineReply:()=>({isError:true,content:[{type:'text',text:'no ordinary clarification'}]})});
+  await assert.rejects(refused.route.request('tasks/update',{taskId:await refused.ready(),inputResponses:{q1:{action:'decline'}}},{}),error=>error.code===-32603);
+});
+
+// M-173 (v3:406, v3:409): withdraw only unaccepted work; accepted work names wait and stop and is never reported cancelled.
+test('tasks/cancel withdraws queued work and leaves accepted work to an explicit wait or stop',async t=>{
+  const queued=taskFixture(t,{status:'queued'});
+  assert.deepEqual(await queued.route.request('tasks/cancel',{taskId:await queued.ready()},{}),{resultType:'complete'});
+  assert.deepEqual([queued.calls.withdraw,queued.calls.cancel],[['task-pin-0002'],[]]);
+  for(const [status,withdrawReply] of [['claimed',undefined],['queued',id=>({structuredContent:{request_id:id,cancelled:false,disposition:'already_accepted'}})]]) {
+    const f=taskFixture(t,{status,withdrawReply});
+    const reply=await f.route.request('tasks/cancel',{taskId:await f.ready()},{});
+    assert.equal(reply.status,'working',status);
+    assert.match(reply.statusMessage,/wait/);assert.match(reply.statusMessage,/dalan_cancel/);
+    assert.match(reply.statusMessage,/not cancelled/);
+    assert.deepEqual(f.calls.cancel,[],'tasks/cancel never stops accepted work by itself');
+  }
+});
+
+// M-112 (v3:405, v3:407): the completed result uses the owner-exact read dalan_result uses.
+test('tasks/get returns the completed result with owner-exact authority',async t=>{
+  const f=taskFixture(t,{status:'queued'});
+  const taskId=await f.ready();
+  Object.assign(f.row,{status:'finished',owner_report_exact:true,report:{summary:'done',result:'exact',created_at:'2034-01-01T00:00:02.000Z'}});
+  const task=await f.route.request('tasks/get',{taskId},{});
+  assert.equal(task.status,'completed');
+  assert.equal(f.calls.asResult.at(-1).allowOwnerExact,true);
 });
 
 // Owner events and worker wakes are different producers, audiences and keys.
