@@ -218,7 +218,7 @@ export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, migrateW1Retirement, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
-import { assertPoolCapacity, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
+import { assertPoolCapacity, assertTenantGate, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, tenantGateRoom, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { patchJoin } from './patch-join.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
@@ -6935,7 +6935,7 @@ export class Store {
   setRoutePendingStart(worker,ms,options) { return this.withPoolWitness(()=>setRoutePendingStart(this,worker,ms,options)); }
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
-  assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live())return; assertPoolCapacity(this,id,worker,subject,capacity); }
+  assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live()){ assertTenantGate(this,id,worker); return; } assertPoolCapacity(this,id,worker,subject,capacity); } // M-410: tenant gate regardless of switch; K stays switch-gated
   withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
   pools() { return poolsView(this); }
   setPoolCap(pool,capK,expectedGeneration,actor) { return setPoolCap(this,pool,capK,expectedGeneration,actor); }
@@ -7002,7 +7002,7 @@ export class Store {
     const reserved=this.admissionReservation(worker);
     const held=reserved&&reserved.request_id!==requestId?1:0;
     // Advice never invites a claim the pool cap K would refuse.
-    return Math.max(0,Math.min(w1Live()?poolRoom(this,worker,stops):Infinity,(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
+    return Math.max(0,Math.min(w1Live()?poolRoom(this,worker,stops):tenantGateRoom(this),(max===null?legacy:Math.min(legacy,max-this.workerOccupiedClaims(worker,null,stops))))-held);
   }
   quiesceCounts() {
     const live=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active'").all();

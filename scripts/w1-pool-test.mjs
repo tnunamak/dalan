@@ -139,7 +139,7 @@ try {
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation-1"),/generation must advance/,'generation cannot go back');
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation+1,updated_at='2000-01-01T00:00:00.000Z'"),/without backdating/,'updated_at cannot go back');
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET cap_k=64"),/generation must advance/,'a write must take the next generation');
-      assert.throws(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1"),/CHECK constraint/,'the recorded tenant count stays 1');
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=0,generation=generation+1"),/CHECK constraint/,'the recorded tenant count stays at least 1 (M-410: it is a recorded count, not the constant 1)');
     });
     s.db.close();
     // A second connection (for example the sqlite3 shell) has no witness at all.

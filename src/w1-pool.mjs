@@ -1,4 +1,4 @@
-import { assertSingleTenant, enrolledTenants, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
+import { assertSingleTenant, enrolledTenantCount, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
 // W1 pool cap K and its witnessed configuration (target-architecture-v3 W1.1, W1.3, Amendment 1).
 // Store.claim() and the policy work-order grant call (read only, in the grant transaction) assertPoolCapacity before a new charge;
 // the owner CLI (`dalan pool show|set-cap|enroll-tenant`) reaches the configuration writes through the admin socket.
@@ -25,10 +25,28 @@ const refusal=(error,message,details={})=>Object.assign(new Error(JSON.stringify
 // pool tables. A second connection or a raw sqlite3 writer has no such function or no open witness, so its write aborts.
 export function migrateW1Pools(db,witness) {
   db.function('w1_pool_witness',{deterministic:false},()=>witness()?1:0);
+  // M-410: enrolled_tenants is a recorded count, not the constant 1. Rebuild a pre-M-410 table whose CHECK
+  // pinned it to 1 so a second enrollment can be recorded; rows, keys and the witness/generation triggers
+  // (recreated below) are preserved. legacy_alter_table keeps w1_tenants' foreign key naming w1_pools.
+  const poolsSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='w1_pools'").get()?.sql??'';
+  if(poolsSql.includes(`CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS})`)) {
+    db.exec(`PRAGMA legacy_alter_table=ON;
+      DROP TRIGGER IF EXISTS w1_pools_witness_insert; DROP TRIGGER IF EXISTS w1_pools_witness_update;
+      DROP TRIGGER IF EXISTS w1_pools_no_delete; DROP TRIGGER IF EXISTS w1_pools_generation;
+      ALTER TABLE w1_pools RENAME TO w1_pools_pre_m410;
+      CREATE TABLE w1_pools(
+        pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
+        enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
+        generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO w1_pools SELECT * FROM w1_pools_pre_m410;
+      DROP TABLE w1_pools_pre_m410;
+      PRAGMA legacy_alter_table=OFF;`);
+  }
   // cap_k NULL: K follows the worker's live job limit. enrolled_tenants is the recorded count of Amendment 1 item 2.
   db.exec(`CREATE TABLE IF NOT EXISTS w1_pools(
       pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
-      enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS}),
+      enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
       generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
       updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS w1_tenants(
@@ -122,6 +140,18 @@ export function poolRoom(store,pool,stops=null) {
   return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool,stops).size);
 }
 
+// M-410: the tenant gate on its own, enforced regardless of the W1 switch (the K cap stays switch-gated).
+// Held work (a request that already holds a charge) is exempt, exactly as in assertPoolCapacity below.
+export function assertTenantGate(store,id,pool) {
+  if(!store.db.isTransaction) throw new Error('pool admission requires a transaction');
+  const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+  if(status!=='queued'&&status!=='claimed') return;
+  if(poolCharges(store,pool).has(id)) return;
+  assertSingleTenant(store,{pool,request_id:id});
+}
+// Lane advice with the switch off: no seat is offered while the tenant condition is unbuilt, else unbounded here.
+export function tenantGateRoom(store) { return tenantPartitionsUnbuilt(store)?0:Infinity; }
+
 // The K gate for a new charge. A request that already holds a charge (an exact retry, a held resume or a takeover of a
 // claim that is still charged) adds none, so it is not tested here. Every other admission check runs as well: conjunctive.
 export function assertPoolCapacity(store,id,pool,subject,capacity) {
@@ -159,9 +189,10 @@ function configure(store,pool,expectedGeneration,actor,kind,change) {
     change(next,current);
     const generation=current.generation+1, at=store.stamp();
     store.withPoolWitness(()=>{
-      if(current.recorded) store.db.prepare('UPDATE w1_pools SET cap_k=?,generation=?,updated_by=?,updated_at=? WHERE pool=?').run(next.cap_k_configured,generation,actor,at,pool);
+      // M-410: record the enrolled-tenant count this transition leaves behind, never a constant.
+      if(current.recorded) store.db.prepare('UPDATE w1_pools SET cap_k=?,enrolled_tenants=?,generation=?,updated_by=?,updated_at=? WHERE pool=?').run(next.cap_k_configured,Math.max(current.enrolled_tenants,next.tenants.length),generation,actor,at,pool);
       else store.db.prepare('INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at) VALUES(?,?,?,?,?,?,?)')
-        .run(pool,next.cap_k_configured,W1_ENROLLED_TENANTS,generation,poolProfile(pool),actor,at);
+        .run(pool,next.cap_k_configured,next.tenants.length,generation,poolProfile(pool),actor,at);
       for(const tenant of next.tenants) {
         const was=current.recorded?current.tenants.find(t=>t.tenant===tenant.tenant):null;
         if(!was) store.db.prepare('INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES(?,?,?,?)').run(pool,tenant.tenant,tenant.cap_c,generation);
@@ -206,7 +237,7 @@ export function poolStatus(store,pool) {
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
-    profile:state.profile,enrolled_tenants:enrolledTenants(store).length||state.enrolled_tenants,tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
+    profile:state.profile,enrolled_tenants:Math.max(enrolledTenantCount(store),state.enrolled_tenants),tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
     charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 

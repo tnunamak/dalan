@@ -83,9 +83,35 @@ test('a batch poll with two enrolled tenants grants nothing', async t => {
   });
 });
 
-test('with the W1 switch off the second tenant changes nothing (claim order and limits stay as today)', t => withSwitch(null, () => {
+test('with the W1 switch off a second tenant still refuses a fresh grant (M-410: enforced regardless of the switch)', t => withSwitch(null, () => {
   const store = fixture(t);
   submit(store, 'off-1');
   enrollSecondTenant(store);
-  assert.equal(claim(store, 'off-1').duplicate, false);
+  const body = refusal(() => claim(store, 'off-1'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2);
+  assert.equal(charges(store), 0, 'nothing was charged');
+  assert.equal(store.freeLanes(subject, worker), 0, 'the advice offers no seat switch-off either');
+}));
+
+test('with the W1 switch off held work is still exempt from the tenant gate', t => withSwitch(null, () => {
+  const store = fixture(t);
+  submit(store, 'off-held-1');
+  const granted = claim(store, 'off-held-1', 'acq-off-held');
+  enrollSecondTenant(store);
+  const retry = claim(store, 'off-held-1', 'acq-off-held');
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.claim_id, granted.claim_id);
+}));
+
+test('the recorded tenant count alone fails closed, even with no second tenant row (M-410)', t => withSwitch(null, () => {
+  const store = fixture(t);
+  submit(store, 'recorded-1');
+  // What a future enrollment path records in w1_pools before/without a second w1_tenants row.
+  store.withPoolWitness(() => store.db.prepare('UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1 WHERE pool=?').run(worker));
+  assert.deepEqual(enrolledTenants(store), ['owner'], 'only one tenant row exists');
+  const body = refusal(() => claim(store, 'recorded-1'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2, 'the refusal reports the recorded count');
+  assert.equal(store.pools().pools.find(p => p.pool === worker).enrolled_tenants, 2, 'the pool view reports the recorded count');
+  assert.equal(store.pools().pools.find(p => p.pool === worker).tenant_partitions_unbuilt, true);
+  assert.equal(store.freeLanes(subject, worker), 0);
 }));
