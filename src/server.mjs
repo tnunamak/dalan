@@ -2426,8 +2426,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
-            try { workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
+            let adoption=null;
+            try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
             catch(error) { log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
+            // A completed report must not name an uploaded diff the bridge could not apply: checks would run on the base, and owner
+            // apply would later write that upload unchecked (v3:163 P7). A blocked report is stored; the progress note says why.
+            if(a.outcome==='completed'&&adoption?.adopted===false&&adoption.reason!=='no_unified_diff')
+              throw new Error(`uploaded_patch_not_adopted: the bridge did not apply ${adoption.detail}. Nothing was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`);
             workspaceFence();
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
             const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});

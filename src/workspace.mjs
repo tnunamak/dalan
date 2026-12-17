@@ -6,7 +6,6 @@ import { CREDENTIAL_ISOLATION_UNAVAILABLE } from './host-credential-isolation.mj
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
@@ -34,7 +33,7 @@ import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificati
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
-import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
+import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
@@ -2056,32 +2055,39 @@ export class Workspace {
   // applying it here. When the workspace has no change and the finish names
   // exactly one uploaded unified diff from this claim, apply it through the
   // same scope-checked path as apply_patch, so the bridge's checks and the
-  // stored patch see the worker's change. Returns the adopted artifact id.
+  // stored patch see the worker's change. Returns null when adoption does not
+  // apply (no uploads, not an implementation claim, or the workspace already
+  // has a change), {adopted:true,artifact_id} when applied, else
+  // {adopted:false,reason,detail}; every attempt leaves a progress note.
   adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
     if(!artifactIds?.length) return null;
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
     if(this.diff(dir,input.base_sha).paths.length) return null;
-    const candidates=[];
-    for(const id of new Set(artifactIds)) {
+    const named=[...new Set(artifactIds)],candidates=[];
+    for(const id of named) {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
-      if(!row||row.size<=0||row.size>8*1024*1024) continue;
+      if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) continue;
       let bytes;
       try { bytes=fs.readFileSync(row.path); } catch { continue; }
       if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
-      if(bytes[0]===0x1f&&bytes[1]===0x8b) { try { bytes=zlib.gunzipSync(bytes,{maxOutputLength:8*1024*1024}); } catch { continue; } }
-      let text;
-      try { text=new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { continue; }
-      if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
-      candidates.push({id,text});
+      const decoded=decodeUploadedPatch(bytes);
+      if(decoded.patch) candidates.push({id,text:decoded.text});
     }
-    if(candidates.length!==1) return null;
+    const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      .run(requestId,text,this.store.stamp(),worker);
+    const notAdopted=(reason,detail)=>{
+      note(`[bridge] did not apply ${detail}; checks see no uploaded change`);
+      return {adopted:false,reason,detail};
+    };
+    if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
+    if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
     const [{id,text}]=candidates;
-    this.apply(requestId,claimId,subject,text,worker);
-    this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-      .run(requestId,`[bridge] applied the uploaded patch ${id} to the workspace before checks`,new Date().toISOString(),worker);
-    return id;
+    try { this.apply(requestId,claimId,subject,text,worker); }
+    catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
+    note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
+    return {adopted:true,artifact_id:id};
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
