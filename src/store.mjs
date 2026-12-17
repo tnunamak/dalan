@@ -4276,7 +4276,8 @@ export class Store {
     this.lifecycle(old.request_id,'revoke_grant','system',`stop_unproved: ${reason}`,old,{scope:`claim:${old.claim_id}@${old.epoch}`,outcome:'done'});
     // The held charge gets its debt review (v3 W1.2): the only non-proof way the owner can free this lane.
     const hold=this.stopUnprovedHold(old.request_id,old.claim_id);
-    if(hold) openDebtReviewInTransaction(this,hold);
+    // M-362: a question-parked run is waiting for an answer, not a debt the owner can retire free of stop proof.
+    if(hold&&reason!==PARK_HOLD_REASON) openDebtReviewInTransaction(this,hold);
   }
   // v3 W1.2 explicit retirement (src/w1-retirement.mjs). Owner entry points: dalan retire, and dalan abandon of a held claim.
   retirementPolicy(pool) { return retirementPolicy(this,pool); }
@@ -5957,7 +5958,10 @@ export class Store {
     const keys=[domain.pool,domain.execution,domain.required_capabilities,domain.protocol?1:0];
     const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
     const requested=one.get(a.request_id,...keys);
-    if(!requested||!selectable(requested))return null;
+    if(!requested)return null; // out of domain: its own admission rules decide
+    // M-343: an in-domain row the chooser cannot select (filler closed, handoff of the reserved id, blocked)
+    // is refused, never granted as if there were no chooser.
+    if(!selectable(requested))throw allocationOrderError(a.request_id);
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
     const pointer=this.w1Pointer(domain.key);
@@ -6911,7 +6915,8 @@ export class Store {
   }
   liveWorkerClaimRows(worker,exceptId=null) {
     return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
-      .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim));
+      // M-398: every open stop_unproved hold stays charged, even once the fence would release the epoch.
+      .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id));
   }
   // W1-03 (Amendment 6): fresh seats one poll may reserve for this worker's route.
   // A fixture's qualified width wins; otherwise the owner's route-width record, otherwise width 1.
