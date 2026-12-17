@@ -260,7 +260,10 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     // alert), the acknowledgement reminder, then the backup escalation. A missing monitor escalates at once.
     pendingNotices() {
       const s = sample(), out = [];
-      for (const r of db.prepare('SELECT * FROM settlement_incidents WHERE closed_at IS NULL AND acked_at IS NULL ORDER BY opened_at LIMIT 20').all()) {
+      // No oldest-N cap: already-escalated incidents awaiting an ack must not starve later ones of their
+      // reminder/escalation. Select every incident with a stage still pending; age decides due-ness below.
+      for (const r of db.prepare(`SELECT * FROM settlement_incidents WHERE closed_at IS NULL AND acked_at IS NULL
+        AND (escalated_at IS NULL OR (kind <> 'fault' AND noticed_at IS NULL)) ORDER BY opened_at`).all()) {
         const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms);
         const age = verified ? s.mono - r.opened_mono_ms : null;
         const missing = r.kind === 'clock' ? 'clock_monitor_unverified' : 'settlement_monitor_unverified';

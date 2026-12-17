@@ -257,6 +257,21 @@ test('W4-32: with no elapsed clock the clock incident reports clock_monitor_unve
   store.db.close();
 });
 
+test('M-146: incidents past the oldest 20 unacknowledged still get their escalation', () => {
+  const { store, c } = open();
+  store.settlement.drain();
+  const ins = store.db.prepare(`INSERT INTO settlement_incidents(incident_id,kind,detail,opened_at,opened_boot,opened_mono_ms,reminded_at,escalated_at)
+    VALUES(?,'fault','burst',?,'boot-a',?,?,?)`);
+  for (let i = 0; i < 25; i++) {
+    const done = i < 20 ? new Date(c.wall).toISOString() : null;
+    ins.run(`inc_burst_${i}`, new Date(c.wall - (25 - i) * SEC).toISOString(), c.mono - W4_INCIDENT_ESCALATE_MS, done, done);
+  }
+  const notices = store.settlement.pendingIncidentNotices();
+  assert.deepEqual(notices.map(x => x.incident_id), ['inc_burst_20', 'inc_burst_21', 'inc_burst_22', 'inc_burst_23', 'inc_burst_24']);
+  assert.ok(notices.every(x => x.stage === 'escalation'));
+  store.db.close();
+});
+
 test('W4-21: a burst of future-version rows pauses intake and the drain until the operator reconciles', () => {
   const { store, c } = open();
   store.settlement.drain();
