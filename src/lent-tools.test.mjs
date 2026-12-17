@@ -419,6 +419,23 @@ test('grep on a live run masks the whole snapshot before cutting the live tail',
   assert.equal(masked.subarray(0, content.length - (secret.length - 1)).toString(), 'ok *');
 });
 
+test('a catastrophic grep pattern is cut off at the grep budget instead of stalling the bridge (M-029)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'long_line', handler: { kind: 'command', environment: 'live', wall_ms: 60000,
+      argv: [node, '-e', 'require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/big.txt", "a".repeat(60000)+"!\\nneedle here\\n")'] } }));
+    const started = await f.call('dot', 'long_line', { text: 'x' }, 'write');
+    await finished(f, 'dot', started.run_id);
+    const before = Date.now();
+    const stuck = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$' });
+    assert.ok(Date.now() - before < 15000, 'the catastrophic pattern returned instead of hanging');
+    assert.deepEqual(stuck.matches, []);
+    assert.equal(stuck.next_cursor, 0, 'the unscanned line is offered again as the cursor');
+    const found = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: 'needle' });
+    assert.equal(found.matches.length, 1); assert.equal(found.matches[0].line, 2); assert.equal(found.next_cursor, null);
+  } finally { f.cleanup(); }
+});
+
 test('a claim whose lease has run out cannot start a run, even while the job row still shows it', { skip }, async () => {
   const f = fixture();
   try {
