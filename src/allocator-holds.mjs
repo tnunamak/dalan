@@ -101,10 +101,12 @@ export const allocatorHoldMethods={
     return done;
   },
   // The one gate every allocator path calls. A verified hold refuses its own (pool, realm, capability) only.
-  // An unknown-provenance hold suppresses automatic exchange for that route, not an ordinary poll or grant.
+  // An unknown-provenance hold suppresses automatic exchange for that route, not an ordinary poll or grant. Both automatic
+  // exchanges, the finish exchange and the poll exchange (src/server.mjs runHandoff, handOffOnPoll), are bridge-run
+  // claims on the 'handoff' path, and nothing else claims on it, so 'handoff' is an exchange path here.
   allocatorHoldFor(pool,realm,capability,path='claim') {
     return this.liveAllocatorHolds().find(h=>h.pool===pool&&h.realm===realm&&h.capability===capability&&
-      (h.provenance==='verified'||path==='exchange'))??null;
+      (h.provenance==='verified'||path==='exchange'||path==='handoff'))??null;
   },
   assertNoAllocatorHold(pool,realm,capability,path='claim') {
     if(!HOLD_PATHS.has(path)) throw new Error(`unknown allocator path ${path}`);
@@ -121,10 +123,13 @@ export const allocatorHoldMethods={
     const {pool,realm,capability}=this.allocatorKey(worker,execution);
     this.assertNoAllocatorHold(pool,realm,capability,path);
   },
+  // A hold whose realm differs from its pool never matches allocatorKey (realm is the worker's own name), so no grant
+  // path refuses on it. Status shows it as 'unenforced', not 'active'.
   allocatorStatus() {
     const clock=this.assessClock();
     const holds=this.openAllocatorHolds().map(h=>({id:h.id,pool:h.pool,realm:h.realm,capability:h.capability,issuer:h.issuer,authority:h.authority,
-      since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':'active'}));
+      since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':h.realm!==h.pool?'unenforced':'active',
+      ...(h.realm!==h.pool?{unenforced_reason:'realm_not_mapped: a worker\'s realm is its own name, so no grant path matches this realm'}:{})}));
     return {allocator_holds:holds,clock:{state:clock.verified?'trusted':clock.state==='draining'?'draining':'clock_unverified',
       ...(clock.verified?{}:{reason:clock.state==='draining'?'overdue_draining':clock.reason}),
       lower:clock.lower_ms===null?null:new Date(clock.lower_ms).toISOString(),source:'settlement.clock'}};

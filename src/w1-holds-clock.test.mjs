@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { adminSocketPath } from './admin-socket.mjs';
+import { defaultPath } from './paths.mjs';
 import { Store } from './store.mjs';
+import { fixtureEnv } from './test-support/fixture-env.mjs';
 
 const subject='local-principal',worker='dot',claimant='w1-holds';
 const start=Date.parse('2026-12-14T00:00:00Z');
@@ -43,6 +48,12 @@ test('a hold on realm A never refuses realm B',t=>{
   assert.equal(claim('b1').request_id,'b1');
   assert.equal(store.allocatorHoldFor(worker,'realm-b',capability('b1')),null);
   assert.ok(store.allocatorHoldFor(worker,'realm-a',capability('b1')));
+  // No grant path names realm-a (a worker's realm is its own name), so status must not call this hold active.
+  const [shown]=store.status().allocator_holds;
+  assert.equal(shown.state,'unenforced',JSON.stringify(shown));
+  assert.match(shown.unenforced_reason,/^realm_not_mapped/);
+  hold(store,{capability:'other-cap'});
+  assert.equal(store.status().allocator_holds.find(h=>h.capability==='other-cap').state,'active','a hold on the worker realm is enforced');
 });
 
 test('only the issuer under the same authority clears a hold; maintenance never expires it early',t=>{
@@ -70,6 +81,68 @@ test('an unknown-provenance hold suppresses exchange only, and status lists hold
   const status=store.status();
   assert.equal(status.allocator_holds.length,1);
   assert.equal(status.clock.state,'trusted');
+});
+
+// The finish exchange is a bridge-run claim on the "handoff" path (src/server.mjs runHandoff). A real bridge over HTTP: a worker with
+// finish_handoff finishes a job while an unknown-provenance hold covers its route; the queued job must not be handed to it.
+async function bridge(t) {
+  const home=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-server-'));
+  const env=fixtureEnv(home,{DOT_BRIDGE_PORT:'0',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_RESUME_IDLE_MS:'0'});
+  delete env.DALAN_LEGACY_PROFILE;
+  env.DALAN_WORKERS_FILE=path.join(home,'workers.json');
+  fs.writeFileSync(env.DALAN_WORKERS_FILE,JSON.stringify({workers:{[worker]:{unmediated_effects:false,finish_handoff:{wait_ms:0},
+    connections:[{issuer:'https://issuer.test',subject,client_id:'fixture'}]}},default_execution:'none'}),{mode:0o600});
+  const server=spawn(process.execPath,['src/server.mjs'],{cwd:path.resolve(import.meta.dirname,'..'),env,detached:true,stdio:['ignore','pipe','pipe']});
+  const stopped=new Promise(resolve=>server.once('exit',resolve));
+  t.after(async()=>{
+    try{process.kill(-server.pid,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}
+    await stopped;rmSync(home,{recursive:true,force:true});
+  });
+  let out='',errors='',port;
+  server.stdout.on('data',b=>{out+=b;port??=Number(/^MCP listening on [^\r\n]+:(\d+)\r?\n/m.exec(out)?.[1])||undefined;});
+  server.stderr.on('data',b=>{errors+=b;});
+  for(const deadline=Date.now()+15_000;!port&&server.exitCode===null&&Date.now()<deadline;) await new Promise(r=>setTimeout(r,25));
+  assert.ok(port,`bridge did not start: ${errors}`);
+  const read=name=>fs.readFileSync(path.join(home,'.config/dalan',name),'utf8');
+  const secret=read('env').match(/^BRIDGE_PATH_SECRET=(.+)$/m)[1],operator={'x-operator-key':read('operator.key').trim()};
+  const socketPath=adminSocketPath(defaultPath(home,'.local/share/dot-bridge'));
+  const admin=(route,body,headers={})=>new Promise((resolve,reject)=>{
+    const q=http.request({socketPath,path:route,method:'POST',headers:{'content-type':'application/json',...headers}},r=>{
+      let b='';r.on('data',x=>{b+=x;});r.on('end',()=>resolve({status:r.statusCode,body:b?JSON.parse(b):null}));});
+    q.on('error',reject);q.end(JSON.stringify(body));
+  });
+  let id=0;
+  const ok=async(name,args={})=>{
+    const r=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:++id,method:'tools/call',params:{name,arguments:args}})});
+    const {result}=await r.json();
+    assert.equal(result.isError,false,JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  };
+  const submit=async request_id=>{
+    const r=await admin('/submit',{delivery:'none',owner_token:'synthetic-owner-capability',consumer:'owner-digest',
+      assignment:{schema_version:1,request_id,brief:`Hold fixture ${request_id}`,inputs:[],expected_output:'One line',execution_scope:'read-only'}});
+    assert.equal(r.status,200,JSON.stringify(r.body));
+  };
+  const finish=job=>ok('finish',{request_id:job.request_id,claim_id:job.claim_id,outcome:'completed',summary:'done',result:'done'});
+  return {admin,operator,ok,submit,finish};
+}
+
+test('an unknown-provenance hold stops the finish exchange on a real bridge; an ordinary claim still passes',async t=>{
+  const b=await bridge(t);
+  for(const id of ['hold-job-1','hold-job-2','hold-job-3']) await b.submit(id);
+  const first=await b.ok('claim',{request_id:'hold-job-1',claimant:'fixture-worker'});
+  // Control: with no hold, the finish exchange hands over the next queued job.
+  const handed=await b.finish(first);
+  assert.equal(handed.next_job?.request_id,'hold-job-2',JSON.stringify(handed));
+  const recorded=await b.admin('/allocator-holds',{pool:worker,realm:worker,capability:'none',issuer:'provider-observer',authority:'auth-1',
+    until:new Date(Date.now()+300_000).toISOString(),provenance:'unknown'},b.operator);
+  assert.equal(recorded.status,200,JSON.stringify(recorded.body));
+  const reply=await b.finish(handed.next_job);
+  assert.equal(reply.next_job,undefined,`an unknown hold must suppress the finish exchange: ${JSON.stringify(reply)}`);
+  assert.notEqual(reply.finish_exchange?.disposition,'granted');
+  assert.deepEqual((await b.ok('list_pending')).assignments.map(x=>x.request_id),['hold-job-3'],'the queued job stays queued');
+  assert.equal((await b.ok('claim',{request_id:'hold-job-3',claimant:'fixture-worker'})).request_id,'hold-job-3','an ordinary claim is not suppressed');
 });
 
 // Trusted time is the W4 authority clock: the settlement drain arms it and every W1 gate reads the same instance.
