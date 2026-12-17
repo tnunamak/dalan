@@ -1430,7 +1430,9 @@ function completedReplay(s, text, recovery) {
 const cancellationRetries = new Map();
 // A transient failure to read the saved state backs off and tries again; only a settled state ends the retries (R-210).
 const MAX_WITHDRAWAL_STATE_FAILURES = 8;
-function retryWithdrawal(s, rid, failures = 0) {
+// Waiting (grace not yet elapsed, or a turn still running) backs off on its own counter: a reschedule neither resets the
+// delay to 500 ms nor spends the bounded error budget above, so a long turn is polled at most every 8 s (lb91-018).
+function retryWithdrawal(s, rid, failures = 0, waits = 0) {
   // Key by session and rid: a pending retry for an earlier rid must not suppress
   // (and thereby lose) the retry for a later rid in the same session.
   const key=JSON.stringify([s.id,rid]);
@@ -1441,8 +1443,8 @@ function retryWithdrawal(s, rid, failures = 0) {
       const pending=readSession(s.id)?.pending;
       const intent=readJsonPrivate(cancellationFile(s.id));
       if(pending?.rid !== rid || (!pending.cancel_requested && intent?.rid !== rid)) return;
-      if(intent?.not_before && Date.now()<intent.not_before) {retryWithdrawal(s,rid,failures);return;}
-      if(s.ctl) { retryWithdrawal(s,rid,failures); return; }
+      if(intent?.not_before && Date.now()<intent.not_before) {retryWithdrawal(s,rid,failures,waits+1);return;}
+      if(s.ctl) { retryWithdrawal(s,rid,failures,waits+1); return; }
       await cancelYieldedSession(s,rid);
       const remaining=readSession(s.id)?.pending;
       if(remaining?.rid===rid && (remaining.cancel_requested || readJsonPrivate(cancellationFile(s.id))?.rid===rid)) {
@@ -1462,9 +1464,9 @@ function retryWithdrawal(s, rid, failures = 0) {
         return;
       }
       log(`background withdrawal of ${rid} will retry after: ${error.message}`);
-      retryWithdrawal(s, rid, failures + 1);
+      retryWithdrawal(s, rid, failures + 1, waits);
     }
-  }, Math.min(500 * 2 ** failures, 8000));
+  }, Math.min(500 * 2 ** Math.max(failures, waits), 8000));
   timer.unref(); cancellationRetries.set(key,timer);
 }
 async function cancelYieldedSession(s, rid) {

@@ -63,7 +63,7 @@
       "observed": "not_tested",
       "required": false,
       "evidence_refs": [
-        "bin/dot-acp-agent.mjs:1442#c04d1fa52ccb",
+        "bin/dot-acp-agent.mjs:1444#c04d1fa52ccb",
         "scripts/acp-e2e.mjs"
       ]
     },
