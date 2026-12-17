@@ -136,6 +136,24 @@ try {
     writer.close();
   }
 
+  // 5b. A reclaimed job counts once, under its latest claim's worker (M-124): one cli job, two claims.
+  {
+    const { routeShareReport } = await import('../src/requester-route.mjs');
+    const mem = new DatabaseSync(':memory:');
+    mem.exec('CREATE TABLE assignments (request_id TEXT, requester_route TEXT, target_worker TEXT, delivery_adapter TEXT, created_at TEXT); CREATE TABLE claims (request_id TEXT, worker TEXT, epoch INTEGER);');
+    mem.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)').run('req_reclaimed', 'cli', 'target', 'none', '2026-01-01T00:00:00Z');
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_reclaimed', 'worker-a', 1);
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_reclaimed', 'worker-b', 2);
+    const reclaimed = routeShareReport(mem, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+    assert.equal(reclaimed.total, 1, 'a reclaimed job must count once');
+    assert.deepEqual(reclaimed.by_route, { cli: 1 });
+    assert.equal(reclaimed.buckets.length, 1);
+    assert.equal(reclaimed.buckets[0].worker, 'worker-b', 'the latest claim serves the job');
+    assert.equal(reclaimed.buckets[0].served, true);
+    assert.equal(reclaimed.buckets[0].jobs, 1);
+    mem.close();
+  }
+
   // 6. The report.
   const metrics = JSON.parse(await dalan(['metrics', '--json']));
   const share = metrics.route_share;
