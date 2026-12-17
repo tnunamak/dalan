@@ -83,8 +83,14 @@ function mavenModulePoms(dir) {
 function node(dir) {
   const spec = isFile(dir, 'package.json') ? detectFromFiles(dir, 'default') : null;
   if (!spec || !/^(?:\/runtime\/node|npm|pnpm|yarn)$/.test(spec.argv[0])) return null;
-  return { ...result('node', spec.argv, null, present(dir, ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock']),
-    'dependencies come from the existing npm or pnpm preparer'), install_argv: spec.install_argv };
+  // install_argv is retained only so checks-enable can refuse layouts with no preparer (yarn, lockless npm);
+  // the note must not claim those dependencies are prepared.
+  const prepared = !spec.install_argv || spec.install_argv.includes('ci') || spec.install_argv[0] === 'pnpm';
+  const note = !spec.install_argv ? 'no dependencies to prepare'
+    : prepared ? 'dependencies come from the existing npm or pnpm preparer'
+    : spec.argv[0] === 'yarn' ? 'yarn dependencies are not prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup'
+    : 'no package-lock.json, so npm dependencies are not pinned or prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup';
+  return { ...result('node', spec.argv, null, present(dir, ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock']), note), install_argv: spec.install_argv };
 }
 
 function python(dir) {
@@ -95,7 +101,8 @@ function python(dir) {
   if (!hasProject && !reqs.length) return null;
   const pyproject = text(dir, 'pyproject.toml');
   const installable = isFile(dir, 'setup.py') || /^\s*\[(?:project|build-system)\]/m.test(pyproject);
-  const wanted = ['requirements.txt', 'requirements-dev.txt', 'requirements-test.txt'].filter(n => reqs.includes(n));
+  const preferred = ['requirements.txt', 'requirements-dev.txt', 'requirements-test.txt'].filter(n => reqs.includes(n));
+  const wanted = preferred.length ? preferred : reqs.slice(0, MAX_INPUTS - 4);
   const pip = ['/cache/venv/bin/pip install', ...wanted.map(n => `-r ${n}`)].join(' ');
   const steps = ['python3 -m venv /cache/venv', ...(wanted.length ? [pip] : []), ...(installable ? ['/cache/venv/bin/pip install -e .'] : []),
     ...(!wanted.length && !installable ? ['/cache/venv/bin/pip install pytest'] : [])];
@@ -106,31 +113,38 @@ function python(dir) {
 
 function cargo(dir) {
   if (!isFile(dir, 'Cargo.toml')) return null;
-  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(isFile(dir, 'Cargo.lock') ? ['--locked'] : [])],
-    ['Cargo.toml', ...cargoMemberManifests(dir), ...present(dir, ['Cargo.lock'])], null);
+  const locked = isFile(dir, 'Cargo.lock');
+  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(locked ? ['--locked'] : [])],
+    ['Cargo.toml', ...cargoMemberManifests(dir), ...present(dir, ['Cargo.lock'])],
+    locked ? null : 'no Cargo.lock, so cargo fetch is not pinned to exact crate versions; commit Cargo.lock to pin them');
 }
 
 const golang = dir => isFile(dir, 'go.mod') ? result('go', ['go', 'test', './...'], null, present(dir, ['go.mod', 'go.sum']), 'the existing Go preparer downloads modules') : null;
-const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], mavenModulePoms(dir), null) : null;
+const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], mavenModulePoms(dir),
+  'setup downloads dependencies and plugins over the network; versions not pinned in the pom files may change between setups, after which the check runs offline') : null;
 
 function gradle(dir) {
   if (!(isFile(dir, 'build.gradle') || isFile(dir, 'build.gradle.kts')) || !isFile(dir, 'gradlew')) return null;
   return result('gradle', ['./gradlew', '--no-daemon', '--offline', 'test'], ['./gradlew', '--no-daemon', 'dependencies'],
-    present(dir, ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.lockfile']), null);
+    present(dir, ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.lockfile']),
+    isFile(dir, 'gradle.lockfile') ? null : 'no gradle.lockfile, so setup dependency resolution is not pinned to exact versions; enable dependency locking to pin them');
 }
 
 function bundler(dir) {
   if (!isFile(dir, 'Gemfile.lock')) return null;
   const rake = /Rake::TestTask|^\s*task\s*[(]?\s*(?::test\b|['"]test['"])|^\s*task\s+default\b.*\btest\b/m.test(text(dir, 'Rakefile'));
   const argv = rake ? ['bundle', 'exec', 'rake', 'test'] : isDir(dir, 'spec') ? ['bundle', 'exec', 'rspec'] : null;
-  return argv ? result('ruby', argv, ['bundle', 'install'], present(dir, ['Gemfile', 'Gemfile.lock']), null) : null;
+  return argv ? result('ruby', argv, ['bundle', 'install'], present(dir, ['Gemfile', 'Gemfile.lock']),
+    'setup runs bundle install over the network against Gemfile.lock; gems or platforms not pinned there may change between setups') : null;
 }
 
 function dotnet(dir) {
   const projects = rootFiles(dir).filter(n => /\.(?:sln|csproj)$/.test(n) && isFile(dir, n)).sort();
   if (!projects.length) return null;
   return result('dotnet', ['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'],
-    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])].slice(0, 16), null);
+    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])].slice(0, 16),
+    isFile(dir, 'packages.lock.json') ? 'setup restores over the network from packages.lock.json; the check itself runs with --no-restore'
+      : 'no packages.lock.json, so dotnet restore is not pinned to exact package versions; enable RestorePackagesWithLockFile to pin them');
 }
 
 const make = dir => /^test:/m.test(text(dir, 'Makefile')) ? result('make', ['make', 'test'], null, ['Makefile'], null) : null;
