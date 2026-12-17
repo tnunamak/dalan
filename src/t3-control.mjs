@@ -30,9 +30,18 @@ function idsFrom(value) {
     addUnique(ids.runIds,item.activeRun?.runId ?? item.latestRun?.runId);
   }
   for (const item of value?.projects ?? []) addUnique(ids.projectIds,item.id);
-  for (const item of thread?.turns ?? []) {
-    addUnique(ids.runIds,item.runId);
-    addUnique(ids.messageIds,item.finalMessageId);
+  // The CLI returns thread.messages ({messageId, runId}), never thread.turns;
+  // a wait's partial read nests the same shape under partial.thread.
+  for (const t of [thread, value?.partial?.thread]) {
+    if (!t) continue;
+    addUnique(ids.threadIds,t.id);
+    addUnique(ids.projectIds,t.projectId);
+    addUnique(ids.runIds,t.activeRun?.runId ?? t.latestRun?.runId);
+    for (const item of t.queue ?? []) addUnique(ids.runIds,item.runId);
+    for (const item of t.messages ?? []) {
+      addUnique(ids.runIds,item.runId);
+      addUnique(ids.messageIds,item.messageId);
+    }
   }
   return Object.fromEntries(Object.entries(ids).filter(([,items])=>items.length));
 }
@@ -97,12 +106,21 @@ export async function runT3Tool(name, a, context = {}) {
       return withIds(await callT3(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
     case 't3_thread_wait': {
       const timeout=seconds(a.timeoutMs);
+      // Reserve part of the caller's budget for CLI session setup before the
+      // inner wait starts and for the partial read after it times out, so the
+      // outer kill cannot fire before THREAD_WAIT_TIMEOUT and the fallback
+      // read gets a realistic budget (a plain read defaults to 15 s in callT3,
+      // and session setup alone can exceed the old 5 s).
+      const inner=timeout>30?timeout-25:Math.max(1,Math.ceil(timeout/2));
       try {
-        return withIds(await callT3(waitArgs({thread:a.threadId,timeout,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
+        return withIds(await callT3(waitArgs({thread:a.threadId,timeout:inner,detail:a.detail??'answers',max_chars:a.maxChars??12000}),'',{timeoutMs:timeout*1000}));
       } catch(error) {
-        if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !error.message.startsWith('T3 command timeout after ')) throw error;
-        const partial=await callT3(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:5000});
-        return withIds({still_running:true,timeout_seconds:timeout,partial,error:error.message});
+        if(error.t3ErrorCode!=='THREAD_WAIT_TIMEOUT' && !(error.message??'').startsWith('T3 command timeout after ')) throw error;
+        let partial=null, partialError=null;
+        try {
+          partial=await callT3(readArgs({thread:a.threadId,detail:a.detail??'answers',turns:1,max_chars:a.maxChars??12000}),'',{timeoutMs:20000});
+        } catch(readError) { partialError=readError.message??String(readError); }
+        return withIds({still_running:true,timeout_seconds:timeout,partial,...(partialError?{partial_error:partialError}:{}),error:error.message});
       }
     }
     case 't3_thread_set':
