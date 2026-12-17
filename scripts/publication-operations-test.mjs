@@ -552,8 +552,12 @@ test('M-024 a row left at a sent or seen stage with no claim still gets its one 
     clock.t += 1000;
     assert.equal(store.sweepPublications(), 2, 'the two unread stages end indeterminate');
     assert.deepEqual(ids.map(id => terminalOf(id).terminal), ['publication_indeterminate', 'published', 'publication_indeterminate', 'published']);
-    assert.deepEqual(JSON.parse(terminalOf(sent.op.op_id).terminal_detail), { stage: 'branch', target: sent.op.branch_ref, prior_effect: 'none', fence: 'retained' });
-    assert.deepEqual(JSON.parse(terminalOf(draft.op.op_id).terminal_detail), { stage: 'draft', target: draft.op.branch_ref, prior_effect: 'branch_observed', fence: 'retained' });
+    // R-010: the sweep records the dispatched stage it came from, so prior_effect names the effect actually sent,
+    // not the stale prior_stage ('none' for the branch, 'branch_observed' for the draft).
+    assert.deepEqual(JSON.parse(terminalOf(sent.op.op_id).terminal_detail), { stage: 'branch', target: sent.op.branch_ref, prior_effect: 'branch_sent', fence: 'retained' });
+    assert.deepEqual(JSON.parse(terminalOf(draft.op.op_id).terminal_detail), { stage: 'draft', target: draft.op.branch_ref, prior_effect: 'draft_sent', fence: 'retained' });
+    assert.equal(store.publication.show(sent.op.op_id).prior_effect, 'branch_sent');
+    assert.equal(store.publication.show(draft.op.op_id).prior_effect, 'draft_sent');
     assert.equal(JSON.parse(terminalOf(full.op.op_id).terminal_detail).stage, 'observed_draft');
     assert.equal(store.sweepPublications(), 0, 'ends once');
     // The indeterminate draft is the owner's to resolve, as any other uncertain stage, so a later selection is not blocked for ever.

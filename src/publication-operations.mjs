@@ -133,7 +133,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         setTerminal(op, 'published', { stage: op.stage, bound: 'reconcile_deadline', ...(op.stage === 'observed_branch' && wanted === 'draft' ? { draft: 'not_created' } : {}) });
       } else {
         const pending = op.stage.endsWith('_draft') ? 'draft' : 'branch';
-        db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=? WHERE op_id=?").run(pending, op.op_id);
+        db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',prior_stage=?,uncertain_stage=? WHERE op_id=?").run(op.stage, pending, op.op_id);
         appendObservation(op, 'dispatch_uncertain', pending, { reason: 'reconcile_deadline', was: op.stage });
       }
       op = get(op.op_id);
