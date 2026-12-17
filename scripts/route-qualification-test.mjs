@@ -445,11 +445,16 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
   const run = spawnSync(process.execPath, ['scripts/live-trial/route-wave.mjs', '--dry-run', '--out', out],
     {cwd: root, encoding: 'utf8', timeout: 900_000, maxBuffer: 16 * 1024 * 1024});
   assert.equal(run.status, 0, run.stdout + run.stderr);
-  assert.match(run.stdout, /no route qualified/);
+  assert.match(run.stdout, /no route qualified by it/);
   const written = loadRouteRecords(new URL(`file://${out}/`));
   assert.deepEqual(written.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
   for (const r of written) {
     assert(validate(r), JSON.stringify(validate.errors));
+    if (LIVE_QUALIFIED.includes(r.route.route_id)) { // a live-qualified record is left as committed, with no fixture receipt
+      assert.deepEqual(r, byId(committedRecords, r.route.route_id));
+      assert(r.receipts.every(x => x.outcome_kind === 'live'));
+      continue;
+    }
     const reserved = Boolean(RESERVED_ROUTES[r.route.route_id]); // no fixture or live run is made for a reserved caller (Codex, hosts)
     assert.equal(r.route.outcomes.fixture, reserved ? 'not_run' : 'passed');
     assert.equal(r.route.outcomes.live, 'not_run');

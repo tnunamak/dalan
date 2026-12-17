@@ -242,10 +242,12 @@ function runFixtures(dir) {
 }
 
 export function dryRun({records = loadRouteRecords(), evidences, outDir}) {
+  // A route a live wave already qualified keeps its record as committed: fixture receipts never merge with live ones.
+  const live = new Set(records.filter(r => qualificationDecision(r).qualified).map(r => r.route.route_id));
   const receipts = fixtureReceipts(records, evidences);
-  const settled = records.map(r => settle(mergeReceipts(r, receipts.get(r.route.route_id))));
+  const settled = records.map(r => live.has(r.route.route_id) ? r : settle(mergeReceipts(r, receipts.get(r.route.route_id))));
   const decisions = settled.map(r => ({route: r.route.route_id, ...qualificationDecision(r)}));
-  const credited = decisions.filter(d => d.qualified);
+  const credited = decisions.filter(d => d.qualified && !live.has(d.route));
   assert.equal(credited.length, 0, `fixture evidence qualified ${credited.map(d => d.route)}`);
   if (outDir) write(outDir, settled);
   return {records: settled, decisions};
@@ -298,7 +300,7 @@ if (import.meta.url === new URL(process.argv[1], 'file:').href) {
     const given = list('--evidence');
     const evidences = given.length ? given.map(f => JSON.parse(fs.readFileSync(f, 'utf8'))) : runFixtures(path.join(outDir, 'evidence'));
     show(dryRun({evidences, outDir}), outDir);
-    console.log('dry run: fixture evidence recorded; no route qualified. The live wave is still owed.');
+    console.log('dry run: fixture evidence recorded; no route qualified by it. Routes without a live wave still owe one.');
   } else if (arg('--ingest')) {
     const dbFile = arg('--db');
     if (!dbFile) { console.error('--ingest needs --db BRIDGE_DB (read only)'); process.exit(2); }
