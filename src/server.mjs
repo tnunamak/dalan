@@ -1348,11 +1348,11 @@ function sweepStaleLeases(options) {
   if(capped.length) log({kind:'claims_run_cap_ended',count:capped.length,request_ids:capped});
   return ids;
 }
-// A job the bridge ended as lease_expired_repeatedly gets what a worker's own finish gets: its waiter is told, its verification
-// obligation is settled as not run, and its checkout is removed. Called after the transaction that wrote the report commits.
-store.onRepeatedExpiry=(requestId,receiptId)=>{
+// A job the bridge ended itself gets what a worker's own finish gets: its waiter is told, its verification
+// obligation is settled as not run for that job's own reason, and its checkout is removed. Called after commit.
+store.onSystemTerminal=(requestId,receiptId,reason='lease_expired_repeatedly')=>{
   try {
-    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,'verification_lease_expired_repeatedly',store.stamp()));
+    store.transaction(()=>settleVerificationWithoutRun(store.db,requestId,receiptId,`verification_${reason}`,store.stamp()));
     cleanupFinishedWorkspace(requestId);
     deliverSettledResult(requestId);
   } catch(error) { log({kind:'lease_expired_repeatedly_followup_failed',request_id:requestId,reason:error.message}); }

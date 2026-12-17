@@ -128,7 +128,7 @@ export function endParkedJobInTransaction(store, park, reason, state) {
   continuingEvent(db, id, 'blocked', at, claim, reason);
   const a = db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
   if (a?.status === 'queued' || a?.status === 'claimed') store.systemTerminalReportInTransaction(id, claim, 'blocked', REASONS[reason],
-    `${REASONS[reason]}. Question ${park.question_id} was asked in epoch ${park.epoch}.${state === 'no_successor' ? ' The accepted answer is kept on the question.' : ''}`);
+    `${REASONS[reason]}. Question ${park.question_id} was asked in epoch ${park.epoch}.${state === 'no_successor' ? ' The accepted answer is kept on the question.' : ''}`, reason);
 }
 
 // A finish or cancel supersedes any parked question: it is retired and its deadline obligation settled.

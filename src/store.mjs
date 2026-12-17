@@ -3984,7 +3984,7 @@ export class Store {
   }
   // Ends the job as a report from the bridge, through the same tables and delivery as a worker's finish: a report row, a
   // completed lifecycle event, the result notification and the delegated result.
-  systemTerminalReportInTransaction(id,old,outcome,summary,result) {
+  systemTerminalReportInTransaction(id,old,outcome,summary,result,reason='lease_expired_repeatedly') {
     if(!this.db.isTransaction) throw new Error('a bridge report requires a transaction');
     const worker=old.worker??this.db.prepare('SELECT worker FROM claims WHERE request_id=?').get(id)?.worker??'unknown';
     const a=this.db.prepare("SELECT json_extract(payload,'$.execution_scope') execution_scope FROM assignments WHERE request_id=?").get(id);
@@ -3999,7 +3999,7 @@ export class Store {
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at,outcome,reason:null,implementation:a?.execution_scope==='implementation',evidence:null,sealedCandidate:null,materializedCandidate:null});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId:old.claim_id,epoch:old.epoch,notificationId,at,candidate:null});
     // The server finishes what a worker's own finish would: wake a waiter, settle the verification obligation, remove the checkout.
-    this.afterCommit(()=>this.onRepeatedExpiry?.(id,receipt));
+    this.afterCommit(()=>{ if(this.onSystemTerminal) this.onSystemTerminal(id,receipt,reason); else this.onRepeatedExpiry?.(id,receipt,reason); });
     return receipt;
   }
   // Work-only lease renewal (R-19): the newest WORK on the claim (claim time, last successful work call, or changed substantive

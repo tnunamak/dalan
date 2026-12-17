@@ -241,3 +241,20 @@ test('the cap of two clarifications counts the whole chain', () => {
   ask(store, 'cnt', c, 'q1');
   assert.equal(clarificationsUsed(store.db, 'cnt'), 1);
 });
+
+test('M-249: a question-park terminal report passes its own reason to onSystemTerminal', () => {
+  const { store, clock } = open();
+  const seen = [];
+  store.onSystemTerminal = (id, receipt, reason) => seen.push({ id, receipt, reason });
+  submit(store, 'reason1');
+  const c = claim(store, 'reason1');
+  ask(store, 'reason1', c, 'q1');
+  store.releaseWorkerClaim('reason1', c.claim_id, c.epoch);
+  clock.t += QUESTION_PARK_MAX_MS + HOUR;
+  store.settlement.drain();
+  assert.equal(report(store, 'reason1').outcome, 'blocked');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].id, 'reason1');
+  assert.match(seen[0].receipt, /^report_/);
+  assert.equal(seen[0].reason, 'question_unanswered');
+});
