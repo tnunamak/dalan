@@ -7,7 +7,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
-import {parseDelivery} from '../src/destinations/index.mjs';
+import {parseDelivery,routeQualification} from '../src/destinations/index.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 
 const handle='sg_'+'b'.repeat(43), owner='fixture-owner-token', worker='dot', route='resume:claude:595cb45e-a67f-4ec0-8c62-727ae9870028';
@@ -92,4 +92,17 @@ test('(P1-3) return_to refuses a session id that starts with a dash',async()=>{
   const bad=await handleFrame({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'dalan_submit',arguments:{brief:'x',return_to:'resume:claude:--dangerously-skip-permissions'}}},{});
   assert.ok(bad.result?.isError||bad.error,JSON.stringify(bad).slice(0,300));
   assert.match(JSON.stringify(bad),/return_to/);
+});
+test('M-241 resume reads back a turn only when the W2 host receipt is live',()=>{
+  const legacy=routeQualification('resume');
+  assert.deepEqual([legacy.readback,legacy.notification_only],['transport',true]);
+  assert.match(legacy.summary,/notification only/);
+  for(const evidence of [{host_receipt_live:true},
+    {db:{prepare:sql=>{ assert.match(sql,/w2_host_receipts/); return {get:()=>({one:1})}; }}}]) {
+    const live=routeQualification('resume',evidence);
+    assert.deepEqual([live.readback,live.notification_only],['turn',false]);
+    assert.match(live.summary,/turn readback/);
+  }
+  const noReceipt=routeQualification('resume',{db:{prepare:()=>({get:()=>undefined})}});
+  assert.deepEqual([noReceipt.readback,noReceipt.notification_only],['transport',true]);
 });

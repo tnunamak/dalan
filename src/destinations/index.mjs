@@ -41,8 +41,13 @@ const routeSummary={none:'inbox only: the result waits in your inbox, nothing is
 // proven on the serving release the caller names in `evidence` ({serving_release_id, db, records, workers}), listing only the owner's configured workers; otherwise it stays the visible
 // compatibility route, with each pairing's state listed.
 const qualificationRecord=(name,adapter,evidence)=>{
+  // A route whose proof depends on live evidence (the W2 resume host receipt) declares it through
+  // `readbackFor(evidence)`; without that evidence it keeps its static, lesser readback, so a legacy
+  // compatibility route is never silently upgraded to turn proof (v3:455,486).
+  let readback=adapter.readback;
+  try { const live=adapter.readbackFor?.(evidence); if(ROUTE_READBACKS.includes(live)) readback=live; } catch { /* keep static readback */ }
   const result={name,form:adapter.form??`${name}:<address>`,qualification:adapter.qualification,
-    readback:adapter.readback,notification_only:adapter.readback!=='turn',summary:routeSummary[adapter.readback]};
+    readback,notification_only:readback!=='turn',summary:routeSummary[readback]};
   if(!adapter.pairings) return result;
   const pairings=adapter.pairings(evidence);
   return {...result,qualification:pairings.length>0&&pairings.every(pair=>pair.decision==='qualified')?'qualified':'compatibility',pairings};
@@ -93,6 +98,16 @@ export function parseResumeAddress(address) {
 
 registerDestination('resume',{
   version:'1', qualification:'compatibility', readback:'transport',form:'resume:<harness>:<session-id>',
+  // The legacy resume runner only proves the message was sent. The W2 host receipt
+  // (src/w2-host-receipt.mjs) verifies a signed turn_started for the exact effect, so once that
+  // receipt is live -- the caller says so, or the bridge db it names already holds a verified
+  // turn_started receipt -- this route reads back a turn, not merely a notification (M-241).
+  readbackFor:evidence=>{
+    if(evidence?.host_receipt_live===true||evidence?.hostReceiptLive===true) return 'turn';
+    try {
+      return evidence?.db?.prepare("SELECT 1 AS one FROM w2_host_receipts WHERE stage='turn_started' LIMIT 1").get()?'turn':'transport';
+    } catch { return 'transport'; }
+  },
   // Store routes use the bare mode for loading and retain the complete address as thread_id.
   routes:(value,address)=>value==='resume'||!!parseResumeAddress(typeof value==='string'?address:value?.address),
   parse:parseResumeAddress,
