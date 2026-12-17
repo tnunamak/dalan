@@ -78,7 +78,14 @@ export function destinationDeniedEvent(tool, worker, callId) {
   return {kind:'t3_destination_denied',tool,worker,call_id:callId,reason:'no_live_destination_grant'};
 }
 
-export async function runT3Tool(name, a) {
+// Scope a caller's idempotency key to the calling worker/subject (and claim when a caller supplies one) so
+// two workers using the same key cannot collide; the CLI then derives command/message ids from the scoped key.
+export function scopedIdempotencyKey(key, context = {}) {
+  if (key === undefined || key === null || key === '') return undefined;
+  return JSON.stringify(['t3_thread_send', context.worker ?? '', context.subject ?? '', context.claimId ?? context.claim_id ?? '', String(key)]);
+}
+
+export async function runT3Tool(name, a, context = {}) {
   switch(name) {
     case 't3_thread_list':
       return withIds(compactThreadList(await callT3(listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}))));
@@ -87,7 +94,7 @@ export async function runT3Tool(name, a) {
     case 't3_thread_create':
       return withIds(await callT3(createArgs({cwd:await cwdForProject(a),workspace_mode:a.workspaceMode,project_policy:a.projectPolicy,open:a.open,provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,env_mode:a.environmentMode,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wait:false,detail:'answers',max_chars:4000}),a.prompt));
     case 't3_thread_send':
-      return withIds(await callT3(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000}),a.message));
+      return withIds(await callT3(threadSendArgs({thread:a.threadId,if_busy:a.mode??'queue',provider:a.provider,model:a.model,speed_mode:a.speedMode,thinking_effort:a.thinkingEffort,permission:a.permission,interaction_mode:a.interactionMode,options:a.options,wake_settled:a.wakeSettled,wait:false,detail:'answers',max_chars:4000,idempotency_key:scopedIdempotencyKey(a.idempotency_key,context)}),a.message));
     case 't3_thread_wait': {
       const timeout=seconds(a.timeoutMs);
       try {

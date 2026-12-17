@@ -12,6 +12,8 @@ import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { threadSendArgs } from './t3.mjs';
+import { scopedIdempotencyKey } from './t3-control.mjs';
 
 const cli = new URL('./t3-cli.mjs', import.meta.url).pathname;
 const version = 'fixture-ids-1.0.0', token = 'fixture-ids-token', ticket = 'fixture-ids-ticket';
@@ -161,4 +163,22 @@ test('threads wait refuses a timeout that is not a positive whole number', async
   // A valid timeout still bounds the wait on a busy thread.
   const bounded = await t3cli(['threads', 'wait', '--thread', busy, '--timeout', '1'], '', 10000);
   assert.equal(bounded.body?.error?.code, 'THREAD_WAIT_TIMEOUT');
+});
+
+test('worker-tool idempotency_key: same scoped key gives same ids, different key or worker differs', async () => {
+  const flag = (key, worker) => {
+    const args = threadSendArgs({ thread: idle, idempotency_key: scopedIdempotencyKey(key, { worker, subject: 'owner' }) });
+    const i = args.indexOf('--idempotency-key');
+    assert.notEqual(i, -1, 'threadSendArgs forwards the scoped key');
+    return ['--idempotency-key', args[i + 1]];
+  };
+  const first = await send(idle, 'worker retry text', flag('retry-1', 'muse'));
+  const again = await send(idle, 'worker retry text', flag('retry-1', 'muse'));
+  const otherKey = await send(idle, 'worker retry text', flag('retry-2', 'muse'));
+  const otherWorker = await send(idle, 'worker retry text', flag('retry-1', 'dot'));
+  assert.equal(again.commandId, first.commandId);
+  assert.equal(again.messageId, first.messageId);
+  assert.notEqual(otherKey.commandId, first.commandId);
+  assert.notEqual(otherWorker.commandId, first.commandId);
+  assert.equal(threadSendArgs({ thread: idle }).includes('--idempotency-key'), false, 'no key keeps prior behaviour');
 });

@@ -942,7 +942,7 @@ const tools = [
   { name:'t3_thread_list',description:'List T3 threads across projects or filter by project/cwd and status.',inputSchema:schema({projectId:threadId,cwd:short,workspaceMode:short,status:{type:'string',enum:['active','settled','all']}}) },
   { name:'t3_thread_read',description:'Read a bounded T3 thread transcript.',inputSchema:schema({threadId,detail:{type:'string',enum:['answers','messages','full']},turns:{type:'integer',minimum:1,maximum:100},firstTurn:bool,maxChars:{type:'integer',minimum:1,maximum:20000}},['threadId']) },
   { name:'t3_thread_create',description:'Create a T3 thread in any project or directory and start its first turn.',inputSchema:schema({projectId:threadId,cwd:short,prompt:message,workspaceMode:short,projectPolicy:short,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,environmentMode:short,speedMode:short,open:short,options:optionsArray},['prompt']) },
-  { name:'t3_thread_send',description:'Send to any T3 thread, including settled threads when wakeSettled is true.',inputSchema:schema({threadId,message,mode:{type:'string',enum:['refuse','queue','steer','restart']},wakeSettled:bool,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray},['threadId','message']) },
+  { name:'t3_thread_send',description:'Send to any T3 thread, including settled threads when wakeSettled is true.',inputSchema:schema({threadId,message,mode:{type:'string',enum:['refuse','queue','steer','restart']},wakeSettled:bool,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray,idempotency_key:keyField},['threadId','message']) },
   { name:'t3_thread_wait',description:catalogProfile==='legacy-v46'?'Wait at most 120 seconds for a T3 turn; returns partial state on timeout.':'Wait at most 90 seconds for a T3 turn; returns partial state on timeout.',inputSchema:schema({threadId,timeoutMs:{type:'integer',minimum:1,maximum:maxT3WaitMs},detail:{type:'string',enum:['answers','messages','full']},maxChars:{type:'integer',minimum:1,maximum:20000}},['threadId']) },
   { name:'t3_thread_set',description:'Change a T3 thread provider, model, effort, permission, or mode.',inputSchema:schema({threadId,provider:short,model:short,thinkingEffort:short,permission:short,interactionMode:short,speedMode:short,options:optionsArray},['threadId']) },
   { name:'notify_owner',description:'Send a short notification to the owner through the configured ntfy alert path.',inputSchema:schema({text:{type:'string',maxLength:1000}},['text']) },
@@ -2152,7 +2152,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           result=control.compactThreadList({...data,threads:(data.threads??[]).filter(t=>threads.has(t.id))});
           result._audit_ids={threadIds:result.threads.map(t=>t.id),projectIds:result.projects.map(p=>p.id)};
         } else {
-          result=await control.runT3Tool(name,t3Arguments);
+          result=await control.runT3Tool(name,t3Arguments,{worker:principal.worker,subject:principal.subject});
           // Wait/read results require current authority. Writes linearize at dispatch:
           // revocation afterward cannot turn a successful effect into a denied receipt.
           if(t3ReadTools.has(name)) authorize();

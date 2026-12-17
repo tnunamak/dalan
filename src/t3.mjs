@@ -188,7 +188,7 @@ export function createArgs({ cwd, workspace_mode, project_policy, open, provider
   return args;
 }
 
-export function threadSendArgs({ thread, if_busy, provider, model, speed_mode, thinking_effort, permission, interaction_mode, options, wake_settled, wait, timeout, detail, max_chars } = {}) {
+export function threadSendArgs({ thread, if_busy, provider, model, speed_mode, thinking_effort, permission, interaction_mode, options, wake_settled, wait, timeout, detail, max_chars, idempotency_key } = {}) {
   const args = ['threads','send','--thread',thread,'--stdin'];
   add(args,'--if-busy',if_busy);
   add(args,'--provider',provider);
@@ -203,6 +203,7 @@ export function threadSendArgs({ thread, if_busy, provider, model, speed_mode, t
   addCount(args,'--timeout',timeout);
   add(args,'--detail',detail);
   addCount(args,'--max-chars',max_chars);
+  add(args,'--idempotency-key',idempotency_key);
   return args;
 }
 
