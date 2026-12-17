@@ -37,6 +37,20 @@ export const sessionFingerprint=inst=>({release:inst?`host-receipt:${inst.instal
 export const productionRouteFingerprint=servingReleaseId=>inst=>({release:servingReleaseId,
   protocol:`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`,
   permission:inst?`installation:${inst.installationId}:${inst.incarnation}:active:${inst.isolation}`:'unknown'});
+/** v3:490 "protected automatic dispatch" (Lead ruling B on M-171, recorded in v3 next to that line): a wake is protected when
+ *  the job it continues has a grant that carries an outside effect, as Amendment 6 (v3:69) classifies a grant: push guidance
+ *  given to the job, or a write tool granted for it (Store.workerPushGuided, Store.outsideEffectTools). A same-UID
+ *  installation is refused at host accept for such a wake (src/w2-host-receipt.mjs hostAccept). A Store that cannot answer
+ *  counts as protected (fail closed). */
+export function jobGrantCarriesOutsideEffect(store,requestId) {
+  try {
+    if(typeof store?.workerPushGuided!=='function'||typeof store?.outsideEffectTools!=='function') return true;
+    if(store.workerPushGuided(requestId)) return true;
+    const workers=new Set([store.db.prepare('SELECT target_worker w FROM assignments WHERE request_id=?').get(requestId)?.w,
+      store.db.prepare('SELECT claimant w FROM claims WHERE request_id=?').get(requestId)?.w].filter(w=>typeof w==='string'&&w));
+    return [...workers].some(worker=>store.outsideEffectTools({worker,request_id:requestId}).length>0);
+  } catch { return true; }
+}
 // Must equal the ledger's key derivation (src/w2-effects.mjs); reserve() refuses the start if it ever differs.
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
@@ -49,7 +63,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings,routeDecide,servingReleaseId=null,observeSessionFingerprint=sessionFingerprint,
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
-  observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(releaseId())(inst,route)}) {
+  observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(releaseId())(inst,route),
+  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId)}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
   function releaseId() {
     try { const value=typeof servingReleaseId==='function'?servingReleaseId():servingReleaseId; return typeof value==='string'&&value?value:'unknown'; }
@@ -266,7 +281,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const b=binding(route);
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;
     const expectedKey=effectKeyOf(W2_OWNER,requestId,revision,eventId,'continue',generation);
-    return deliverContinuation({store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
+    return deliverContinuation({protectedWork:protectedWake(requestId)===true,store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
       expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.

@@ -31,13 +31,16 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
+  db.exec('CREATE TABLE claims(request_id TEXT PRIMARY KEY, claimant TEXT NOT NULL)'); // read for the claiming worker's write tools
   // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
-  const w={clock:{now:T0},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  const w={clock:{now:T0},pushGuided:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
   const wallClock=()=>w.clock.now+w.wallOffset;
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
   const store={db,nowMs:()=>w.clock.now,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
-    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf})};
+    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf}),
+    // The Store's Amendment 6 grant reads (src/store.mjs): a job in `w.pushGuided` was given push guidance; `w.writeTools` maps a worker to its write tools.
+    workerPushGuided:id=>w.pushGuided.has(id),outsideEffectTools:c=>w.writeTools[c.worker]??[]};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
@@ -214,6 +217,30 @@ test('a same-UID pairing works and is shown as unqualified', async t => {
   const {wake}=bridge(t,{pairUid:1000});
   const r=await wake.pair({isolation:'same-uid'});
   assert.equal(r.ok,true); assert.equal(r.qualified,false); assert.match(r.qualification,/unqualified: same-UID/);
+});
+
+// M-171, Lead ruling B: a wake is protected when the job it continues has a grant with an outside effect (push guidance or a
+// write tool, Amendment 6). A same-UID installation (v3:490, visibly unqualified) is refused at host accept for such a wake.
+test('a same-UID installation resumes ordinary work but is refused at accept for a job with push guidance or a write tool', async t => {
+  const {wake,runner,deliver,db,w}=bridge(t,{pairUid:1000});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'same-uid'})).ok,true); assert.equal(wake.on().ok,true);
+  const plain=await deliver('plain','n1');
+  assert.equal(plain.state,'delivered',JSON.stringify(plain)); assert.equal(runner.calls.ownerTurns,1);
+  w.pushGuided.add('pushed');
+  const pushed=await deliver('pushed','n2');
+  assert.equal(pushed.state,'held',JSON.stringify(pushed)); assert.equal(runner.calls.ownerTurns,1);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='pushed'").get().reason,'preaccept_rejected:installation_unqualified');
+  w.writeTools.dot=['repo_write'];
+  const tooled=await deliver('tooled','n3');
+  assert.equal(tooled.state,'held'); assert.equal(runner.calls.ownerTurns,1);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='tooled'").get().reason,'preaccept_rejected:installation_unqualified');
+});
+
+test('an isolated-account installation resumes a job whose grant carries an outside effect', async t => {
+  const {wake,runner,deliver,w}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  w.pushGuided.add('pushed');
+  assert.equal((await deliver('pushed','n1')).state,'delivered'); assert.equal(runner.calls.ownerTurns,1);
 });
 
 test('with everything live, a finished result resumes the session once; off fences the next one', async t => {

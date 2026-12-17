@@ -11,7 +11,8 @@ export const CREDENTIAL_TTL_MS=15*60*1000;
 /** One declared verification-overlap window for a rotated receipt key (v3:374, proposed max 15 minutes). */
 export const KEY_OVERLAP_MS=15*60*1000;
 /** v3:374: an isolated owner OS account is the qualified default; a same-UID shared setup is visibly unqualified for
- *  protected automatic dispatch. */
+ *  protected automatic dispatch: a wake for a job whose grant carries an outside effect (src/w2-wake-service.mjs
+ *  jobGrantCarriesOutsideEffect, ruling recorded next to v3:490). */
 export const ISOLATION=Object.freeze({isolated:'isolated-account',sameUid:'same-uid'});
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
@@ -265,6 +266,6 @@ export function describeInstallation(db,{owner,harness}) {
     qualified:isolated&&!hold,
     qualification:hold?`unqualified: ${hold.reason}${hold.effect_key?` (${hold.effect_key})`:''}; wakes stop until dalan wake on`:
       isolated?'qualified: isolated owner OS account':
-      'unqualified: same-UID shared setup (v3:374); protected automatic dispatch is refused',
+      'unqualified: same-UID shared setup (v3:374); a wake for a job given push guidance or a write tool is refused, other wakes run',
     ...(hold?{hold:{reason:hold.reason,effect_key:hold.effect_key,held_ms:hold.held_ms}}:{})};
 }
