@@ -81,7 +81,12 @@ function discover(s, f, d, pageSize) {
   if (candidates.length > pageSize) return result('scan-pending');
   for (let k = 0; k < order.length; k++) {
     const index = (d.next + k) % order.length;
-    const row = rows.find(x => x.id === cursor[order[index]] && x.eligible);
+    // Re-walk the class if the recorded head went stale during the scan:
+    // a later eligible row inside the frozen high-water is still work, so
+    // do not report no-work on partial discovery.
+    const row = rows.find(x => x.id === cursor[order[index]] && x.eligible) ??
+      rows.filter(x => x.priority === order[index] && x.eligible && x.serviceSequence <= cursor.high)
+        .sort((a, b) => a.serviceSequence - b.serviceSequence)[0];
     if (row) return {status: 'candidate', row, index};
   }
   d.scan = null;

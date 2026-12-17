@@ -190,3 +190,25 @@ test('HeldResumeDoesNotReenterFullChooser', () => {
   assert.equal(count(api), 2);
   store.close();
 });
+
+test('StaleScanHeadRewalksToNextCandidate', () => {
+  // Multi-page scan: the recorded H head is taken by a second seat for the
+  // same domain while the scan is retained (exact-route refusal), leaving a
+  // later eligible H row inside the frozen high-water. The next pass must
+  // grant that row, not report no-work.
+  const twoSeats = {...settings, cap: 4, tenants: [{id: 't1', cap: 2}, settings.tenants[1]],
+    seats: [...settings.seats, {id: 's3', tenant: 't1', profile: 'p'}]};
+  const store = w1.createW1AllocationFixture({enabled: true, settings: twoSeats, pageSize: 1, queueLimit: 12});
+  const api = store.open(); const a = fact();
+  api.enqueue(todo('h-head', 'H'));
+  api.enqueue(todo('h-next', 'H'));
+  eq(acquire(api), 'scan-pending');
+  assert.equal(domain(api).scan.H, 'h-head');
+  const head = take(api, {...a, seat: 's3'});
+  assert.equal(head.id, 'h-head');
+  release(api, {...a, seat: 's3'}, head);
+  const nextGrant = take(api);
+  eq(nextGrant, 'granted');
+  assert.equal(nextGrant.id, 'h-next');
+  store.close();
+});
