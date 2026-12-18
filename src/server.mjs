@@ -1799,6 +1799,13 @@ function disposeFinishExchange(row,{job,empty,principal,signal}) {
   if(job) return x.dispose(key,'granted',job.request_id);
   if(signal?.aborted) return x.dispose(key,'departed');
   if(store.paused()||quiescing()) return x.dispose(key,'stopped');
+  // M-497 (v3 W1.1): an allocator hold that refused this exchange ends it 'held' with the hold reason,
+  // not 'no_matching_work' (that typed zero is only for no eligible job). The hold gate keys on the
+  // finished job's execution capability, the released seat's domain.
+  const execution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(row.request_id)?.execution??'none';
+  const hold=store.allocatorHoldFor(principal.worker,principal.worker,execution,'handoff');
+  if(hold) return x.dispose(key,'held',null,
+    `allocator_hold: a ${hold.provenance} allocator hold on ${hold.realm}/${hold.capability} is in force until ${hold.until} (hold ${hold.id})`);
   if(empty) return x.dispose(key,'no_matching_work');
   const free=store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
   return x.dispose(key,free<=0||(batchClaimProfile&&phaseTrace.handoffBackingOff(principal.worker))?'held':'no_matching_work');
