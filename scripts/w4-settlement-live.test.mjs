@@ -379,7 +379,7 @@ test('StorageFailureIsNotABadRow', () => {
   assert.equal(round.status, 'unverified');
   assert.match(round.reason, /integrity/);
   assert.equal(envelope(store, 'tamper').state, 'open', 'an unverified envelope is not reported as a fault or settled');
-  assert.equal(envelope(store, 'other').state, 'open', 'the whole round rolled back');
+  assert.equal(envelope(store, 'other').state, 'open', 'rows after the unverified one are not attempted');
   assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0);
   assert.equal(refusal(() => submit(store, 'blocked-new'))?.code, 'settlement_service_unverified');
   assert.equal(store.settlement.status().service, 'held:due-overdue');
@@ -585,4 +585,67 @@ test('BackfilledOverdueBacklogDoesNotHoldTheGate', () => {
   again.db.prepare("UPDATE settlement_envelopes SET due_source='admission'").run();
   assert.equal(again.settlement.gate().reason, 'due-overdue');
   again.db.close();
+});
+
+test('storage failure in a later row preserves only the durably settled prefix', () => {
+  const { store, clock, file } = open({ horizonMs: 10 * MIN, budget: 3 });
+  for (const id of ['prefix', 'writer-fault', 'unattempted']) submit(store, id);
+  assert.equal(store.settlement.drain().status, 'verified');
+  const before = store.db.prepare('SELECT * FROM settlement_service').get();
+  const cancelled = store.cancelInTransaction.bind(store);
+  const attempted = [];
+  store.cancelInTransaction = (id, ...args) => {
+    attempted.push(id);
+    const result = cancelled(id, ...args);
+    if (id === 'writer-fault') throw Object.assign(new Error('synthetic storage I/O failure'), {
+      code: 'ERR_SQLITE_ERROR', errcode: 10,
+    });
+    return result;
+  };
+  clock.t = 11 * MIN;
+  const round = store.settlement.drain();
+  assert.equal(round.status, 'unverified');
+  assert.equal(round.reason, 'synthetic storage I/O failure');
+  assert.deepEqual(round.ended, ['prefix']);
+  assert.deepEqual(attempted, ['prefix', 'writer-fault']);
+  assert.deepEqual(store.db.prepare('SELECT * FROM settlement_service').get(), before, 'partial work is not a verified opportunity');
+  const reopened = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.deepEqual(['prefix', 'writer-fault', 'unattempted'].map(id => {
+      const e = envelope({ db: reopened }, id);
+      const a = reopened.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      return [e.state, e.outcome, a.status];
+    }), [['settled', 'capacity_timeout', 'cancelled'], ['open', null, 'queued'], ['open', null, 'queued']]);
+    assert.equal(reopened.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0, 'no invented disposition');
+  } finally { reopened.close(); }
+  assert.deepEqual(store.settlement.settleDueOriginal('writer-fault'), { settlement: 'unknown', reason: 'writer_unverified' });
+  store.cancelInTransaction = cancelled;
+  const retry = store.settlement.drain();
+  assert.equal(retry.status, 'verified');
+  assert.deepEqual(retry.ended, ['writer-fault', 'unattempted']);
+  store.db.close();
+});
+
+test('a concurrently ended captured row is not reported as another drain transition', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, budget: 3 });
+  for (const id of ['first', 'owner-cancelled', 'last']) submit(store, id);
+  assert.equal(store.settlement.drain().status, 'verified');
+  clock.t = 11 * MIN;
+  const transaction = store.transaction.bind(store);
+  store.transaction = fn => {
+    const result = transaction(fn);
+    if (envelope(store, 'first').state === 'settled' && envelope(store, 'owner-cancelled').state === 'open') {
+      // A different terminal operation acquires the writer when the first
+      // row commits. The round must re-read rather than reuse stale state.
+      store.transaction = transaction;
+      store.cancel('owner-cancelled');
+    }
+    return result;
+  };
+  const round = store.settlement.drain();
+  assert.equal(round.status, 'verified');
+  assert.equal(round.removed, 2);
+  assert.deepEqual(round.ended, ['first', 'last']);
+  assert.equal(envelope(store, 'owner-cancelled').outcome, 'cancelled');
+  store.db.close();
 });
