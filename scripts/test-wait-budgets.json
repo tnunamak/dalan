@@ -164,6 +164,7 @@
   "scripts/upgrade-release-fixture-test.mjs": [1,50],
   "scripts/w2b-waiter-disconnect-test.mjs": [1,25],
   "scripts/w5-admission-contribution-test.mjs": [1,25],
+  "scripts/w5-stuck-check-test.mjs": [1,500],
   "scripts/w6a-bridge-fixture.mjs": [1,50],
   "scripts/w6a-requester-default-authority.test.mjs": [1,50],
   "scripts/wait-e2e.mjs": [2,50],

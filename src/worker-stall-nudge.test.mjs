@@ -81,7 +81,7 @@ test('status names a worker stalled after 30 minutes without a claim, with the r
   assert.equal(s.threshold_ms,30*MIN);
   assert.equal(s.claimable_queued,1);
   const text=formatStatusSummary(store.status(),{home:'/fixture',now:T0+31*MIN});
-  assert.match(text,/Worker dot: .*stalled 31 min, no claims, since 2026-12-15T15:00:00\.000Z/,'the plain status line says it');
+  assert.match(text,new RegExp(`Worker ${worker}: .*stalled 31 min, no claims, since 2026-12-15T15:00:00\\.000Z`),'the plain status line says it');
 });
 
 test('a worker that polls with free lanes and passes over claimable jobs is stalled for that reason',t=>{

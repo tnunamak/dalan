@@ -16,11 +16,11 @@ const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-push-confirm-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 
-function cliHome(name, { operatorKey = true, dot = { repos: [] } } = {}) {
+function cliHome(name, { operatorKey = true, entry = { repos: [] } } = {}) {
   const home = path.join(tmp, name), config = defaultPath(home, '.config/dot-bridge'), data = defaultPath(home, '.local/share/dot-bridge');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 }); fs.mkdirSync(data, { recursive: true, mode: 0o700 });
   const workersFile = path.join(config, 'workers.json');
-  fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot } }) + '\n', { mode: 0o600 });
+  fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: entry } }) + '\n', { mode: 0o600 });
   if (operatorKey) fs.writeFileSync(path.join(config, 'operator.key'), 'k'.repeat(64) + '\n', { mode: 0o600 });
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DALAN_WORKERS_FILE: workersFile, NO_COLOR: '1' };
   delete env.DALAN_HOME;
@@ -93,7 +93,7 @@ test('worker push says no restart is needed only when the running bridge confirm
 test('the real bridge confirms a worker push change it has loaded', async () => {
   // The service needs a connection record for a worker; the CLI change does not touch it.
   const connection = { issuer: 'https://issuer.example.test', subject: 'fixture-subject', client_id: 'fixture-client', connection_id: 'fixture-connection' };
-  const { env } = cliHome('real', { operatorKey: false, dot: { repos: [], connections: [connection] } });
+  const { env } = cliHome('real', { operatorKey: false, entry: { repos: [], connections: [connection] } });
   const serviceEnv = { ...env, DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1', DALAN_BIND_HOST: '127.0.0.1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
   delete serviceEnv.DALAN_LEGACY_PROFILE;
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: serviceEnv, stdio: ['ignore', 'pipe', 'pipe'] });
