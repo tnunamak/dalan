@@ -43,9 +43,15 @@ const readStdin = async () => {
   return Buffer.concat(chunks).toString('utf8');
 };
 
+export function assertT3Environment(actual, expected) {
+  if(expected!==undefined&&(!actual||actual!==expected))
+    throw new T3CliError('T3_AUDIENCE_CHANGED','T3 effect refused: the approved environment is not current');
+}
+
 // One T3 session per command: issued for this call, revoked when it ends, never printed.
-async function withSession(fn) {
+async function withSession(fn, expectedEnvironment) {
   const target = await runtime(t3Home());
+  assertT3Environment(target.environmentId,expectedEnvironment);
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
   try { return await fn({ ...target, command, token: session.token }); }
@@ -247,7 +253,8 @@ export async function run(argv, stdin = readStdin) {
     if (typeof text !== 'string' || !text) throw new T3CliError('T3_USAGE', 'threads send: no message');
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
-      if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+      if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==flags.thread)
+        throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
       const { commandId, messageId, keyPrefix, keyRecord, params } = sendIds(flags.thread, text, idempotencyKey, selection);
       // An accepted exact request is looked up before any state gate (R-076): its answer is the past acceptance, whatever the thread
       // has become since (settled, archived), and wake authorization applies only to work that is about to be dispatched. The same
@@ -261,6 +268,8 @@ export async function run(argv, stdin = readStdin) {
       const releaseRecord = keyRecord ? recordKeyedSend(s, keyRecord, params) : null;
       if (releaseRecord) {
         const fresh = await bounded(s, flags.thread);
+        if(flags['expected-environment']!==undefined&&fresh?.thread?.id!==flags.thread)
+          throw new T3CliError('THREAD_NOT_FOUND','thread not found');
         const freshEarlier = (fresh?.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
         if (freshEarlier.includes(messageId)) { releaseRecord(); return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
         if (keyPrefix && freshEarlier.some(id => id.startsWith(keyPrefix))) { releaseRecord(); throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content'); }
@@ -271,7 +280,7 @@ export async function run(argv, stdin = readStdin) {
       });
       releaseRecord?.();
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
-    });
+    },flags['expected-environment']);
   }
   if (key === 'threads create') {
     unsupported(flags, ['env-mode', 'project-policy', 'wait', 'timeout'], 'threads create');

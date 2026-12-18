@@ -72,7 +72,8 @@ try {
   const file=path.join(home,'.local/share/dot-bridge/bridge.db');
   const store=new Store(file);
   const payload={schema_version:1,request_id:'req_scoped',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-  store.submit(payload,'thread-1',null,'owner');
+  const fixtureEnvironment='fixture-environment';
+  store.submit(payload,'thread-1',fixtureEnvironment,'owner');
   store.claim(payload.request_id,'fixture','fixture-subject',6,null,'dot');
   const other={...payload,request_id:'req_other_subject'};
   store.submit(other,'thread-2',null,'owner');
@@ -84,7 +85,13 @@ try {
   assert.equal(list.total,1);
   assert.deepEqual(list.projects.map(p=>p.id),['thread-1']);
   assert.equal(unwrap(await call('dot-bridge.read',secret,'t3_thread_read',{threadId:'thread-1'})).thread.id,'thread-1');
-  unwrap(await call('dot-bridge.work',secret,'t3_thread_send',{threadId:'thread-1',message:'allowed'}));
+  const registry=createToolRegistry({store});
+  const approve=(request_id,arguments_)=>registry.grant('t3_thread_send','dot',{version:1,request_id,
+    thread_id:arguments_.threadId,environment_id:fixtureEnvironment,arguments:arguments_},{for:'10m'});
+  const allowed={threadId:'thread-1',message:'allowed',idempotency_key:'allowed'};
+  await denied('t3_thread_send',allowed);
+  approve(payload.request_id,allowed);
+  unwrap(await call('dot-bridge.work',secret,'t3_thread_send',allowed));
   for(const threadId of ['thread-2','thread-3']) {
     await denied('t3_thread_read',{threadId});
     await denied('t3_thread_send',{threadId,message:'denied'});
@@ -94,15 +101,15 @@ try {
   store.db.prepare('UPDATE tool_grants SET scope=? WHERE worker=? AND tool=?').run(JSON.stringify({threads:[]}),'dot','t3_thread_read');
   await denied('t3_thread_read',{threadId:'thread-1'});
   store.db.prepare("UPDATE tool_grants SET scope=NULL WHERE worker='dot' AND tool='t3_thread_read'").run();
-  const registry=createToolRegistry({store});
-  const sending=call('dot-bridge.work',secret,'t3_thread_send',{threadId:'thread-1',message:'held send'});
+  const held={threadId:'thread-1',message:'held send',idempotency_key:'held-send'};
+  approve(payload.request_id,held);
+  const sending=call('dot-bridge.work',secret,'t3_thread_send',held);
   for(let i=0;i<100&&!fs.existsSync(path.join(home,'sending'));i++)await new Promise(r=>setTimeout(r,20));
   assert(fs.existsSync(path.join(home,'sending')),'send entered stub');
   registry.revoke('t3_thread_send','dot');
   fs.writeFileSync(path.join(home,'release-send'),'1');
   assert.equal((await sending).isError,false,'a successful dispatched write must retain its receipt after revoke');
   await denied('t3_thread_send',{threadId:'thread-1',message:'after dispatched write'});
-  registry.grant('t3_thread_send','dot');
   const waiting=call('dot-bridge.read',secret,'t3_thread_wait',{threadId:'thread-1',timeoutMs:20000});
   for(let i=0;i<100&&!fs.existsSync(path.join(home,'waiting'));i++)await new Promise(r=>setTimeout(r,20));
   assert(fs.existsSync(path.join(home,'waiting')),'wait entered stub');
@@ -119,16 +126,17 @@ try {
   await denied('t3_thread_read',{threadId:'thread-1'});
   assert.deepEqual(unwrap(await call('dot-bridge.read',secret,'t3_thread_list',{})).threads,[]);
   // Use separate claims: maintenance may abandon a deliberately corrupted lease.
-  registry.grant('t3_thread_send','dot');
   const malformed=[];
   for(const deadline of [null,'garbage']) for(const sameBoot of [true,false]) {
     const index=malformed.length,threadId=`thread-malformed-${index}`,request_id=`req_malformed_${index}`;
-    store.submit({...payload,request_id},threadId,null,'owner');
+    store.submit({...payload,request_id},threadId,fixtureEnvironment,'owner');
     store.claim(request_id,'fixture','fixture-subject',6,null,'dot');
     assert.equal(unwrap(await call('dot-bridge.read',secret,'t3_thread_read',{threadId})).thread.id,threadId,'fixture has a live grant before corruption');
+    const arguments_={threadId,message:'malformed lease',idempotency_key:'malformed-'+index};
+    approve(request_id,arguments_);
     const lease=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(request_id);
     store.db.prepare('UPDATE claims SET lease_deadline_at=?,lease_boot_id=? WHERE request_id=?').run(deadline,sameBoot?lease.lease_boot_id:null,request_id);
-    const result=await call('dot-bridge.work',secret,'t3_thread_send',{threadId,message:'malformed lease'});
+    const result=await call('dot-bridge.work',secret,'t3_thread_send',arguments_);
     malformed.push({deadline,sameBoot,denied:result.isError,expired:store.leaseExpired({...lease,lease_deadline_at:deadline,lease_boot_id:sameBoot?lease.lease_boot_id:null})});
     // v3 W1.1 (target-architecture-v3.md line 104): an exact-ID claim cannot bypass the chosen order; maintenance may requeue the corrupted-lease job at a new tail sequence, which would block the next fixture's claim, so cancel it.
     try{store.cancel(request_id,'fixture');}catch{}
