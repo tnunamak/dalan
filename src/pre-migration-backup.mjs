@@ -6,7 +6,7 @@ import { defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitn
 
 const KEEP = 3;
 export const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-export const PRE_UPGRADE_SUFFIX = /\.pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
+export const PRE_UPGRADE_SUFFIX = /\.(?:update-)?pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 
 // Overwrite a plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
 // (a full or copy-on-write disk), so no plain copy is left behind. Shared by the pre-upgrade copy and `dalan backup` (db-backup.mjs).
@@ -66,11 +66,12 @@ export function sweepStaleScratch(filename, { now = Date.now() } = {}) {
 // The copy is made with VACUUM INTO into a private scratch file in the same folder, checked (integrity_check and the history digest), sealed, and the
 // scratch file is overwritten and removed. A witness checkpoint of the same state is then recorded outside the home. When any step fails the caller
 // must not migrate, so this throws a message that names the path and the likely cause. Only the 3 newest copies are kept.
-export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now(), key = null, witnessRoot, configRoot = null } = {}) {
+export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now(), key = null, witnessRoot, configRoot = null, managedUpdate = false } = {}) {
   if (!key) throw ownerKeyRequired('no storage key was given for the pre-upgrade copy.');
   const dir = path.dirname(filename), base = path.basename(filename), stamp = stampOf(now);
-  let dest = path.join(dir, `${base}.pre-v${oldVersion}-${stamp}.bak`);
-  for (let n = 1; fs.existsSync(dest); n++) dest = path.join(dir, `${base}.pre-v${oldVersion}-${stamp}-${n}.bak`);
+  const prefix=managedUpdate?"update-pre-v":"pre-v";
+  let dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}.bak`);
+  for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   try {
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
@@ -80,15 +81,16 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const issuer = issuerGeneration(configRoot);
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
-    sealFile(scratch, dest, key, { kind: 'pre-upgrade', schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
-    try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+    if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {
     discardScratch(scratch);
   }
+  if(managedUpdate) return dest; // The verified updater, not diagnosis/startup, owns retention for this family.
   const copies = fs.readdirSync(dir).filter(name => name.startsWith(`${base}.pre-v`)).map(name => ({ name, m: PRE_UPGRADE_SUFFIX.exec(name.slice(base.length)) }))
     .filter(entry => entry.m).sort((a, b) => b.m[2].localeCompare(a.m[2]) || Number(b.m[3] ?? 0) - Number(a.m[3] ?? 0));
   for (const old of copies.slice(KEEP)) fs.unlinkSync(path.join(dir, old.name));

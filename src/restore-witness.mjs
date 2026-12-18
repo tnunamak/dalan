@@ -333,6 +333,20 @@ export function latestWitness(witnessRoot, homeId) {
   return newest.record;
 }
 
+// Names and digests signed for this home. Retention never assumes that a
+// string which looks like a backup name was written by Dalan.
+export function witnessedBackupCopies(witnessRoot,homeId) {
+  latestWitness(witnessRoot,homeId);
+  const dir=path.join(witnessRoot,homeId),key=witnessKey(dir,false);
+  const copies=new Map();
+  for(const name of listNames(dir)) {
+    const row=key&&readRecord(dir,name,key)?.record;
+    if(row?.home_id===homeId&&typeof row.copy==='string'&&(row.kind==='backup'||row.kind==='pre-upgrade'))
+      copies.set(row.copy,row);
+  }
+  return copies;
+}
+
 // Decide whether `candidate` (a `historyState`) may replace the live database. `live` is the live database's state taken over the candidate's
 // `fact_shape` (historyState(file, { shape })), or null when it is gone or unreadable. Returns the checkpoint used, or throws `restore_unverified`;
 // the files are never touched here.

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { managedUpdatePreCopies, retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
@@ -826,6 +827,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
+    const backupDb=defaultPath(home,'.local/share/dot-bridge','bridge.db');
+    let earlierPre;
+    try{earlierPre=managedUpdatePreCopies(backupDb);}catch{/* preserve by default when the boundary is unavailable */}
     try {
       // Older bridges still use the complete process stop as their snapshot barrier.
       if(liveAgain.restart_drain===true) {
@@ -885,7 +889,19 @@ export async function updateService({ home, check = false, yes = false, retry = 
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
-      try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
+      let postCopyFailed=false;
+      try {
+        if(fs.existsSync(backupDb)) {
+          const backupRetention=retainVerifiedUpdateBackup(backupDb,{
+            commit:{phase:tx.phase,healthVerified:true,restartVerified:true},earlierPre,
+            witnessRoot:witnessRootFor(home,{adopt:true}),configRoot:defaultPath(home,'.config/dot-bridge')});
+          if(backupRetention) { result.backup_retention=backupRetention; cleanupWarnings.push(...(backupRetention.warnings??[])); }
+        }
+      } catch(error) {
+        postCopyFailed=true;
+        cleanupWarnings.push('Post-update backup or retention failed: previous database copies and the update snapshot were preserved ('+error.message+').');
+      }
+      if(!postCopyFailed)try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
@@ -983,7 +999,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'backup_retention', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
