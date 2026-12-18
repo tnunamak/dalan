@@ -8,6 +8,8 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonicalDigest } from './comparison-freeze.mjs';
+import { comparisonResult } from './comparison-analyze.mjs';
+import { fixtureManifest, fixtureEvidence } from './lib/comparison-test-fixture.mjs';
 import { capacityClaimViolations, claimRefusal, diagnosticRefusal } from './lib/release-capacity-claims.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,8 +19,9 @@ const record = (name, body) => {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, name), typeof body === 'string' ? body : JSON.stringify(body));
 };
-const manifest = { sample_size: 6, note: 'frozen design' };
-const good = { verdict: 'progress_supported', manifest_digest: canonicalDigest(manifest), failed_conditions: [] };
+const manifest = fixtureManifest();
+const input = fixtureEvidence(manifest);
+const good = comparisonResult(manifest,input,canonicalDigest(manifest),'evidence.json').seal;
 const check = text => capacityClaimViolations(text, { root });
 const refusedWith = (text, message) => {
   const found = check(text);
@@ -28,6 +31,7 @@ const refusedWith = (text, message) => {
 
 try {
   record('manifest.json', manifest);
+  record('evidence.json', input);
   record('pacing.json', good);
 
   // 1. A claiming note is refused, whatever the wording.
@@ -51,6 +55,21 @@ try {
 
   // 3. A citation that is missing, incomplete or outside the directory does not count.
   refusedWith('- Dalan finishes more jobs (qualification/comparison/absent.json).', claimRefusal);
+  record('naked.json',{verdict:'progress_supported',manifest_digest:good.manifest_digest});
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/naked.json).',claimRefusal);
+  const changed=structuredClone(input);
+  changed.safety.fabricated_verification=1;
+  record('evidence.json',changed);
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/pacing.json).',claimRefusal);
+  record('tampered.json',{...good,evidence_digest:canonicalDigest(changed)});
+  assert.match(check('- Dalan finishes more jobs (qualification/comparison/tampered.json).')[0].message,/does not pass reanalysis/);
+  record('evidence.json',input);
+  const editedManifest={...manifest,frozen_by:'different owner'};
+  record('manifest.json',editedManifest);
+  refusedWith('- Dalan finishes more jobs (qualification/comparison/pacing.json).',claimRefusal);
+  record('rewritten.json',{...good,manifest_digest:canonicalDigest(editedManifest)});
+  assert.match(check('- Dalan finishes more jobs (qualification/comparison/rewritten.json).')[0].message,/unbound use receipt/);
+  record('manifest.json',manifest);
   record('claim-open.json', { ...good, verdict: 'claim_open', failed_conditions: ['too_few_favorable_blocks'] });
   record('stale.json', { ...good, manifest_digest: 'f'.repeat(64) });
   record('no-digest.json', { verdict: 'progress_supported' });

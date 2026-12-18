@@ -9,10 +9,10 @@
     "schema_version": {"const": 1},
     "frozen_at": {"type": "string", "format": "date-time"},
     "frozen_by": {"type": "string", "minLength": 1},
-    "sample_size": {"type": "integer", "minimum": 1, "description": "Number of blocks, fixed before enrollment."},
-    "cluster_rule": {"enum": ["requester", "incident_window", "requester_and_incident_window"], "description": "How blocks are grouped for the cluster summary."},
-    "attrition_rule": {"type": "string", "minLength": 1, "description": "What happens to a block whose arm rows go missing, fixed before enrollment."},
-    "max_attrition_blocks": {"type": "integer", "minimum": 0, "description": "Most blocks that may lack a known success in any arm before the claim stays open."},
+    "sample_size": {"const": 12, "description": "Number of blocks, fixed before enrollment."},
+    "cluster_rule": {"const": "requester_and_incident_window", "description": "How blocks are grouped for the cluster summary."},
+    "attrition_rule": {"const": "exclude_whole_block_if_any_arm_unknown", "description": "What happens to a block whose arm rows go missing, fixed before enrollment."},
+    "max_attrition_blocks": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Most blocks that may lack a known success in any arm before the claim stays open."},
     "arms": {"type": "array", "prefixItems": [{"const": "candidate"}, {"const": "current"}, {"const": "simple_local"}], "minItems": 3, "maxItems": 3},
     "thresholds": {
       "type": "object",
@@ -29,7 +29,7 @@
       "minProperties": 1,
       "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
     },
-    "blocks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/block"}}
+    "blocks": {"type": "array", "minItems": 12, "maxItems": 12, "items": {"$ref": "#/$defs/block"}}
   },
   "$defs": {
     "text": {"type": "string", "minLength": 1},
