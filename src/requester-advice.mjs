@@ -1,3 +1,4 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { secretContentRule } from './redaction.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
@@ -76,6 +77,7 @@ const facts = new Map(Object.entries({
   bounded_archive_read_scope_unknown:['runner','The archive read is not under a live claim on a job that has that archive input.','Read only an archive input your claimed job names, by its alias.'],
   input_scope_revoked:['activation','A job input was revoked or granted again as a new generation after the job was admitted, so the job will not start with it. Its original deadline still ends it.','Send a new job that names the input\'s current generation; this job is not rebound or substituted.'],
   input_bytes_unavailable:['activation','A job input\'s admitted bytes are gone or changed, so the job will not start with them. Its original deadline still ends it.','Prepare the input as a new sealed artifact and send a new job that names it.'],
+  successor_settlement_capacity_full:['admission','The linked job did not get a settlement reservation. The prior job and receipt are unchanged.','Wait for settlement room, then retry with current owner authority for the linked job.'],
   settlement_capacity_full:['admission','The bridge already holds as many open jobs as it can promise to settle.','Wait for open jobs to end, or ask the bridge operator to raise settlement_capacity in limits.json.'],
   settlement_service_unverified:['activation','The bridge cannot show that it is ending overdue jobs on time.','Wait for the bridge to recover, or ask the operator to read `dalan status` and the bridge log for settlement_drain_error.'],
   settlement_fault:['activation','This job is held for repair after the bridge could not end it cleanly.','Read the job with `dalan get ID`; the operator repairs it. Other jobs are not affected.'],
@@ -241,6 +243,11 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   // not uncertain, even when it names no reason this requester knows.
   const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
   if(declined) {
+    if(error.code===SUCCESSOR_CAPACITY_FULL) {
+      const item=adviceFor(error.code), successor_refusal=safeSuccessorCapacityRefusal(error.successor_refusal);
+      if(successor_refusal)return {code:error.code,cause_code:error.code,request_certainty:'declined',
+        error:item.cause,requester_advice:[item],successor_refusal};
+    }
     // Some native HTTP refusals keep a typed admission code but carry no reasons array.
     // Only trust an existing closed admission code; never mirror the raw backend detail.
     const typed=[error.cause_code,error.code].map(adviceFor).find(item=>item?.stage==='admission');
