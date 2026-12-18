@@ -7938,6 +7938,38 @@ export class Store {
     });
   }
   setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
+  w2CancellationActor(id) {
+    return this.db.prepare("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY id DESC LIMIT 1").get(id)?.actor??null;
+  }
+  w2QuestionCurrent(id,questionId,epoch,claimId=null) {
+    const state=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+    if(!['queued','claimed'].includes(state)||this.newerRevision(id))return false;
+    const q=this.db.prepare(`SELECT q.* FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id)
+      WHERE q.request_id=? AND q.question_id=? AND q.epoch=? AND q.answered_at IS NULL AND d.question_id IS NULL`).get(id,questionId??null,epoch??null);
+    if(!q||claimId!==null&&q.claim_id!==claimId)return false;
+    const park=parkFor(this.db,id,questionId);
+    if(park)return park.epoch===q.epoch&&park.claim_id===q.claim_id&&park.state==='parked'&&park.expires_ms>this.nowMs();
+    if(state!=='claimed')return false;
+    try {this.assertQuestionGrant(id,q);return true;}catch{return false;}
+  }
+  // Re-use the job's exact archived notice in the last dispatch transaction,
+  // not the stale body or the result of a prior asynchronous route check.
+  w2OccurrenceCurrent(id,eventId) {
+    const n=this.db.prepare('SELECT kind,body,state FROM notifications WHERE id=? AND request_id=?').get(eventId,id);
+    const a=this.db.prepare('SELECT status,delivery_adapter FROM assignments WHERE request_id=?').get(id);
+    if(!n||!a||!['sending','pending','failed'].includes(n.state)||a.status==='cancelled'||this.newerRevision(id)||
+      this.db.prepare('SELECT 1 FROM job_deletions WHERE request_id=?').get(id)) return false;
+    if(n.kind==='blocker'||n.kind==='wait'&&n.body!==null) {
+      if(!['queued','claimed'].includes(a.status))return false;
+      let body;try {body=JSON.parse(n.body);}catch{return false;}
+      if(typeof body?.note!=='string'||!Number.isSafeInteger(body.epoch))return false;
+      if(body.question_id!==undefined)return this.w2QuestionCurrent(id,body.question_id,body.epoch);
+      const c=this.db.prepare("SELECT epoch FROM claims WHERE request_id=? AND state='active'").get(id);
+      if(c?.epoch!==body.epoch||!Number.isSafeInteger(body.owner_note_seq))return false;
+      return !this.db.prepare('SELECT 1 FROM owner_notes WHERE request_id=? AND sequence>?').get(id,body.owner_note_seq);
+    }
+    return n.body===null&&['t3','wait'].includes(n.kind)&&a.status==='finished'&&!this.verificationSettling(id);
+  }
   suppressStaleQuestion(row) {
     if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return false;
     let body;try{body=JSON.parse(row.body);}catch{return false;}
@@ -8039,10 +8071,15 @@ export class Store {
     const a=this.db.prepare('SELECT status,payload,target_worker,created_at,cancelled_at,cancelled_reason,owner_read_at FROM assignments WHERE request_id=?').get(id);
     const one=(sql,...p)=>this.db.prepare(sql).get(...p);
     const report=one('SELECT outcome,created_at FROM reports WHERE request_id=?',id);
-    const cancelActor=a.status==='cancelled'?one("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY rowid DESC LIMIT 1",id)?.actor??null:null;
+    const cancelActor=a.status==='cancelled'?this.w2CancellationActor(id):null;
     const blockers=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id).filter(p=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note));
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;
-    const lastBlocker=blockers.at(-1)??null;
+    // A structured question is no longer open just because its progress
+    // text is newer than a free-form owner note. Preserve free-form blockers.
+    const structured=this.db.prepare('SELECT question_id,epoch,text FROM job_questions WHERE request_id=?').all(id);
+    const structuredNotes=new Set(structured.map(q=>'QUESTION: '+q.text));
+    const openNotes=new Set(structured.filter(q=>this.w2QuestionCurrent(id,q.question_id,q.epoch)).map(q=>'QUESTION: '+q.text));
+    const lastBlocker=blockers.filter(p=>!structuredNotes.has(p.note)||openNotes.has(p.note)).at(-1)??null;
     return {
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
@@ -8106,10 +8143,19 @@ export class Store {
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
     // DD5: a read-only result its consumer took in is accepted by rule, but only a completed one that nothing replaced. A blocked
     // or failed result was read to learn why, and a revised one is stale; neither is accepted by reading it.
-    if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
+    if(receipt&&this.readOnlyAnswerForPolicy(id)&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
       this.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome==='completed')
       this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     return receipt;
+  }
+  readOnlyAnswerForPolicy(id) {
+    const row=this.db.prepare('SELECT payload,review,task_kind FROM assignments WHERE request_id=?').get(id);
+    try {
+      const payload=JSON.parse(row.payload);
+      const nonAnswer=kind=>typeof kind==='string'&&/(?:^|[-_.])(?:review|build|implementation|fix|patch)(?:$|[-_.])/.test(kind);
+      return row.review===0&&payload.execution_scope==='read-only'&&
+        !nonAnswer(row.task_kind)&&!nonAnswer(payload.task_kind);
+    } catch { return false; }
   }
   producesPatch(id) {
     if(this.db.prepare("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 LIMIT 1").get(id)) return true;

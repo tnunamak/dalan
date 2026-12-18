@@ -52,12 +52,20 @@ export const workerNotesRoute=threadId=>'t3-notes:'+threadId;
 export const NOTE_DEDUPE_WINDOW_MS=10*60*1000;
 /** Opt-in: an owner thread in limits.json is the owner's choice to receive attention there. Anything else stays disabled (default zero). */
 export function bindOwnerAttention(db,effects,threadId,owner=ATTENTION_OWNER) {
+  if(!db.isTransaction) {
+    db.exec('BEGIN IMMEDIATE');
+    try { const result=bindOwnerAttention(db,effects,threadId,owner);db.exec('COMMIT');return result; }
+    catch(error) { if(db.isTransaction)db.exec('ROLLBACK');throw error; }
+  }
   const route=threadId?attentionRoute(threadId):null, notes=threadId?workerNotesRoute(threadId):null;
   // A changed or removed owner thread disables every other attention route, so a stale route never sends.
   for(const b of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='attention' AND enabled=1").all(owner))
     if(b.route!==route&&b.route!==notes) effects.bind({owner,kind:'attention',route:b.route,enabled:false,maxUnitCost:0});
-  if(notes) effects.bind({owner,kind:'attention',route:notes,enabled:true,maxUnitCost:0});
-  return route?effects.bind({owner,kind:'attention',route,enabled:true,maxUnitCost:0}):null;
+  const notesBinding=notes?effects.bind({owner,kind:'attention',route:notes,enabled:true,maxUnitCost:0}):null;
+  const alertBinding=route?effects.bind({owner,kind:'attention',route,enabled:true,maxUnitCost:0}):null;
+  effects.selectAttentionRoute(owner,'worker_note',notesBinding);
+  effects.selectAttentionRoute(owner,'alert',alertBinding);
+  return alertBinding;
 }
 const EVENT_ID=/^[A-Za-z0-9_.:@%-]{1,256}$/;
 export const attentionEventId=key=>EVENT_ID.test(key)?key:'h:'+digest(key);

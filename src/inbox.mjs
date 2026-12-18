@@ -16,6 +16,7 @@ const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.t
 export function inboxItem(state) {
   const v=state.inbox;
   if(!v||state.error) return null;
+  if(state.status==='cancelled'&&v.cancelled_by_owner===true)return null;
   const item=ownerItem(state,v), held=v.held_wake;
   // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
   const evidence=state.status==='finished'?{
