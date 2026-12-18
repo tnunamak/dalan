@@ -175,3 +175,16 @@ test('R-062: a malformed persisted row answers unavailable instead of throwing',
   expect(g.read(exact,5),'unavailable');
   expect(g.begin({...profile,id:'fixture-other'}),'tracked');
 });
+
+test('R-062: a persisted intent of the wrong shape, an extra field or a mismatched id makes the row unavailable',()=>{
+  const good={tenant:exact.tenant,id:exact.id,epoch:exact.epoch,audience:'fixture-requester',route:'poll-only',cutoff:100,lastAt:0,ready:true,armed:true,
+    firstWorkAt:null,episode:1,episodeWait:50,eligibleWait:50,confirmedCapacityWait:0,lastPoll:null,grantedAt:null,episodeStartedAt:0,recoveredAt:null,
+    transport:null,capacity:null,intents:[]};
+  const intent={episode:1,stage:1,audience:'fixture-requester',kind:'fixture-eligible-wait',transportUse:'unverified',
+    id:JSON.stringify([exact.tenant,exact.id,exact.epoch,'fixture-requester','pickup',1,1])};
+  const answer=intents=>createW1PickupObservationFixture({enabled:true,threshold:10,rows:[{...good,intents}]}).read(exact,20);
+  assert.notDeepEqual(answer([intent]),{status:'unavailable'},'the control row is sound');
+  for(const bad of [{episode:1,stage:1},{...intent,extra:1},{...intent,id:'forged'},{...intent,kind:'other'},[intent],null,{...intent,stage:3},{...intent,episode:2}])
+    assert.deepEqual(answer([bad]),{status:'unavailable'},JSON.stringify(bad));
+  assert.deepEqual(answer([intent,intent]),{status:'unavailable'},'a repeated episode and stage');
+});
