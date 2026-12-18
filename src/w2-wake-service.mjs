@@ -10,7 +10,7 @@ import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuati
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,repairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,parseQuietIntervals,presenceSourceQualified,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
-import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,describeW24Receipts,isW24Refusal,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,recordW24Receipt,w24Receipt} from './w2-route-qualification.mjs';
+import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,describeW24Receipts,isW24Refusal,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,recordW24Receipt,routeQualification,w24Receipt} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -81,7 +81,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   migrateW2RouteQualification(db);
   /** One wake route for one target worker: the route-record decision (cached as a certificate) must pass for that worker's record.
    *  Without a worker (the owner's switch, status) a route is qualified when any mapped worker is; deliver and the claim name the job's worker. */
-  const qualification=(route,inst,describe=false,worker=null)=>{
+  const qualification=(route,inst,describe=false,worker=null,verifyOnly=false)=>{
     // The current runner attests its pairing and turn, not its harness version or permission mode.
     // Do not manufacture a fingerprint or substitute wall time for the Store's one authority clock.
     let now, fingerprint;
@@ -92,6 +92,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       clock_state:now?.status??'unavailable',...(now?.reason?{clock_reason:now.reason}:{})});
     if(session) {
       const input={route,installation:inst,fingerprint,now};
+      if(verifyOnly)return routeQualification(db,{...input,paired_route:SESSION_PAIRED_ROUTE});
       if(!describe) return qualifySessionRoute(db,input);
       qualifySessionRoute(db,input);
       const status=describeRouteQualification(db,{...input,paired_route:SESSION_PAIRED_ROUTE});
@@ -102,6 +103,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       if(!record) return {ok:false,reason:'route_unqualified',detail:'no_route_record'};
       // One certificate per wake route and worker: the pairing is the record's, so a worker never borrows another's.
       const input={route:`${route}@${name}`,installation:inst,paired_route:record.paired_route,serving_release_id:releaseId(),fingerprint,now};
+      if(verifyOnly)return routeQualification(db,input);
       if(!describe) return qualifyRoute(db,{...input,decide:routeDecide});
       const status=describeRouteQualification(db,input);
       return status.ok?status:{...status,decision:(({qualified,reasons})=>({qualified,reasons}))(decideRoute({route_id:record.route_id,paired_route:record.paired_route,serving_release_id:releaseId()},routeDecide))};
@@ -312,9 +314,22 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const b=binding(route);
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;
     const expectedKey=effectKeyOf(W2_OWNER,requestId,revision,eventId,'continue',generation);
+    let admitted=null;
     return deliverContinuation({protectedWork:protectedWake(requestId)===true,store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
       expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
+      authorityAtAccept:()=>{
+        const fresh=installation(), policy=currentOwnerPolicy(db,W2_OWNER);
+        if(!admitted||!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation||
+          installationHold(db,fresh.installationId))return {ok:false,reason:'route_unqualified'};
+        if(policy?.generation!==admitted.policy)return {ok:false,reason:'policy_changed'};
+        for(const [name,exact] of admitted.routes) {
+          const current=qualification(name,fresh,false,jobWorker,true);
+          if(!current.ok||current.certificate?.certificate_id!==exact||binding(name)?.generation!==admitted.bindings.get(name))
+            return {ok:false,reason:'route_unqualified'};
+        }
+        return {ok:true};
+      },
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};
@@ -323,11 +338,15 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         const fresh=installation();
         if(!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation)
           return {state:'refused',reason:'inbox_only:route_unqualified',detail:'other_pairing'};
+        const proofs=new Map(),policy=currentOwnerPolicy(db,W2_OWNER);
         for(const checked of requiredRoutes) {
           const current=qualification(checked,fresh,false,jobWorker);
-          if(!current.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
+          if(!current.ok||!current.certificate?.certificate_id) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
+          proofs.set(checked,current.certificate.certificate_id);
         }
-        return claim(ctx);
+        const result=claim(ctx);
+        if(result?.state==='sending')admitted={routes:proofs,bindings:new Map([...proofs.keys()].map(r=>[r,binding(r)?.generation])),policy:policy?.generation};
+        return result;
       }});
   }
 

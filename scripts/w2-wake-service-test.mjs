@@ -322,6 +322,14 @@ test('presence_required sealed after wake on holds the start even with a fresh s
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
 });
 
+test('an exact session certificate that drifts after the reserve cannot be refreshed into permission to start',async t=>{
+  const {wake,deliver,runner,db}=bridge(t,({w})=>({before:{accept:()=>{w.hostOverride={protocol:'fixture-next-protocol'};}}}));
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const out=await deliver();
+  assert.equal(out.state,'held');
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='req1'").get().reason,'preaccept_rejected:route_unqualified');
+});
 test('presence_required sealed between the claim and the host accept is refused at accept', async t => {
   let wake;
   const made=bridge(t,()=>({before:{accept:()=>{ wake.policy({timeZone:'UTC',presenceRequired:true}); wake.present(); }}}));

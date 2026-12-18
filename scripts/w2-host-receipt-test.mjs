@@ -54,11 +54,11 @@ function claimed(w,{requestId,bodyDigest,...ctx}) {
   return w.effects.markSending(r.effectKey)?{state:'sending',effectKey:r.effectKey}:{state:'refused',reason:'inbox_only:window_expired'};
 }
 
-function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan result for request req1.'}={}) {
+function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,authorityAtAccept,prompt='Dalan result for request req1.'}={}) {
   const bodyDigest=sha(prompt), generation=w.binding().generation;
   return deliverContinuation({store:w.store,effects:w.effects,command:{argv:['runner'],tail:[],ownerExec:'direct',env:{}},
     installation:w.installation,expectedKey:w.keyFor(requestId),generation,bodyDigest,sessionId:SESSION,stopGeneration:stop,prompt,
-    currentStopGeneration:()=>current,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
+    currentStopGeneration:()=>current,authorityAtAccept,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
     claim:ctx=>claimed(w,{requestId,bodyDigest,...ctx})});
 }
 
@@ -79,6 +79,33 @@ test('a stopped session is accepted once, started once, and its signed receipt p
   assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated','named for the owner use receipt, not a read');
 });
 
+test('a foreign tuple cannot close or refund the live permit; the exact installation can still accept',t=>{
+  const w=world(t);
+  const nonce=randomBytes(32).toString('base64url');
+  const tuple={...w.installation,credential:w.tx(()=>authenticateInstallation(w.db,{...w.installation,nonce,
+    signature:sign(null,authMessage({nonce,...w.installation}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url'),now:w.wall()})).credential};
+  const bodyDigest=sha('inert'),work=w.tx(()=>claimed(w,{...tuple,requestId:'req1',bodyDigest,sessionId:SESSION,stopGeneration:STOP}));
+  assert.equal(work.state,'sending');
+  const exact={...tuple,effectKey:work.effectKey,generation:w.binding().generation,bodyDigest,sessionId:SESSION,
+    stopGeneration:STOP,currentStopGeneration:STOP,now:w.clock.now,wallNow:w.wall()};
+  const before=w.row(work.effectKey);
+  for(const material of [{bodyDigest:sha('another')},{sessionId:'another-session'},{stopGeneration:sha('other-stop')},{credential:'bad'}]){
+    const declined=w.tx(()=>hostAccept(w.db,w.effects,{...exact,...material}));
+    assert.equal(declined.ok,false);
+    assert.deepEqual(w.row(work.effectKey),before,'refusal conveyed no negative acceptance proof');
+  }
+  assert.equal(w.tx(()=>hostAccept(w.db,w.effects,exact)).ok,true);
+  assert.equal(w.row(work.effectKey).state,'host_accepted');
+});
+test('route qualification removed after sending is proved at the exact host accept before turn',async t=>{
+  const w=world(t);let live=true,seen=0;
+  const runner=fakeRunner(w,{before:{accept:()=>{live=false;}}});
+  const out=await deliver(w,runner,{authorityAtAccept:()=>{seen++;return live?{ok:true}:{ok:false,reason:'route_unqualified'};}});
+  assert.equal(seen,1);
+  assert.equal(out.state,'held');
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:route_unqualified');
+});
 test('hostAccept and recordReceipt refuse a non-integer wall time instead of judging credentials on it (R-31c)', t => {
   const w=world(t);
   assert.throws(()=>w.tx(()=>hostAccept(w.db,w.effects,{...w.installation,credential:'x',effectKey:'eff_x',generation:1,

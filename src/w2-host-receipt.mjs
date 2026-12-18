@@ -109,12 +109,11 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
 /** The atomic host accept (v3:358). Checks, in this transaction: the installation's current credential and incarnation, that
  *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
  *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
- *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit.
- *  Route qualification is not re-checked here: the claim transaction in createW2Wake (src/w2-wake-service.mjs) is where it is decided,
- *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
- *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
+ *  Only the exact authenticated attempt, or a durable fence on its original installation, can record a definitive
+ *  negative acceptance. Wrong callback material is not proof of a refund. Trusted local delivery may also recheck
+ *  the reservation's exact route and policy evidence synchronously in this transaction. */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
-  currentStopGeneration,protectedWork=false,now,wallNow}) {
+  currentStopGeneration,protectedWork=false,authorityAtAccept,now,wallNow}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
@@ -124,22 +123,34 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
     effects.transition(effectKey,'sending','rejected_before_accept',`preaccept_rejected:${reason}`);
     return {ok:false,stage:'preaccept_rejected',reason};
   };
+  const unproved=reason=>({ok:false,stage:'acceptance_unverified',reason});
+  if(row.installation_id!==installationId||row.incarnation!==incarnation) return unproved('installation_mismatch');
+  if(generation!==row.generation||bodyDigest!==row.body_digest) return unproved('effect_mismatch');
+  if(sessionId!==row.session_id) return unproved('session_mismatch');
+  if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return unproved('stop_generation_mismatch');
   const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow});
-  if(!installation.ok) return refuse(installation.reason);
-  if(row.installation_id!==installationId||row.incarnation!==incarnation) return refuse('installation_mismatch');
-  if(installation.owner!==row.owner_ref) return refuse('installation_owner_mismatch');
-  // v3:374: a same-UID setup may continue ordinary work, visibly unqualified; protected work needs the isolated account.
+  if(!installation.ok) {
+    if(['installation_revoked','incarnation_superseded'].includes(installation.reason))return refuse(installation.reason);
+    return unproved(installation.reason);
+  }
+  if(installation.owner!==row.owner_ref) return unproved('installation_owner_mismatch');
+  // A same-UID setup may continue ordinary work; protected work needs the isolated account.
   if(protectedWork===true&&!installation.qualified) return refuse('installation_unqualified');
-  if(generation!==row.generation||bodyDigest!==row.body_digest) return refuse('effect_mismatch');
   const binding=bindingRow(db,row.binding_id);
   if(!binding||binding.enabled!==1) return refuse('binding_revoked');
   if(binding.generation!==row.generation) return refuse('binding_changed');
   if(!NAT(now)||now>=row.expires_ms) return refuse('window_expired');
-  if(sessionId!==row.session_id) return refuse('session_mismatch');
-  if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return refuse('stop_generation_mismatch');
   if(currentStopGeneration!==row.stop_generation) return refuse('session_moved_on');
   const policy=continuationPolicyGate(db,{owner:row.owner_ref,now:wallNow});
   if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
+  if(authorityAtAccept!==undefined) {
+    let proof;
+    try { proof=authorityAtAccept(); } catch { return unproved('route_unverified'); }
+    if(proof?.ok!==true) {
+      if(proof?.ok===false&&['route_unqualified','policy_changed'].includes(proof.reason))return refuse(proof.reason);
+      return unproved('route_unverified');
+    }
+  }
   if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
   const seq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
     .run(effectKey,installationId,incarnation,now).lastInsertRowid;
@@ -334,7 +345,7 @@ export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=1200
  *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
  *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
 export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
-  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,authorityAtAccept,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
@@ -361,7 +372,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
       if(existing) tx(()=>effects.transition(expectedKey,'reserved','held','inbox_only:delivery_attempts_exhausted'));
       return {state:'held',reason:'inbox_only:delivery_attempts_exhausted'};
     }
-    let nonce=null, credential=null, reserved=false, accepted=false;
+    let nonce=null, credential=null, reserved=false, accepted=false, unprovedAccept=false;
     const {final}=await talk(command,['start','--effect-key',expectedKey,'--generation',String(generation),'--body-digest',bodyDigest,
       '--session',sessionId,'--stop-generation',stopGeneration,'--prompt',prompt,'--owner-exec',command.ownerExec],message=>{
       if(message.op==='hello') {
@@ -388,13 +399,19 @@ export async function deliverContinuation({store,effects,command,installation,ex
         } catch(error) { return {op:'refused',reason:error.refusal??'bridge_error'}; }
       }
       if(message.op==='accept'&&reserved&&!accepted) {
-        if(message.credential!==credential) return {op:'accept_result',ok:false,stage:'preaccept_rejected',reason:'credential_invalid'};
-        accepted=true;
+        // The authenticated pipe is scoped to the occurrence it reserved, not any key the peer returns.
+        if(message.credential!==credential||message.effect_key!==expectedKey) {
+          unprovedAccept=true;
+          return {op:'accept_result',ok:false,stage:'acceptance_unverified',reason:'attempt_binding_mismatch'};
+        }
         const current=currentStopGeneration();
-        return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
-          incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
+        const result=tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
+          incarnation:installation.incarnation,credential:message.credential,effectKey:expectedKey,generation:message.generation,
           bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
-          protectedWork,now:now(),wallNow:wallNow()}))};
+          protectedWork,authorityAtAccept,now:now(),wallNow:wallNow()}));
+        accepted=result.stage!=='acceptance_unverified';
+        if(!accepted)unprovedAccept=true;
+        return {op:'accept_result',...result};
       }
       if(message.op==='receipt') {
         const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));
@@ -430,7 +447,9 @@ export async function deliverContinuation({store,effects,command,installation,ex
     }
     if(row.state==='sending') {
       // The runner left without an accept. The Store is the only place acceptance happens, so this is a pre-accept negative.
-      tx(()=>effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
+      tx(()=>unprovedAccept
+        ?effects.transition(expectedKey,'sending','uncertain','uncertain:acceptance_binding_unverified')
+        :effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
       return outcome(effectRow(db,expectedKey));
     }
     if(row.state==='host_accepted') await readBack({store,effects,command,row,queryId:queryId(),talk,now,wallNow});
