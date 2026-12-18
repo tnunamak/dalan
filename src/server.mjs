@@ -1,8 +1,8 @@
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
-import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
+import {pendingRequesterGet,requesterWaitDisposition} from './requester-result-view.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
@@ -895,8 +895,7 @@ function cancelOwner(req,requestId) {
 }
 // A finished job whose owner check is still open reads as checking to its requester, so no status read ends a
 // wait on a pending check (v3 Amendment 3 item 4). Clients treat any status other than finished or cancelled as open.
-const RESULT_CHECKING_STATUS='checking';
-const requesterStatus=(status,requestId)=>status==='finished'&&store.verificationSettling(requestId)?RESULT_CHECKING_STATUS:status;
+const requesterStatus=(status,requestId)=>store.requesterResultStatus(requestId,status);
 function ownerStateRow(requestId) {
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
   const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
@@ -1262,14 +1261,12 @@ function waitSummary(requestId, attention=null) {
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
   if(body?.break_id) return {...breakWaitReply(body.break_id,body.request_ids,note),request_id:requestId,...store.continuingAttribution(requestId)};
-  const status=row.status==='finished'?'finished':row.status==='cancelled'?'cancelled':/^\s*QUESTION:/im.test(note??'')?'question':'blocker';
-  const failure=store.failureFields(requestId);
-  // Only /wait registers these response handles, after exact owner auth.
-  const report = status==='finished' ? row.report : null;
+  const {status,checking,report}=requesterWaitDisposition(store,row,note);
+  const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
-  const advice=lifecycleAdvice({...row,...failure,status});
+  const advice=lifecycleAdvice({...row,report,...failure,status});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1417,7 +1414,7 @@ setInterval(()=>{ try { const n=store.inTransaction(()=>sweepResumeFetch(store.d
 const terminalWaiters=new Map();
 // A finished job's reply is built first, then marked fetched and consumed: a failed read leaves it for the next wait (#416).
 // A finished job is a result for its requester only once its same-leg owner check settled (v3 Amendment 3 item 4).
-const resultReady=(row,requestId)=>row?.status==='cancelled'||row?.status==='finished'&&!store.verificationSettling(requestId);
+const resultReady=(row,requestId)=>['cancelled','finished'].includes(requesterStatus(row?.status,requestId));
 // The check settled: send the now-terminal result to the pushed route and to a waiter that attached during the check.
 function deliverSettledResult(requestId) {
   if(store.verificationSettling(requestId)) return;
@@ -1433,10 +1430,9 @@ function deliverSettledResult(requestId) {
 }
 function terminalWaitReply(res,requestId,consume) {
   const summary=waitSummary(requestId);
-  if(summary.status!=='checking') {
-    store.recordFetched(requestId);
-    if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
-  }
+  if(!['finished','cancelled'].includes(summary.status)) return json(res,200,summary);
+  store.recordFetched(requestId);
+  if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
   return json(res,200,summary);
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
@@ -3630,7 +3626,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
       if(operatorPeek) adminOperator(req);
-      else { adminOwner(req,requestId); noteFetch(); }
+      else adminOwner(req,requestId);
       store.assertProtocolAvailable(requestId);
       // W4 lazy settle: this authorized read closes the exact due original through the normal or fault transition, granting nothing.
       const lazySettle=store.settlement.settleDueOriginal(requestId);
@@ -3643,11 +3639,13 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
-      if(store.verificationSettling(requestId))
-        return json(res,200,{...ownerBuildRead({request_id:requestId},{checking:true}),...(offerFingerprint!==null?{offer_identity_verified:true}:{})});
+      const row=store.get(requestId);
+      const checking=pendingRequesterGet(store,row,{operatorPeek,owner:req.headers['x-owner-capability'],offerFingerprint});
+      if(checking) return json(res,200,checking);
+      if(!operatorPeek) noteFetch();
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
-      const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
       got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);

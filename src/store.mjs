@@ -2801,10 +2801,12 @@ export class Store {
     const rows=this.db.prepare('SELECT seq,request_id FROM continuing_subagent_jobs WHERE subagent_id=? AND seq>? ORDER BY seq LIMIT ?')
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
-      const item=this.get(request_id), report=item.report;
-      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
+      const item=this.get(request_id), status=this.requesterResultStatus(request_id,item.status);
+      const report=status==='finished'?item.report:null;
+      return {request_id,selected_worker:item.target_worker,status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
-          summary:report.summary,result:report.result,created_at:report.created_at}:null};
+          summary:report.summary,result:report.result,created_at:report.created_at,
+          ...(report.delegated_result?{delegated_result:report.delegated_result}:{})}:null};
     });
     return {subagent_id:subagentId,work,next_after:rows.length>limit?rows[limit-1].seq:null};
   }
@@ -8455,6 +8457,9 @@ export class Store {
   verificationSettling(requestId) {
     return verificationOpen(this.db,requestId);
   }
+  requesterResultStatus(requestId,status) {
+    return status==='finished'&&this.verificationSettling(requestId)?'checking':status;
+  }
   deliveryKind(requestId, t3Kind) { return this.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(requestId).delivery==='none'?'wait':t3Kind; }
   deliveryCursor(requestId) { return this.db.prepare('SELECT COALESCE(max(rowid),0) cursor FROM notifications WHERE request_id=?').get(requestId).cursor; }
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
@@ -8472,6 +8477,7 @@ export class Store {
   }); }
   // The owner received a finished report (wait delivery or admin get). Only the first receipt per request counts.
   consumeOnce(id,via) {
+    if(this.verificationSettling(id)) return false;
     this.pullQueue.consume(id);
     this.db.prepare("UPDATE assignments SET owner_read_at=? WHERE request_id=? AND status='cancelled' AND owner_read_at IS NULL").run(this.stamp(),id);
     if(this.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(id)?.status!=='finished') return false;
@@ -8490,7 +8496,11 @@ export class Store {
     const policyInbox=this.pullQueue.inbox(id);if(policyInbox)return {...policyInbox,...liveness};
     const a=this.db.prepare('SELECT status,payload,target_worker,created_at,cancelled_at,cancelled_reason,owner_read_at FROM assignments WHERE request_id=?').get(id);
     const one=(sql,...p)=>this.db.prepare(sql).get(...p);
-    const report=one('SELECT outcome,created_at FROM reports WHERE request_id=?',id);
+    const pending=this.requesterResultStatus(id,a.status)==='checking';
+    const report=pending?null:one('SELECT outcome,created_at,receipt_id FROM reports WHERE request_id=?',id);
+    let verified=null;
+    if(report?.receipt_id) try { verified=readDelegatedResult(this.db,report.receipt_id)?.verification; }
+    catch { /* Unreadable evidence must not manufacture a label or break the inbox listing. */ }
     const cancelActor=a.status==='cancelled'?one("SELECT actor FROM lifecycle_events WHERE request_id=? AND type='cancelled' ORDER BY rowid DESC LIMIT 1",id)?.actor??null:null;
     const blockers=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id).filter(p=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note));
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;
@@ -8498,6 +8508,7 @@ export class Store {
     return {
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
+      ...(verified?{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}:{}),
       consumed:!!one("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='consumed' LIMIT 1",id),
       decision:shownDecision(this.latestDecision(id)),
       // The finished result reached the owner's T3 thread: a 't3' notification the bridge sent ('delivered' via finishAttempt) or
@@ -8506,7 +8517,7 @@ export class Store {
       // delivered_t3 false is "not confirmed", not "not delivered": an uncertain notice stays an unknown with its reason.
       delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
-      ...this.failureFields(id),
+      ...(pending?{failure_type:null,failure_type_source:null,check_failed_observed:false}:this.failureFields(id)),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,
@@ -8523,7 +8534,7 @@ export class Store {
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
   markInboxRead(id,via) { return this.transaction(() => {
-    const status=this.get(id).status, v=this.ownerInbox(id);
+    const status=this.requesterResultStatus(id,this.get(id).status), v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
     // Marking read moves the inbox marker only. It fetches no result, so it is not a consumption receipt.
     this.consumeOnce(id,via); return unread;
@@ -8554,7 +8565,7 @@ export class Store {
   }
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
-    if(!readers?.length) return null;
+    if(!readers?.length||this.verificationSettling(id)) return null;
     const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
     // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer

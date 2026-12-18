@@ -212,7 +212,9 @@ function bridgeEntry(verification) {
   if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
   const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
   return { label: pending ? 'bridge_pending' : 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
-    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
+    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state,
+      ...(['attested_exit','observed_cases','none'].includes(check.evidence)?{evidence:check.evidence}:{}),
+      ...(check.reason ? { reason: check.reason } : {}) })) };
 }
 // What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
 function workerEntry(job) {

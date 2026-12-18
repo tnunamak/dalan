@@ -24,6 +24,7 @@ export function inboxItem(state) {
     notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
     ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
+    ...(['attested_exit','observed_cases','none'].includes(v.verification?.evidence)?{verification:v.verification}:{}),
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;

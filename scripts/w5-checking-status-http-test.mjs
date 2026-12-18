@@ -35,7 +35,7 @@ test('a finished job reads as checking, and its completion is held, until its ow
   const home = path.join(tmp, 'home'), dir = path.join(home, '.local/share/dalan'), file = path.join(dir, 'bridge.db');
   fs.mkdirSync(dir, { recursive: true });
   const prepared = new Store(file); finishedCheckedJob(prepared); prepared.db.close();
-  const env = { ...process.env, HOME: home, NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1',
+  const env = { ...process.env, HOME: home, DALAN_HOST_CHECK_UNIT_SUFFIX:'w5resultgatehttp', NO_COLOR: '1', DALAN_LEGACY_PROFILE: '1', DALAN_PORT: '0', DALAN_ALLOW_INSECURE_PUBLIC: '1',
     DALAN_BIND_HOST: '127.0.0.1', DALAN_T3_DRY_RUN: '1', DALAN_HOST_CHECKS: '0' };
   for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE']) delete env[k];
   const service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -58,6 +58,11 @@ test('a finished job reads as checking, and its completion is held, until its ow
     ];
     const completion = () => { const s = new Store(file); try { return continuingPage(s.db, id); } finally { s.db.close(); } };
     // Startup recovery settles a check it finds open; reopen it as a check still in flight.
+    const credentials={'x-owner-capability':owner};
+    const read=extra=>call(`/get?id=${id}&reader=owner-digest${extra}`,'GET',undefined,credentials);
+    const consume=()=>{const s=new Store(file);try {return {
+      marker:s.ownerInbox(id).consumed,receipts:s.consumptionFor(id),
+    };} finally {s.db.close();}};
     setCheck(file, 'open');
     assert.deepEqual(await statuses(), ['checking', 'checking']);
     // Ordinary get (not peek) is still a status read here. The payload itself
@@ -68,6 +73,19 @@ test('a finished job reads as checking, and its completion is held, until its ow
     const db=new Store(file);
     try { assert.deepEqual(db.consumptionFor(id),[]); } finally { db.db.close(); }
 
+    for(const query of ['', '&peek=1', '&peek=1&receive=recover']){
+      const next=await read(query);
+      assert.equal(next.status,200);
+      assert.equal(next.body.status,'checking');
+      assert.equal(next.body.report,null);
+      assert.equal(JSON.stringify(next.body).includes('exact result'),false);
+      assert.equal(next.body.artifacts,undefined);
+    }
+    const waiting=await call(`/wait?id=${id}&timeout=1&reader=owner-digest`,'GET',undefined,credentials);
+    assert.equal(waiting.status,200);
+    assert.equal(waiting.body.status,'timeout');
+    assert.equal(waiting.body.report_result,undefined);
+    assert.deepEqual(consume(),{marker:false,receipts:[]});
     const held = completion();
     assert.equal(held.events.some(e => e.kind === 'completed'), false, 'completion not readable while the check is open');
     assert.deepEqual(held.held, { reason: 'verification_pending' });
@@ -78,6 +96,15 @@ test('a finished job reads as checking, and its completion is held, until its ow
     assert.equal(returned.report.outcome,'completed');
     assert.match(returned.test_summary,/^Tests: not run \([a-z_]+\)\.$/);
 
+    const got=await read('&peek=1');
+    const waited=await call(`/wait?id=${id}&timeout=1&peek=1`,'GET',undefined,credentials);
+    assert.equal(got.body.report.result,'exact result');
+    assert.equal(waited.body.report_result,got.body.report.result);
+    assert.deepEqual(waited.body.delegated_result,got.body.report.delegated_result);
+    assert.deepEqual(consume(),{marker:false,receipts:[]});
+    assert.equal((await read('')).body.report.result,'exact result');
+    assert.equal(consume().marker,true);
+    assert.equal(consume().receipts.length,1);
     const settled = completion();
     assert.equal(settled.events.some(e => e.kind === 'completed'), true, 'the held completion is read once the check settles');
     assert.equal(settled.held, undefined);
