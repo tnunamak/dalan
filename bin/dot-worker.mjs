@@ -43,6 +43,7 @@ import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
+import { scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
@@ -844,23 +845,29 @@ async function main() {
     case 'approve': {
       const id=args[0], usage='usage: dalan approve ID [--revision DIGEST [--decline]] [--json]';
       if(!positionalRequestId(id)||args.slice(1).some(a=>!['--revision','--decline','--json'].includes(a)&&a!==option('--revision'))||args.includes('--decline')&&!args.includes('--revision')) throw new Error(usage);
-      const headers={'x-operator-key':operator()}, revision=args.includes('--revision')?option('--revision'):null;
+      const ownerSecret=acpOwnerSecret();
+      if(!ownerSecret) throw Object.assign(new Error('The authenticated home owner credential is unavailable. Use the configured owner home to review held scope; no decision was recorded.'),{code:'human_confirmation_required'});
+      const headers={'x-operator-key':operator(),...entryRouteHeader(ownerSecret,'cli',id)}, revision=args.includes('--revision')?option('--revision'):null;
+      const decision=args.includes('--decline')?'decline':'confirm';
       if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
-      if(revision!==null&&!args.includes('--decline')) {
+      if(revision!==null) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
         // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
         const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
         if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
         const s=held.snapshot??{}, line=(k,v)=>`${k.padEnd(12)}${v}`;
-        await requireHuman({digest:held.revision,what:`confirm held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
+        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
           line('exceeds',(s.exceeds??[]).join(', ')||'the standing scope'),line('repos',(s.scopes?.repositories??[]).join(' ')||'(none)'),
+          line('paths',JSON.stringify(s.scopes?.paths??null)),line('outputs',JSON.stringify(s.scopes?.output_paths??null)),
           line('scope',`${s.scopes?.execution_scope??'?'}, execution ${s.scopes?.execution??'?'}`),line('deliver',JSON.stringify(s.recipients?.deliver??null)),
           line('disclosure',s.disclosure?s.disclosure.revision:'none'),line('valid_until',s.valid_until??'none'),line('task',`${s.task_digest??'?'} (digest of the brief, inputs and expected output)`),
+          line('relationship',s.relationship??'none'),line('options',s.admission??'none'),
           line('expires',held.expires_at)].join('\n')});
+        headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
       }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
-        :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);
+        :await request('/confirmation','POST',{id,revision,decision},headers);
       break;
     }
     case 'grants': {

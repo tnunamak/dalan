@@ -2437,13 +2437,13 @@ export class Store {
     return destinationError({error:'destination_configuration_invalid',request_id:id,
       message:'Current destination configuration is unavailable or invalid; restore it before a new admission. Cause: '+cause});
   }
-  destinationSnapshot(worker,execution,payload,{required=false,resolve=()=>this.destinationProfile()}={}) {
+  destinationSnapshot(worker,execution,payload,{required=false,resolve=()=>this.destinationProfile(),confirmedRepository=null}={}) {
     try {
       if(!required&&this.destinationProfile===null&&this.workers.workers.get(worker)?.destination===undefined)return null;
       if(typeof this.destinationProfile!=='function')throw new Error('destination resolver required');
       const profile=resolve();
       if(profile&&typeof profile.then==='function')throw new Error('destination resolver must be synchronous');
-      return destinationDisclosure(profile,worker,execution,payload,{repoConfirmed:repo=>repoConfirmed(this.db,payload.request_id,worker,repo)});
+      return destinationDisclosure(profile,worker,execution,payload,{repoConfirmed:repo=>repo===confirmedRepository||repoConfirmed(this.db,payload.request_id,worker,repo)});
     } catch(error) {
       throw this.destinationConfigurationError(payload.request_id,error);
     }
@@ -2862,7 +2862,7 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
-  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,action=null,requesterRoute=null,returnRequest=null) {
+  submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,action=null,requesterRoute=null,returnRequest=null,scopeApproval=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
     if(payload.request_id.startsWith(PULL_PAGE_PREFIX)||!inheritedOwnerHash&&this.pullQueue.row(payload.request_id)) throw new Error('request_id reserved for policy work');
@@ -2909,7 +2909,19 @@ export class Store {
     // checkRetry validated this target in the same transaction; only counts containing it gain room.
     const supersededId=supersedes?.target_id??(revises?.withdraw_prior?revises.prior_id:null);
     if(destinationRevision!==null&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
-    const disclosure=this.destinationSnapshot(targetWorker??'dot',execution??defaultExecution,payload,{required:destinationRevision!==null});
+    let confirmedRepository=null;
+    if(scopeApproval) {
+      const { snapshot,binding }=scopeApproval;
+      if(snapshot.operation_id!==id||snapshot.worker!==(targetWorker??'dot')||snapshot.scopes.execution!==(execution??defaultExecution)||
+         snapshot.relationship!==(relationship?.relationship_id??null)||!snapshot.exceeds.includes('repo')||
+         snapshot.scopes.repositories.length!==1||payload.inputs.length!==1||payload.inputs[0]?.github_repo!==snapshot.scopes.repositories[0])
+        throw Object.assign(new Error('The confirmed scope is no longer current.'),{code:'confirmation_stale',confirmation:null});
+      consumeConfirmation(this.db,{snapshot,ownerHash,binding,nowMs:this.nowMs(),stamp:this.stamp});
+      confirmedRepository=snapshot.scopes.repositories[0];
+    }
+    const disclosure=this.destinationSnapshot(targetWorker??'dot',execution??defaultExecution,payload,{required:destinationRevision!==null,confirmedRepository});
+    if(scopeApproval&&(scopeApproval.snapshot.disclosure?.revision??null)!==(disclosure?.revision??null))
+      throw Object.assign(new Error('The confirmed destination scope changed.'),{code:'confirmation_stale',confirmation:null});
     if(disclosure&&destinationRevision===null)throw destinationError({error:'destination_approval_required',request_id:id,current:disclosure,message:'Review the destination disclosure and submit its exact destination_revision.'});
     if((disclosure?.revision??null)!==destinationRevision)throw destinationError({error:'destination_changed',request_id:id,approved_revision:destinationRevision,current_revision:disclosure?.revision??null,current:disclosure,message:'The preview revision is stale; review the current disclosure before submission.'});
     if(disclosure&&!disclosure.policy.allowed)throw destinationError({error:'destination_policy_denied',request_id:id,current:disclosure,message:'Current repository policy refuses this destination.'});
@@ -2952,7 +2964,6 @@ export class Store {
     admitWholeRoute(payload,{execution:execution??defaultExecution,requirements}); // W4: one whole-route predicate (w4-route.mjs)
     // The target is a column, not payload: an omitted worker means 'dot'.
     this.db.prepare('INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority,objective_key,revision,task_kind,source,target_worker,execution,required_capabilities,delivery_adapter,delivery_address,delivery_adapter_version,caller_waiting,reserve_hold,consumer) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,body,payloadHash,threadId,environmentId??'','queued',this.stamp(),ownerHash,review?1:0,deliveryValue,priority,...metaFields.map(k=>k==='source'?toStoredSource(m[k],this.legacyFixNames):m[k]),targetWorker??'dot',execution??defaultExecution,requiredCapabilities?JSON.stringify(requiredCapabilities):null,deliveryAdapter,deliveryAddress,deliveryAdapterVersion,callerWaiting?1:0,callerWaiting?1:0,consumer??UNNAMED_LEGACY);
-    consumeConfirmation(this.db,id,this.stamp);
     recordFrozenRequirements(this.db,id,requirements);
     // What publication needs from this job is frozen here whether or not it has an owner plan: the requester's declared intent,
     // the branch the work was made on, and the owner's base_advance choice as it stands now (W3-09, W3-11, W3-37).
