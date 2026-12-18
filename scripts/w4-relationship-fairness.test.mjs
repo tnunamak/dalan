@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
 
-const K = 3;
+const K = 3; // jobs per relationship ceiling
+const UNITS_PER_JOB = 3; // M-514: a job plus its 2 reserved blocked-transition slots
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-fair-'));
 test.after(() => rmSync(home, { recursive: true, force: true }));
 const payload = id => ({ schema_version: 1, request_id: id, brief: `fairness test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
@@ -20,7 +21,7 @@ const envelope = (s, id) => s.db.prepare("SELECT * FROM settlement_envelopes WHE
 // each a separate owner token. A relationship is keyed by its worker (Store.relationshipForSubmission).
 let n = 0;
 function open() {
-  const store = new Store(join(home, `fair${++n}.db`), { capacity: 50, settlement: { intervalMs: 0, capacity: 50, relationshipCapacity: K } });
+  const store = new Store(join(home, `fair${++n}.db`), { capacity: 50, settlement: { intervalMs: 0, capacity: 50, relationshipCapacity: K * UNITS_PER_JOB } });
   for (const [id, worker] of [['rel_a', 'dot'], ['rel_b', 'muse']]) {
     store.db.prepare('INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,?,?,?,?,?,?)')
       .run(id, '["requester"]', worker, 'outbound_only', 'unknown', 'none', '2026-01-01T00:00:00.000Z');
@@ -37,7 +38,7 @@ test('RelationshipPeersHaveNoImplicitSubshare: one principal fills the relations
   const denied = refusal(() => submit('b-1', 'B', 'dot'));
   assert.equal(denied?.code, 'settlement_capacity_full');
   assert.equal(denied?.scope, 'relationship', 'the refusal names the relationship, not a principal');
-  assert.match(denied.message, /This worker relationship already holds 3 open obligations/);
+  assert.match(denied.message, /This worker relationship already holds 9 open obligations/);
   assert.equal(denied?.subreason ?? null, null);
   assert.deepEqual(Object.keys(denied.data ?? {}).sort(), ['code', 'scope'], 'the refusal carries no principal field or reason');
   assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='b-1'").get(), undefined, 'a refused submit leaves no job');

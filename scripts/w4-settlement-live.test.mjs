@@ -45,7 +45,7 @@ test('MigrationBackfillsOpenJobsOnly', () => {
 });
 
 test('SubmitReservesEnvelopeInTheAdmittingTransaction', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 6 });
   submit(store, 'res-1');
   const e = envelope(store, 'res-1');
   assert.equal(e.state, 'open'); assert.equal(e.due_source, 'admission'); assert.equal(e.tenant, 'local'); assert.equal(e.generation, 1);
@@ -61,7 +61,7 @@ test('SubmitReservesEnvelopeInTheAdmittingTransaction', () => {
 });
 
 test('SettledRowsReleaseCapacity', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 6 });
   submit(store, 'cap-1'); submit(store, 'cap-2');
   const c = claim(store, 'cap-1');
   assert.equal(envelope(store, 'cap-1').fence_ref, `${c.claim_id}:1`, 'the envelope points at the current claim epoch');
@@ -110,7 +110,7 @@ test('PoisonRowIsIsolatedAndTheDrainContinues', () => {
 test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   // v3 W4.1 line 225: when the bridge's own capacity fills with entries held for repair, the refusal is
   // settlement_capacity_full with a repair-held-capacity subreason, and the held row keeps its charge.
-  const { store, clock } = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = open({ capacity: 9, horizonMs: 10 * MIN });
   submit(store, 'held'); submit(store, 'gone');
   store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
   clock.t = 11 * MIN;
@@ -121,7 +121,7 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   const full = refusal(() => submit(store, 'after-3'));
   assert.equal(full?.code, 'settlement_capacity_full');
   assert.equal(full?.subreason, 'repair_held_capacity');
-  assert.match(full.message, /^settlement_capacity_full: This bridge already holds 3 of 3 open obligations, 1 of them held for repair after a settlement fault\./);
+  assert.match(full.message, /^settlement_capacity_full: This bridge already holds 9 of 9 open obligations \(including reserved blocked-transition room\), 1 of them held for repair after a settlement fault\./);
   assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='after-3'").get(), undefined, 'a refused submit leaves no job');
   assert.equal(envelope(store, 'after-3'), undefined);
   assert.deepEqual([store.settlement.status().open, store.settlement.status().isolated], [2, 1]);
@@ -131,7 +131,7 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
 
 // A bridge whose capacity is full only because one row is held for repair (the RepairHeldCapacity fixture, reused).
 function repairHeldBridge() {
-  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const opened = open({ capacity: 9, horizonMs: 10 * MIN });
   const { store, clock } = opened;
   submit(store, 'held'); submit(store, 'gone');
   const original = store.db.prepare("SELECT payload FROM assignments WHERE request_id='held'").get().payload;
@@ -198,7 +198,7 @@ test('ReconcileRefusesAStubThatOnlyCarriesTheRequestId', () => {
 test('EnvelopeFromBeforeThePayloadDigestStillDrainsAndReconcilesUnderTheScopeRule', () => {
   // An envelope written before payload_digest existed has none: it drains as before, and reconcile falls back to the
   // scope check and says so in the receipt.
-  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const opened = open({ capacity: 9, horizonMs: 10 * MIN });
   const { store, clock } = opened;
   const oldRow = id => {
     store.db.prepare('UPDATE settlement_envelopes SET payload_digest=NULL WHERE request_id=?').run(id);
@@ -341,7 +341,7 @@ test('IsolatedRowAndAttestationSurviveRestart', () => {
   const { store, file } = repairHeldBridge();
   store.settlement.attestUnable('held', 'operator');
   store.db.close();
-  const { store: again } = open({ capacity: 3, horizonMs: 10 * MIN }, file);
+  const { store: again } = open({ capacity: 9, horizonMs: 10 * MIN }, file);
   assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
     'persistently unrecoverable cases stay visibly fault-isolated on restart');
   assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
@@ -440,7 +440,8 @@ test('OlderBinaryTerminalWritesStillSettle', () => {
 });
 
 test('OtherObligationKindsShareCapacityAndNeverOutliveTheirJob', () => {
-  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 3 });
+  // M-514: the job 'host' holds 3 units (itself plus 2 reserved transition slots, which q1 and r1 use); capacity 4 leaves room for exactly one proposal.
+  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 4 });
   submit(store, 'host');
   const tx = fn => store.transaction(fn);
   const at = ms => store.nowMs() + ms;

@@ -9,9 +9,9 @@ import { join } from 'node:path';
 const h=await harness('narrow-supersede-cap',{legacyHome:true});
 let passed=false;
 try {
-  // M-220: settlement capacity 2, so the two jobs left open below fill it exactly.
+  // M-220: settlement capacity 6; each admitted job holds 3 units (M-514), so the two jobs left open below fill it exactly.
   await mkdir(join(h.home,'.config/dot-bridge'),{recursive:true});
-  await writeFile(join(h.home,'.config/dot-bridge/limits.json'),JSON.stringify({settlement_capacity:2}),{mode:0o600});
+  await writeFile(join(h.home,'.config/dot-bridge/limits.json'),JSON.stringify({settlement_capacity:6}),{mode:0o600});
   await h.start();
   const A=h.fixture(),P=h.fixture(),R=h.fixture(),R1=h.fixture(),R2=h.fixture();
   const submit=(f,extra={})=>h.admin('/submit',{delivery:'none',owner_token:f.owner,assignment:f.assignment,max_queued:1,...extra});

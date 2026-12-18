@@ -36,22 +36,22 @@ const code = fn => { try { fn(); return 'ok'; } catch (error) { return error.cod
 
 test('W1-12: the queued positions of a domain never exceed the settlement capacity, and discovery reports that bound as N', t => {
   withW1(t, true);
-  const f = fixture(t, 3);
+  const f = fixture(t, 9); // M-514: each admitted job holds 3 units (itself plus 2 reserved transition slots), so 3 jobs fill 9
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   assert.equal(code(() => f.submit(f.store, 'q4')), 'settlement_capacity_full', 'the next submit past N is refused');
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n, 3);
   const d = domain(f.store);
-  assert.ok(d.queued <= 3);
+  assert.ok(d.queued <= 9);
   assert.deepEqual({ qualified: d.discovery.qualified, state: d.discovery.state, n: d.discovery.n, n_source: d.discovery.n_source, capacity: d.discovery.capacity },
-    { qualified: true, state: 'discovery_qualified', n: 3, n_source: W1_DISCOVERY_N_SOURCE, capacity: 3 });
+    { qualified: true, state: 'discovery_qualified', n: 9, n_source: W1_DISCOVERY_N_SOURCE, capacity: 9 });
   // Each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a target just beyond H waits for the rest of the pass and one more.
-  assert.equal(d.discovery.max_slices_per_pass, Math.ceil(3 / d.discovery.window_m) * Math.ceil(d.discovery.window_m / d.discovery.min_slice_s));
+  assert.equal(d.discovery.max_slices_per_pass, Math.ceil(9 / d.discovery.window_m) * Math.ceil(d.discovery.window_m / d.discovery.min_slice_s));
   assert.equal(d.discovery.max_slices_to_target, 2 * d.discovery.max_slices_per_pass);
 });
 
 test('W1-12: a capacity cut below the queue reports unqualified (queued_exceeds_capacity) and never inflates N', t => {
   withW1(t, true);
-  const f = fixture(t, 3);
+  const f = fixture(t, 9); // M-514: 3 jobs fill 9 units
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   f.store.db.close();
   const cut = f.open(2); // v3 W4.1: a cap cut discards nothing

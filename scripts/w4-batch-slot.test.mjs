@@ -31,7 +31,7 @@ const claims = store => store.db.prepare('SELECT request_id, acquisition_id FROM
 
 test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is refused with no plan, slot, claim or grant', async () => {
   const ids = ['b1', 'b2', 'b3'];
-  for (const [settlement, scope] of [[{ capacity: 5 }, 'tenant'], [{ capacity: 100, relationshipCapacity: 4 }, 'relationship']]) {
+  for (const [settlement, scope] of [[{ capacity: 10 }, 'tenant'], [{ capacity: 100, relationshipCapacity: 10 }, 'relationship']]) {
     const { store } = fixture(ids, settlement);
     let granted = 0;
     await assert.rejects(store.claimBatch(batch('too-big'), () => { granted++; }), error => {
@@ -44,7 +44,7 @@ test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is
     assert.deepEqual(slots(store), []);
     assert.deepEqual(plans(store), [], 'no slot plan was written');
     assert.deepEqual(claims(store), []);
-    // Two slots fit, so a smaller batch is admitted whole.
+    // Each admitted job holds 3 units (itself plus 2 reserved transitions, M-514): 3 jobs hold 9 of 10, so one slot fits; a smaller batch is admitted whole.
     const reply = await store.claimBatch(batch('fits', 1), take(store));
     assert.equal(reply.claims.length, 1);
     store.db.close();
@@ -52,7 +52,7 @@ test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is
 });
 
 test('an admitted batch reserves one slot per planned job, an exact replay keeps them, and sealing ends each with its decision', async () => {
-  const { store } = fixture(['r1', 'r2', 'r3'], { capacity: 6 });
+  const { store } = fixture(['r1', 'r2', 'r3'], { capacity: 12 });
   let reserved;
   const reply = await store.claimBatch(batch('whole'), (id, acquisitionId, mode) => {
     reserved ??= slots(store);

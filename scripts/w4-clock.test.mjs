@@ -525,16 +525,16 @@ test('W4-27: a read lazily ends the exact due original; it answers open or unkno
 
 test('W4-09: a capacity cut keeps every obligation and closes intake until occupancy is under the new cap', () => {
   const c = { mono: 1_000_000, wall: Date.now(), boot: 'boot-a' };
-  const { store, file } = open({ capacity: 3 }, { c });
+  const { store, file } = open({ capacity: 9 }, { c });
   for (const id of ['k1', 'k2', 'k3']) submit(store, id);
   const before = store.db.prepare("SELECT request_id,due_ms,state FROM settlement_envelopes ORDER BY seq").all();
   store.db.close();
-  const { store: cut } = open({ capacity: 2 }, { c, file });
+  const { store: cut } = open({ capacity: 6 }, { c, file });
   assert.deepEqual(cut.db.prepare("SELECT request_id,due_ms,state FROM settlement_envelopes ORDER BY seq").all(), before);
   assert.equal(cut.settlement.status().intake, 'closed_until_capacity');
   assert.equal(refusal(() => submit(cut, 'k4'))?.code, 'settlement_capacity_full');
   cut.cancel('k1', 'owner');
-  assert.equal(cut.settlement.status().intake, 'closed_until_capacity', '2 open against a cap of 2');
+  assert.equal(cut.settlement.status().intake, 'closed_until_capacity', 'two jobs hold 6 of 6 (3 each with reserved transitions)');
   cut.cancel('k2', 'owner');
   assert.equal(cut.settlement.status().intake, 'open');
   submit(cut, 'k4');

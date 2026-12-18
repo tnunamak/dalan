@@ -29,7 +29,7 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   const pending = slots.filter(slot => slot.status === 'pending');
   if (!pending.length) return [];
   const db = store.db, cfg = store.settlement.config;
-  const own = db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE state IN ('open','isolated')").get().n;
+  const own = store.settlement.weightedOccupancy();
   if (own + pending.length > cfg.capacity) {
     throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
   }
@@ -40,7 +40,7 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
     wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
   }
   for (const [relationship, count] of wanted) {
-    const held = db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE relationship=? AND state IN ('open','isolated')").get(relationship).n;
+    const held = store.settlement.weightedOccupancy(relationship);
     if (held + count > capR) throw refuseFull(`This batch needs ${count} settlement slots in one worker relationship, which has ${Math.max(0, capR - held)} of ${capR} free. No slot was reserved.`, { scope: 'relationship' });
   }
   const due = (store.settlement.admissionWall ? store.settlement.admissionWall('admits no new batch slot until it is') : store.nowMs()) + BATCH_SLOT_DECISION_MS;
