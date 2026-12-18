@@ -155,7 +155,9 @@ test('an unknown-provenance hold stops the finish exchange on a real bridge; an 
   assert.equal(recorded.status,200,JSON.stringify(recorded.body));
   const reply=await b.finish(handed.next_job);
   assert.equal(reply.next_job,undefined,`an unknown hold must suppress the finish exchange: ${JSON.stringify(reply)}`);
-  assert.notEqual(reply.finish_exchange?.disposition,'granted');
+  // M-497: a hold-refused exchange ends 'held' with the hold reason, not 'no_matching_work'.
+  assert.equal(reply.finish_exchange?.disposition,'held',JSON.stringify(reply.finish_exchange));
+  assert.match(reply.finish_exchange?.hold_reason??'',/allocator hold/);
   assert.deepEqual((await b.ok('list_pending')).assignments.map(x=>x.request_id),['hold-job-3'],'the queued job stays queued');
   assert.equal((await b.ok('claim',{request_id:'hold-job-3',claimant:'fixture-worker'})).request_id,'hold-job-3','an ordinary claim is not suppressed');
 });
