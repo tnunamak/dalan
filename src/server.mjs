@@ -76,7 +76,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
-import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
+import { currentConfirmation, repoConfirmed, requireConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -1909,12 +1909,13 @@ function queuedRepositoryBlocker(row) {
   }
   return {code:'repository_policy_denied',message:`Repository ${repo} is not allowed for worker "${worker}". Grant it with dalan worker allow ${worker} ${repo}, or cancel the job.`};
 }
-function assertRepoAllowed(worker,assignment) {
+function assertRepoAllowed(worker,assignment,scopeApproval=null) {
   const inputs=assignment?.inputs;
   if(!Array.isArray(inputs)||!inputs.some(input=>input?.github_repo!==undefined)) return;
   const policy=repoPolicyFor(assignment);
   if(inputs.length!==1) throw new Error('one repository input per job');
-  if(typeof inputs[0]?.github_repo!=='string'||!policy.allowsRepo(worker,inputs[0].github_repo)&&!repoConfirmed(store.db,assignment.request_id,worker,inputs[0].github_repo)) {
+  if(typeof inputs[0]?.github_repo!=='string'||!policy.allowsRepo(worker,inputs[0].github_repo)&&!repoConfirmed(store.db,assignment.request_id,worker,inputs[0].github_repo)&&
+    !(scopeApproval?.snapshot.worker===worker&&scopeApproval.snapshot.scopes.repositories.includes(inputs[0].github_repo))) {
     const repo=typeof inputs[0]?.github_repo==='string'?inputs[0].github_repo:'(invalid repository)';
     throw new Error(`repository ${repo} is not allowed for worker "${worker}"; update it with dalan worker allow ${worker} OWNER/REPO, or choose another worker${!fs.existsSync(workersFile)?'; no workers.json: see docs/operations.md#legacy-repository-policy-migration':''}`);
   }
@@ -3153,17 +3154,24 @@ const adminServer=http.createServer(async(req,res)=>{
       const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
         stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
+      let scopeApproval=null;
+      const scopePreview=(payload, worker, exceeds)=>{
+        const relationship=store.relationshipForSubmission(worker,body.relationship_id??null)?.relationship_id??null;
+        const disclosure=store.destinationSnapshot(worker,jobExecution,payload);
+        const {assignment:ignored,owner_token:ignoredOwner,...admission}=body;
+        return scopeSnapshot({payload,worker,delivery:body.delivery??'none',disclosure,execution:jobExecution,exceeds,relationship,admission});
+      };
       if(requesterScope) {
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
         const exceeds=[];
         const repo=payload.inputs.find(input=>typeof input?.github_repo==='string')?.github_repo;
         if(repo!==undefined&&!workers.legacy&&scopeWorker!==null&&workers.workers.has(scopeWorker)&&payload.inputs.length===1&&!repoPolicyFor(payload).allowsRepo(scopeWorker,repo)) exceeds.push('repo');
         if(exceeds.length) {
-          let disclosure=null;
-          try { disclosure=store.destinationSnapshot(scopeWorker??'dot',jobExecution,payload); } catch { disclosure=null; }
-          const snapshot=scopeSnapshot({payload,worker:scopeWorker,delivery:body.delivery??'none',disclosure,execution:jobExecution,exceeds});
-          const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash:createHash('sha256').update(owner).digest('hex'),nowMs:store.nowMs(),stamp:store.stamp}));
+          const snapshot=scopePreview(payload,scopeWorker,exceeds);
+          const ownerHash=createHash('sha256').update(owner).digest('hex');
+          const held=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));
           if(!held.admitted) throw held.error;
+          scopeApproval={snapshot,binding:held.binding,ownerHash};
         }
       }
       const existingRequest=retry?store.get(payload.request_id):null,storedTarget=existingRequest?.target_worker;
@@ -3204,7 +3212,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(existingRequest) {
         assertRepoAllowed(storedTarget,existingRequest.assignment);
       }
-      assertRepoAllowed(storedTarget??target??'dot',payload);
+      assertRepoAllowed(storedTarget??target??'dot',payload,scopeApproval);
       // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
       let attachPrepared=null,attachSaved=[];
       const attachExpiries={};
@@ -3305,7 +3313,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
       // An awaited repository/destination lookup may outlive a host policy edit.
-      assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload);
+      assertRepoAllowed(storedTarget??target??'dot',existingRequest?.assignment??payload,scopeApproval);
       // Who the requester allowance applies to (v3 W6.2): a continuing offer for a text job from a caller without the owner key.
       const heldToRequesterAllowance=()=>continuingSelection&&!Object.hasOwn(payload,'protocol')&&isTextJob(payload)&&supersedes===null&&revises===null&&follows===null&&
         (()=>{try{adminOperator(req);return false;}catch{return true;}})();
@@ -3353,6 +3361,12 @@ const adminServer=http.createServer(async(req,res)=>{
         store.owner(payload.request_id,owner);
         commitTarget=store.get(payload.request_id).target_worker;
       }
+      if(scopeApproval&&!store.hasAssignment(payload.request_id)) {
+        const snapshot=scopePreview(submitted,commitTarget??'dot',scopeApproval.snapshot.exceeds);
+        const checked=store.transaction(()=>requireConfirmation(store.db,{snapshot,ownerHash:scopeApproval.ownerHash,nowMs:store.nowMs(),stamp:store.stamp}));
+        if(!checked.admitted) throw checked.error;
+        scopeApproval={...scopeApproval,snapshot,binding:checked.binding};
+      }
       // Attached tools are registered, inert, before the job exists (no worker can call one until the job is claimed), and withdrawn if the submit fails.
       const attachedNow=[];
       if(!store.hasAssignment(payload.request_id)) lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id),payload.request_id);
@@ -3369,7 +3383,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest);
+            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval);
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
@@ -3697,11 +3711,16 @@ const adminServer=http.createServer(async(req,res)=>{
         threadId:str(body.thread_id,'thread_id',maxT3ThreadIdLength),environmentId:str(body.environment_id,'environment_id',256),
       }));
     }
-    // Only the operator key settles a held submit; the requester's own credential never can.
-    if(url.pathname==='/confirmation'&&req.method==='GET') { adminOperator(req); return json(res,200,{confirmation:currentConfirmation(store.db,id(url.searchParams.get('id')),store.nowMs())}); }
-    if(url.pathname==='/confirmation'&&req.method==='POST') {
+    if(url.pathname==='/confirmation'&&['GET','POST'].includes(req.method)) {
       adminOperator(req);
-      return json(res,200,{confirmation:store.transaction(()=>settleConfirmation(store.db,{requestId:id(body.id),revision:str(body.revision,'revision',128),decision:body.decision,nowMs:store.nowMs(),stamp:store.stamp}))});
+      const requestId=id(req.method==='GET'?url.searchParams.get('id'):body.id);
+      const secret=readOwnerSecret(store.ownerSecretFile);
+      const role=scopeConfirmationActor({operatorAuthenticated:true,headers:req.headers,requestId,secret});
+      if(role!=='owner') throw Object.assign(new Error('Held scope is available from the authenticated home owner CLI.'),{code:'human_confirmation_required'});
+      res.setHeader('Cache-Control','no-store');
+      if(req.method==='GET') return json(res,200,{confirmation:currentConfirmation(store.db,requestId,store.nowMs())});
+      return json(res,200,{confirmation:store.transaction(()=>settleConfirmation(store.db,{requestId,revision:str(body.revision,'revision',128),decision:body.decision,
+        nowMs:store.nowMs(),stamp:store.stamp,evidence:{role,secret,proof:req.headers['x-dalan-scope-confirmation']}}))});
     }
     if(url.pathname==='/decide'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
@@ -4094,6 +4113,7 @@ const adminServer=http.createServer(async(req,res)=>{
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
+    if(e.code==='human_confirmation_required')return json(res,403,{code:e.code,error:e.message,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
     if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
