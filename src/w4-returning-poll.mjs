@@ -176,12 +176,11 @@ export function createReturningPoll(store, options = {}) {
           .run(JSON.stringify(stale.map(r => [r.request_id, r.claim_id, r.code])));
       }
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
-      const keep = new Set(offered.map(c => c.request_id));
       // Cache the excess ids for requesterView. Ids only, taken from the claims already handed to this poll,
       // so no claim past the bound is read or written here either.
       const evaluatedIds = new Set(evaluated.map(c => c.request_id));
       scanBoundByWorker.set(worker, { generation, excess: new Set(own.filter(c => !evaluatedIds.has(c.request_id)).map(c => c.request_id)) });
-      return { offered: heldClaims.filter(c => keep.has(c.request_id)), findings, excess };
+      return { offered, findings, excess };
     },
     // Called in the claim transaction before a held claim is resumed (a new epoch of the same run). Only the tuple's
     // own credential continues it; any other credential is not a resume, so it learns nothing from this check.
