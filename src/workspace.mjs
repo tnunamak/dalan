@@ -1,3 +1,4 @@
+import { FINISH_ATTACHMENT_LIMITS, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -2080,7 +2081,7 @@ export class Workspace {
   // apply (no uploads, not an implementation claim, or the workspace already
   // has a change), {adopted:true,artifact_id} when applied, else
   // {adopted:false,reason,detail}; every attempt leaves a progress note.
-  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
+  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[],attachments=null) {
     if(!artifactIds?.length) return null;
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
@@ -2091,8 +2092,15 @@ export class Workspace {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
       if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) continue;
       let bytes;
-      try { bytes=fs.readFileSync(row.path); } catch { continue; }
-      if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      if(attachments) {
+        const pinned=attachments.items.find(item=>item.row.id===row.id);
+        if(!pinned||!pinned.identity)throw finishAttachmentUnavailable();
+        try { bytes=inspectWorkspaceUpload(row,{expectedIdentity:pinned.identity}); }
+        catch { throw finishAttachmentUnavailable(); }
+      } else {
+        try { bytes=fs.readFileSync(row.path); } catch { continue; }
+        if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      }
       const decoded=decodeUploadedPatch(bytes);
       if(decoded.patch) candidates.push({id,text:decoded.text});
     }
@@ -2105,6 +2113,7 @@ export class Workspace {
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
     if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
     const [{id,text}]=candidates;
+    if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
     try { this.apply(requestId,claimId,subject,text,worker); }
     catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
@@ -2639,46 +2648,77 @@ export class Workspace {
     return busyFinishAttempts.get(pending)??null;
   }
 
-  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback) {
+  // The selected immutable rows and file generations travel across the
+  // request's awaits. Unsealed staging, hidden paths and other work are never
+  // eligible. Ordinary inherited seals keep their original provenance.
+  pinFinishAttachments(requestId,claimId,artifactIds,{strict=false}={}) {
+    const plan={requestId,claimId,artifactIds:[...new Set(artifactIds)],strict};
+    try {
+      const {authority,items}=this.readFinishAttachments(plan);
+      const pinned={...plan,authority,items};
+      this.verifyFinishAttachments(pinned);
+      return pinned;
+    } catch {throw finishAttachmentUnavailable();}
+  }
+
+  readFinishAttachments({requestId,claimId,artifactIds,strict}) {
+    const authority=this.store.finishAttachmentAuthority(requestId,claimId);
+    if(!authority||artifactIds.length>FINISH_ATTACHMENT_LIMITS.count) throw finishAttachmentUnavailable();
+    const rows=this.store.assertSealedArtifacts(requestId,claimId,artifactIds);
+    const uploads=rows.filter(row=>row.kind==='upload');
+    if(uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>FINISH_ATTACHMENT_LIMITS.perFileBytes)||
+      uploads.reduce((total,row)=>total+row.size,0)>FINISH_ATTACHMENT_LIMITS.totalBytes) throw finishAttachmentUnavailable();
+    const items=rows.map(row=>{
+      let identity=null;
+      if(row.kind==='upload') {
+        const atOrigin=row.origin_claim_id===claimId&&row.origin_epoch===authority.epoch;
+        // Inheritance is already granted by rebindClaim; retain the original
+        // epoch/claim and require the historical grant still names this job.
+        const inherited=!strict&&Number.isSafeInteger(row.origin_epoch)&&row.origin_epoch>0&&row.origin_epoch<authority.epoch&&
+          !!this.store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND epoch=? AND type='claimed'`)
+            .get(requestId,row.origin_claim_id,row.origin_epoch);
+        if((!atOrigin&&!inherited)||!/^[a-f0-9]{64}$/.test(row.sha256??'')) throw finishAttachmentUnavailable();
+        identity=workspaceArtifactIdentity(row.id,row.path);
+        if(identity===null) throw finishAttachmentUnavailable();
+      }
+      return {row,identity,binding:JSON.stringify([row.id,row.request_id,row.claim_id,row.kind,row.client_artifact_id,
+        row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch,row.retention_until])};
+    });
+    return {authority:JSON.stringify(authority),items};
+  }
+
+  verifyFinishAttachments(plan,{bytes=true}={}) {
+    try {
+      const {authority,items}=this.readFinishAttachments(plan);
+      if(authority!==plan.authority||items.length!==plan.items.length) throw finishAttachmentUnavailable();
+      for(let i=0;i<items.length;i++) {
+        const current=items[i], pinned=plan.items[i];
+        if(current.binding!==pinned.binding||current.identity!==pinned.identity) throw finishAttachmentUnavailable();
+        if(bytes&&current.row.kind==='upload') inspectWorkspaceUpload(current.row,{expectedIdentity:pinned.identity});
+      }
+      // The first named file may have changed while a later one was being read.
+      if(bytes) this.verifyFinishAttachments(plan,{bytes:false});
+    } catch {throw finishAttachmentUnavailable();}
+  }
+
+  captureFinishAttachments(plan,capture) {
+    if(!this.store.db.isTransaction)throw new Error('finish attachment capture requires a caller-owned transaction');
+    this.verifyFinishAttachments(plan,{bytes:false});
+    const result=capture();
+    this.verifyFinishAttachments(plan);
+    return result;
+  }
+
+  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback,attachments=null) {
     const refuse=()=>Object.assign(coded('busy_finish_intake_fenced','The busy check is not a proved no-start for this exact finish.'),{code:'busy_finish_intake_fenced'});
     if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
       requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
     })) throw refuse();
-    const byUpload=rows=>rows.filter(row=>row.kind==='upload');
-    const uploads=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
-    // The busy path must not hold the Store's write lock for unbounded attachment verification.
-    if(uploads.length>UPLOAD_STAGE_JOB.count||uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024)||
-      uploads.reduce((total,row)=>total+row.size,0)>UPLOAD_STAGE_JOB.bytes) throw refuse();
-    const unavailable=()=>coded('finish_attachment_unavailable','A declared upload could not be verified for this finish. No report was stored.');
-    const binding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
-      row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch]);
-    const pinned=new Map();
-    try {
-      for(const row of uploads) {
-        const identity=workspaceArtifactIdentity(row.id,row.path);
-        if(identity===null)throw unavailable();
-        pinned.set(row.id,{identity,binding:binding(row)});
-      }
-    } catch {throw unavailable();}
-    const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
-    // Recompute after capture: if either the workspace or the saved bytes
-    // changed, the caller rolls the transaction and newly written files back.
+    const plan=attachments??(artifactIds.length?this.pinFinishAttachments(requestId,claimId,artifactIds):null);
+    const capture=()=>this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+    const captured=plan?this.captureFinishAttachments(plan,capture):capture();
     if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
       captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
-    if(pinned.size) {
-      try {
-        const current=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
-        if(current.length!==pinned.size)throw unavailable();
-        for(const row of current) {
-          const prior=pinned.get(row.id);
-          if(prior?.binding!==binding(row))throw unavailable();
-          inspectWorkspaceUpload(row,{expectedIdentity:prior.identity});
-        }
-        // All named generations must still match after the last stream was read.
-        for(const row of current)if(workspaceArtifactIdentity(row.id,row.path)!==pinned.get(row.id).identity)
-          throw unavailable();
-      } catch {throw unavailable();}
-    }
     return captured;
   }
 

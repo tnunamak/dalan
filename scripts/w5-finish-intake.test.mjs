@@ -145,9 +145,11 @@ function fixture(t) {
   // is fenced or the check is still running; 'plain' is the ordinary finish snapshot.
   const capture=(requestId,claimId,options)=>rollback=>{
     const kind=options.capture??'busy',ids=options.artifactIds??[];
-    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback);
-    if(kind==='pending') return workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
-    return workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback,options.pinned);
+    const snapshot=()=>kind==='pending'?workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback)
+      :workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    const pin=options.pinned??(ids.length&&workspace.pinFinishAttachments?.(requestId,claimId,ids));
+    return pin?workspace.captureFinishAttachments(pin,snapshot):snapshot();
   };
   const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
     options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
@@ -419,7 +421,7 @@ test('IntakeGateOrder: stale or unknown receipts do not link a patch, and stale 
     assert.throws(()=>f.finish({attempt}),{code:'busy_finish_intake_fenced'});
     assert.equal(f.store.db.prepare('SELECT count(*) n FROM artifacts').get().n,0);
   }
-  assert.throws(()=>f.finish({artifactIds:['art_missing_input']}),/invalid sealed artifact/);
+  assert.throws(()=>f.finish({artifactIds:['art_missing_input']}),/finish_attachment_unavailable/);
   f.store.db.prepare("UPDATE check_jobs SET stop_evidence=NULL WHERE id='check-b'").run();
   assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
   f.store.db.prepare("UPDATE check_jobs SET stop_evidence=? WHERE id='check-b'").run(NO_START);
@@ -478,6 +480,60 @@ test('IntakeGateOrder: same-byte replacement between attachment pin and snapshot
   assert.equal(f.captured.length,0);
   assert.equal(f.store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(SEAL),undefined);
   assert.equal(attachment.opened(),0);
+});
+
+test('AttachmentIntakeCrashMatrix: no ordinary or pending receipt/effect survives a pruned or corrupt upload',async t=>{
+  for(const capture of ['plain','pending']) for(const change of ['corrupt','disappear','prune']) await t.test(`${capture}/${change}`,sub=>{
+    const f=fixture(sub),job='fixture-finisher-b',id='art_fixture_crash_upload',artifact=f.upload(id,'named bytes');
+    if(change==='prune') f.store.db.prepare('DELETE FROM artifacts WHERE request_id=? AND id=?').run(job,id);
+    else artifact[change]('BAD!! bytes');
+    const visibleState=()=>['assignments','claims','reports','check_jobs','check_runs','notifications','delegated_results','delegated_result_receipts']
+      .map(table=>f.store.db.prepare(`SELECT count(*) n FROM ${table}`).get().n);
+    const before=visibleState(),lanes=f.store.freeLanes(SUBJECT);
+    assert.throws(()=>f.finish({capture,artifactIds:[id]}),error=>{
+      assert.equal(error.code,'finish_attachment_unavailable');
+      assert.equal(JSON.parse(error.message).error,'finish_attachment_unavailable');
+      return true;
+    });
+    assert.deepEqual(visibleState(),before,'no result, successor grant, check launch or notice appears');
+    assert.equal(f.store.freeLanes(SUBJECT),lanes);
+    assert.equal(f.store.get(job).status,'claimed');
+    noReport(f);
+    assert.equal(artifact.opened(),0);
+  });
+});
+
+test('AttachmentIntakeCrashMatrix: a pending fallback cannot publish a same-byte replacement after capture',t=>{
+  const f=fixture(t),id='art_fixture_pending_replace',artifact=f.upload(id,'fixture bytes');
+  const snapshot=f.workspace.snapshotInTransaction;
+  f.workspace.snapshotInTransaction=(...args)=>{
+    const captured=snapshot(...args);
+    artifact.replace();
+    return captured;
+  };
+  assert.throws(()=>f.finish({capture:'pending',artifactIds:[id]}),{code:'finish_attachment_unavailable'});
+  noReport(f);
+  assert.equal(artifact.opened(),0);
+});
+
+test('AttachmentIntakeCrashMatrix: a changed owner or pinned input revision invalidates preflight before capture',async t=>{
+  for(const changed of ['owner','revision']) await t.test(changed,sub=>{
+    const f=fixture(sub),job='fixture-finisher-b',id='art_fixture_authority_pin';
+    f.upload(id,'fictional bytes');
+    const pinned=f.workspace.pinFinishAttachments(job,f.b.claim_id,[id]);
+    if(changed==='owner') f.store.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run('new-fixture-owner',job);
+    else f.store.db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,?,?)')
+      .run(job,'fixture-verifier-a','new-fixture-revision',STAMP);
+    assert.throws(()=>f.finish({capture:'plain',artifactIds:[id],pinned}),{code:'finish_attachment_unavailable'});
+    noReport(f);
+  });
+});
+
+test('AttachmentIntakeCrashMatrix: an over-budget declared set is refused before any file is opened',t=>{
+  const f=fixture(t),ids=Array.from({length:65},(_,i)=>`art_bound_fixture_${i}`);
+  t.mock.method(fs,'openSync',()=>assert.fail('unexpected open before the aggregate bound'));
+  assert.throws(()=>f.finish({capture:'plain',artifactIds:ids}),{code:'finish_attachment_unavailable'});
+  noReport(f);
 });
 
 // IntakeLinearization: the winner is applied after the worker's advisory checks and before the finish transaction opens
