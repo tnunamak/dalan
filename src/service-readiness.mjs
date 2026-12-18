@@ -9,6 +9,8 @@ import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
 import { pendingUpdate, keptUpdates } from './service-update-gate.mjs';
 
+const RELEASE_PIN=/^sha512-[A-Za-z0-9+/]{86}==$/;
+const VERSION=/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
 const maxReceiptBytes = 64 * 1024;
 const report = (installation, reason) => ({
   schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified',
@@ -72,7 +74,10 @@ function readInstallRecord(home) {
         !matchesStoredServiceHome(receipt, serviceHomeDirectoryDigest(home, parent))) return unknown('installer-home-binding-mismatch');
     if (!installPlanBindingMatches(receipt)) return unknown('installer-plan-binding-mismatch');
     const manifest = verifyManagedEntries(receipt);
-    const recorded = (installation, reason) => ({ ...report(installation, reason), managed_entries: manifest.status,
+    const pin=typeof receipt.version==='string'&&receipt.version.length<=64&&VERSION.test(receipt.version)&&RELEASE_PIN.test(receipt.release_integrity??'')
+      ?{version:receipt.version,integrity:receipt.release_integrity,status:'recorded_not_verified'}:null;
+    const recorded = (installation, reason) => ({ ...report(installation, reason), managed_entries: manifest.status, artifact_pin:pin,
+      worker_mcp:'not_checked',requester_mcp:'not_checked',
       ...(manifest.drifted.length ? { managed_entries_drifted: manifest.drifted.map(entry => entry.path) } : {}) });
     if (receipt.enrollment_pending) return recorded('enrollment-pending', 'installer-enrollment-pending');
     if (receipt.install_phase === 'prepared') return recorded('prepared', 'installer-install-prepared');
@@ -114,5 +119,6 @@ export function formatServiceReadiness(result) {
   const pending = result.pending_update && result.pending_update.phase !== 'committed'
     ? ` A pending update record (phase ${result.pending_update.phase}, written ${result.pending_update.age_s ?? 'an unknown number of'} s ago) is in this home; if no update is running, the update stopped part way: ${result.pending_update.remedy}` : '';
   const kept = result.kept_updates?.length ? ` ${result.kept_updates.length} kept update ${result.kept_updates.length === 1 ? 'copy is' : 'copies are'} in this home (${result.kept_updates.map(entry => entry.path).join(', ')}): ${result.kept_updates[0].remedy}` : '';
-  return `${detail[result.reason]} Running state was not checked. Managed readiness is unqualified.${pending}${kept}`;
+  const pin=result.artifact_pin?` Release pin ${result.artifact_pin.version} (${result.artifact_pin.integrity}) recorded, not verified serving.`:' Release pin not observed.';
+  return `${detail[result.reason]} Running state was not checked. Worker and requester MCP were not checked. Managed readiness is unqualified.${pin}${pending}${kept}`;
 }

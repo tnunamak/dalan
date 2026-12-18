@@ -68,7 +68,7 @@ test('poll shows only on three spaced pulls, drops to unknown when they go stale
   bridge.advance(5); await bridge.pulls(tide.access, [0]);
   bridge.advance(10); await bridge.pulls(tide.access, [0]);
   mode = modeOf(bridge, 'tide');
-  shows(mode, ['poll', true], 'three pulls in distinct minutes at most ten apart');
+  shows(mode, ['poll', false], 'three pulls in distinct minutes at most ten apart');
   assert.match(mode.evidence, /3 list_pending calls in distinct minutes at most 10 minutes apart/);
   assert.deepEqual(listed(bridge, 'tide'), mode, 'worker list shows what status shows');
   assert.match(formatStatusSummary(bridge.status(), { home: bridge.home }), /Worker tide wake mode: poll/);
@@ -86,9 +86,9 @@ test('poll shows only on three spaced pulls, drops to unknown when they go stale
   // Paired now, not at the start: a paired token lives an hour, and this test runs the clock past that.
   const edge = await bridge.pair('edge');
   await bridge.pulls(edge.access, [0, 5, 10]);
-  shows(modeOf(bridge, 'edge'), ['poll', true], 'edge fresh');
+  shows(modeOf(bridge, 'edge'), ['poll', false], 'edge fresh');
   bridge.advance(30);
-  shows(modeOf(bridge, 'edge'), ['poll', true], 'latest pull exactly 30 minutes ago is still fresh');
+  shows(modeOf(bridge, 'edge'), ['poll', false], 'latest pull exactly 30 minutes ago is still fresh');
   bridge.advance(1);
   mode = modeOf(bridge, 'edge');
   shows(mode, ['unknown', false], 'latest pull 31 minutes ago is stale');

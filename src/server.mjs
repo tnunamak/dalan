@@ -50,6 +50,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
+import { createWorkerMcpObservations, evaluateInstallReadiness } from './install-readiness-proof.mjs';
 import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
@@ -703,6 +704,7 @@ const iconBytes=fs.readFileSync(new URL('../docs/t3-connector-icon.png',import.m
 const iconSource=`data:image/png;base64,${iconBytes.toString('base64')}`;
 if(Buffer.byteLength(iconSource)>10000) throw new Error('server icon exceeds 10 KB');
 const packageVersion=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+const firstWorkerMcp=createWorkerMcpObservations();
 const serverInfo={name:catalogProfile==='legacy-v46'?'dot-bridge':'dalan',version:catalogProfile==='legacy-v46'?'0.2.0':packageVersion,icons:[{src:iconSource,mimeType:'image/png',sizes:['128x128']}]};
 // A quiet-delivery job in profile mode has no T3 thread; its response must not carry the T3 fields. Legacy profile keeps them.
 const withoutT3=response=>{ if(legacyProfile||response.delivery_mode!=='none') return response; const {t3_muted,thread_id,...rest}=response; return rest; };
@@ -2845,6 +2847,10 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           return frame;
         } catch(error) { if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
+    if(as&&principal.builtin===true)res.once('finish',()=>{
+      if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
+        firstWorkerMcp.record({principal,method:rpc.method,tool:rpc.params?.name,reply:terminal,httpFinished:true,session:transportSession});
+    });
     await writeSdkHttpExchange(res,exchange,{stream,signal:clientGone.signal,beforeEnd:(bytes,sdkErrorCode)=>{
       if(!terminal&&sdkErrorCode!==undefined) {
         outcome.state.error_type='sdk_transport';
@@ -2952,7 +2958,15 @@ const adminServer=http.createServer(async(req,res)=>{
         expiredGrants=as.store.db.prepare("SELECT DISTINCT c.worker FROM connections c LEFT JOIN oidc o ON o.model='Grant' AND o.id=c.grant_id WHERE c.revoked_at IS NULL AND (o.id IS NULL OR (o.expires_at IS NOT NULL AND o.expires_at<=?)) ORDER BY c.worker")
           .all(as.store.now()).map(row=>row.worker).filter(name=>workers.workers.has(name));
       } catch { /* Sign-in store busy: expiry not observed. */ }
+      let servingSchema=null, firstMcp=[];
+      try { servingSchema=store.db.prepare('PRAGMA user_version').get().user_version; } catch { /* Store schema was not observed. */ }
+      if(as)try {
+        firstMcp=firstWorkerMcp.read({live:(id,worker)=>workers.workers.has(worker)&&as.store.connectionIsLive(id)});
+      } catch { /* Authentication store is unavailable; keep readiness unqualified. */ }
+      const setup=evaluateInstallReadiness({now:capturedAt,worker:{serverObserved:firstMcp.some(row=>row.mcp==='server_observed')}});
       return json(res,200,{schema_version:1,captured_at_ms:capturedAt,
+        serving_schema:servingSchema,serving_release:packageVersion,
+        setup_readiness:{...setup,first_worker_observations:firstMcp,restore_witness:'not_verified'},
         owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
         workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
         update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});

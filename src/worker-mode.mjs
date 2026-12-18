@@ -6,7 +6,7 @@
 //           pulling by hand, so this is evidence of repetition, not proof of a timer.
 //   manual  the owner declared it. Evidence never upgrades a declared manual worker.
 //   unknown no evidence, or the evidence has lapsed (asleep, stopped, expired).
-// An 'unattended' claim needs push or poll evidence and no manual declaration; manual and unknown are never unattended.
+// A live callback challenge or repeated pulls measure only transport; neither proves unattended execution.
 export const DECLARED_MODES = Object.freeze(['push', 'poll', 'manual']);
 export const POLL_MIN_PULLS = 3, POLL_MAX_GAP_MIN = 10, POLL_FRESH_MIN = 30;
 
@@ -61,8 +61,8 @@ export function declareWorkerMode(db, worker, mode, now = Date.now()) {
 // One view shape for every caller, so a submit preview cannot drift from the real submit.
 function workerModeViewOf(declared_mode, evidenced_mode, evidence, since) {
   return { declared_mode, evidenced_mode, evidence, since,
-    unattended: evidenced_mode === 'push' || evidenced_mode === 'poll',
-    ...(evidenced_mode === 'manual' || evidenced_mode === 'unknown' ? { unattended_note: evidenced_mode === 'manual' ? 'manual: someone must start this worker; it is not unattended' : 'unknown: nothing shows this worker runs without someone starting it' } : {}) };
+    unattended: false,
+    ...(evidenced_mode === 'manual' || evidenced_mode === 'unknown' ? { unattended_note: evidenced_mode === 'manual' ? 'manual: someone must start this worker; it is not unattended' : 'unknown: nothing shows this worker runs without someone starting it' } : { unattended_note:'transport observed; independently verified trigger and substantive start are not observed' }) };
 }
 
 export function workerModeView(db, worker) {
