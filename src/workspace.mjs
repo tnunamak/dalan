@@ -37,6 +37,7 @@ import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } fro
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
+import { completeDeletedCandidates as completeCandidateRecords } from './job-delete.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -1049,7 +1050,22 @@ export class Workspace {
     if(this.materializationInFlight?.has(requestId)||this.verificationInFlight?.has(requestId)) return false;
     try { return removeDelegatedCandidate(candidatesRoot,candidate); } catch { return false; }
   }
+  // Complete the durable candidate-cleanup records a job delete wrote in its own transaction (src/job-delete.mjs). Each
+  // directory is removed only after its recorded identity is verified under the private root; a record whose build or check
+  // still runs stays pending. Called right after a delete, at startup and before every orphan sweep, so a crash between a
+  // delete's commit and its directory removal is completed at the next start.
+  completeDeletedCandidates({requestId=null,candidatesRoot=materializedCandidates}={}) {
+    try {
+      return completeCandidateRecords(this.store.db,{root:candidatesRoot,requestId,recheck:recheckDelegatedCandidate,remove:removeDelegatedCandidate,
+        skip:id=>this.materializationInFlight?.has(id)===true||this.verificationInFlight?.has(id)===true,stamp:()=>this.store.stamp()});
+    } catch(error) {
+      console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}));
+      return null;
+    }
+  }
   sweepMaterializedOrphans() {
+    // Recorded deletes first: the sweep would remove such a directory without completing its record.
+    this.completeDeletedCandidates();
     const building=this.materializingCandidateNames??=new Set();
     return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
       .finally(()=>{this.candidateSweep=null;});

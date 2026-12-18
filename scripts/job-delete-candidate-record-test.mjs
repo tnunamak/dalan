@@ -1,0 +1,114 @@
+#!/usr/bin/env node
+// r091-b6: a job delete records its materialized candidate directory in the delete transaction (schema 90). A crash between
+// the commit and the directory removal leaves a pending record; the next start completes it after verifying the recorded
+// identity, and never removes a path that no longer holds the recorded tree.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { Store } from '../src/store.mjs';
+import { completeDeletedCandidates, removeJobBytesInTransaction } from '../src/job-delete.mjs';
+import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'job-delete-candidate-'));
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+let store;
+try {
+  const mirror = path.join(home, 'mirror'), work = path.join(home, 'work'), root = path.join(home, 'candidates');
+  fs.mkdirSync(mirror); fs.mkdirSync(work); fs.mkdirSync(root, { mode: 0o700 }); fs.chmodSync(root, 0o700);
+  git(mirror, 'init', '-q'); fs.writeFileSync(path.join(mirror, 'a.txt'), 'one\n'); git(mirror, 'add', 'a.txt'); git(mirror, 'commit', '-qm', 'base');
+  const base = git(mirror, 'rev-parse', 'HEAD');
+  const patch = Buffer.from('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n');
+  const file = path.join(home, 'bridge.db');
+  store = new Store(file);
+  const owner = 'owner';
+  // A finished job whose stored result names a real materialized candidate under the private root.
+  const finishedWithCandidate = requestId => {
+    store.submit({ schema_version: 1, request_id: requestId, brief: 'candidate delete fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' }, { mode: 'none' }, null, owner);
+    const claim = store.claim(requestId, 'dot');
+    store.finish(requestId, claim.claim_id, 'completed', 'the summary', 'the result text');
+    const { receipt_id: receipt } = store.db.prepare('SELECT receipt_id FROM reports WHERE request_id=?').get(requestId);
+    const made = materializeDelegatedCandidate({ root, mirror, workerWorkspace: work, request_id: requestId, report_id: receipt, base_sha: base, patch_sha256: sha(patch), patch });
+    assert.ok(made.candidate, `fixture candidate materialized: ${made.reason}`);
+    store.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?) ON CONFLICT(report_id) DO UPDATE SET fields=excluded.fields')
+      .run(receipt, requestId, JSON.stringify({ candidate: { state: 'materialized', ...made.candidate, artifact_id: 'art_fixturepatch01' } }));
+    return made.candidate.materialized_path;
+  };
+  const record = requestId => store.db.prepare('SELECT state,outcome,candidate FROM job_deleted_candidates WHERE request_id=?').get(requestId);
+  const complete = (options = {}) => completeDeletedCandidates(store.db, { root, recheck: recheckDelegatedCandidate, remove: removeDelegatedCandidate, ...options });
+
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 90, 'a new store is at schema 90');
+
+  // A delete that rolls back leaves no record: the record is written inside the delete transaction.
+  const rolledBack = finishedWithCandidate('cand-rollback');
+  assert.throws(() => store.transaction(() => {
+    store.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run('cand-rollback', new Date().toISOString(), 'finished');
+    removeJobBytesInTransaction(store.db, 'cand-rollback');
+    assert.equal(record('cand-rollback')?.state, 'pending', 'the record is written in the tombstone transaction');
+    throw new Error('crash inside the delete transaction');
+  }), /crash inside the delete transaction/);
+  assert.equal(record('cand-rollback'), undefined, 'a rolled back delete leaves no record');
+  assert.ok(fs.existsSync(rolledBack));
+
+  // The delete commits and the process stops before anything removes the directory: the record is pending and names it,
+  // although the stored result that named it is blank.
+  const crashed = finishedWithCandidate('cand-crash');
+  const deleted = store.deleteJob('cand-crash', owner);
+  assert.equal(deleted.deleted, true, JSON.stringify(deleted));
+  assert.deepEqual(JSON.parse(store.db.prepare('SELECT fields FROM delegated_results WHERE request_id=?').get('cand-crash').fields), {}, 'the stored result is blank');
+  assert.equal(record('cand-crash').state, 'pending');
+  assert.equal(JSON.parse(record('cand-crash').candidate).materialized_path, crashed);
+  assert.ok(fs.existsSync(crashed), 'nothing removed the directory before the crash');
+  // A tampered directory at a recorded path, and a job whose build still runs.
+  const stale = finishedWithCandidate('cand-stale');
+  assert.equal(store.deleteJob('cand-stale', owner).deleted, true);
+  fs.writeFileSync(path.join(stale, 'a.txt'), 'not the recorded tree\n');
+  const busy = finishedWithCandidate('cand-busy');
+  assert.equal(store.deleteJob('cand-busy', owner).deleted, true);
+  store.db.close(); store = null;
+
+  // The next start completes the pending records, verifying each identity first.
+  store = new Store(file);
+  const first = complete({ skip: requestId => requestId === 'cand-busy' });
+  assert.equal(first.removed, 1, JSON.stringify(first));
+  assert.ok(!fs.existsSync(crashed), 'the recorded directory is removed after the restart');
+  assert.deepEqual([record('cand-crash').state, record('cand-crash').outcome], ['complete', 'removed']);
+  assert.ok(fs.existsSync(stale), 'a path that no longer holds the recorded tree is never removed');
+  assert.deepEqual([record('cand-stale').state, record('cand-stale').outcome], ['complete', 'identity_changed']);
+  assert.deepEqual(first.pending, ['cand-busy'], 'a candidate whose build still runs stays pending');
+  assert.ok(fs.existsSync(busy));
+  const second = complete();
+  assert.equal(second.removed, 1, 'the retry completes the record it skipped');
+  assert.ok(!fs.existsSync(busy));
+  assert.deepEqual([record('cand-busy').state, record('cand-busy').outcome], ['complete', 'removed']);
+  assert.deepEqual(complete(), { removed: 0, absent: 0, identity_changed: 0, pending: [] }, 'a completed record is never replayed');
+  // A record whose directory another cleanup already took completes as absent.
+  const gone = finishedWithCandidate('cand-gone');
+  assert.equal(store.deleteJob('cand-gone', owner).deleted, true);
+  fs.rmSync(gone, { recursive: true, force: true });
+  assert.equal(complete({ requestId: 'cand-gone' }).absent, 1);
+  assert.equal(record('cand-gone').outcome, 'absent');
+  // A replayed delete writes no second record.
+  assert.equal(store.deleteJob('cand-crash', owner).replayed, true);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM job_deleted_candidates WHERE request_id='cand-crash'").get().n, 1);
+  store.db.close(); store = null;
+
+  // Migration 89 -> 90 takes the sealed pre-upgrade copy, then creates the table.
+  const legacy = new DatabaseSync(file);
+  legacy.exec('DROP TABLE job_deleted_candidates; PRAGMA user_version=89;');
+  legacy.close();
+  const witness = fs.mkdtempSync(path.join(home, 'witness-')), config = fs.mkdtempSync(path.join(home, 'config-'));
+  store = new Store(file, { upgradeSnapshot: { witnessDir: witness, configDir: config } });
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 90);
+  assert.ok(store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='job_deleted_candidates'").get(), 'the migration creates the record table');
+  assert.ok(fs.readdirSync(home).some(name => /^bridge\.db\.pre-v89-\d{8}T\d{6}Z(?:-\d+)?\.bak$/.test(name)), 'the upgrade kept a pre-upgrade copy of schema 89');
+  console.log('PASS job delete candidate record: written in the delete transaction, completed after a restart with identity verified, stale paths never removed, migration 90 keeps the pre-upgrade copy');
+} finally {
+  store?.db.close();
+  fs.rmSync(home, { recursive: true, force: true });
+}

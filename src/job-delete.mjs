@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 
 // v3 Amendment 5 item 2 (W2a-61): the owner's deletion of a job. It removes the result and artifact bytes at once, whatever the
 // retention floor or any W2 promise says, and leaves a tombstone so a later read gets the typed `deleted` refusal and never an
@@ -26,6 +27,24 @@ export function migrateJobDeletion(db) {
     DROP TRIGGER IF EXISTS integration_candidates_no_update;`);
 }
 
+// Schema 90: the materialized candidate directory a delete must remove, recorded in the delete transaction itself. The
+// stored result is blanked in that transaction, so without this row a crash between the commit and the directory removal
+// left the directory with no record naming it. `candidate` keeps only the directory's identity (its path and the tree,
+// base and execution digests it was sealed with), never result text. A row is 'pending' until a cleanup verified that
+// identity and removed the directory, found it already gone, or refused because the path no longer holds that tree.
+export function migrateDeletedCandidateCleanup(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS job_deleted_candidates(
+    request_id TEXT PRIMARY KEY,
+    candidate TEXT NOT NULL CHECK(json_valid(candidate)),
+    state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+    outcome TEXT CHECK(outcome IS NULL OR outcome IN ('removed','absent','identity_changed')),
+    recorded_at TEXT NOT NULL,
+    completed_at TEXT,
+    CHECK((state='pending')=(outcome IS NULL))
+  );
+  CREATE INDEX IF NOT EXISTS job_deleted_candidates_pending ON job_deleted_candidates(recorded_at,request_id) WHERE state='pending';`);
+}
+
 export const jobDeletion=(db,id)=>db.prepare('SELECT request_id,deleted_at FROM job_deletions WHERE request_id=?').get(id)??null;
 export const deletedArtifactJob=(db,artifactId)=>db.prepare('SELECT request_id FROM job_deleted_artifacts WHERE artifact_id=?').get(artifactId)?.request_id??null;
 
@@ -43,6 +62,15 @@ export function removeJobBytesInTransaction(db,id) {
   // Output a worker filed after cancellation is stored here; it is result text too.
   db.prepare('DELETE FROM late_evidence WHERE request_id=?').run(id);
   db.prepare("UPDATE integration_candidates SET patch=X'' WHERE request_id=? AND patch IS NOT X''").run(id);
+  // The candidate directory is named only in the result fields blanked below: record it first, in this transaction, so a
+  // crash before the caller removes the directory leaves a pending record for startup and the cleanup retry.
+  const candidate=readPrivateMaterializedCandidate(db,id);
+  if(typeof candidate?.materialized_path==='string') {
+    const {request_id,report_id,materialized_path,tree_digest,base_sha,git_tree,execution_input_sha256}=candidate;
+    db.prepare(`INSERT OR IGNORE INTO job_deleted_candidates(request_id,candidate,state,recorded_at)
+      VALUES(?,?,'pending',strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).run(id,
+      JSON.stringify({request_id,report_id,materialized_path,tree_digest,base_sha,git_tree,execution_input_sha256:execution_input_sha256??null}));
+  }
   // The JSON can contain owner-visible reason text and the private finish replay.
   db.prepare("UPDATE delegated_results SET fields='{}' WHERE request_id=?").run(id);
   // The receipts body keeps input identities, the frozen plan and check hashes; the verification leg keeps its check results.
@@ -73,5 +101,34 @@ export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,id
   for(const dir of dirs) try { sync(dir); } catch(error) { if(error.code!=='ENOENT')result.failed.push({path:dir,code:error.code??null}); }
   const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=?');
   for(const id of done)clear.run(id);
+  return result;
+}
+
+/** Complete pending candidate-cleanup records (schema 90). For each record the recorded identity is verified first with
+ *  `recheck` (the same root and tree checks the verifier uses: an immediate, owner-private child of `root` that still holds
+ *  the sealed tree), and only then is the directory removed with `remove`. A path that no longer holds that tree is never
+ *  removed: the record completes as identity_changed, so no deletion is replayed from a stale path. A path already gone
+ *  completes as absent while the root exists. A record whose job `skip` names (its build or check still runs), or whose
+ *  removal failed, stays pending for the next start or retry. */
+export function completeDeletedCandidates(db,{root,recheck,remove,requestId=null,skip=()=>false,stamp=()=>new Date().toISOString()}) {
+  const rows=db.prepare(`SELECT request_id,candidate FROM job_deleted_candidates
+    WHERE state='pending' AND (? IS NULL OR request_id=?) ORDER BY recorded_at,request_id`).all(requestId,requestId);
+  const complete=db.prepare("UPDATE job_deleted_candidates SET state='complete',outcome=?,completed_at=? WHERE request_id=? AND state='pending'");
+  const present=file=>fs.lstatSync(file,{throwIfNoEntry:false})!==undefined;
+  const result={removed:0,absent:0,identity_changed:0,pending:[]};
+  for(const row of rows) {
+    let outcome=null;
+    try {
+      const candidate=JSON.parse(row.candidate);
+      if(skip(row.request_id)) outcome=null;
+      else if(typeof candidate?.materialized_path!=='string'||!path.isAbsolute(candidate.materialized_path)) outcome='identity_changed';
+      else if(!present(candidate.materialized_path)) outcome=present(root)?'absent':null;
+      else if(!recheck(root,candidate)?.ok) outcome='identity_changed';
+      else if(remove(root,candidate)) outcome='removed';
+    } catch { outcome=null; }
+    if(!outcome) { result.pending.push(row.request_id); continue; }
+    complete.run(outcome,stamp(),row.request_id);
+    result[outcome]++;
+  }
   return result;
 }

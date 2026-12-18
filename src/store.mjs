@@ -78,7 +78,7 @@ import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeRe
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
-import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkTombstonedFiles} from './job-delete.mjs';
+import {migrateJobDeletion,migrateDeletedCandidateCleanup,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkTombstonedFiles} from './job-delete.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
@@ -137,7 +137,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 89;
+export const SUPPORTED_SCHEMA_VERSION = 90;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -1596,6 +1596,10 @@ export class Store {
       // This wave rebuilds tables on a database that was already at 88 (w1_pools, settlement_incidents, the w2_return_binding trigger, new
       // w1_debt_reviews columns). The number refuses an older binary, and makes the open take the sealed pre-upgrade copy and witness checkpoint first.
       if(version<89) this.db.exec('PRAGMA user_version=89;');
+      // r091-b6: the durable candidate-cleanup record a job delete writes in its own transaction (src/job-delete.mjs). The number
+      // refuses an older binary, whose delete would blank the result without writing the record, and makes the open take the
+      // sealed pre-upgrade copy and witness checkpoint first.
+      if(version<90) { migrateDeletedCandidateCleanup(this.db); this.db.exec('PRAGMA user_version=90;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
