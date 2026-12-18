@@ -717,7 +717,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   git(work, 'checkout', '-q', '--detach');
   const detachedBuild = await ig.prompt(bs, '[dot-decision:dec_build_detached]\n[dot-build] a.txt\nIn a.txt, change one to un.');
   git(work, 'checkout', '-q', 'main');
-  assert.match(detachedBuild.error?.message ?? '', /name a target branch with --base <branch>/, JSON.stringify(detachedBuild));
+  assert.match(detachedBuild.error?.message ?? '', /ACP: use a named checkout branch or ask the owner for pr_base/, JSON.stringify(detachedBuild));
   assert.equal(rows('dec_build_detached%').length, 0, 'a build with no target submits nothing');
   console.log('PASS a build from a detached HEAD names no target and is refused at submit with the one-line fix');
 

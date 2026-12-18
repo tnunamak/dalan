@@ -82,8 +82,8 @@ export function pinnedBaseRef(assignment) {
 // (base_ref, frozen as pr_base), or the owner's enrolled binding for the repository (steward.json pr_base, `ownerPrBase`). Neither
 // is refused here, at admission, never discovered at publication; nothing infers a target from the repository's default branch.
 // A job that declares patch_only, or nothing, needs no target and stays patch-only.
-export const PUBLICATION_TARGET_FIX = 'name a target branch with --base <branch>';
-export const OWNER_BINDING_INVALID_FIX = 'owner: set pr_base in steward.json to one branch name such as main; requester: name a target branch with --base <branch> meanwhile';
+export const PUBLICATION_TARGET_FIX = 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json';
+export const OWNER_BINDING_INVALID_FIX = 'owner: set pr_base in steward.json to one branch name such as main; requester, meanwhile: ' + PUBLICATION_TARGET_FIX;
 export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
   const publication=publicationIntent(assignment);
   if(publication!=='branch'&&publication!=='draft') return;

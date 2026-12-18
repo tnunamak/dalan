@@ -95,8 +95,8 @@ test('M-509 a job that must be published and names no target branch is refused a
     const id = 'target_missing_' + publication;
     assert.throws(() => submit(store, job(id, { publication })), error => {
       assert.equal(error.code, 'publication_binding_unavailable');
-      assert.equal(error.fix, 'name a target branch with --base <branch>');
-      assert.deepEqual(reasonsFromError(error), [{ verdict: 'reject', code: 'publication_binding_unavailable', field: 'base_ref', message: error.message, fix: 'name a target branch with --base <branch>' }]);
+      assert.equal(error.fix, 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json');
+      assert.deepEqual(reasonsFromError(error), [{ verdict: 'reject', code: 'publication_binding_unavailable', field: 'base_ref', message: error.message, fix: 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json' }]);
       return true;
     }, publication);
     assert.equal(store.hasAssignment(id), false, publication + ': no job was created');
