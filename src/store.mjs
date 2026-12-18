@@ -221,6 +221,7 @@ import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, migrateW1Ret
 import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, assertTenantGate, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, tenantGateRoom, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { patchJoin } from './patch-join.mjs';
+import { outcomeStages, freezeOutcomeCohort, migrateOutcomeStages } from './outcome-stages.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
 import os from 'node:os';
 import { ALLOCATOR_HOLD_SCHEMA, installAllocatorHolds } from './allocator-holds.mjs';
@@ -1599,6 +1600,7 @@ export class Store {
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
+      migrateOutcomeStages(this.db);
       migrateFrozenPublication(this.db);
       migratePublicationBinding(this.db);
       migrateLentSnapshotRetention(this.db);
@@ -4753,7 +4755,7 @@ export class Store {
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
     // The durable terminal notification (no blocker/question body) is inserted
     // with the report. Its stable ID is not an attempt ID or consumer ACK.
-    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at,uncertain_reason FROM notifications
+    const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at,uncertain_reason,terminal_reason FROM notifications
       WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id):null;
     const requesterAck=terminalNotice&&a.delivery_adapter==='t3'?this.db.prepare(`SELECT acknowledged_at FROM legacy_result_acks
       WHERE request_id=? AND event_id=? AND report_receipt_id=? AND thread_id=? AND environment_id=?`)
@@ -4780,7 +4782,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.resultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -8258,6 +8260,16 @@ export class Store {
   }
   // Read-only join of each job's request, sealed artifact, host selector, run, verification, push and use (src/patch-join.mjs).
   patchJoin(opts) { return patchJoin(this.db,opts); }
+  freezeOutcomeCohort(requestIds) {
+    return this.transaction(()=>freezeOutcomeCohort(requestIds,id=>{
+      const job=this.hasAssignment(id)?this.get(id):null;
+      return { status:job?.status??'not_observed', stale:!!job?.revised_by||job?.use_states?.stale?.value===true,
+        request:job?{submitted_at:job.created_at,scope:job.assignment?.execution_scope??null,execution:job.execution}:null,
+        requested_worker:job?.target_worker??null,
+        worker_claim:job?.claim?{worker:job.claim.worker??null,claimed_at:job.claim.claimed_at??null}:null,
+        outcome_stages:job?.outcome_stages??null };
+    }));
+  }
   // The requester records what it did with a result. It goes through the one decision path (recordDecision), so the closed
   // decision set, the stale fence and the delegated-use receipt apply unchanged; this adds a typed receipt and a distinct
   // requester_use event. Replay is keyed on the operation (subagent, use, reason) for this request: the same operation
@@ -8313,6 +8325,23 @@ export class Store {
   integrated(id,reason=null,use={}) { return this.transaction(() => {
     if(!this.hasAssignment(id)) throw new Error('assignment not found');
     const given=checkOwnerUse(use);
+    const exact=use.reportReceiptId!==undefined||use.resultDigest!==undefined;
+    if(exact) {
+      const report=this.db.prepare('SELECT r.receipt_id,a.status FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?').get(id);
+      if(!report||report.status!=='finished'||report.receipt_id!==use.reportReceiptId||
+         this.resultDigest(id)!==use.resultDigest||!given.revision||this.newerRevision(id))
+        throw new Error('outcome_receipt_mismatch');
+      const prior=this.db.prepare('SELECT result_digest,revision,use_reference FROM outcome_owner_use WHERE report_receipt_id=?').get(report.receipt_id);
+      if(prior&&(prior.result_digest!==use.resultDigest||prior.revision!==given.revision||prior.use_reference!==given.receipt))
+        throw new Error('outcome_use_conflict');
+      // Do not backfill by inference. A fresh explicit observation may name an exact old result,
+      // but cannot change a conflicting earlier owner use.
+      const legacy=priorUse(this.db,id);
+      if(legacy?.revision&&(legacy.revision!==given.revision||legacy.receipt!==given.receipt))
+        throw new Error(`integrated_revision_conflict: ${id} was already integrated at ${legacy.revision}`);
+      if(!prior) this.db.prepare('INSERT INTO outcome_owner_use VALUES(?,?,?,?,?,?)')
+        .run(report.receipt_id,id,use.resultDigest,given.revision,given.receipt,this.stamp());
+    }
     const old=priorUse(this.db,id);
     if(old) {
       if(given.revision!==null&&old.revision!==null&&given.revision!==old.revision)

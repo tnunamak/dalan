@@ -1825,7 +1825,7 @@ async function main() {
     }
     case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); const revision=option('--revision'), receipt=option('--receipt');
       if(!revision||!receipt) throw new Error(`usage: ${cli} integrate ID --revision SHA --receipt REF [--reason TEXT] (SHA: the commit on your branch that holds the result; REF: a PR URL or repo@ref where the use can be seen)`);
-      result=await request('/lifecycle','POST',{id,type:'integrated',revision,receipt,...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
+      result=await request('/lifecycle','POST',{id,type:'integrated',revision,receipt,...(option('--report-receipt')?{report_receipt_id:option('--report-receipt')}:{}),...(option('--result-digest')?{result_digest:option('--result-digest')}:{}),...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'metrics': {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');
