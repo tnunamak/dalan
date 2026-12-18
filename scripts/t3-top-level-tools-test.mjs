@@ -85,12 +85,13 @@ try {
   }
   assert.equal(on.invocations().length,0,'foreign calls must not reach CLI');
 
-  // Both an omitted wait and the advertised maximum reach the CLI as bounded read-only polls.
+  // Both an omitted wait and the advertised maximum get the 90-second budget; the CLI's inner wait is 65 s because 25 s are
+  // reserved for session setup and the partial read after a timeout (M-264).
   for (const args of [{threadId:'thread_x'}, {threadId:'thread_x',timeoutMs:90000}]) {
     const waited = await on.rpc('tools/call', {name:'t3_thread_wait',arguments:args});
     assert.equal(waited.isError,false,waited.content[0].text);
     const call = on.invocations().filter(item => item.args.includes('wait')).at(-1);
-    assert.equal(call.args[call.args.indexOf('--timeout')+1],'90');
+    assert.equal(call.args[call.args.indexOf('--timeout')+1],'65');
   }
 
   // A direct call reaches the stub transport.

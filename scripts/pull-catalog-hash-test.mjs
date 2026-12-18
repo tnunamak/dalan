@@ -10,11 +10,11 @@ const fetch=fetchForPublicHost('dot-bridge.example.test');
 // The questions-v1 and protocol-v0 pins include the parked-question wording of the ask and consume tools (678b3aea).
 const hashes={
   'stable/t3-0':'f0f0e055d66087413f2dd0006ae6195cfc8754e70eaf5e115f1749a246e9a01e',
-  'stable/t3-1':'700b92de7f024e99f01bbfd35b21aca93c6dda939543a81911cbbc7eba37c058',
+  'stable/t3-1':'a89b204167af812aabd99456bcdf056fea3b83134388ed50fda4eaaae7f6e64c',
   'questions-v1/t3-0':'91c148f7b898e9c1fa820e2ba50d3c15b7a3f41da135b2dde8f813da5b8886e0',
-  'questions-v1/t3-1':'266acf2468fc128c1c9d58272e7ebf36376fa033eaf8394d5b124a29298ec118',
+  'questions-v1/t3-1':'52c023ab5b88d9cb5f371c23b1d1a32ad784d862c3416d886157b4666d69a6df',
   'protocol-v0/t3-0':'b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c',
-  'protocol-v0/t3-1':'2d8bf8638fe989b811dbf1042d60cf17a1d5b837c4fbbf22eb8bbc5123b9907b',
+  'protocol-v0/t3-1':'ef4c2c1d6a4e3d24980d3c0a969fd6f2152f793cf57ea9c62c8eebcbbb8b68d0',
   'legacy-v46/t3-0':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
   'legacy-v46/t3-1':'0cbbaf9ab90346d0e06fb1413f62f8e834cd6d61010a48b52d3c6e2b2d8d3cbc',
 };

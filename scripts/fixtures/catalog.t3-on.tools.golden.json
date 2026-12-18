@@ -695,6 +695,11 @@
       "type": "string"
      },
      "maxItems": 16
+    },
+    "idempotency_key": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128
     }
    },
    "required": [
