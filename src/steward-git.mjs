@@ -110,7 +110,7 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     for (const name of prepared.paths) scanPublicationText(Buffer.from(name), budget);
     scanPublicationText(Buffer.from(message), budget);
     verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);
-    const sha = must(clone, ['commit-tree', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
+    const sha = must(clone, ['commit-tree', '--no-gpg-sign', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
     if (!sha40.test(sha)) throw new Error('steward: git did not return a commit');
     // A read, not a write: has the branch moved since the patch was made?
     if (remoteTip(clone, remote, ref, netEnv) !== expectedSha) return { stale: true };

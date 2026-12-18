@@ -367,14 +367,6 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(intent==='draft') requireDraft=true;
   // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
-  // v3:571, Amendment 8: every publication write uses the one dedicated publisher login, never the shared gh login or an ssh key.
-  const publisher=couldWrite?readPublisherCredential(grantFile):null;
-  if(couldWrite && !publisher) {
-    // A publisher.json that is there but fails (an older shape, a missing field) is a different fix from one that was never installed.
-    const field=publisherAttestationProblem(grantFile);
-    return field?refused(result,decision,'publisher_attestation_invalid',{field}):refused(result,decision,'publisher_credential_missing');
-  }
-  if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
   // The label and the disclosure-present refusal are judged here; the destinations themselves are read live in
   // materializePatch (checkout push remotes, push URL, PR base/head repository, binding repository) and gated there
   // before any write and again in the recheck before the push and before the draft (R-05).
@@ -408,6 +400,15 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
     if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
+      // Custody is for the actual, already-approved publication only. Preview
+      // and approval-required results never open the dedicated credential.
+      const publisher=readPublisherCredential(grantFile);
+      if(!publisher) {
+        const field=publisherAttestationProblem(grantFile);
+        return field?refused(result,decision,'publisher_attestation_invalid',{field}):refused(result,decision,'publisher_credential_missing');
+      }
+      if(!publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
+
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
       const title=String(got.assignment?.title ?? '').split(/\r?\n/,1)[0].trim().slice(0,120) || 'Dalan patch '+id;
       const introduction='The requester can review the changes a worker made and decide whether to merge them.';

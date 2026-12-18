@@ -549,6 +549,13 @@ export async function installService(o, seams = {}) {
   return o.writeUnitsOnly ? installServiceLocked(o, seams) : withRouteInstallLock(env, o.home, () => installServiceLocked(o, seams));
 }
 
+// A supplied address does not silently opt into a provider or strand a route.
+export function serviceUsesRouteProvider({external,gozar,previous,pending}) {
+  if(!external||gozar===true)return true;
+  if(previous?.route_handle||pending) fail('This home still has a provider route or pending install. Resolve that exact route separately, or opt in explicitly with --gozar.');
+  return false;
+}
+
 async function installServiceLocked(o, seams) {
   const env = seams.env ?? process.env;
   const platform = seams.platform ?? process.platform;
@@ -563,7 +570,6 @@ async function installServiceLocked(o, seams) {
   const storageFields = { storage_class: storage.supported === true ? 'local-unsynced' : 'unobserved', storage_observation: storageObservationRecord(storage) };
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
   const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
-  const gozarHome = o.writeUnitsOnly ? null : (saved?.gozarHome ?? gozarHomeFor(env));
   const external = !o.auto;
   const pendingPath = o.writeUnitsOnly ? null : pendingInstallPath(env, o.home);
   const persisted = o.auto ? readReceipt(o.home) : null;
@@ -605,9 +611,8 @@ async function installServiceLocked(o, seams) {
   const receiptFile = homeScope.receiptFile;
   const previous = homeScope.receipt ?? null;
   const autoUpdate = o.autoUpdate ?? previous?.auto_update ?? false;
-  // An address the owner already serves needs no route broker. Gozar is used for a route it allocated, for an address an earlier install
-  // registered with it, or when the owner passes --gozar.
-  o = { ...o, useGozar: !external || o.gozar === true || !!previous?.route_handle };
+  o = { ...o, useGozar: serviceUsesRouteProvider({external,gozar:o.gozar,previous,pending}) };
+  const gozarHome = o.useGozar&&!o.writeUnitsOnly ? (saved?.gozarHome ?? gozarHomeFor(env)) : null;
   const current = path.join(o.home, 'current');
   const hasCurrent = fs.existsSync(current) || (() => { try { fs.lstatSync(current); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } })();
   if (hasCurrent && !fs.lstatSync(current).isSymbolicLink()) fail(`${current} must be the service package symlink`);
@@ -677,8 +682,8 @@ async function installServiceLocked(o, seams) {
     catch (error) { fail(`the user systemd manager is not reachable (${error.message}). Run \`systemctl --user status\` to see why; a login session or \`loginctl enable-linger\` may be needed.`); }
   }
   if (!mac) { const linger = lingerWarning(env, spawn); if (linger) warnings.push(linger); }
-  const routeHome = previous?.gozar_home ?? pending?.home ?? gozarHome;
-  const custody = previous?.route_custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, routeHome);
+  const routeHome = o.useGozar ? previous?.gozar_home ?? pending?.home ?? gozarHome : null;
+  const custody = o.useGozar ? previous?.route_custody ?? routeCustodyPath({ HOME: os.homedir(), ...env }, routeHome) : null;
   const consent = seams.consent ?? (async () => fail('A durable route needs your explicit approval in a terminal.'));
   const setup = seams.setup && (candidate => seams.setup({ gozar, candidate, home: routeHome, env }));
   const allocateRoute = async origin => {
