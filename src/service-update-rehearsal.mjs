@@ -6,13 +6,21 @@ import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { historyState } from './restore-witness.mjs';
 
-const TIMEOUT_MS = 120_000;
+const BASE_TIMEOUT_MS = 120_000, GIB = 1024 ** 3;
+const MAX_SCALED_TIMEOUT_MS = 1_800_000;
+export const MAX_REHEARSAL_TIMEOUT_SECONDS = 3600;
+export function rehearsalTimeoutMs(copyBytes, minimumSeconds) {
+  if (minimumSeconds !== undefined && (!Number.isSafeInteger(minimumSeconds) || minimumSeconds < 1 || minimumSeconds > MAX_REHEARSAL_TIMEOUT_SECONDS))
+    throw new Error("rehearsal timeout must be a whole number of seconds from 1 to " + MAX_REHEARSAL_TIMEOUT_SECONDS);
+  const scaled = Math.min(MAX_SCALED_TIMEOUT_MS, BASE_TIMEOUT_MS + Math.ceil(BASE_TIMEOUT_MS * copyBytes / GIB));
+  return Math.max(scaled, (minimumSeconds ?? 0) * 1000);
+}
 
 // Runs inside the candidate's own node process: open the copy with the candidate's Store (which migrates it), then check it.
 const CHILD = `
 import { pathToFileURL } from 'node:url';
-const { Store } = await import(pathToFileURL(process.argv[1]).href);
-const [copy, config, witness] = process.argv.slice(2);
+const [storeEntry, copy, config, witness] = process.argv.slice(2);
+const { Store } = await import(pathToFileURL(storeEntry).href);
 const store = new Store(copy, { upgradeSnapshot: { configDir: config, witnessDir: witness } });
 const check = store.db.prepare('PRAGMA integrity_check').get().integrity_check;
 const schema = store.db.prepare('PRAGMA user_version').get().user_version;
@@ -27,18 +35,34 @@ const userVersion = file => { const db = new DatabaseSync(file, { readOnly: true
 // resolve inside it. The copy sits outside the default database location, so the default-home migration guard does not apply.
 const privateHome = dir => ({ HOME: dir, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_STATE_HOME: path.join(dir, 'state'), XDG_CACHE_HOME: path.join(dir, 'cache') });
 
-// What the owner needs from the child's stderr is the error line (which table, which step), not the tail of a stack trace that starts after it:
-// keep everything before the first stack frame, and fall back to the tail of the output when there is no frame.
-function childFailure(stderr) {
-  const text = String(stderr).trim();
-  const frame = text.search(/\n\s+at /);
-  return (frame > 0 ? text.slice(0, frame).trim() : text).slice(-600);
+// Node's execFile error.message embeds argv. Keep it out of the owner-facing error.
+// Only summarize stderr and safe failure metadata, never that error.message.
+function childFailure(stderr, error) {
+  const lines = String(stderr).split(/\r?\n/).map(line => line.trim()).filter(line => line && !/^at\s/.test(line));
+  const first = lines.find(line => /^(?:\w*Error|Exception)(?:\s*[:[]|$)/.test(line)) ?? lines[0];
+  if (first) return first.slice(0, 600);
+  if (error.signal) return "the rehearsal process stopped with " + error.signal;
+  if (typeof error.code === "number") return "the rehearsal process exited with code " + error.code + " without reporting an error";
+  return "the rehearsal process could not run" + (/^[A-Z0-9_]+$/.test(error.code ?? "") ? " (" + error.code + ")" : "");
 }
 
-function runChild(node, args, timeout, dir) {
+function runChild(node, args, timeout, dir, copyBytes, cappedByDeadline) {
   return new Promise((resolve, reject) => {
-    execFile(node, ['--input-type=module', '-e', CHILD, ...args], { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
-      (error, stdout, stderr) => error ? reject(new Error(`the candidate could not open a copy of your database: ${childFailure(stderr || error.message)}`)) : resolve(stdout));
+    execFile(node, args, { timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_ENV: 'production', ...privateHome(dir) } },
+      (error, stdout, stderr) => {
+        if (!error) return resolve(stdout);
+        if (error.killed && error.signal === 'SIGKILL' && !error.code) {
+          const seconds = timeout / 1000;
+          const size = (copyBytes / GIB).toFixed(2) + ' GiB (' + copyBytes + ' bytes)';
+          const longer = Math.min(MAX_REHEARSAL_TIMEOUT_SECONDS, Math.max(Math.ceil(seconds) + 1, Math.ceil(seconds * 1.5)));
+          const hint = seconds < longer
+            ? 'Retry with dalan service update --retry --rehearsal-timeout-seconds ' + longer + ' for a longer rehearsal limit.'
+            : 'The rehearsal already reached the maximum manual limit; try again when the host has less work.';
+          return reject(new Error('The migration rehearsal reached its ' + seconds + ' second time limit on a ' + size + ' database copy and was stopped. '
+            + (cappedByDeadline ? 'The overall update deadline limited this run; retry earlier on a quieter host. ' : '') + hint));
+        }
+        return reject(new Error('the candidate could not open a copy of your database: ' + childFailure(stderr, error)));
+      });
   });
 }
 
@@ -61,7 +85,8 @@ export function migrationEffect(before, after) {
 // after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
 // rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
-export async function rehearseMigration({ home, candidate, node = process.execPath, timeout = TIMEOUT_MS }) {
+export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, remainingMs = () => Infinity }) {
+  rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
   if (!fs.existsSync(live)) return null;
@@ -87,8 +112,15 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     let premigration;
     try { premigration = historyState(copy); } catch { /* version-1 fallback */ }
     // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
+    const copyBytes = fs.statSync(copy).size;
+    const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, minimumSeconds);
+    const budget = Math.floor(remainingMs());
+    if (!(budget > 0)) throw new Error('The update deadline expired while preparing the database copy, before the migration rehearsal started. Retry with dalan service update --retry.');
+    const childTimeout = Math.min(requestedTimeout, budget);
+    const childScript = path.join(dir, 'rehearse.mjs');
+    fs.writeFileSync(childScript, CHILD, { mode: 0o600, flag: 'wx' });
     const started = performance.now();
-    const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout, dir));
+    const out = JSON.parse(await runChild(node, [childScript, path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], childTimeout, dir, copyBytes, childTimeout < requestedTimeout));
     const migration_ms = Math.max(0, Math.round(performance.now() - started));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
