@@ -186,3 +186,30 @@ test('M-465: bound includes clock uncertainty S and requalify time; no missed_by
   assert.equal(r.status(78_001).missed_by_ms, 1);
   db.close();
 });
+
+test('W4 restored authority preserves the original deadline and boot witness before opening intake', () => {
+  const h=home(), clock={wall:Date.now(),mono:10000,boot:'fixture-a'};
+  const start=()=>open(h.file,{elapsedNow:()=>clock.mono,wallNow:()=>clock.wall,bootId:clock.boot,
+    settlement:{horizonMs:10*MIN}});
+  const first=start();
+  first.settlement.drain();
+  submit(first,'restored-clock');
+  const due=first.db.prepare("SELECT due_ms FROM settlement_envelopes WHERE request_id='restored-clock'").get().due_ms;
+  const copy=backup(h,'authority.bak');
+  first.db.close();
+  assert.equal(restore(h,copy).applied,true);
+  Object.assign(clock,{boot:'fixture-b',mono:100,wall:clock.wall+30*MIN});
+  const again=start();
+  try {
+    assert.equal(refusal(()=>submit(again,'no-restart-grace'))?.code,'clock_unverified');
+    assert.equal(again.settlement.readClock().reason,'boot_changed');
+    assert.deepEqual(again.settlement.drain().ended,[]);
+    const row=()=>again.db.prepare("SELECT due_ms,state FROM settlement_envelopes WHERE request_id='restored-clock'").get();
+    assert.deepEqual({...row()},{due_ms:due,state:'open'});
+    clock.mono+=2*MIN;clock.wall+=2*MIN;
+    assert.deepEqual(again.settlement.drain().ended,[], 'boot-local stability is not time continuity');
+    assert.equal(again.settlement.attestClock('test').status,'draining');
+    assert.deepEqual(again.settlement.drain().ended,['restored-clock']);
+    assert.deepEqual({...row()},{due_ms:due,state:'settled'});
+  } finally { again.db.close(); }
+});
