@@ -72,6 +72,7 @@ import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-retu
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
+import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
@@ -3512,12 +3513,14 @@ const adminServer=http.createServer(async(req,res)=>{
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
     }
     if(url.pathname==='/artifact') {
+      const projection=workArtifactProjection(url.searchParams,req.method);
       if(serveW2ReportProjection({store,method:req.method,parameters:url.searchParams,
         owner:req.headers['x-owner-capability'],res}))return;
       const artifactId=id(url.searchParams.get('id'),'artifact_id');
-      const row=store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(artifactId);
+      const find=ref=>store.db.prepare('SELECT request_id FROM artifacts WHERE id=? AND sealed=1').get(ref);
+      const row=projection?bindWorkArtifact({projection,authenticate:work=>adminOwner(req,work),find}):find(artifactId);
       if(!row) { const gone=deletedArtifactJob(store.db,artifactId); if(gone) { adminOwner(req,gone,{deleted:true}); throw deletedError(gone); } throw new Error('artifact not found'); }
-      adminOwner(req,row.request_id);
+      if(!projection)adminOwner(req,row.request_id);
       const ownerRow=store.get(row.request_id);
       if(ownerRow.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
       const artifact=(workspace||new Workspace(store,false)).artifact(artifactId,row.request_id);
@@ -3528,7 +3531,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(error.code==='artifact_secret_content') return json(res,422,{code:error.code,error:error.message});
         throw error;
       }
-      res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.bytes.length,'x-artifact-sha256':artifact.row.sha256});
+      res.writeHead(200,{'content-type':'application/octet-stream','content-length':artifact.bytes.length,'x-artifact-sha256':artifact.row.sha256,
+        ...(projection?{'cache-control':'no-store','x-dalan-artifact-work':row.request_id,'x-dalan-artifact-id':artifactId}:{})});
       res.end(artifact.bytes);return;
     }
     if(['/protocol/wait','/protocol/inbox','/protocol/ack'].includes(url.pathname)&&req.method==='POST') {
@@ -4101,6 +4105,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
+    if([ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(e.code))return json(res,400,{code:e.code,error:e.message});
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
     if(!rejected&&typeof e.code==='string'&&e.code.startsWith('worker_push_'))return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
 
