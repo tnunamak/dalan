@@ -48,7 +48,7 @@ test('a job with every link is a complete chain and is counted as verified then 
   assert.equal(j.links.run.evidence.id, 'c-full'); assert.equal(j.links.run.evidence.at, T(1));
   assert.equal(j.links.verified.evidence.kind, 'host_verification'); assert.deepEqual(j.links.verification_state_passed.check_run_ids, ['chk-full']);
   assert.equal(j.links.use.evidence.kind, 'integrated_event');
-  assert.deepEqual(out.summary, { jobs: 1, complete_chains: 1, draft_unmet: 0, verified: 1, verified_then_used: 1, verification_state_passed: 1, first_missing: {} });
+  assert.deepEqual(out.summary, { jobs: 1, complete_chains: 1, verified: 1, verified_then_used: 1, verification_state_passed: 1, first_missing: {} });
 });
 
 test('a report that passed its own checks without a host receipt is labelled verification_state_passed beside the chain, never as verified', t => {
@@ -77,7 +77,7 @@ test('summary counts chains, verified, verified then used, and the first missing
   f.job('d'); f.integrated('d', 4);                                                                            // used with no artifact
   f.job('ro', { scope: 'read-only' }); f.claim('ro', 1); f.integrated('ro', 2);                               // read-only: no patch links
   const out = f.s.patchJoin({ since: T(0), limit: 10 });
-  assert.deepEqual(out.summary, { jobs: 5, complete_chains: 2, draft_unmet: 0, verified: 2, verified_then_used: 1, verification_state_passed: 2, first_missing: { use: 1, verified: 1, artifact: 1 } });
+  assert.deepEqual(out.summary, { jobs: 5, complete_chains: 2, verified: 2, verified_then_used: 1, verification_state_passed: 2, first_missing: { use: 1, verified: 1, artifact: 1 } });
   const byId = Object.fromEntries(out.jobs.map(x => [x.request_id, x]));
   assert.equal(byId.ro.links.verified.state, 'not_applicable'); assert.equal(byId.ro.complete, true);
   assert.equal(byId.c.first_missing, 'verified'); assert.equal(byId.d.first_missing, 'artifact');
@@ -90,18 +90,10 @@ test('a branch published without the draft the job asked for says the draft is u
   f.job('drafted'); f.artifact('drafted', 1); f.claim('drafted', 1); f.report('drafted', 2); f.push('drafted', 3);
   f.job('proved'); f.artifact('proved', 1); f.claim('proved', 1); f.report('proved', 2); f.push('proved', 3);
   f.pushNoDraft('proved', 3, { stage: 'branch', draft: 'proved_nonapplication' });
-  f.integrated('nodraft', 4); f.integrated('drafted', 4); f.integrated('proved', 4);
-  const out = f.s.patchJoin({ requestIds: ['nodraft', 'drafted', 'proved'] });
-  const [nodraft, drafted, proved] = out.jobs;
+  const [nodraft, drafted, proved] = f.s.patchJoin({ requestIds: ['nodraft', 'drafted', 'proved'] }).jobs;
   assert.equal(nodraft.links.push.state, 'present'); assert.equal(nodraft.links.push.draft, 'unmet');
   assert.equal(proved.links.push.draft, 'unmet');
   assert.equal(drafted.links.push.draft, undefined, 'a publication with its draft is not marked');
-  // An unmet draft excludes the chain from complete, even with every other link present.
-  assert.equal(nodraft.complete, false); assert.equal(nodraft.first_missing, 'draft');
-  assert.equal(proved.complete, false); assert.equal(proved.first_missing, 'draft');
-  assert.equal(drafted.complete, true); assert.equal(drafted.first_missing, null);
-  assert.equal(out.summary.draft_unmet, 2); assert.equal(out.summary.complete_chains, 1);
-  assert.deepEqual(out.summary.first_missing, { draft: 2 });
 });
 
 test('an unknown request id is a missing request, not an error', t => {

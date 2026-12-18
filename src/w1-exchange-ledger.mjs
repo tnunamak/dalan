@@ -35,13 +35,9 @@ export function migrateW1Exchanges(db) {
     ends_at TEXT NOT NULL,
     taken_request_id TEXT,
     disposition TEXT CHECK(disposition IN ('granted','no_matching_work','expired','held','stopped','departed')),
-    hold_reason TEXT,
     disposed_at TEXT);
     CREATE INDEX IF NOT EXISTS w1_exchanges_request ON w1_exchanges(request_id);
     CREATE INDEX IF NOT EXISTS w1_exchanges_open ON w1_exchanges(worker,subject) WHERE disposition IS NULL;`);
-  // M-497: a 'held' disposition records why the allocator refused the exchange.
-  if(!db.prepare("SELECT 1 FROM pragma_table_info('w1_exchanges') WHERE name='hold_reason'").get())
-    db.exec('ALTER TABLE w1_exchanges ADD COLUMN hold_reason TEXT');
   if(!db.prepare("SELECT 1 FROM pragma_table_info('start_deadlines') WHERE name='policy'").get()&&
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='start_deadlines'").get())
     db.exec('ALTER TABLE start_deadlines ADD COLUMN policy TEXT');
@@ -66,7 +62,7 @@ export class W1Exchanges {
   // True while a job-local-failure exchange is still before its 30 s lower edge: the pull gets no grant yet, and the exchange stays open.
   // Reads the Store clock, the same one that stamped ready_at, never the host clock.
   beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
-  dispose(key,disposition,takenRequestId=null,holdReason=null) {
+  dispose(key,disposition,takenRequestId=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
     if(disposition==='granted') {
       const row=this.get(key);
@@ -78,8 +74,8 @@ export class W1Exchanges {
       else if(this.domainOf(takenRequestId)!==row.profile) return false;
     }
     const at=this.nowMs();
-    return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,hold_reason=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
-      .run(disposition,takenRequestId,disposition==='held'?holdReason:null,iso(at),key).changes===1;
+    return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
+      .run(disposition,takenRequestId,iso(at),key).changes===1;
   }
   // R-042 (v3:210,214): the taken job's full W1 domain, as Store.w1DomainOf computes it, including the protocol-job mark
   // that w1Domain hashes (a native protocol job has its own profile). null when the job is unknown.
@@ -106,7 +102,7 @@ export class W1Exchanges {
   }
   view(row) {
     return row?{exchange:'w1',opened_at:row.opened_at,ready_at:row.ready_at,ends_at:row.ends_at,
-      disposition:row.disposition??'open',...(row.taken_request_id?{taken_request_id:row.taken_request_id}:{}),...(row.hold_reason?{hold_reason:row.hold_reason}:{}),
+      disposition:row.disposition??'open',...(row.taken_request_id?{taken_request_id:row.taken_request_id}:{}),
       ...(row.disposed_at?{disposed_at:row.disposed_at}:{})}:null;
   }
   viewFor(requestId) {

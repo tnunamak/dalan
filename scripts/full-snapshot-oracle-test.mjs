@@ -122,38 +122,3 @@ test('run-cap acquisition deadlines remain visible across assignment snapshots',
   const after=fullSnapshot(db,'fixture-first');
   assert.deepEqual(changedColumns(before.hosted_run_caps[0],after.hosted_run_caps[0]),['run_cap_monotonic_ms']);
 });
-
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import {sealFile} from '../src/upgrade-snapshot.mjs';
-function withSealedFixture(fn) {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'seal-fault-'));
-  const source=path.join(dir,'source'), destination=path.join(dir,'sealed');
-  try { fs.writeFileSync(source,'fixture snapshot'); fn(source,destination,Buffer.alloc(32)); }
-  finally { fs.rmSync(dir,{recursive:true,force:true}); }
-}
-
-test('a seal mode failure does not leave a destination that blocks retry',t=>withSealedFixture((source,destination,key)=>{
-  const denied=new Error('fixture mode change failed');
-  const chmod=t.mock.method(fs,'chmodSync',()=>{throw denied;});
-  const fchmod=t.mock.method(fs,'fchmodSync',()=>{throw denied;});
-  try { assert.throws(()=>sealFile(source,destination,key,{}),error=>error===denied); }
-  finally { chmod.mock.restore(); fchmod.mock.restore(); }
-  assert.equal(fs.existsSync(destination),false);
-  sealFile(source,destination,key,{});
-  assert.equal(fs.statSync(destination).mode & 0o777,0o600);
-}));
-
-test('a close failure preserves the original failure and still closes the output and unlinks',t=>withSealedFixture((source,destination,key)=>{
-  const original=new Error('fixture write failed'), closeError=new Error('fixture close failed');
-  const realOpen=fs.openSync, realClose=fs.closeSync, realWrite=fs.writeSync;
-  let input, output; const closed=[];
-  const open=t.mock.method(fs,'openSync',(file,...args)=>{ const fd=realOpen(file,...args); if(file===source) input=fd; if(file===destination) output=fd; return fd; });
-  const close=t.mock.method(fs,'closeSync',fd=>{closed.push(fd);realClose(fd);if(fd===input) throw closeError;});
-  const write=t.mock.method(fs,'writeSync',(fd,...args)=>{if(fd===output) throw original;return realWrite(fd,...args);});
-  try { assert.throws(()=>sealFile(source,destination,key,{}),error=>error===original); }
-  finally { open.mock.restore(); close.mock.restore(); write.mock.restore(); if(output!==undefined&&!closed.includes(output)) realClose(output); }
-  assert.deepEqual(closed,[input,output]);
-  assert.equal(fs.existsSync(destination),false);
-}));

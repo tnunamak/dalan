@@ -141,23 +141,18 @@ export function toolchainMissingError(missing) {
   return failure('toolchain_missing', `${missing.join(', ')} not found on the bridge computer; install it, or add its directory to DALAN_TOOL_PATH in the bridge service environment (dalan checks enable records your PATH there)`);
 }
 
-// The key: the repository, the bytes of each input file at the base commit (read), the setup command, the toolchain, the system,
-// and the sorted mask set: setup without masks may copy a tracked sensitive file into /cache, so a job masking that file must
-// never reuse (mount) that copy. `read(name)` returns the base commit's bytes, or null only when the path is absent; a read
-// failure throws setup_input_unverified rather than publishing under the absent key. The default reads the files in dir.
-function inputs(dir, setup, toolchain, { repo = null, read, masks = [] } = {}) {
+// The key: the repository, the bytes of each input file at the base commit (read), the setup command, the toolchain and the system.
+// `read(name)` returns the base commit's bytes or null; the default reads the files in dir, for callers that hold a base export.
+function inputs(dir, setup, toolchain, { repo = null, read } = {}) {
   const root = path.resolve(dir);
   read ??= name => readRegular(path.join(root, name), true);
   const files = {};
   for (const name of setup.inputs) {
-    let bytes;
-    try { bytes = read(name); }
-    catch (error) { throw failure('setup_input_unverified', `could not read setup input ${name} at the base commit (${error?.message ?? error}); no environment was prepared or reused`); }
-    files[name] = bytes === null || bytes === undefined ? null : hash(bytes);
+    const bytes = read(name);
+    files[name] = bytes ? hash(bytes) : null;
   }
-  const maskSet = [...new Set((masks ?? []).filter(name => typeof name === 'string' && name))].sort();
-  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
-  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
+  const identity = { repo, inputs: files, argv: setup.argv, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
+  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
 }
 const entryPath = (base, input) => path.join(base, input.name, input.key);
 
@@ -214,8 +209,8 @@ export function setupNetworkMissing(exists = fs.existsSync) {
   return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
 }
 
-export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], masks = [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, _sharedRetry = false }) {
-  const input = inputs(dir, setup, toolchain, { repo, read, masks }), base = preparedEnvStore({ cacheDir });
+export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, _sharedRetry = false }) {
+  const input = inputs(dir, setup, toolchain, { repo, read }), base = preparedEnvStore({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
   const missingNetwork = setupNetworkMissing();
@@ -227,7 +222,7 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
     // caused by that job (its cancellation, a busy host, or its smaller budget): retry once under its own signal/budgets.
     const firstJobOnly = ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
     if (_sharedRetry || !firstJobOnly || cancelled?.()) throw error;
-    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, masks, cancelled, cacheDir, maxBytes, _sharedRetry: true });
+    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, cancelled, cacheDir, maxBytes, _sharedRetry: true });
   });
   const work = (async () => {
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });

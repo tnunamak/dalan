@@ -5,12 +5,8 @@ const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('h
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 export const PULL_PAGE_PREFIX='pullpage_';
 const MAX_PAGE_ITEMS=50, MAX_PAGE_SCAN=200;
-// A W1 page cursor pins the sequences of the page-one heads (one per pull domain, one domain per execution kind), so
-// every head must fit: the cap is a loud failure bound, not a truncation point (w1List throws past it rather than
-// listing a head on page one and again on a later page). W1_CURSOR_MAX_CHARS covers the worst case it admits:
-// 3+64 safe integers (16 digits each) encode to at most 1140 JSON bytes, plus the 28-byte nonce and tag, which is
-// at most 1560 base64url characters; 2048 bounds the cursor a reader will decrypt with margin to spare.
-const W1_CURSOR_HEADS=64, W1_CURSOR_MAX_CHARS=2048;
+// A W1 page cursor pins the sequences of the page-one heads (one per pull domain, one domain per execution kind).
+const W1_CURSOR_HEADS=8, W1_CURSOR_MAX_CHARS=300;
 const priorityRank="CASE priority WHEN 'normal' THEN 0 ELSE 1 END";
 const absoluteTime=/^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 function parseDeadline(value) {
@@ -242,12 +238,7 @@ export class PullQueue {
     // R-120: the heads are read once, on page one, and their sequences ride in the cursor, so a later page skips exactly the orders
     // page one listed even when a head was claimed between the two reads (the order that became head then is listed on this page).
     const heads=cursor===null?this.store.w1PullHeads(worker,admit):[];
-    if(cursor===null) {
-      // Pin every distinct head: a head left out of the cursor is listed again when its row falls in a later page's
-      // scan. Duplicates share one slot. Past the cursor's capacity, fail loudly instead of truncating silently.
-      pinned=[...new Set(heads.map(c=>c.service_sequence).filter(n=>Number.isSafeInteger(n)&&n>=0))];
-      if(pinned.length>W1_CURSOR_HEADS)throw new Error(`w1 pull heads exceed cursor capacity: ${pinned.length} distinct heads, cursor pins at most ${W1_CURSOR_HEADS}`);
-    }
+    if(cursor===null)pinned=heads.map(c=>c.service_sequence).filter(n=>Number.isSafeInteger(n)&&n>=0).slice(0,W1_CURSOR_HEADS);
     const headSequences=new Set(pinned);
     const offered=[...heads];let last=null,next=null;
     for(const row of rows.slice(0,MAX_PAGE_SCAN)) {

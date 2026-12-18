@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile, verifyCompanionBinding } from '../src/check-companions.mjs';
+import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile } from '../src/check-companions.mjs';
 import { runHostBudget } from '../src/host-budget.mjs';
 import { normalizeOwnerCheck, assignmentNamedCheck } from '../src/projects.mjs';
 
@@ -83,16 +83,6 @@ test('a base whose declaration differs from the approved digest is refused befor
 test('a declaration missing at the base is refused', async () => {
   const { repo, base } = makeRepo('missing', 'x\n');
   await assert.rejects(prepare(repo, base, { companion: { ...approved('x\n'), path: 'conformance/other.env' } }), error => error.code === 'companion_declaration_missing');
-});
-
-test('a failed declaration read is unavailable, not missing; an empty blob is a digest mismatch', () => {
-  const entry = approved('x\n');
-  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => { throw new Error('timed out'); } }),
-    error => error.code === 'companion_read_unavailable');
-  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => null }),
-    error => error.code === 'companion_declaration_missing');
-  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => Buffer.alloc(0) }),
-    error => error.code === 'companion_digest_mismatch');
 });
 
 test('line-ending changes and the git object digest do not satisfy the approval', async () => {

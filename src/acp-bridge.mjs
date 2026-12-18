@@ -224,9 +224,9 @@ export function bridgeRefusal(status, inFlightCap, worker, priority, callerWaiti
 
 const execFileAsync = promisify(execFile);
 // Async so a slow git never blocks the event loop (ACP notifications, the cancel window); each call is killed after the timeout.
-async function git(cwd, args, { raw = false, timeout = 15000 } = {}) {
+async function git(cwd, args, { raw = false } = {}) {
   try {
-    const r = await execFileAsync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
+    const r = await execFileAsync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
     return { ok: true, out: raw ? r.stdout : r.stdout.trim(), err: r.stderr.trim() };
   } catch (e) { return { ok: false, out: (e.stdout || '').trim(), err: (e.stderr || e.message).trim() }; }
 }
@@ -319,19 +319,10 @@ export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) 
   const name = ref.out.slice('refs/heads/'.length);
   const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref.out}^{commit}`]);
   if (!(tip.ok && tip.out === input.base_sha && validPrBase(name))) return null;
-  // The publication targets this branch on the remote: origin must hold it at the same commit.
+  // The publication targets this branch on the remote: origin must hold it at the same commit (read from the remote-tracking ref, no fetch).
   // A branch that exists only locally selects nothing, so the build is refused at submit with its one-line fix, not after the build cost.
   const remote = await git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
-  if (!(remote.ok && remote.out === input.base_sha)) return null;
-  // The tracking ref is only as fresh as the last fetch: a branch deleted or moved on origin since then would still
-  // select here and fail publication after the build cost. Ask origin for this one branch (no fetch, nothing written);
-  // a reachable origin is authoritative, so a missing or moved branch selects nothing. An unreachable origin (offline,
-  // no credentials, a rewritten local URL) proves nothing either way, so fall back to the tracking ref rather than
-  // refusing every build whose origin cannot be queried from here: then the guarantee is as fresh as the last fetch.
-  const live = await git(cwd, ['-c', 'credential.helper=', 'ls-remote', 'origin', `refs/heads/${name}`], { timeout: 4000 });
-  if (!live.ok) return name;
-  const line = live.out.split('\n').find(entry => entry.split('\t')[1] === `refs/heads/${name}`);
-  return line?.split('\t')[0] === input.base_sha ? name : null;
+  return remote.ok && remote.out === input.base_sha ? name : null;
 }
 
 // This is requester-side evidence only. Report counts without putting local paths into the assignment.

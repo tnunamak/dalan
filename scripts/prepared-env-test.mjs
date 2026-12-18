@@ -41,33 +41,6 @@ test('the key reads setup inputs through the caller, so the working files of a j
   assert.deepEqual(reads, ['deps.lock']);
 });
 
-test('a failed setup-input read is unverified, never the absent key', () => {
-  const project = path.join(home, 'unverifiedproject'); fs.mkdirSync(project);
-  const setup = normalizeSetup({ argv: ['/usr/bin/true'], inputs: ['deps.lock'] });
-  assert.throws(() => resolvePreparedEnv(project, setup, resolveToolchain(setup.argv), { cacheDir: path.join(home, 'unverifiedstore'),
-    read: () => { throw Object.assign(new Error('base_blob_unavailable: timed out'), { code: 'base_blob_unavailable' }); } }),
-    error => error.code === 'setup_input_unverified');
-});
-
-test('the mask set is part of the prepared-environment key', { skip: setupSandbox }, async () => {
-  const project = path.join(home, 'maskproject'); fs.mkdirSync(project);
-  fs.writeFileSync(path.join(project, 'deps.lock'), 'a==1\n');
-  const cacheDir = path.join(home, 'maskstore'); fs.mkdirSync(cacheDir, { mode: 0o700 });
-  const setup = normalizeSetup({ argv: ['/usr/bin/sh', '-c', 'mkdir -p /cache/venv && cp /workspace/deps.lock /cache/venv/installed'], inputs: ['deps.lock'] });
-  const toolchain = resolveToolchain(setup.argv);
-  const exportBase = dest => fs.copyFileSync(path.join(project, 'deps.lock'), path.join(dest, 'deps.lock'));
-  let runs = 0;
-  const run = options => { runs++; return runHostBudget({ ...options, enabled: true }); };
-  const unmasked = await preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, masks: [] });
-  assert.equal(unmasked.state, 'prepared');
-  // A later job masking a path must not reuse the unmasked environment, in either order of the mask list.
-  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: ['secret.txt'] }), null);
-  const masked = await preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, masks: ['secret.txt', 'a.txt'] });
-  assert.equal(masked.state, 'prepared'); assert.notEqual(masked.treePath, unmasked.treePath); assert.equal(runs, 2);
-  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: ['a.txt', 'secret.txt'] }).treePath, masked.treePath);
-  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: [] }).treePath, unmasked.treePath);
-});
-
 test('setup names a missing network tool', () => {
   assert.deepEqual(setupNetworkMissing(() => false), ['pasta', 'ip']);
   assert.deepEqual(setupNetworkMissing(file => file === '/usr/bin/pasta' || file === '/sbin/ip'), []);

@@ -67,34 +67,18 @@ const iso = ms => new Date(ms).toISOString();
 const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolve => {
   execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
 });
-// The launch helper (systemd-run/systemctl) and the unit get separate environments. The helper runs on the host, outside
-// every unit property (UnsetEnvironment= and friends bind the service, not the helper), so a job-provided value must never
-// reach it: a lent LD_PRELOAD, PATH or HOME merged into the helper's environment would run or redirect host code before
-// isolation applies, with the bridge's own environment beside it. The helper therefore gets only the host names it needs
-// to locate programs and reach the user manager, taken from the bridge environment alone; the unit's variables travel in
-// an owner-only EnvironmentFile the manager reads, so no value (env_files secrets included) rides in argv either, where
-// other local users can read /proc/<pid>/cmdline under the default hidepid.
-export const LAUNCHER_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TZ', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
-export const launcherEnv = (baseEnv = process.env) => Object.fromEntries(
-  Object.entries(baseEnv ?? {}).filter(([k, v]) => v !== undefined && (LAUNCHER_ENV.includes(k) || k.startsWith('LC_'))));
-// One EnvironmentFile assignment per variable (systemd.exec): a single-quoted value is verbatim, newlines included, and
-// cannot contain a single quote; a value with one is double-quoted, where backslash preserves only " \ ` $ and every
-// other character (a newline included) is literal. No expansion happens in either form.
-const environmentFileValue = value => value.includes("'")
-  ? `"${value.replace(/[\\"$`]/g, '\\$&')}"` : `'${value}'`;
-export function systemdRunInvocation({ unit, properties, env, envFile, cwd, argv }, baseEnv = process.env) {
-  const entries = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]);
+// How one lent run is handed to systemd-run. Env values (env_files secrets included) never ride in argv, where other local
+// users can read /proc/<pid>/cmdline under the default hidepid: argv carries only `--setenv=K` names, and systemd-run takes
+// each value from its own environment (owner-only in /proc/<pid>/environ). Only the named keys are forwarded into the unit,
+// so the rest of the bridge environment in systemd-run's own env does not leak into the run.
+export function systemdRunInvocation({ unit, properties, env, cwd, argv }, baseEnv = process.env) {
+  const entries = Object.entries(env ?? {});
   const reserved = entries.find(([k]) => reservedEnvName(k));
   if (reserved) throw new LentError('launch_failed', `variable ${reserved[0].slice(0, 40)} is reserved for the service manager and cannot be lent`);
-  const invalid = entries.find(([k, v]) => !ENV_NAME_RE.test(k) || v.includes('\0'));
-  if (invalid) throw new LentError('launch_failed', `variable ${invalid[0].slice(0, 40)} cannot be lent`);
-  if (entries.length && !(typeof envFile === 'string' && path.isAbsolute(envFile) && !/[\r\n]/.test(envFile)))
-    throw new LentError('launch_failed', 'a lent run needs an absolute environment file for its variables');
   return {
     args: ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
-      ...properties.map(p => `--property=${p}`), ...(entries.length ? [`--property=EnvironmentFile=${envFile}`] : []), '--', ...argv],
-    env: launcherEnv(baseEnv),
-    environmentFile: entries.map(([k, v]) => `${k}=${environmentFileValue(v)}\n`).join(''),
+      ...properties.map(p => `--property=${p}`), ...entries.map(([k]) => `--setenv=${k}`), '--', ...argv],
+    env: { ...baseEnv, ...Object.fromEntries(entries.map(([k, v]) => [k, String(v)])) },
   };
 }
 
@@ -162,33 +146,27 @@ export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_S
   return {
     unitName: id => `dalan-run-${unitSuffix ? `${unitSuffix}-` : ''}${id}.service`,
     async available() {
-      if (available === undefined) available = (await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000, env: launcherEnv() })).ok && fs.existsSync('/usr/bin/systemd-run');
+      if (available === undefined) available = (await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000 })).ok && fs.existsSync('/usr/bin/systemd-run');
       return available;
     },
     // The names in the manager's environment, which every unit would inherit. Fails closed: a launch that cannot read them does not run.
     async environmentNames() {
-      const result = await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000, env: launcherEnv() });
+      const result = await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000 });
       if (!result.ok) throw new LentError('launch_failed', 'cannot read the user service manager environment');
       return result.stdout.split('\n').map(line => /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(line)?.[1]).filter(Boolean);
     },
     async launch(spec) {
-      const { args, env, environmentFile } = systemdRunInvocation(spec);
-      // The manager reads the unit's variables from this file; the helper never sees a value. Written owner-only and
-      // never over an existing file, and removed once systemd-run reports the unit started (Type=exec: the manager
-      // has read it by then), so lent secrets do not sit in the retained run directory. A failed or uncertain launch
-      // keeps it: the unit may still be starting and about to read it.
-      if (environmentFile) fs.writeFileSync(spec.envFile, environmentFile, { mode: 0o600, flag: 'wx' });
+      const { args, env } = systemdRunInvocation(spec);
       const result = await run('/usr/bin/systemd-run', args, { timeoutMs: 20_000, env });
       if (!result.ok) throw new LentError('launch_failed', `systemd-run failed: ${result.stderr.trim().slice(0, 200)}`);
-      if (environmentFile) fs.rmSync(spec.envFile, { force: true });
     },
     async show(unit) {
-      const result = await run('systemctl', ['--user', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode', '-p', 'ExecMainStatus'], { env: launcherEnv() });
+      const result = await run('systemctl', ['--user', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode', '-p', 'ExecMainStatus']);
       if (!result.ok) return null;
       return Object.fromEntries(result.stdout.split('\n').filter(Boolean).map(line => { const at = line.indexOf('='); return [line.slice(0, at), line.slice(at + 1)]; }));
     },
-    async stop(unit) { return (await run('systemctl', ['--user', 'stop', '--no-block', unit], { env: launcherEnv() })).ok; },
-    async resetFailed(unit) { await run('systemctl', ['--user', 'reset-failed', unit], { env: launcherEnv() }); },
+    async stop(unit) { return (await run('systemctl', ['--user', 'stop', '--no-block', unit])).ok; },
+    async resetFailed(unit) { await run('systemctl', ['--user', 'reset-failed', unit]); },
   };
 }
 
@@ -345,7 +323,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
       ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env, managerEnv)];
     try {
-      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, envFile: path.join(dir, 'unit.env'), cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
+      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
     } catch (error) {
       // A failed systemd-run proves nothing started only when the manager says the unit does not exist. Otherwise leave the row at
       // `starting`: reconcile decides from evidence, and the resource stays held.

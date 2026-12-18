@@ -232,15 +232,10 @@ function dependencyAttributes(dir,file,baseSha) {
   }
   return values;
 }
-// The bytes of a file at the base commit, or null only when the path is absent there. Any other failure (timeout, oversize
-// blob, missing base object, a directory) throws base_blob_unavailable so callers never record it as absent. cat-file blob
-// runs no filter drivers.
+// The bytes of a file at the base commit, or null. cat-file blob runs no filter drivers.
 function baseBlob(dir,baseSha,name) {
   const run=spawnSync('git',['-C',dir,'cat-file','blob',`${baseSha}:${relative(name)}`],{env:gitEnv(),maxBuffer:64*1024*1024,timeout:10000});
-  if(run.status===0)return run.stdout;
-  const detail=String(run.stderr??'');
-  if(!run.error&&/does not exist|path .* not in|exists on disk, but not in/.test(detail))return null;
-  throw Object.assign(new Error(`base_blob_unavailable: could not read ${name} at ${baseSha} (${run.error?.message??detail.trim().slice(0,300)??'exit '+run.status})`),{code:'base_blob_unavailable'});
+  return run.status===0?run.stdout:null;
 }
 // Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
 // Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
@@ -2358,7 +2353,7 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,
+    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }

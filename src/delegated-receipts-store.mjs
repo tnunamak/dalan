@@ -3,12 +3,6 @@ import { decodeRequesterLocalContext } from './requester-local-context.mjs';
 import { knownPlanUnavailable, UNREADABLE_PLAN_REASON } from './delegated-frozen-requirements.mjs';
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bytes = value => Number.isSafeInteger(value) && value >= 0;
-// Same shapes freezeRequirements admits (delegated-frozen-requirements.mjs): a plan version
-// is a safe id or a non-negative integer, and check/acceptance lists name safe ids.
-const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
-  !['__proto__','constructor','prototype'].includes(value);
-const idList = value => value === undefined || (Array.isArray(value) && value.length <= 64 &&
-  Array.from(value).every(safeId) && new Set(value).size === value.length);
 
 export function migrateDelegatedReceipts(db) {
   db.exec(`
@@ -98,16 +92,13 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
     const unreadable={repo:sound&&typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:UNREADABLE_PLAN_REASON};
     if(!sound) plan=unreadable;
     else if(frozen.plan) {
-      const p=frozen.plan, shaped=p!==null&&typeof p==='object'&&!Array.isArray(p)&&typeof p.id==='string'&&p.id&&
-        (frozen.repo===undefined||frozen.repo===null||(typeof frozen.repo==='string'&&!!frozen.repo))&&
-        (p.version===undefined||safeId(p.version)||(Number.isSafeInteger(p.version)&&p.version>=0))&&
-        idList(p.checks)&&idList(frozen.acceptance);
+      const p=frozen.plan, shaped=p!==null&&typeof p==='object'&&typeof p.id==='string'&&p.id&&(p.checks===undefined||Array.isArray(p.checks))&&(frozen.acceptance===undefined||Array.isArray(frozen.acceptance));
       plan=shaped?{repo:frozen.repo??null,id:p.id,version:p.version,
         checks:p.checks??[],acceptance:frozen.acceptance??[],
         ...(p.min_evidence?{min_evidence:p.min_evidence}:{}),
         ...(p.allow_partial===true?{allow_partial:true}:{})}:unreadable;
     }
-    else if(Object.hasOwn(frozen,'plan_unavailable')) plan={repo:typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON};
+    else if(Object.hasOwn(frozen,'plan_unavailable')) plan={repo:frozen.repo??null,plan_unavailable:knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON};
     else plan=unreadable;
   }
   const body={

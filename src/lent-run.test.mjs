@@ -504,34 +504,15 @@ test('a launch refuses a lent variable that would change where systemd-run conne
 // which is owner-only in /proc/<pid>/environ.
 test('launch argv carries env names only, never values; values travel in systemd-run own environment', () => {
   const secret = 's3cr3t-' + randomUUID();
-  const { args, env, environmentFile } = systemdRunInvocation({ unit: 'dalan-run-x.service', properties: ['Type=exec'], cwd: '/tmp', envFile: '/tmp/unit.env',
+  const { args, env } = systemdRunInvocation({ unit: 'dalan-run-x.service', properties: ['Type=exec'], cwd: '/tmp',
     env: { MY_SECRET: secret, PLAIN: 'visible-value' }, argv: ['/bin/true'] }, { PATH: '/usr/bin' });
-  assert.ok(args.includes('--property=EnvironmentFile=/tmp/unit.env'), args.join(' '));
-  assert.ok(!args.some(a => a.startsWith('--setenv')), 'no --setenv: ' + args.join(' '));
+  assert.ok(args.includes('--setenv=MY_SECRET'), args.join(' '));
+  assert.ok(args.includes('--setenv=PLAIN'), args.join(' '));
   assert.ok(!args.some(a => a.includes(secret)), 'secret value leaked into systemd-run argv: ' + args.join(' '));
   assert.ok(!args.some(a => a.includes('visible-value')), 'env value leaked into systemd-run argv: ' + args.join(' '));
-  assert.equal(env.MY_SECRET, undefined, 'the launch helper must not see a job-provided value');
-  assert.equal(env.PLAIN, undefined, 'the launch helper must not see a job-provided value');
-  assert.ok(environmentFile.includes(`MY_SECRET='${secret}'`), 'the unit environment file carries the value');
-  assert.ok(environmentFile.includes("PLAIN='visible-value'"), 'the unit environment file carries the value');
+  assert.equal(env.MY_SECRET, secret, 'systemd-run own environment must carry the value for --setenv=K to pick up');
+  assert.equal(env.PLAIN, 'visible-value');
   assert.equal(env.PATH, '/usr/bin', 'the bridge environment systemd-run itself needs is preserved');
-});
-
-test('helper and unit environments are separate: job values cannot redirect the host launcher, host secrets stay out', () => {
-  const { args, env, environmentFile } = systemdRunInvocation({ unit: 'dalan-run-x.service', properties: ['Type=exec', 'UnsetEnvironment=GH_TOKEN'],
-    cwd: '/tmp', envFile: '/tmp/unit.env', argv: ['/bin/true'],
-    env: { LD_PRELOAD: '/tmp/evil.so', PATH: '/tmp/job-bin', QUOTED: 'a\'b"c$d`e\\f\ng', MULTILINE: 'one\ntwo', EMPTY: '' } },
-    { PATH: '/usr/bin', HOME: '/home/owner', XDG_RUNTIME_DIR: '/run/user/1000', GH_TOKEN: 'bridge-secret', LD_PRELOAD: '/host.so' });
-  assert.deepEqual(env, { PATH: '/usr/bin', HOME: '/home/owner', XDG_RUNTIME_DIR: '/run/user/1000' },
-    'only the host launcher names the helper needs, none of them job-provided');
-  assert.ok(!args.some(a => a.includes('evil') || a.includes('bridge-secret') || a.includes('/tmp/job-bin')), 'no value in argv: ' + args.join(' '));
-  assert.ok(environmentFile.includes("LD_PRELOAD='/tmp/evil.so'\n"), 'the lent value still reaches the unit');
-  assert.ok(environmentFile.includes("PATH='/tmp/job-bin'\n"), 'the lent value still reaches the unit');
-  assert.ok(environmentFile.includes('QUOTED="a\'b\\"c\\$d\\`e\\\\f\ng"\n'), 'a value with a single quote is double-quoted with systemd escapes: ' + environmentFile);
-  assert.ok(environmentFile.includes("MULTILINE='one\ntwo'\n"), 'a multiline value is single-quoted verbatim');
-  assert.ok(environmentFile.includes("EMPTY=''\n"));
-  assert.throws(() => systemdRunInvocation({ unit: 'dalan-run-x.service', properties: [], cwd: '/tmp', env: { PLAIN: 'x' }, argv: ['/bin/true'] }, { PATH: '/usr/bin' }),
-    error => error.code === 'launch_failed', 'job values without an environment file are refused, never merged into the helper');
 });
 
 // ---- exit.json and manifest.json are files the command can write (R-175, R-176, R-177, R-178) -------------------------------

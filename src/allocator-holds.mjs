@@ -52,10 +52,6 @@ export const allocatorHoldMethods={
 
   // ---- holds ----
   holdDeadlinePassed(hold) {
-    // M-351: expire only when the trusted lower bound reaches the cutoff; wall/monotonic time at the cutoff
-    // is within clock uncertainty of it and does not prove the cutoff passed.
-    const lower=this.assessClock().lower_ms;
-    if(lower!==null) return lower>=hold.until_wall_ms;
     if(this.leaseBootId&&hold.boot_id===this.leaseBootId&&Number.isFinite(hold.until_monotonic_ms)) return this.monotonicNow()>=hold.until_monotonic_ms;
     return this.nowMs()>=hold.until_wall_ms;
   },
@@ -77,26 +73,14 @@ export const allocatorHoldMethods={
     if(!HOLD_PROVENANCE.has(provenance)) throw Object.assign(new Error('invalid provenance'),{code:'invalid_hold'});
     const untilMs=Date.parse(until);
     if(!Number.isFinite(untilMs)) throw Object.assign(new Error('until must be an RFC 3339 time'),{code:'invalid_hold'});
-    // M-353(b): persist the hold even on an untrusted clock; expiry (liveAllocatorHolds/expireAllocatorHolds)
-    // and clearing (clearAllocatorHold) stay frozen until the clock is verified again. On an untrusted clock
-    // the future check uses the trusted lower bound, not the untrusted wall time.
-    const clock=this.assessClock(), now=this.nowMs();
-    const reference=clock.verified?now:(clock.lower_ms??now);
-    if(!(untilMs>reference)) throw Object.assign(new Error('until must be in the future'),{code:'invalid_hold'});
+    this.assertTrustedClock();
+    const now=this.nowMs();
+    if(!(untilMs>now)) throw Object.assign(new Error('until must be in the future'),{code:'invalid_hold'});
     // Retire a hold whose deadline already passed so the one-open index does not block its successor.
     this.expireAllocatorHolds();
-    const existing=this.liveAllocatorHolds().find(h=>h.pool===pool&&h.realm===realm&&h.capability===capability);
+    if(this.liveAllocatorHolds().some(h=>h.pool===pool&&h.realm===realm&&h.capability===capability))
+      throw typed('allocator_hold_exists',{message:'A hold is already open for this pool, realm and capability.',pool,realm,capability});
     const boot=this.leaseBootId??null;
-    if(existing) {
-      // M-353(a): a verified hold upgrades an open unknown hold on the same key (only the unknown hold's
-      // issuer could clear it, so it must not block the verified one); anything else still conflicts.
-      if(!(provenance==='verified'&&existing.provenance==='unknown'))
-        throw typed('allocator_hold_exists',{message:'A hold is already open for this pool, realm and capability.',pool,realm,capability});
-      // Replace, not rewrite: a hold row keeps its scope/deadline (w1-store-witness trigger), so the unknown
-      // hold is closed as superseded and the verified hold is inserted below as its successor.
-      this.db.prepare('UPDATE w1_holds SET cleared_at=?,cleared_by=? WHERE id=?')
-        .run(this.stamp(),`superseded-by-verified:${issuer}/${authority}`,existing.id);
-    }
     const {lastInsertRowid}=this.db.prepare(`INSERT INTO w1_holds(pool,realm,capability,issuer,authority,since,until,until_wall_ms,boot_id,until_monotonic_ms,provenance)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(pool,realm,capability,issuer,authority,this.stamp(),new Date(untilMs).toISOString(),untilMs,boot,
       boot?this.monotonicDeadlineFor(untilMs):null,provenance);

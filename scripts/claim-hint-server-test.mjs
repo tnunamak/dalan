@@ -495,16 +495,6 @@ if(!batchFixture&&!plainFixture) {
     assert.deepEqual(batch.claims.map(r=>r.request_id),[ready]);
     const explicit=store.claim(probes[0].request_id,claimant,subject,6,null,worker,'explicit-probe');
     assert.equal(store.get(probes[0].request_id).claim.claim_id,explicit.claim_id);
-    // M-343 (v3:104): an exact-ID claim of an in-domain row the chooser cannot select (here a
-    // stale-PR-blocked row) is refused with allocation_order, not granted by falling through
-    // as if there were no chooser; the release probe above stays claimable by exact ID.
-    const blockedId='req_chooser_unselectable';
-    store.submit(assignment(blockedId),{mode:'none'},null,'owner');
-    store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
-      .run(blockedId,'1'.repeat(40),'2'.repeat(40),new Date().toISOString());
-    assert.throws(()=>store.claim(blockedId,claimant,subject,6,null,worker,'explicit-unselectable'),
-      error=>error.code==='allocation_order'&&JSON.parse(error.message).error==='allocation_order');
-    assert.equal(store.get(blockedId).status,'queued','the refused row keeps its queue place');
   } finally {store.db.close();}
 }
 

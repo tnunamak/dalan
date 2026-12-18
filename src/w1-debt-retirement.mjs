@@ -6,8 +6,7 @@ const when = x => Number.isSafeInteger(x) && x >= 0;
 // R-048: a present windowMs or physicalCeiling must be valid; an invalid one is a refused policy, never a default.
 export const validW1FixtureRetirementPolicy = p => !!p &&
   (p.windowMs === undefined || (when(p.windowMs) && p.windowMs > 0)) &&
-  (p.physicalCeiling === undefined || when(p.physicalCeiling)) &&
-  (p.coolingMs === undefined || when(p.coolingMs));
+  (p.physicalCeiling === undefined || when(p.physicalCeiling));
 export const sameW1FixtureAttempt = (r, x) => !!x && r.id === x.id && r.epoch === x.epoch && r.lineage === x.lineage;
 const role = (d, r, x, actor) => d?.actor === actor && d.allow === true && d.generation === 1 &&
   d.reviewId === r.id && sameW1FixtureAttempt(x,d);
@@ -61,8 +60,8 @@ export function reduceW1FixtureDebt(s, command) {
     !when(x.markerAt) ? 'marker-missing' :
     x.terminal?.kind!=='execution-unknown' ? 'terminal-not-unknown' :
     others.some(c=>c.seat===x.seat) ? 'seat-overlap' :
-    !when(x.fencedAt) || x.fencedAt>command.at ? 'old-epoch-unfenced' :
-    !['none','reconciled'].includes(x.effects) || !when(x.effectsAt) || x.effectsAt<x.lastObservation || x.effectsAt<x.fencedAt || x.effectsAt>command.at ? 'effects-unreconciled' :
+    !when(x.fencedAt) ? 'old-epoch-unfenced' :
+    !['none','reconciled'].includes(x.effects) || !when(x.effectsAt) || x.effectsAt<x.lastObservation || x.effectsAt<x.fencedAt ? 'effects-unreconciled' :
     possiblyRunning+1>ceiling ? 'physical-ceiling' : null;
   const reason =
     x.accounting!=='charged' ? 'already-resolved' :

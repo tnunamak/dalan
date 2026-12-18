@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
 import {prepareHostReceipts,writeHostStart,writeHostStop,readVerifiedHostStop,validateReceiptIdentity} from '../src/host-budget-receipts.mjs';
 
 const temp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'host-receipt-test-'));
@@ -55,23 +53,3 @@ try {
   assert.ok(fs.readdirSync(receiptDir).every(name=>/^[a-f0-9]{64}\.start\.json$/.test(name)));
   console.log('PASS host receipt identity, positive stop, fail-closed reads and no-overwrite publication');
 } finally {fs.rmSync(temp,{recursive:true,force:true});}
-
-// Reporting is advisory: a lost output reader must not stop processing the remaining candidates.
-const brokenReportFixture = String.raw`
-import io, json, runpy, sys
-from types import SimpleNamespace
-main = runpy.run_path(sys.argv[1])['main']
-ns = main.__globals__
-seen, closed = [], []
-def broken_report(*args, **kwargs):
-    raise BrokenPipeError('fixture output reader closed')
-ns.update(os=SimpleNamespace(getpid=lambda: -1, pidfd_open=lambda pid, flags: pid + 100, close=closed.append),
-          signal=SimpleNamespace(SIGKILL=9, pidfd_send_signal=lambda fd, sig: seen.append(fd)),
-          sys=SimpleNamespace(stdin=io.StringIO(json.dumps({'processes': [{'pid': 7, 'start': 12}, {'pid': 8, 'start': 12}], 'scope': {}}))),
-          process_fields=lambda pid: ('S', 1, 12), in_scope=lambda *args: True, print=broken_report)
-main()
-assert seen == [107, 108], seen
-assert closed == seen, closed
-`;
-const reportFixture = spawnSync('python3', ['-c', brokenReportFixture, fileURLToPath(new URL('../src/signal-sandbox-processes.py', import.meta.url))], {encoding:'utf8',timeout:5000});
-assert.equal(reportFixture.status, 0, reportFixture.stderr || String(reportFixture.error || 'fixture failed'));

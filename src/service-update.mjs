@@ -335,14 +335,8 @@ function readJournal(home) {
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). When the migration rehearsal produced a migrated copy of the snapshot, the live database is
-// compared with that copy over both digests `dalan restore` uses (M-506): history_digest and fact_digest, the latter over
-// the migrated copy's fact_shape, so an owner decision or revoked relationship committed during the health window refuses
-// the rollback while a migration that merely rewrote existing values does not. With no migrated copy (no rehearsal, or it
-// could not be read) the version-1 history_digest decision against the raw snapshot stands, so a missing rehearsal never
-// blocks a rollback. When the live database cannot be inspected, nothing proves what a rollback would discard.
-const validMigrated = m => !!m && typeof m.history_digest === 'string' && typeof m.fact_digest === 'string' && !!m.fact_shape && typeof m.fact_shape === 'object' && !Array.isArray(m.fact_shape) &&
-  Object.values(m.fact_shape).every(columns => Array.isArray(columns) && columns.every(column => typeof column === 'string'));
+// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. When the live database cannot be
+// inspected, nothing proves what a rollback would discard.
 // Reading the saved copy must leave the sealed snapshot as it was: SQLite opens a WAL-mode file, even read-only, by creating its -shm and
 // -wal files beside it, which the snapshot's integrity check then sees as changed contents. Remove only the sidecar files this read created.
 function savedHistoryState(saved) {
@@ -369,40 +363,16 @@ function refuseRollbackPastNewRows(home, tx) {
   let before = null;
   if (fs.existsSync(saved)) { try { before = savedHistoryState(saved); } catch { before = undefined; } }
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
-  if (before && validMigrated(tx.migrated_snapshot)) {
-    let migratedNow;
-    try { migratedNow = historyState(live, { shape: tx.migrated_snapshot.fact_shape }); } catch { throw cannotVerify(); }
-    if (migratedNow.history_digest === tx.migrated_snapshot.history_digest && migratedNow.fact_digest === tx.migrated_snapshot.fact_digest) return;
-  } else if (before && before.history_digest === now.history_digest) return; // no migrated copy: the version-1 decision
+  if (before && before.history_digest === now.history_digest) return;
   if (before === null && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
-}
-// A witness that IS a replaced root cannot be parked: parking moves the whole current root aside, the snapshot root is put back,
-// and the finally then deletes that restored root and renames the current one back — a rollback that reports success and changes
-// nothing (the database under `.local` included). Refuse it typed, by canonical path so a link cannot hide the equality; a witness
-// in a proper subfolder of a root is parked as before.
-const canonicalPath = target => {
-  const rest = []; let at = path.resolve(target);
-  for (;;) {
-    try { return path.join(fs.realpathSync(at), ...rest.reverse()); } catch { /* resolve the nearest folder that exists */ }
-    const up = path.dirname(at);
-    if (up === at) return path.resolve(target);
-    rest.push(path.basename(at)); at = up;
-  }
-};
-function refuseWitnessAtReplacedRoot(home, witness = witnessRootFor(home)) {
-  const witnessReal = canonicalPath(witness);
-  for (const item of ['.config', '.local']) {
-    if (witnessReal !== canonicalPath(path.join(home, item))) continue;
-    throw Object.assign(new Error(`rollback_witness_is_replaced_root: the witness folder ${witness} is the ${item} folder itself, which a rollback replaces whole, so it cannot be kept aside while the saved copy is put back. Nothing was changed. Point DALAN_WITNESS_DIR at a folder inside ${item} or outside the service home, then run \`dalan service update\` again once a corrected release is out.`), { code: 'rollback_witness_is_replaced_root' });
-  }
 }
 // The guard decides twice and rewrites nothing in between. Once before the service is stopped (a cheap early exit), and once after it has stopped and
 // drained, when no writer is left, so a claim taken during the drain is seen. Only the second answer is final: if it refuses, the service is started
 // again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
 // saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
 function rollbackRefusal(home, tx) {
-  try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
+  try { refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified'].includes(error.code)) return error; throw error; }
 }
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
@@ -443,15 +413,23 @@ function keepForward(home, tx, refusal, state = '') {
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
   refuseRollbackPastNewRows(home, tx);
-  const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
-  refuseWitnessAtReplacedRoot(home, witness);
   select(home, tx.oldRepo);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
+  const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
-  const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
+  const real = target => {
+    const rest = []; let at = path.resolve(target);
+    for (;;) {
+      try { return path.join(fs.realpathSync(at), ...rest.reverse()); } catch { /* resolve the nearest folder that exists */ }
+      const up = path.dirname(at);
+      if (up === at) return path.resolve(target);
+      rest.push(path.basename(at)); at = up;
+    }
+  };
+  const leftover = fs.existsSync(parked), witnessReal = real(witness), keep = ['.config', '.local'].some(item => { const root = real(path.join(home, item)); return witnessReal === root || witnessInsideHome(witnessReal, root); }) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
   try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
   finally {
@@ -615,8 +593,8 @@ async function probeLive(probe, home, receipt) {
   }
 }
 // A refused rollback that closed the update as a forward repair, by the reason it was refused: newer data, or a live database that could not be read.
-const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root']);
-const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
+const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified']);
+const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'rollback_unverified', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
 // A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
@@ -747,7 +725,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(validMigrated(rehearsal?.migrated) ? { migrated_snapshot: rehearsal.migrated } : {}) };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
@@ -802,8 +780,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw error;
       }
       tx.phase = 'committed';
-      const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -843,18 +820,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
           try { restoreFiles(home, tx); }
-          catch (restoreError) {
-            // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
-            // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
-            // journal was already rewritten to name the old release; name the candidate again before it is kept.
-            if (KEPT_FORWARD.has(restoreError.code)) {
-              databaseRestored = false;
-              try { tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); } catch { /* the kept journal still closes the update */ }
-              try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
-              throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
-            }
-            restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError;
-          }
+          catch (restoreError) { restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError; }
           databaseRestored = true;
         }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
@@ -897,7 +863,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.

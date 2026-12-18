@@ -184,14 +184,10 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
 
   function depair() {
     const inst=installation();
+    if(!inst) return {ok:true,already:true};
     return tx(()=>{
-      // Even with no (usable) installation — already unpaired, or a held/missing key — the continue
-      // bindings must go off, or a later claimThread could still find them enabled (R-156).
-      let result={ok:true,already:true};
-      if(inst) {
-        result=depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})});
-        if(!result.ok) return result;
-      }
+      const result=depairInstallation(db,{installationId:inst.installationId,now:clock(),fence:(d,args)=>w2EffectFence(d,{...args,now:store.nowMs()})});
+      if(!result.ok) return result;
       // The owner's switches and every thread binding go off with the pairing, so no start (a T3 one too) outlives it.
       for(const row of db.prepare("SELECT route FROM w2_bindings WHERE owner_ref=? AND kind='continue' AND enabled=1").all(W2_OWNER))
         effects.bind({owner:W2_OWNER,kind:'continue',route:row.route,enabled:false,maxUnitCost:1});
@@ -346,20 +342,14 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
       if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
       // v3:64: the same live parts as a resume wake, read in this transaction: policy, presence, the master route's host receipt and
-      // W2.4 receipt, and a held installation. No installation (unpaired, or a held/missing key) refuses: fail closed (R-156).
+      // W2.4 receipt, and a held installation. (A paired installation always exists while the switch is on: depair turns it off.)
       const inst=installation();
-      if(!inst) return {state:'refused',reason:typed('installation_missing')};
-      const l=live();
-      // Same qualification as deliver's claim: MASTER, CLARIFY for a blocker, and this t3 route for the job's target
-      // worker (not any mapped worker), read in this transaction; any failure refuses before binding or reserving.
-      const jobWorker=targetWorkerOf(requestId)??'';
-      for(const checked of new Set([MASTER_ROUTE,kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE,route])) {
-        const qualified=qualification(checked,inst,false,jobWorker);
-        if(!qualified.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:qualified.detail};
+      if(inst) {
+        const l=live();
+        if(!l.ok) return {state:'refused',reason:typed(l.reason)};
+        const hold=installationHold(db,inst.installationId);
+        if(hold) return {state:'refused',reason:typed(hold.reason)};
       }
-      if(!l.ok) return {state:'refused',reason:typed(l.reason)};
-      const hold=installationHold(db,inst.installationId);
-      if(hold) return {state:'refused',reason:typed(hold.reason)};
       if(binding(route)?.enabled!==1) {
         const submitted=Date.parse(submittedAt??'');
         if(!(Number.isFinite(submitted)&&submitted>binding(MASTER_ROUTE).updated_ms)) return {state:'refused',reason:'inbox_only:binding_disabled'};

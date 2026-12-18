@@ -181,24 +181,6 @@ try {
   // one signal file, and both acquire the same durable work order.
   // The listing orders above are done; cancel them so the race order is the head the W1 chooser would grant next.
   for(const {request_id} of store.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued'").all())store.cancel(request_id,'listing checks done');
-  {
-    // Page one pins every head in the cursor, however many pull domains there are: with more heads than the old
-    // 8-head slice, the heads past the eighth were listed on page one and again when their rows fell in a later
-    // page's scan. The heads sit behind a full page of fillers, so only the pin keeps them off the later pages.
-    for(let i=0;i<60;i++)put(`req_pull_pin_fill_${String(i).padStart(2,'0')}`);
-    const headIds=Array.from({length:12},(_,i)=>`req_pull_pin_head_${String(i).padStart(2,'0')}`);
-    headIds.forEach((id,i)=>put(id,{},{...options,execution:`pin-kind-${i}`}));
-    const pullHeads=store.w1PullHeads;
-    store.w1PullHeads=()=>headIds.map(id=>store.pullQueue.w1OrderRow(store.pullQueue.row(id),'alpha'));
-    try {
-      let pinPage=store.pullQueue.w1List('alpha',admit);const pinAll=[...pinPage.items];
-      while(pinPage.next_page_request_id){pinPage=store.pullQueue.w1List('alpha',admit,pinPage.next_page_request_id);pinAll.push(...pinPage.items);}
-      assert.equal(new Set(pinAll.map(item=>item.request_id)).size,pinAll.length,'no order is listed on two pages: '+JSON.stringify(pinAll.map(item=>item.request_id)));
-      for(const id of headIds)assert.equal(pinAll.filter(item=>item.request_id===id).length,1,`${id} is listed exactly once`);
-    } finally {store.w1PullHeads=pullHeads;}
-    for(const {request_id} of store.db.prepare("SELECT request_id FROM policy_work_orders WHERE state='queued'").all())store.cancel(request_id,'pin checks done');
-    console.log('PASS w1 page-one heads past the old eight-head cursor slice are pinned and listed exactly once');
-  }
   put('req_pull_race');
   const signal=path.join(root,'go'),workerFile=path.join(root,'racer.mjs');
   fs.writeFileSync(workerFile,`import fs from 'node:fs';import {Store} from ${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)};import {parseWorkers} from ${JSON.stringify(new URL('../src/workers.mjs',import.meta.url).href)};const worker=process.argv[2],profile=parseWorkers({workers:{alpha:{unmediated_effects:false},beta:{unmediated_effects:false}}},{builtin:true}),s=new Store(${JSON.stringify(path.join(root,'store.db'))},{workers:profile,destinationProfile:()=>profile});while(!fs.existsSync(${JSON.stringify(signal)}))await new Promise(r=>setTimeout(r,5));try{const g=s.pullQueue.acquire('req_pull_race',{worker,subject:worker,connectionId:null,claimant:worker,acquisitionId:'race_'+worker,capacity:50,preflight:null,admit:()=>{}});console.log(JSON.stringify({won:true,claim_id:g.claim_id}));}catch(e){console.log(JSON.stringify({won:false,error:e.message}));}finally{s.db.close();}`);

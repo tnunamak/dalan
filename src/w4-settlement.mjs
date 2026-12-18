@@ -28,10 +28,6 @@ const TERMINAL = "('finished','cancelled')";
 // or undecided batch slot". 'job' is settled here; each other kind is settled by the handler its owner registers
 // (registerKind). A due row of a kind with no handler is fault-isolated as kind_unsupported, never guessed at.
 export const SETTLEMENT_KINDS = Object.freeze(['job', 'clarification', 'proposal', 'effect_reconcile', 'batch_slot']);
-// M-514 (v3:327): each admitted job reserves room for its possible blocked transitions (one clarification and one
-// uncertain-effect reconcile) against the same capacity bound, so admission is refused instead of a later transition.
-export const RESERVED_TRANSITIONS_PER_JOB = 2;
-const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile')";
 // Typed ends named by v3 W4 (lines 224, 237) plus the normal job ends.
 export const SETTLEMENT_OUTCOMES = Object.freeze(['completed', 'failed', 'blocked', 'finished', 'cancelled', 'expired',
   'capacity_timeout', 'budget_exhausted', 'no_eligible_executor', 'execution_unknown', 'effect_uncertain_terminal',
@@ -167,16 +163,9 @@ export function createSettlement(store, options = {}) {
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
   const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
-  // Weighted occupancy: raw open/isolated envelopes plus each open job's still-unused reserved transition room.
-  // Opening a reserved-kind obligation for that job consumes room, leaving the weighted total unchanged.
-  const occupancy = (relationship = null) => {
-    const rel = relationship === null ? '' : ' AND relationship=?';
-    return db.prepare(`SELECT count(*) n, sum(state='isolated') isolated,
-      count(*) + coalesce((SELECT sum(max(0, ${RESERVED_TRANSITIONS_PER_JOB} - (SELECT count(*) FROM settlement_envelopes t
-        WHERE t.request_id=j.request_id AND t.kind IN ${RESERVED_TRANSITION_KINDS} AND t.state IN ('open','isolated'))))
-        FROM settlement_envelopes j WHERE j.tenant=? AND j.kind='job' AND j.state IN ('open','isolated')${rel.replace('relationship','j.relationship')}),0) weighted
-      FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')${rel}`).get(...(relationship===null?[LOCAL_TENANT,LOCAL_TENANT]:[LOCAL_TENANT,relationship,LOCAL_TENANT,relationship]));
-  };
+  const occupancy = (relationship = null) => relationship === null
+    ? db.prepare("SELECT count(*) n, sum(state='isolated') isolated FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')").get(LOCAL_TENANT)
+    : db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE tenant=? AND relationship=? AND state IN ('open','isolated')").get(LOCAL_TENANT, relationship);
 
   function insert(fields, dueSource) {
     const e = { version: ENVELOPE_VERSION, tenant: LOCAL_TENANT, generation: 1, incarnation: meta().incarnation, request_id: null, ...fields };
@@ -194,15 +183,15 @@ export function createSettlement(store, options = {}) {
     // sealing whatever is stored now could seal damage.
     payload_digest: dueSource === 'admission' && assignment.payload !== undefined ? digestOf(assignment.payload) : null }, dueSource);
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
-  function charge(relationship, units = 1) {
+  function charge(relationship) {
     const own = occupancy();
-    if (own.weighted + units > cfg.capacity) {
+    if (own.n + 1 > cfg.capacity) {
       const held = own.isolated ?? 0;
-      throw typed('settlement_capacity_full', `This bridge already holds ${own.weighted} of ${cfg.capacity} open obligations (including reserved blocked-transition room)${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
+      throw typed('settlement_capacity_full', `This bridge already holds ${own.n} of ${cfg.capacity} open obligations${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
         { subreason: held ? 'repair_held_capacity' : null, data: { code: 'settlement_capacity_full', subreason: held ? 'repair_held_capacity' : null } });
     }
     const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity);
-    if (occupancy(relationship).weighted + units > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
+    if (occupancy(relationship).n + 1 > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
   }
 
   // The observed health of the drain: qualified, unarmed, or held with a reason.
@@ -403,7 +392,7 @@ export function createSettlement(store, options = {}) {
       // the envelope refuses the admission as clock_unverified, so a forward wall step never lengthens a deadline.
       const due = (armed ? clock.admissionWall('admits no new job until it is') : Date.parse(a.created_at)) + cfg.horizonMs;
       if (deadlineGate(due, 'admits no new job until it is')) throw typed('deadline_unverified', `Job ${requestId} would be due before the bridge can record it.`);
-      charge(a.relationship_id ?? 'direct', 1 + RESERVED_TRANSITIONS_PER_JOB);
+      charge(a.relationship_id ?? 'direct');
       return insertEnvelope(a, 'admission', due);
     },
     // A non-job obligation (v3 W4.1 kinds) reserved in its owner's admitting transaction. When it belongs to a job its
@@ -415,9 +404,8 @@ export function createSettlement(store, options = {}) {
     // effect, so no gate and no capacity charge refuses it, and its deadline is its own state window, not clamped to its
     // job's. One already proved due settles inline through its handler, in a savepoint; if the handler fails the row stays
     // open for the next drain round, which retries or isolates it.
-    // M-514: v3 line 327 room for this transition was reserved when its job was admitted (weighted occupancy), so
-    // opening it within that reserve does not push occupancy above capacity; excess transitions still record and
-    // status() shows any excess as `over_capacity`.
+    // Not built yet (M-092): v3 line 327 reserves the transition's space when its job is admitted. Here it is counted only
+    // when it opens, so on a full bridge occupancy can go above the capacity; status() shows that as `over_capacity`.
     //
     // New intake is decided by whether the obligation's job holds an envelope, not by whether a request id was given: a
     // held scope confirmation names the id of a job that is not admitted yet, and is new intake (v3 W4.1 line 332).
@@ -432,10 +420,7 @@ export function createSettlement(store, options = {}) {
         due = Math.min(dueMs, job?.due_ms ?? Infinity);
         // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
         if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
-        // A clarification of an admitted job uses room reserved at admission; only excess obligations charge anew.
-        const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
-          ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
-        if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship);
+        charge(job?.relationship ?? relationship);
       }
       const e = insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,
         relationship: job?.relationship ?? relationship, due_ms: due }, backfill ? 'backfill' : 'admission');
@@ -694,16 +679,16 @@ export function createSettlement(store, options = {}) {
       const oldest = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open'").get(LOCAL_TENANT).due;
       const g = gate();
       // v3 W4.1: a cap cut never discards or moves an obligation; intake stays closed until occupancy is below the cap.
-      // M-514: weighted occupancy includes unused reserved transition room; excess transitions can exceed capacity.
+      // M-092: blocked transitions are counted when they open, not reserved at admission, so occupancy can exceed the capacity.
       // M-247 (v3:334): intake is derived from the same checks a submit runs, in the same order
       // (held service gate, version pause, recovery backlog, capacity), so status never shows
       // intake open while every submit is being refused.
       const intake = g.status === 'held' ? 'settlement_service_unverified'
         : clock.versionPaused() ? 'settlement_version_unverified'
         : recovery.held(store.nowMs()) ? RECOVERY_REASON
-        : own.weighted + 1 + RESERVED_TRANSITIONS_PER_JOB > cfg.capacity ? 'closed_until_capacity' : 'open';
+        : own.n >= cfg.capacity ? 'closed_until_capacity' : 'open';
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
-        ...(own.weighted > cfg.capacity ? { over_capacity: own.weighted - cfg.capacity } : {}),
+        ...(own.n > cfg.capacity ? { over_capacity: own.n - cfg.capacity } : {}),
         intake, ...clock.status(),
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),

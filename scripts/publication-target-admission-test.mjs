@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../src/store.mjs';
-import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
+import { readPublicationTarget, judgeTarget } from '../src/publication-target.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-publication-target-'));
@@ -185,30 +185,8 @@ try {
   }
   assert.equal(judgeTarget(read(),{principal}),null,'classic admin endpoint unavailable with readable unprotected ref');
   assert.equal(judgeTarget(read({branch:'absent'}),{principal}),null,'create-once ref need not exist');
-  const absent=read({branch:'absent'});
-  assert.equal(absent.classic_protection,null,'absent branch must not attest classic protection as unprotected');
-  assert.equal(absent.protection_sources.classic,'unavailable','absent branch records classic protection as unavailable');
-  assert.equal(judgeTarget({...absent,protection_sources:{rulesets:'read',branch:'unavailable',classic:'unavailable'}},{principal}).code,'namespace_unavailable','unreadable classic protection is not attested unprotected');
-  assert.equal(read().classic_protection,false,'readable unprotected branch still attests false');
   assert.equal(judgeTarget(read({rules:1}),{principal}).code,'protected_namespace');
   assert.equal(judgeTarget(read({branch:'true'}),{principal}).code,'protected_namespace');
   assert.equal(judgeTarget(read({rulesDenied:true}),{principal}).code,'namespace_unavailable');
   assert.equal(judgeTarget(read({branchDenied:true}),{principal}).code,'namespace_unavailable');
-}
-
-// fnmatch character classes in classic protection patterns: sets, ranges and `!` negation cover the namespace.
-{
-  assert.equal(patternMatches('dalan/[a-z]*', 'dalan/abc'), true, 'range class covers dalan/abc');
-  assert.equal(patternMatches('dalan/[a-z]*', 'dalan/1bc'), false, 'range class excludes a leading digit');
-  assert.equal(patternMatches('dalan/[!x]*', 'dalan/abc'), true, 'negated class covers dalan/abc');
-  assert.equal(patternMatches('dalan/[!x]*', 'dalan/xbc'), false, 'negated class excludes x');
-  assert.equal(patternMatches('[abc][0-9]', 'b5'), true, 'set class plus digit range');
-  assert.equal(patternMatches('[abc][0-9]', 'd5'), false, 'set class excludes other letters');
-  assert.equal(patternMatches('[]a]', ']'), true, 'a leading ] is a literal member');
-  assert.equal(patternMatches('[a-]', '-'), true, 'a trailing - is a literal member');
-  assert.equal(patternMatches('[!x]', '/'), false, 'a negated class does not cross a slash, like ?');
-  assert.equal(patternMatches('dalan/*', 'dalan/a/b'), false, '* still stops at a slash');
-  assert.equal(patternMatches('dalan/**', 'dalan/a/b'), true, '** still crosses slashes');
-  assert.equal(patternMatches('[z-a]', 'z'), true, 'a reversed range reads as literal characters, not a throw');
-  assert.equal(patternMatches('[a', '[a'), true, 'an unterminated [ is a literal');
 }

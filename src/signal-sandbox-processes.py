@@ -43,11 +43,7 @@ def main():
             if state in ('Z', 'X') or start != candidate['start'] or not in_scope(pid, start, group, request['scope']):
                 continue
             signal.pidfd_send_signal(fd, signal.SIGKILL)
-            try:
-                print(pid, flush=True)
-            except OSError:
-                # The report reader can disappear while other candidates still need cleanup.
-                pass
+            print(pid, flush=True)
         except (AttributeError, FileNotFoundError, ProcessLookupError, PermissionError):
             pass
         finally:

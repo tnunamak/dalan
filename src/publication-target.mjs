@@ -38,48 +38,13 @@ export function readPublicationTarget(gh, { repo, branch }) {
   if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
-  // An absent branch has no readable classic-protection answer: record that unavailable state (null /
-  // 'unavailable') instead of attesting the namespace unprotected. R-122 still certifies from the rulesets
-  // read above, with the push as backstop for a classic pattern that only bites on creation.
-  return { visibility, rules: Number(rules), classic_protection: branchState === 'absent' ? null : branchState === 'true',
-    protection_sources: { rulesets: 'read', branch: branchState, classic: branchState === 'absent' ? 'unavailable' : 'read' }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  return { visibility, rules: Number(rules), classic_protection: branchState === 'true',
+    protection_sources: { rulesets: 'read', branch: branchState }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
 }
 
-// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash, and
-// `[...]` is one character from a set or range (`[a-z]`, `[abc]`), negated with a leading `!` (`[!x]`). A negated
-// class does not match a slash either, like `?`; a slash listed in a positive class still matches itself. A `[`
-// with no closing `]` is a literal, and a reversed range reads as its literal characters, so no pattern throws.
+// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash.
 export function patternMatches(pattern, branch) {
-  const text = String(pattern);
-  const literal = ch => ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  const member = ch => ch.replace(/[\\\]^[-]/g, '\\$&');
-  let source = '';
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '*') { source += text[i + 1] === '*' ? (i++, '.*') : '[^/]*'; continue; }
-    if (ch === '?') { source += '[^/]'; continue; }
-    if (ch === '[') {
-      let end = i + 1;
-      const negated = text[end] === '!';
-      if (negated) end++;
-      if (text[end] === ']') end++;
-      while (end < text.length && text[end] !== ']') end++;
-      if (end < text.length) {
-        const body = text.slice(i + (negated ? 2 : 1), end);
-        let cls = '';
-        for (let k = 0; k < body.length; k++) {
-          if (body[k + 1] === '-' && k + 2 < body.length) {
-            cls += body[k] <= body[k + 2] ? member(body[k]) + '-' + member(body[k + 2]) : member(body[k]) + '\\-' + member(body[k + 2]);
-            k += 2;
-          } else cls += member(body[k]);
-        }
-        source += '[' + (negated ? '^' : '') + cls + (negated ? '/' : '') + ']';
-        i = end;
-        continue;
-      }
-    }
-    source += literal(ch);
-  }
+  const source = String(pattern).split(/(\*\*|\*|\?)/).map(part => part === '**' ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('');
   return new RegExp('^' + source + '$').test(branch);
 }
 
@@ -91,11 +56,6 @@ export function judgeTarget(read, { baseline = null, principal }) {
   }
   if (read.rules > 0) return { code: 'protected_namespace', detail: read.rules + ' branch rule' + (read.rules === 1 ? '' : 's') + ' apply to the dalan/ branch namespace' };
   if (read.classic_protection) return { code: 'protected_namespace', detail: 'classic branch protection applies to the dalan/ branch namespace' };
-  // Only the recorded absent-branch state may proceed without a classic-protection answer (R-122 create-once);
-  // any other missing classic answer is unavailable, never attested as unprotected.
-  if (read.classic_protection !== false && read.protection_sources?.branch !== 'absent') {
-    return { code: 'namespace_unavailable', detail: 'classic branch protection for the dalan/ branch namespace could not be certified' };
-  }
   // The repository is the one first read, by the forge's own IDs: a rename keeps them, a repository deleted and created again does not.
   if (baseline && (read.repo_id !== baseline.repo_id || read.owner_id !== baseline.owner_id)) {
     return { code: 'repository_identity_changed', detail: 'the repository or its owner is not the one first read (GitHub ID ' + baseline.repo_id + ' under owner ' + baseline.owner_id + ' became ' + read.repo_id + ' under ' + read.owner_id + ')' };

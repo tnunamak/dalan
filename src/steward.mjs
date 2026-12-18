@@ -21,7 +21,7 @@ const MAX_APPLY_ERROR_ATTEMPTS = 5;
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
 // An apply that cannot work however often it is tried: the patch itself, or a publisher setting only the owner can change (it is
 // handed to the owner with the repair, and spends no part of the automatic retry budget).
-const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty', 'publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']);
+const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty', 'publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable']);
 // Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
 const MAX_REQUEST_ID = 128;
 
