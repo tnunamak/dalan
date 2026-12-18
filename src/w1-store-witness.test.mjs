@@ -239,6 +239,25 @@ test('service_sequence: an old row cannot be moved onto the sequence the tail ro
   assert.ok(seq('first')>tail,'requeue takes a new tail');
 });
 
+// R-060 (v3:210, 240): a raw move of a job to a free spot at the back of the queue, a value past the counter that nobody holds, is tied to the counter too.
+test('service_sequence: an old row cannot be moved to a free value beyond the queue counter', ()=>{
+  const {s}=fixture();
+  submit(s,'first'); submit(s,'second');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),last=s.db.prepare('SELECT last FROM w1_service_counter WHERE singleton=1').get().last;
+  for(const free of [last+1,last+1000]) {
+    refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',free,'first');
+    assert.equal(seq('first'),first,'nothing moved');
+  }
+  assert.equal(s.db.prepare('SELECT last FROM w1_service_counter WHERE singleton=1').get().last,last,'the counter did not move');
+  // The same move inside the transaction that bumps the counter to that value is a legitimate new tail.
+  s.db.exec('BEGIN IMMEDIATE');
+  s.db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1').run();
+  s.db.prepare('UPDATE assignments SET service_sequence=(SELECT last FROM w1_service_counter WHERE singleton=1) WHERE request_id=?').run('first');
+  s.db.exec('COMMIT');
+  assert.equal(seq('first'),last+1);
+});
+
 // R-061: an older database that holds the admission-less trigger gets the current one when the Store opens, once.
 test('the service_sequence trigger is replaced when its stored definition differs, and left alone otherwise', ()=>{
   const {s,file}=fixture();
