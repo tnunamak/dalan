@@ -16,6 +16,15 @@ export const TRANSPORT_SESSION_RETENTION_MS=30*86400000;
 export const grantTransportSession=new AsyncLocalStorage();
 export const currentTransportSession=()=>grantTransportSession.getStore()??null;
 
+// Recheck known issuing sessions inside the grant's writer transaction. An
+// ended session cannot start new work, but it never settles a previous epoch.
+export function assertCurrentTransportSession(db) {
+  const id=currentTransportSession();
+  if(id!==null&&!db.prepare('SELECT 1 FROM transport_sessions WHERE session_id=? AND ended_at IS NULL').get(id))
+    throw Object.assign(new Error('transport_session_ended: the issuing MCP session ended before this grant'),
+      {code:'transport_session_ended'});
+}
+
 export function migrateTransportSessions(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS transport_sessions(
     session_id TEXT PRIMARY KEY, worker TEXT NOT NULL, subject TEXT NOT NULL, connection_id TEXT,

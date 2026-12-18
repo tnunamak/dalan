@@ -732,6 +732,7 @@
   "node --test scripts/host-route-records.test.mjs",
   "node --test scripts/opencode-setup-shape.test.mjs",
   "node --test scripts/transport-session-t10-test.mjs",
+  "node --test src/w6-session-clock.test.mjs",
   "node scripts/cancel-route-propagation-test.mjs",
   "node scripts/job-delete-test.mjs",
   "node scripts/inbox-uncertain-delivery-e2e.mjs",

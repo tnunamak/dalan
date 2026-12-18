@@ -229,7 +229,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
-import { currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
+import { assertCurrentTransportSession, currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
@@ -6487,6 +6487,8 @@ export class Store {
     if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
+    if(a.status==='queued'&&!Number.isFinite(this.nowMs()))
+      throw Object.assign(new Error('clock_unverified: the Store cannot date a fresh grant'),{code:'clock_unverified'});
     if(a.status==='queued'&&!openPark(this.db,id)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
@@ -6511,6 +6513,7 @@ export class Store {
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
+    assertCurrentTransportSession(this.db);
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
     this.settlement.assertClaimableInTransaction(id);
@@ -6633,6 +6636,7 @@ export class Store {
     this.inputAuthority.assertUsableInTransaction(id);
   }
   startNextEpoch(old,claimant,acquisitionId,leaseMs,connectionId,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
+    assertCurrentTransportSession(this.db);
     runCap??=(acquisitionId===old.acquisition_id?this.workerRunCap(old):null)??this.acquireWorkerRunCap(old.worker,old.subject,acquisitionId);
     this.requireOpenWorkerRunCap(runCap);
     this.assertAttachmentRecipientQualified(old.request_id);

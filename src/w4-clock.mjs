@@ -90,6 +90,8 @@ export function migrateSettlementClock(db) {
 
 // Pure: the authority interval for one sample against the persisted relation. No writes.
 export function evaluateClock(row, s, k) {
+  if (!Number.isFinite(s.wall) || (k.witness && !Number.isFinite(s.mono)))
+    return { status: 'unverified', reason: 'clock_sample_unreadable', L: row?.high_water_ms ?? -Infinity, U: Infinity };
   const env = dt => k.stepMs + Math.abs(dt) * k.driftPpm / 1e6;
   if (!row) return { status: 'verified', reason: null, L: s.wall - k.uncertaintyMs, U: s.wall + k.uncertaintyMs };
   const hw = row.high_water_ms;
@@ -155,14 +157,16 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
 
   // Once per drain round, inside its transaction: record transitions, advance the high-water, return the interval.
   function advanceInTransaction() {
-    const row = get(), s = sample(), now = store.stamp();
+    const row = get(), s = sample();
+    const v = evaluateClock(row, s, k);
+    if (v.reason === 'clock_sample_unreadable') return v;
+    const now = store.stamp();
     if (!row) {
       const L = s.wall - uncertaintyMs;
       db.prepare(`INSERT INTO settlement_clock(id,state,since,anchor_boot,anchor_wall_ms,anchor_mono_ms,anchor_susp_ms,high_water_ms)
         VALUES(1,'verified',?,?,?,?,?,?)`).run(now, s.boot, s.wall, s.mono, susp(s), L);
       return { status: 'verified', reason: null, L, U: s.wall + uncertaintyMs };
     }
-    const v = evaluateClock(row, s, k);
     const hw = Math.max(row.high_water_ms, Math.floor(v.L));
     if (v.status === 'verified') {
       // A rollback below the high-water that has caught up again: the anchor still fits, drain before reopening.
