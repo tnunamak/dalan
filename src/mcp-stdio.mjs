@@ -1108,6 +1108,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
+      if(pendingWithdraw&&e?.kind==='http'&&e.http_status===409&&e.code==='withdrawal_key_conflict'&&e.request_certainty==='declined') {
+        return asResult({isError:true,value:{code:'withdrawal_key_conflict',request_certainty:'declined',
+          request_id:pendingWithdraw.request_id,subagent_id:pendingWithdraw.subagent_id,
+          remedy:'inspect_original_withdrawal',error:'This withdrawal key conflicts with the original decision. Inspect the offer and its original receipt; this request made no change.'}});
+      }
       // A lost reply names the exact safe retry: recover the offer, or withdraw again with the same command_key.
       const recoveryFor=fields=>fields.request_certainty!=='unconfirmed'?{}
         :pendingOffer?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,

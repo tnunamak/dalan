@@ -21,7 +21,7 @@ const classes = {
     'human_confirmation_required','pairing_plan_changed','pairing_window_too_long','pairing_window_open',
     'action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed','consumer_unreachable',
     'publication_binding_unavailable','invalid_arguments'],
-  no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
+  no: ['withdrawal_key_conflict','sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
     'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',
     'bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','deadline_unverified','settlement_deadline','confirmation_declined','blocked_binding_changed'],

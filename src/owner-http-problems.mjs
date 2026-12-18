@@ -24,12 +24,13 @@ const descriptions={
   'owner-store-unavailable':{status:503,title:'Owner store unavailable',detail:'The operation did not return a receipt. Reconcile the original request before retrying.'},
   'bridge-quiescing':{status:503,title:'Bridge paused for restart',detail:'Retry after the bridge reopens.'},
   'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
+  'withdrawal-key-conflict':{status:409,title:'Withdrawal key conflict',detail:'This attempt made no change. Inspect the original withdrawal decision.'},
   'admission-deferred':{status:409,title:'Admission deferred',detail:'This attempt did not queue work. Follow any retry interval and check readiness before trying again.'},
 };
 export function ownerProblem(status,raw={}){
   const hidden=['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw.code)||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
   const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
-    status>=500?'owner-store-unavailable':status===409&&raw.verdict==='defer'&&raw.request_certainty==='declined'?'admission-deferred':'invalid-owner-request';
+    status>=500?'owner-store-unavailable':status===409&&raw.code==='withdrawal_key_conflict'?'withdrawal-key-conflict':status===409&&raw.verdict==='defer'&&raw.request_certainty==='declined'?'admission-deferred':'invalid-owner-request';
   // Fixed strings only: do not expose submitted text, keys, URL/query, or
   // enough refusal detail to distinguish wrong-owner from unknown. The sole
   // extension is the existing, bounded estimate for a definite no-store defer.

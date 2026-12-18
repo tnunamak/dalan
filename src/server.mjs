@@ -4018,7 +4018,13 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);
-      const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
+      let result;
+      try { result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']}); }
+      catch(error) {
+        if(error?.code!=='withdrawal_key_conflict')throw error;
+        return json(res,409,{code:'withdrawal_key_conflict',request_certainty:'declined',
+          error:'This offer already has a decision under its original withdrawal key.'});
+      }
       if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
       return json(res,200,{...result,...(result.cancelled?{scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:{}),...store.continuingAttribution(requestId)});
     }

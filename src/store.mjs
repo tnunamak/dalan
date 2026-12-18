@@ -7703,7 +7703,8 @@ export class Store {
     // replay from another lane of the same owner returns the same receipt.
     const keyDigest=hash(key), ownerDigest=this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id).owner_hash;
     if(prior) {
-      if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)throw new Error('KEY_CONFLICT: withdrawal key changed');
+      if(prior.key_digest!==keyDigest||prior.owner_digest!==ownerDigest)
+        throw Object.assign(new Error('KEY_CONFLICT: withdrawal key changed'),{code:'withdrawal_key_conflict'});
       return JSON.parse(prior.receipt);
     }
     const view=this.offerView(id);

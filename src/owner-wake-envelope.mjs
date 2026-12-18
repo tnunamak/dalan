@@ -10,6 +10,7 @@ const types=Object.freeze({
   question_answered:'dev.dalan.owner.question.answered',question_declined:'dev.dalan.owner.question.declined',
   question_consumed:'dev.dalan.owner.question.consumed',
 });
+export const hasOwnerCloudEventType=kind=>typeof kind==='string'&&Object.hasOwn(types,kind);
 const names=/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 const jobName=/^[A-Za-z0-9_-]{8,128}$/;
 
@@ -17,7 +18,7 @@ export function ownerWakeEnvelope({bridge_scope,event}){
   // bridge_scope is an opaque, stable non-secret installation namespace. It
   // must not be a private host name, URL, owner token, or destination.
   if(typeof bridge_scope!=='string'||!names.test(bridge_scope))throw Error('invalid_event_bridge_scope');
-  const {seq,job_id,kind,at}=event??{},type=typeof kind==='string'&&Object.hasOwn(types,kind)?types[kind]:null;
+  const {seq,job_id,kind,at}=event??{},type=hasOwnerCloudEventType(kind)?types[kind]:null;
   if(!Number.isSafeInteger(seq)||seq<1||typeof job_id!=='string'||!jobName.test(job_id)||!type)
     throw Error('invalid_authorized_event_identity');
   if(typeof at!=='string'||!Number.isFinite(Date.parse(at))||new Date(Date.parse(at)).toISOString()!==at)
