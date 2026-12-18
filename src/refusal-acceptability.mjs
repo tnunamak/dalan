@@ -17,7 +17,7 @@ const classes = {
     'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete',
     'note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
     'work_offer_conflict','owner_approval_required','input_ref_required','input_unverified','immutable_input_unsupported',
-    'worker_authority_revoked','confirmation_required','confirmation_stale','recipient_not_registered','settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified','principal_unverified',
+    'worker_authority_revoked','confirmation_required','confirmation_stale','recipient_not_registered','settlement_capacity_full','successor_settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified','principal_unverified',
     'human_confirmation_required','pairing_plan_changed','pairing_window_too_long','pairing_window_open',
     'action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed','consumer_unreachable',
     'publication_binding_unavailable','invalid_arguments'],

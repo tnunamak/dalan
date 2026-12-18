@@ -1,3 +1,4 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 
@@ -107,6 +108,9 @@ export async function requesterEvidenceOffer(argv, {
   if(result?.isError===true){
     const code=codeId.test(reply?.code??'')?reply.code:'offer_refused';
     const request_certainty=['not_sent','declined'].includes(reply?.request_certainty)?reply.request_certainty:'unconfirmed';
+    const refusal=linked&&code===SUCCESSOR_CAPACITY_FULL&&request_certainty==='declined'?safeSuccessorCapacityRefusal(reply.successor_refusal):null;
+    if(refusal?.request_id===assignment.request_id&&refusal.original.request_id===flags.prior)
+      return {exitCode:1,value:{code,request_certainty,error:'The linked job received no settlement reservation. The original remains recoverable.',successor_refusal:refusal}};
     const limitMessage=code==='context_too_large'&&/^Select Markdown or text up to [\d,]+ UTF-8 bytes\. No request was submitted\.$/.test(reply.error);
     const error=limitMessage?reply.error:request_certainty==='unconfirmed'?
       'The offer did not return a verified receipt. Look up the original request before retrying.':

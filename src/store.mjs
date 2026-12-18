@@ -1,3 +1,4 @@
+import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -1600,6 +1601,7 @@ export class Store {
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
       migrateFrozenPublication(this.db);
+      migrateSuccessorCapacity(this.db);
       migratePublicationBinding(this.db);
       migrateLentSnapshotRetention(this.db);
       migrateLocalAttachmentRoute(this.db);
@@ -2896,16 +2898,22 @@ export class Store {
     if(relationship) this.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(relationship.relationship_id,id);
     // W4.3: typed inputs are checked and their manifest recorded before the envelope; a refused input leaves no job.
     this.inputs.admitInTransaction({id,payload,ownerHash});
-    // M-220: a supersede or withdrawing correction frees its own settlement slot in this
-    // same transaction, so cancel the prior before charging capacity for the new job;
-    // otherwise a bridge at full capacity refuses a replacement that leaves occupancy unchanged.
+    // A queued supersede is the existing atomic replacement command (no prior claim or result).
+    // A distinct linked revision or follow-up may never use the predecessor's reservation:
+    // its own slot must be reserved before the separately authorized withdrawing revision can cancel the prior.
     if(supersedes) this.cancelInTransaction(supersedes.target_id,'superseded');
-    else if(revises?.withdraw_prior) {
-      const prior=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(revises.prior_id);
-      if(prior.status==='queued'||prior.status==='claimed') this.cancelInTransaction(revises.prior_id,'revised');
+    try { this.settlement.reserveInTransaction(id); }
+    catch(error) {
+      const prior=revises??follows;
+      if(error.code!=='settlement_capacity_full'||!prior)throw error;
+      const link=revises?(revises.withdraw_prior?'withdrawing_revision':'revision'):'followup';
+      const intent=hash(JSON.stringify([
+        submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,
+          requiredCapabilities,destinationRevision,this.legacyFixNames),commandKey,callerWaiting,returnRequest,
+        relationshipId,consumer,action,subagent?.id??null,!!revises?.require_active_prior,
+      ]));
+      throw recordSuccessorCapacityRefusal(this,error,{id,priorId:prior.prior_id,priorToken:prior.prior_token,link,ownerHash,intent});
     }
-    // W4: the job's settlement envelope commits with its admission, or the whole submit is refused.
-    this.settlement.reserveInTransaction(id);
     // W4.3: pin named inputs through the deadline plus the readback horizon and bind their authority into the plan.
     this.inputAuthority.admittedInTransaction(id);
     if(subagent) {

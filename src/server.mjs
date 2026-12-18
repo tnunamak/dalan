@@ -1,3 +1,4 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
@@ -4099,6 +4100,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
+    if(e.code===SUCCESSOR_CAPACITY_FULL&&rejected) {
+      const successor_refusal=safeSuccessorCapacityRefusal(e.successor_refusal);
+      if(!successor_refusal)return json(res,503,{code:'successor_refusal_unconfirmed',error:'Could not confirm the linked job refusal receipt. Check the original job before retrying.',request_certainty:'unconfirmed'});
+      return json(res,409,{code:e.code,error:e.message,request_certainty:'declined',successor_refusal});
+    }
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});

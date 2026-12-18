@@ -1,3 +1,4 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
@@ -84,7 +85,10 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           const advice=safeRequesterAdvice(value.requester_advice);
+          const successorRefusal=url.pathname==='/submit'&&res.statusCode===409&&value.code===SUCCESSOR_CAPACITY_FULL&&
+            value.request_certainty==='declined'?safeSuccessorCapacityRefusal(value.successor_refusal):null;
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+            successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
