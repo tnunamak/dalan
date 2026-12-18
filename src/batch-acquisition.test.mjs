@@ -501,7 +501,8 @@ test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>
   seen.length=0;
   const result=await store.claimBatch({...options,acquisitionId:'ready-scan-bounded'},take(store));
   assert.deepEqual(result.claims.map(grant=>grant.request_id),good.slice(0,2));
-  assert.deepEqual(seen,[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
+  // Fair claim order re-checks a row it is about to offer, so a row can be seen twice; none past the original plan is ever seen.
+  assert.deepEqual([...new Set(seen)],[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
   assert.equal(store.get(good[2]).status,'queued');
 });
 
@@ -541,7 +542,8 @@ test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
   calls.length=0;
   const ready=store.ordinaryBatchReady(worker,2);
   assert.deepEqual(ready.map(row=>row.request_id),[reserved,normal]);
-  assert.deepEqual(calls,[[reserved,worker],[normal,worker]]);
+  // Fair claim order re-checks each row it offers, so a row can be seen twice; the order of first sight is the scan order.
+  assert.deepEqual([...new Map(calls.map(call=>[call.join('|'),call])).values()],[[reserved,worker],[normal,worker]]);
   assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
 });
 

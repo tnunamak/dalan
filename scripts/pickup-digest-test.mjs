@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
+import { parseWorkers } from '../src/workers.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
 import { ownerAttention } from '../src/owner-attention.mjs';
 import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
@@ -35,7 +36,8 @@ function fixture(t,{file}={}) {
   let now=origin;
   const path=file??join(root,'bridge.db');
   const open=()=>{
-    const store=new Store(path,{now:()=>now});
+    // Fair claim order pages a worker only for work its claim would grant, so every worker the fixture names is a real one.
+    const store=new Store(path,{now:()=>now,workers:parseWorkers({workers:{dot:{},first:{},other:{}}},{builtin:true})});
     store.deadlineCapacity=()=>({state:'known',free_lanes:2});
     store.allDeadlineLanesStarted=()=>false;
     return store;

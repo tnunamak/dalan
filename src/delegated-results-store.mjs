@@ -44,6 +44,8 @@ export function migrateDelegatedResults(db) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY(report_id,kind)
     );
+    -- The overdue-check timer asks for open verification rows by age; without this it walks every obligation ever written.
+    CREATE INDEX IF NOT EXISTS delegated_result_open_verification ON delegated_result_obligations(created_at) WHERE kind='verification' AND state='open';
     -- The legacy notification owns delivery. Observe its exact terminal-report
     -- event, not other events on the request. No new effects are dispatched.
     CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state
@@ -230,7 +232,7 @@ export function settleOverdueVerifications(db,{nowMs,maxOpenMs=VERIFICATION_OPEN
   if(!db.isTransaction||!Number.isFinite(nowMs)||!(maxOpenMs>0)) throw new Error('invalid overdue verification settlement');
   const cutoff=nowMs-maxOpenMs,settled=[];
   const open=db.prepare(`SELECT request_id,report_id,created_at FROM delegated_result_obligations
-    WHERE kind='verification' AND state='open' ORDER BY created_at`).all();
+    WHERE kind='verification' AND state='open' AND created_at<=? ORDER BY created_at LIMIT 100`).all(new Date(cutoff).toISOString());
   for(const row of open) {
     const opened=Date.parse(row.created_at);
     if(!Number.isFinite(opened)||opened>cutoff) continue;

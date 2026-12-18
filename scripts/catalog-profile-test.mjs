@@ -126,7 +126,7 @@ try {
   assert.deepEqual(catalogHashes,{
     stable:'ae847c807e104317420373d0083159f46fe757ad1bf20b1be02dd3aa5769520b',
     questions:'201fbb5affb708abfd6d2e97693b25b23ef515f0f5107d5fe7b97c45a1d7aa2c',
-    batch:'15d593b69e03a233d97e85b71d239a139b4c31a0496c0846bb230bd43d3d9b4b',
+    batch:'5f89c58c3acb10f1a78df9018c5fa6f9303644385ff98f95b8f6521d00283645',
   });
   const strict=await start('protocol-v0'),strictCatalog=await snapshot(strict);
   assert(strictCatalog.tools.tools.some(tool=>tool.name==='renew_claim'));

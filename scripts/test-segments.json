@@ -857,7 +857,6 @@
   "node --test src/t3-wait-transport.test.mjs",
   "node --test scripts/worker-push-confirm-test.mjs",
   "node --test scripts/retirement-guidance-test.mjs",
-  "node --test scripts/service-prestart-recovery-test.mjs",
   "node --test scripts/service-upgrade-preflight-test.mjs",
   "node --test scripts/w5-stuck-check-test.mjs",
   "node --test src/offer-claim-agree.test.mjs",

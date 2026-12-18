@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store, RECENT_NAMED_WAKES_SQL } from '../src/store.mjs';
 import { checkAlerts, publishAlert } from '../src/alerts.mjs';
+import { w1Live } from '../src/w1-chooser.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 
 // Supply the loopback test publisher explicitly; production attention never falls back to ntfy.
@@ -128,7 +129,9 @@ try {
     let [s,row]=prep('stale-uncertain');
     s.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES('evt_owner_A','t3','A','uncertain',?)").run(s.stamp());
     notSent(s,row,'head no longer eligible');
-    assert(tick(s)===1&&pending(s)[0].request_id==='B','next tick did not pick a new head after the stale wake');
+    // With W1 live a claim of B meets allocation_order while A (earlier, still queued) comes first, so B is not woken for.
+    if(w1Live()) assert(tick(s)===0,'a job behind an earlier queued one is woken for although its claim would be refused');
+    else assert(tick(s)===1&&pending(s)[0].request_id==='B','next tick did not pick a new head after the stale wake');
     s.db.close();
     [s,row]=prep('stale-claimed');s.claim('A','dot','local-principal',6);notSent(s,row,'head no longer eligible');
     assert(tick(s)===1&&pending(s)[0].request_id==='B','no new head after the head was claimed');s.db.close();
@@ -204,9 +207,11 @@ try {
     const s=fresh('uncertain');submit(s,'U','V');deliverAll(s);
     const owner=(id,state)=>s.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES(?,?,?,?,?)").run(`evt_owner_${id}_${state}`,'t3',id,state,s.stamp());
     owner('U','uncertain');
-    now+=2*MIN;assert(tick(s)===1&&pending(s)[0].request_id==='V','uncertain head not skipped');
+    // With W1 live a claim of V meets allocation_order while U (earlier, still queued) comes first, so V is not woken for.
+    now+=2*MIN;if(w1Live()) assert(tick(s)===0,'woke for a job whose claim W1 would refuse');
+    else {assert(tick(s)===1&&pending(s)[0].request_id==='V','uncertain head not skipped');
     deliverAll(s);owner('V','sending');
-    now+=2*MIN;assert(tick(s)===0,'woke with only uncertain or sending items');
+    now+=2*MIN;assert(tick(s)===0,'woke with only uncertain or sending items');}
     s.db.close();
     const t=fresh('terminal');submit(t,'R','S','T');
     const reject=(id,error)=>t.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE kind='event' AND request_id=?").run(error,id);
@@ -230,7 +235,9 @@ try {
     now+=2*MIN;assert(tick(s)===1&&pending(s)[0].request_id==='n_new'&&pending(s)[0].title.endsWith(': wake test n_new'),'head is not the normal item: '+JSON.stringify(pending(s)));
     deliverAll(s);
     s.db.prepare("INSERT INTO notifications(id,kind,request_id,state,created_at) VALUES('evt_o','t3','n_new','uncertain',?)").run(s.stamp());
-    now+=2*MIN;assert(tick(s)===1&&pending(s).at(-1).request_id==='bg_old'&&pending(s).at(-1).title==='wake test bg_old','background is named when the normal item is ineligible');
+    // With W1 live a claim of bg_old meets allocation_order while n_new (same worker, earlier in claim order) is still queued.
+    now+=2*MIN;if(w1Live()) assert(tick(s)===0,'woke for a job whose claim W1 would refuse');
+    else assert(tick(s)===1&&pending(s).at(-1).request_id==='bg_old'&&pending(s).at(-1).title==='wake test bg_old','background is named when the normal item is ineligible');
     s.db.close();
   }
   log('head follows list_pending order: normal before background, then oldest');
@@ -283,7 +290,9 @@ try {
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'claimed item counted as unclaimed');
     now+=HOUR;s.abandon('stuck');deliverAll(s);
     assert(s.status({limits}).unclaimed_after_reannounce.count===0,'requeued item counted as unclaimed');
-    now+=90*SEC;assert(tick(s)===1&&pending(s)[0].request_id==='stuck','requeue did not restart the window');
+    // With W1 live a claim of stuck meets allocation_order while unsure (an uncertain delivery, never offered) is still queued ahead.
+    now+=90*SEC;if(w1Live()) assert(tick(s)===0,'woke for a job whose claim W1 would refuse');
+    else assert(tick(s)===1&&pending(s)[0].request_id==='stuck','requeue did not restart the window');
     await checkTestAlerts(s,()=>{});await checkTestAlerts(s,()=>{});
     assert(received.filter(x=>x.title==='Dalan recovered'&&x.body==='unclaimed_queued resolved').length===1,'recovery notice missing or duplicated');
     s.db.close();
@@ -423,10 +432,11 @@ try {
     now+=90*SEC;const due=timed(()=>tick(s));
     assert(notDue.every(t=>t.value===0)&&due.value===1,'perf ticks: '+JSON.stringify({notDue,due}));
     const worst=Math.max(...notDue.map(t=>t.ms));
-    assert(worst<50&&due.ms<50,`tick too slow: not due ${worst.toFixed(1)} ms, due ${due.ms.toFixed(1)} ms`);
+    // With W1 live a due tick also judges the 100 queued rows in claim order (about 80 ms here); history size still must not matter.
+    assert(worst<50&&due.ms<(w1Live()?200:50),`tick too slow: not due ${worst.toFixed(1)} ms, due ${due.ms.toFixed(1)} ms`);
     // the send-time recheck of a re-wake is bounded the same way
     const row=s.db.prepare("SELECT id FROM notifications WHERE wake_kind='rewake' AND state='pending'").get(),send=timed(()=>s.startAttempt(row.id,null));
-    assert(send.value&&send.ms<50,`re-wake send check too slow: ${send.ms.toFixed(1)} ms`);
+    assert(send.value&&send.ms<(w1Live()?200:50),`re-wake send check too slow: ${send.ms.toFixed(1)} ms`);
     // the timing bound alone has slack: also require that no statement of a tick or a send scans notifications
     s.db.prepare=prepare;
     const scans=[...statements].filter(sql=>/^\s*SELECT/i.test(sql)&&/notifications/.test(sql)).map(sql=>[sql,prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail)]).filter(([,plan])=>plan.some(d=>/^SCAN notifications\b/.test(d)));
