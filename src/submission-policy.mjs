@@ -10,7 +10,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { assignmentInput, namedCheckPath, prepareGithubRepo } from './projects.mjs';
 import { isCommitSha } from './assignment-input.mjs';
 import { firstSegment, laterSegment, readablePath, hasRouterSyntax } from './path-syntax.mjs';
-import { assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
+import { assertPortableRequesterMetadata, assertRequesterLocalContextPath, decodeRequesterLocalContext, requesterLocalContextMarker, withRequesterLocalContext } from './requester-local-context.mjs';
 
 const infrastructureError=message=>Object.assign(new Error(message),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
 export const submissionLimits = Object.freeze({brief:16384,instructions:24576,note:4096,notes:16384});
@@ -594,6 +594,7 @@ export function validateSubmission(assignment,options={}) {
 }
 function validateSubmissionChecked(assignment,options) {
   if(options.privateOwnerProse===true) {
+    assertPortableRequesterMetadata(assignment);
     const rendered=renderAssignment(assignment);
     const snapshot=decodeRequesterLocalContext(rendered.brief);
     // Local context needs a literal brief. Refuse a structured job here, before its rendered brief is sliced and rendered again.

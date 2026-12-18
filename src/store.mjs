@@ -18,6 +18,7 @@ import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
+import { withholdRequesterText, withoutRequesterLocalContext } from './requester-local-context.mjs';
 import { redactOutput } from './redaction.mjs';
 import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
@@ -3312,7 +3313,7 @@ export class Store {
     const named=this.namedWakeSubscription(sub), freeLanes=named?this.subscriptionFreeLanes(sub,undefined,undefined,typeof names==='string'?names:id):null;
     const wakeTitle=this.batchWorkerWakes&&named
       ? `Call list_pending first; you have ${freeLanes} free ${freeLanes===1?'lane':'lanes'}. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.`
-      : title??payload.brief;
+      : title??withoutRequesterLocalContext(payload.brief);
     const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),
       data:{request_id:names,title:wakeTitle.slice(0,160),...(named?{free_lanes:freeLanes}:{})},cursor:null});
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,?)').run(eventId,'event',id,sub.id,body,this.stamp(),wakeKind);
@@ -3812,6 +3813,20 @@ export class Store {
     if(!this.mayAct(worker,id))return null;
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     return !c||c.subject!==subject||c.worker!==worker||this.leaseExpired(c)?null:c;
+  }
+  // Queue visibility and a matching content hash are not grants to selected
+  // requester text. Authorize on the exact live work, recipient and pairing.
+  requesterTextForWorker(row,{worker,subject,connection,claim_id}) {
+    const withheld=withholdRequesterText(row);
+    if(withheld===row)return row;
+    if(row.status==='claimed'&&!row.cancellation_requested&&row.target_worker===worker&&claim_id) {
+      const active=this.liveHeldClaim(row.request_id,claim_id,subject,worker);
+      if(active&&!this.workerRunCapEnded(active)&&openPark(this.db,row.request_id)?.claim_id!==claim_id) {
+        try { this.assertRetryConnection(row.request_id,active,worker,connection); return row; }
+        catch { /* Content stays withheld, even if the pairing changed under the same worker. */ }
+      }
+    }
+    return withheld;
   }
   // Read-only connection check for a workspace tool, run synchronously right before the tool body (after its last await).
   // It writes nothing, so a refusal leaves the worktree, the workspace rows and the activity counters as they were.
@@ -5281,7 +5296,7 @@ export class Store {
     this.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)').run(note.id,id,note.at,note.text);
     for(const sub of this.activeSubscriptions().filter(sub=>this.mayAct(sub.worker,id))) {
       const eventId=`evt_${randomUUID()}`;
-      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`Owner note ${note.id}: `+JSON.parse(assignment.payload).brief.slice(0,120)},cursor:null});
+      const body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),data:{request_id:id,title:`Owner note ${note.id}: `+withoutRequesterLocalContext(JSON.parse(assignment.payload).brief).slice(0,120)},cursor:null});
       this.db.prepare("INSERT INTO notifications(id,kind,request_id,subscription_id,body,created_at,wake_kind) VALUES(?,?,?,?,?,?,'owner_note')").run(eventId,'event',id,sub.id,body,this.stamp());
     }
     return {request_id:id,...note};
@@ -6260,7 +6275,7 @@ export class Store {
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
-    const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
+    const display=a=>({kind:'assignment',request_id:a.request_id,title:withoutRequesterLocalContext(JSON.parse(a.payload).brief).slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
     // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
     // reserved job or a lapsed one, so its order is computed without them.
