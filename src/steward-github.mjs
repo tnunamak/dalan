@@ -59,6 +59,7 @@ export function listDalanPulls(repo, publisher = null) {
   // is set) or stale, so it is not the login: ask the publisher credential itself, through its own gh environment, who
   // it is. No credential, no Dalan pull requests. Missing identity fields fail closed: a credential with no folder to
   // ask can only be believed when its principal is login-shaped, never a display name.
+  if (!login) return [];
   const principal = String(publisher?.attestation?.principal ?? '').trim();
   const login = publisher?.dir ? gh(['api', 'user', '--jq', '.login'], { env: publisherGhEnv(publisher) }).trim().toLowerCase()
     : /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(principal) ? principal.toLowerCase() : '';
