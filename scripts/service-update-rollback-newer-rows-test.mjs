@@ -353,3 +353,40 @@ test('with no rehearsal report the version-1 decision stands and never blocks a 
   await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
   assert.equal(outcomeOf(f.home), 'rolled_back');
 });
+
+// A saved copy taken from a service that was killed holds a live bridge.db-wal and -shm. Reading its history opens the database, which rewrites
+// the existing -shm; the snapshot's integrity check then failed on the second look and the rollback ended as rollback_failed with the
+// service stopped. The read now works on a throwaway copy, so the snapshot stays byte for byte as it was sealed.
+test('a saved copy with a live -wal and -shm is rolled back, and reading it leaves the sealed snapshot untouched', () => {
+  const f = fixture();
+  const snapshot = path.join(f.home, 'update-backup', 'snapshot');
+  fs.mkdirSync(snapshot, { recursive: true });
+  fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
+  fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
+  const savedDb = path.join(snapshot, '.local', 'share', 'dalan', 'bridge.db');
+  const origin = path.join(tmp, `wal-origin-${path.basename(f.home)}.db`);
+  seedDb(origin);
+  const live = openDb(origin);
+  live.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+  live.exec("INSERT INTO assignments VALUES('job-wal','hw','2026-12-14T00:30:00Z',NULL)");
+  for (const suffix of ['', '-wal', '-shm']) fs.copyFileSync(origin + suffix, savedDb + suffix);
+  live.close();
+  const liveDb = openDb(f.dbFile); liveDb.exec("INSERT INTO assignments VALUES('job-wal','hw','2026-12-14T00:30:00Z',NULL)"); liveDb.close();
+  assert.ok(fs.statSync(savedDb + '-wal').size > 0 && fs.existsSync(savedDb + '-shm'), 'the fixture holds a live write-ahead log');
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
+  const shmBefore = fs.readFileSync(savedDb + '-shm');
+  // Pin the trigger: opening the saved database where it sits rewrites its -shm (this is what the old read did to the snapshot).
+  const probeDir = fs.mkdtempSync(path.join(tmp, 'probe-'));
+  for (const suffix of ['', '-wal', '-shm']) fs.copyFileSync(savedDb + suffix, path.join(probeDir, 'bridge.db' + suffix));
+  historyState(path.join(probeDir, 'bridge.db'));
+  assert.notDeepEqual(fs.readFileSync(path.join(probeDir, 'bridge.db-shm')), shmBefore, 'opening a saved database rewrites its -shm');
+  const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
+  fs.mkdirSync(candidate, { recursive: true }); fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
+  const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+  fs.unlinkSync(path.join(f.home, 'current')); fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
+  const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+  assert.equal(recoverService({ home: f.home }).outcome, 'recovered');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo), 'the old release is selected again');
+  assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')));
+});

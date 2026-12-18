@@ -355,16 +355,18 @@ function readJournal(home) {
 // missing rehearsal never blocks a rollback. When the live database cannot be inspected, nothing proves what a rollback would discard.
 const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
   Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
-// Reading the saved copy must leave the sealed snapshot as it was: SQLite opens a WAL-mode file, even read-only, by creating its -shm and
-// -wal files beside it, which the snapshot's integrity check then sees as changed contents. Remove only the sidecar files this read created.
-function savedHistoryState(saved) {
-  const sidecars = ['-wal', '-shm'].map(suffix => saved + suffix).filter(file => !fs.existsSync(file));
-  try { return historyState(saved); }
-  finally {
-    for (const file of sidecars) {
-      try { fs.rmSync(file, { force: true }); } catch { /* not created */ }
+// Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
+// files beside it or rewriting the ones already there, and the snapshot's integrity check hashes every file. So the database and its sidecars
+// are read from a throwaway copy beside the snapshot; the snapshot itself is never opened.
+function savedHistoryState(saved, scratchRoot) {
+  fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
+  const scratch = fs.mkdtempSync(path.join(scratchRoot, 'saved-read-'));
+  try {
+    for (const suffix of ['', '-wal', '-shm']) {
+      if (fs.existsSync(saved + suffix)) fs.copyFileSync(saved + suffix, path.join(scratch, 'bridge.db' + suffix));
     }
-  }
+    return historyState(path.join(scratch, 'bridge.db'));
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 function refuseRollbackPastNewRows(home, tx) {
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
@@ -379,7 +381,7 @@ function refuseRollbackPastNewRows(home, tx) {
   let now;
   try { now = historyState(live); } catch { throw cannotVerify(); }
   let before = null;
-  if (fs.existsSync(saved)) { try { before = savedHistoryState(saved); } catch { before = undefined; } }
+  if (fs.existsSync(saved)) { try { before = savedHistoryState(saved, path.dirname(tx.snapshot)); } catch { before = undefined; } }
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before) {
     const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
