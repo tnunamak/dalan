@@ -45,7 +45,7 @@ test('a check open past the limit settles as not run; a check inside the limit s
     assert.deepEqual(settled, ['w5-stuck-old']);
     const old = leg(store.db, 'w5-stuck-old');
     assert.equal(old.state, 'unresolved', 'a check that never reported is not a failed worker');
-    assert.deepEqual(JSON.parse(old.receipt), { state: 'not_run', reason: 'verification_timed_out' });
+    assert.deepEqual(JSON.parse(old.receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null });
     assert.equal(store.verificationSettling('w5-stuck-old'), false, 'the result is readable again');
     assert.equal(leg(store.db, 'w5-stuck-new').state, 'open', 'a check inside the limit keeps running');
     assert.equal(store.verificationSettling('w5-stuck-new'), true);
@@ -86,7 +86,7 @@ test('the running bridge ends a check that never reports, and the job then reads
     for (let i = 0; i < 40 && seen === 'checking'; i++) { await new Promise(r => setTimeout(r, 500)); seen = await status(); }
     assert.equal(seen, 'finished', 'a check that never reports does not hide the result for good');
     const r = new Store(file); try {
-      assert.deepEqual(JSON.parse(leg(r.db, id).receipt), { state: 'not_run', reason: 'verification_timed_out' });
+      assert.deepEqual(JSON.parse(leg(r.db, id).receipt), { state: 'not_run', reason: 'verification_timed_out', stop_verified: null });
     } finally { r.db.close(); }
   } finally {
     await new Promise(resolve => { service.once('exit', resolve); service.kill('SIGTERM'); setTimeout(() => service.kill('SIGKILL'), 3000).unref(); });

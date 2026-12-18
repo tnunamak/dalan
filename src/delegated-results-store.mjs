@@ -211,7 +211,7 @@ export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
-  const receipt=JSON.stringify({state:'not_run',reason});
+  const receipt=JSON.stringify({state:'not_run',reason,...(reason==='verification_timed_out'?{stop_verified:null}:{})});
   const changed=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
     WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
     .run(disposition,receipt,at,requestId,reportId).changes;

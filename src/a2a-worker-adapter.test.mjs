@@ -152,3 +152,54 @@ test('A2A qualification requires every exact lifecycle receipt including indepen
   }
   assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
 });
+
+test('an acknowledged cancel allows at most one resend across adapter restarts',async()=>{
+  const db=new DatabaseSync(':memory:'), W=TaskState.TASK_STATE_WORKING;
+  let writes=0, remote=W;
+  const adapter=()=>createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+    client:{async sendMessage(){return {task:task(Q)};},async getTask(){return task(remote);},
+      async cancelTask(){writes++;return task(W);}},finish(){},question(){}});
+  try{
+    await adapter().offer(ctx,'offer','fixture work');
+    assert.equal((await adapter().cancel(ctx)).state,'working');
+    assert.equal((await adapter().cancel(ctx)).state,'working');
+    assert.equal((await adapter().cancel(ctx)).state,'working');
+    assert.equal(writes,2);
+    remote=C;
+    assert.equal((await adapter().cancel(ctx)).state,'canceled','readback still reconciles the final provider state');
+    assert.equal(writes,2);
+  } finally {db.close();}
+});
+
+test('a pending passive cancel observation leaves the prior acknowledgment durable',async()=>{
+  const db=new DatabaseSync(':memory:'), W=TaskState.TASK_STATE_WORKING;
+  let stopReading;
+  const adapter=createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+    client:{async sendMessage(){return {task:task(Q)};},getTask(){return new Promise((_,reject)=>{stopReading=reject;});},
+      async cancelTask(){return task(W);}},finish(){},question(){}});
+  try{
+    await adapter.offer(ctx,'offer','fixture work');
+    await adapter.cancel(ctx);
+    const follow=adapter.cancel(ctx);
+    const waiting=db.prepare('SELECT state FROM outbound_a2a_cancellations').get().state;
+    stopReading(new Error('fixture unavailable'));
+    assert.equal((await follow).cancel_request_acknowledged,true);
+    assert.equal(waiting,'working');
+  } finally {db.close();}
+});
+
+test('legacy cancel rows keep their acknowledgement and old table shape without a fresh resend',async()=>{
+  const db=new DatabaseSync(':memory:'), W=TaskState.TASK_STATE_WORKING;
+  let writes=0;
+  const adapter=()=>createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+    client:{async sendMessage(){return {task:task(Q)};},async getTask(){return task(W);},
+      async cancelTask(){writes++;return task(W);}},finish(){},question(){}});
+  try{
+    await adapter().offer(ctx,'offer','fixture work');
+    await adapter().cancel(ctx);
+    db.exec('DROP TRIGGER IF EXISTS outbound_a2a_cancel_resend_used; DROP TABLE IF EXISTS outbound_a2a_cancel_retries'); // Same persisted rows as the older layout.
+    assert.equal((await adapter().cancel(ctx)).state,'working');
+    assert.equal(writes,1);
+    assert.deepEqual(db.prepare('PRAGMA table_info(outbound_a2a_cancellations)').all().map(x=>x.name),['binding','state']);
+  } finally {db.close();}
+});

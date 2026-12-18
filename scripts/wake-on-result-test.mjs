@@ -246,12 +246,13 @@ test('with no readable process start, a record on the Claude pid names a session
   const ownFile=path.join(own,`${host}.json`), recordFile=path.join(records,`${host}.json`);
   const sid='00000000-0000-4000-8000-000000032002', other='00000000-0000-4000-8000-000000032003';
   fs.mkdirSync(own,{recursive:true}); fs.mkdirSync(records,{recursive:true});
-  // Claude Code's own file for the parent pid carries no start either, so it marks the parent as the Claude host.
+  // The parent is identified by its command, not its unverified session file.
   fs.writeFileSync(ownFile,JSON.stringify({pid:host,sessionId:sid}));
   const record=start=>fs.writeFileSync(recordFile,JSON.stringify({harness:'claude',session_id:sid,pid:host,proc_start:start}));
   const envWith=id=>{ const env={...process.env}; delete env.CLAUDE_CODE_SESSION_ID; if(id) env.CLAUDE_CODE_SESSION_ID=id; return env; };
   const realRead=fs.readFileSync;
   const noStart=(file,...rest)=>{
+    if(file===`/proc/${host}/cmdline`) return 'claude\0';
     if(file!==statFile) return realRead.call(fs,file,...rest);
     const text=realRead.call(fs,file,'utf8'), cut=text.lastIndexOf(')')+2, fields=text.slice(cut).split(' ');
     fields[19]=''; return text.slice(0,cut)+fields.join(' ');

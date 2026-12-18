@@ -38,9 +38,12 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const absent=new Map();
     // A process crash leaves the open row intact. No failure is invented.
     // All runner observations are bound by the existing verifier.
-    const result=await verifyMaterializedCandidate({frozen,candidate,stillPermitted,readTreeDigest,
+    const stillOpen=()=>!!pending();
+    const result=await verifyMaterializedCandidate({frozen,candidate,
+      stillPermitted:checkId=>stillOpen()&&stillPermitted(checkId),readTreeDigest,
       runCheck:async spec=>{
-        const answer=await runCheck(spec);
+        if(!stillOpen()) return {state:'not_run',reason:'verification_no_longer_open'};
+        const answer=await runCheck(spec,{stillOpen});
         if(answer?.state==='not_run'&&typedReasons.has(answer.reason)) absent.set(spec.check_id,answer.reason);
         return answer;
       }});

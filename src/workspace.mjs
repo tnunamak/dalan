@@ -2471,9 +2471,10 @@ export class Workspace {
     };
     return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
       stillPermitted,canConsumeReceipts,readTreeDigest,
-      runCheck:async ({check_id,run_id,materialized_path})=>{
+      runCheck:async ({check_id,run_id,materialized_path},{stillOpen})=>{
         const facts={};
         const notRun=reason=>({state:'not_run',reason,...facts});
+        if(!stillOpen()) return notRun('verification_no_longer_open');
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
         const job=this.store.get(requestId);
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
@@ -2514,13 +2515,14 @@ export class Workspace {
           try {mask=sensitiveMasks(materialized_path,frozen.repo,scratch);} catch(error) {return typedRefusal(error);}
           const maskReason=ownerVerificationMaskReason(mask);
           if(maskReason) return notRun(maskReason);
-          const cancelled=()=>!stillPermitted(check_id)||
+          const cancelled=()=>!stillOpen()||!stillPermitted(check_id)||
             readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
           const budgets=parseHostBudget(spec.host_budget);
           // Prepare the environment as the ordinary host check does: the owner's setup command runs on the base commit's
           // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
           let environment;
           try {
+            if(!stillOpen()) return notRun('verification_no_longer_open');
             environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
@@ -2533,6 +2535,7 @@ export class Workspace {
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           let hosted;
           try {
+            if(!stillOpen()) return notRun('verification_no_longer_open');
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
