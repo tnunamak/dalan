@@ -51,7 +51,13 @@ test('exact-id claims of later work count against a requeued head even when the 
     advance(MIN);
     const listed=poll(store,ready);
     assert.equal(listed[0].request_id,'xr-head','the poll shows the requeued head first');
-    if(w1Live()) refusedOrder(store,id); else store.claim(id,'dot',subject,8);
+    if(w1Live()) {
+      // M-492: the poll offers jobs in the order claims are granted, so no later job is listed ahead of the head, and
+      // the refused exact-id claim below skips a job the poll listed behind it.
+      const offered=listed.filter(entry=>entry.kind!=='message').map(entry=>entry.request_id);
+      assert.deepEqual(offered,ready.slice(0,offered.length),`W1 offers the head first and the rest in claim order: ${JSON.stringify(offered)}`);
+      refusedOrder(store,id);
+    } else store.claim(id,'dot',subject,8);
   }
   if(w1Live()) {
     assert.equal(row(store,'xr-head').passed_over,0,'W1 refuses the later claims, so nothing passes over the head');
@@ -75,6 +81,10 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   const listed=poll(store,ids.slice(0,8));
   assert.equal(listed.length,50);
   if(w1Live()) {
+    // M-492: the page lists jobs oldest first, so the refused job is not offered ahead of an older one.
+    const offered=listed.filter(entry=>entry.kind!=='message').map(entry=>entry.request_id);
+    assert.deepEqual(offered,ids.slice(0,offered.length),'W1 offers the queue in order, with no job listed behind a gap');
+    assert.ok(!offered.includes(ids[53]),'the refused job is not offered');
     refusedOrder(store,ids[53]);
     assert.equal(row(store,ids[0]).passed_over,0,'W1 refuses the claim, so the oldest queued job is not passed over');
     return;
