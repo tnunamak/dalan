@@ -1460,7 +1460,10 @@ test('R-079 a missing, out-of-scope or unusable publisher is refused by name bef
   for (const attestation of [{ principal: 'not a login' }, { principal: 'dalan-steward', commit_email: 'bad email' }, {}]) {
     assert.throws(() => buildFixCommit({ ...input, publisher: { attestation } }), error => error.local_code === 'publisher_identity_unusable' && /example-owner\/example-repo/.test(error.message) && /principal or commit_email/.test(error.message));
   }
-  assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' } } }), error => error.local_code === undefined, 'a usable identity reaches the clone check');
+  assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } }), error => error.local_code === undefined, 'a usable identity reaches the clone check');
+  // R-109: a usable identity that does not cover the repository is refused here too, whoever the caller is (a login with no covers() is no cover).
+  for (const covers of [() => false, undefined])
+    assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' }, covers } }), error => error.local_code === 'publisher_credential_scope' && /example-owner\/example-repo/.test(error.message));
   assert.equal(publisherRefusal('publisher_credential_scope', 'a/b').local_code, 'publisher_credential_scope');
   assert.match(publisherRefusal('publisher_credential_scope', 'a/b').message, /does not cover a\/b.*Fix: add the repository/);
 });
@@ -1475,7 +1478,7 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
   try {
     const refsBefore = git(bare, 'for-each-ref');
-    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } };
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
     const first = buildFixCommit(input);
     assert.equal(first.ready, true);
     assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
@@ -1512,7 +1515,7 @@ test('a fix for a branch that moved is stale and is not built over it', () => {
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
   const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
-  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } });
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
   assert.deepEqual(result, { stale: true });
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });
@@ -1522,7 +1525,7 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
   // The publisher is judged first now (R-079), so a patch refusal below needs one that is usable.
-  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' } } };
+  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
   assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
   assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);

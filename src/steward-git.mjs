@@ -78,6 +78,8 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
   // The publisher and its commit identity are judged before any local preparation, so a configuration refusal costs nothing else.
   const commitEnv = commitIdentity(publisher, commitDate, repo);
+  // R-109: the coverage check lives here, not only in the CLI caller, so no caller can build a fix commit with a login that does not cover the repository.
+  if (typeof publisher.covers !== 'function' || !publisher.covers(repo)) throw publisherRefusal('publisher_credential_scope', repo);
   const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
   const ref = `refs/heads/${branch}`;
   const budget = publicationBudget(timeoutMs);
