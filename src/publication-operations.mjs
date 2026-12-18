@@ -154,7 +154,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       reconcile_deadline_ms: op.reconcile_deadline_ms, created_ms: op.created_ms, pr_url: op.pr_url, tombstone: op.tombstone === 1,
       resolution: op.resolution ? JSON.parse(op.resolution) : null,
       observations: db.prepare('SELECT revision,at_ms,kind,stage,data,notice FROM publication_observations WHERE op_id=? ORDER BY revision').all(op.op_id)
-        .map(row => ({ ...row, data: JSON.parse(row.data) })),
+        .map(row => ({ ...row, ...(row.kind === 'provider_nonapplication' ? { owner_stated: true } : {}), data: JSON.parse(row.data) })),
     };
   };
   const checkIntent = input => {

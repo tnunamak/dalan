@@ -285,6 +285,21 @@ test('publication show refuses an empty reply before the renderer can crash',asy
   }
 });
 
+test('publication JSON marks owner-supplied observations without changing provider observations',()=>{
+  const src=fs.readFileSync(new URL('../src/publication-operations.mjs',import.meta.url),'utf8');
+  const start=src.indexOf('observations: db.prepare(');
+  assert.ok(start>=0,'find the actual observation projection');
+  const map=src.slice(start).split('\n')[1].trim().replace(/,$/,'');
+  const project=Function('rows','return rows'+map);
+  const data={evidence:'owner fixture note'};
+  const [owner,provider]=project([
+    {revision:1,kind:'provider_nonapplication',data:JSON.stringify(data)},
+    {revision:2,kind:'branch_head',data:'{}'},
+  ]);
+  assert.deepEqual(owner,{revision:1,kind:'provider_nonapplication',owner_stated:true,data});
+  assert.deepEqual(provider,{revision:2,kind:'branch_head',data:{}});
+});
+
 test('R-204: a malformed observation or reference does not pass publication reply validation',()=>{
   const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
   const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
