@@ -156,7 +156,12 @@ export class PullQueue {
   }
   eligible(row,worker,admit) {
     if(!row||!JSON.parse(row.routing).allowed_workers.includes(worker)) return false;
-    try { admit(worker,JSON.parse(row.payload),JSON.parse(row.options).execution,JSON.parse(row.approvals)[worker]); return true; } catch { return false; }
+    try {
+      const options=JSON.parse(row.options),bound=options.relationships?.[worker]??null;
+      if(bound&&!this.db.prepare('SELECT 1 FROM relationships WHERE relationship_id=? AND counterpart_ref=? AND ended_at IS NULL').get(bound,worker))return false;
+      admit(worker,JSON.parse(row.payload),options.execution,JSON.parse(row.approvals)[worker]);
+      return true;
+    } catch { return false; }
   }
   // W1 discovery (ruling 2b): the queued orders this worker may be offered in one pull domain (worker, execution), in service
   // order, between a cursor and a high-water. Rows carry the fields the chooser classifies and orders by; the routing and
