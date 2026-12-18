@@ -49,6 +49,7 @@ const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((en
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
 
 const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
+const MAX_PUBLICATION_GENERATION_SCAN = 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
@@ -143,6 +144,7 @@ const reasonHelp = {
   publication_binding_unavailable: ['no base branch is named for this job, and Dalan never targets the repository\'s default branch on its own, so nothing was pushed', id => 'name the branch the work was made on: dalan materialize ' + id + ' --dir DIR --base BRANCH (pr_base in steward.json); or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_differs: ['an earlier publication of this job holds another commit on the same base, so no second branch was started and nothing was pushed', id => 'to publish a separate branch anyway, run dalan materialize ' + id + ' --dir DIR --new-operation; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_unresolved: ['an earlier publication of this job is still running, ended without a confirmed result, or ended in a conflict, so a later selection was not started and nothing was pushed', id => 'read it with dalan publication show ' + id + '~N (N is the generation the refusal names); settle an unconfirmed one with dalan publication resolve ' + id + '~N accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT; then run dalan materialize ' + id + ' --dir DIR --new-operation for a separate branch'],
+  earlier_publication_scan_exceeded: ['this job already has more earlier publication generations than one materialize run may scan, so the next free generation was not looked for and nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
@@ -976,9 +978,16 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       // nothing and links a new intent to the latest one. Without it, a different commit on the same base and effect is never a silent second branch.
       if(ledger&&typeof ledger.peek==='function'&&declaredEffect) {
         // Every earlier generation, to the first absent number: a cap would mint a number that already exists (R-002). Each read is bounded by
-        // the publication budget, and generations are numbered without gaps.
+        // the publication budget, and generations are numbered without gaps. The scan itself is bounded, though: at most
+        // MAX_PUBLICATION_GENERATION_SCAN generations, and never more than the remaining budget can pay for at 10 ms a
+        // read (floor 32, so a nearly spent budget still scans a little). Past the bound it refuses by name before any
+        // write instead of minting a taken number or exhausting the budget on sequential reads.
+        const generationScanBound=Math.max(32,Math.min(MAX_PUBLICATION_GENERATION_SCAN,Math.floor(budget.remaining()/10)||0));
         const earlier=[];
         for(let n=1;;n++) {
+          if(n>generationScanBound) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused',
+            'materialize: this job already has '+generationScanBound+' earlier publication generations, so the next free generation was not scanned for and nothing was sent'),
+            {local_code:'earlier_publication_scan_exceeded'}),'earlier_publication_scan_exceeded');
           const reply=await budget.read(signal=>ledger.peek({op_id:publicationOperationId(id,n)},{signal}));
           if(!reply?.op) break;
           earlier.push(reply.op);
