@@ -336,9 +336,21 @@ const stoppedOutcome=(fn,pattern)=>{
   now+=10*MIN;
   s.progress(id,c.claim_id,'phase: running the tests');
   assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'an idle repeat of the note is a heartbeat: no renewal');
-  s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?)")
-    .run('check_repeat_phase',id,c.claim_id,'tests','','completed',iso(now+MIN),iso(now+20*MIN));
-  now+=30*MIN;
+  const add=s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?,?)");
+  add.run('check_queued_phase',id,c.claim_id,'tests','','queued',iso(now),null,null);
+  now+=5*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'a queued check is not substantive work');
+  s.db.prepare("UPDATE check_jobs SET status='failed',finished_at=? WHERE id=?").run(iso(now),'check_queued_phase');
+  now+=5*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'a check refused before start is not substantive work');
+  add.run('check_repeat_phase',id,c.claim_id,'tests','','running',iso(now),null,JSON.stringify({host:{reason:'durable_host_admission_pending'}}));
+  now+=MIN;
+  s.recordCheckLaunchForDeadline(id,c.claim_id,'dot','check_repeat_phase');
+  now+=10*MIN;
+  s.db.prepare("UPDATE check_jobs SET status='completed',finished_at=? WHERE id=?").run(iso(now),'check_repeat_phase');
+  now+=9*MIN;
   s.progress(id,c.claim_id,'phase: running the tests');
   assert(lease().d===iso(now+HOUR),`a repeat after a check ran renews the lease (deadline ${lease().d})`);
   assert(lease().p===iso(now),'a repeat after a check ran is substantive progress');

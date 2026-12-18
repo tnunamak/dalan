@@ -440,17 +440,24 @@ function parseSuffixBlock(text,context={}) {
   if(text.startsWith('Bridge scope note: ')) {
     const note=new RegExp(`^Bridge scope note: (\\d+) sensitive file\\(s\\) are (${scopeNoteWithheld}|${scopeNoteOutside}); do not read them: ([^\\n]+)\\.$`).exec(text);
     if(!note) return null;
-    const count=suffixCount(note[1]);let listed=note[3],more=0;
-    const remainder=/^(.*), and (\d+) more$/.exec(listed);
-    if(remainder) { listed=remainder[1];more=suffixCount(remainder[2]); }
-    const entries=listed.split(', ');
-    const want=remainder?20:count;
-    const counts=count!==null&&more!==null&&(remainder?more>=1&&count===20+more:true);
-    const strict=entries.length===want&&entries.every(suffixRepoPath)&&new Set(entries).size===entries.length;
-    // R-14g: a dropped file named with a space, colon or comma. One name per piece needs no search; a
-    // name holding ', ' does, and then any split into the stated count of accepted names is the builder's.
-    const loose=!strict&&want!==null&&want>=1&&want<=20&&(entries.length===want?entries.every(loosePath)&&new Set(entries).size===entries.length:noteSplit(entries,want,loosePath));
-    return counts&&(strict||loose)?{kind:'note',entries,count,withheld:note[2]===scopeNoteWithheld}:null;
+    const count=suffixCount(note[1]),listed=note[3];
+    if(count===null||count<1)return null;
+    function entriesFor(text,want){
+      const entries=text.split(', ');
+      // A dropped path can itself contain the list separator.
+      return (entries.length===want?entries.every(loosePath)&&new Set(entries).size===entries.length
+        :noteSplit(entries,want,loosePath))?entries:null;
+    }
+    // All entries are shown at counts up to 20. A file name may end like
+    // the truncation marker; only a count above 20 can have that marker.
+    let entries;
+    if(count<=20) entries=entriesFor(listed,count);
+    else{
+      const remainder=/^(.*), and (\d+) more$/.exec(listed);
+      if(!remainder||suffixCount(remainder[2])!==count-20)return null;
+      entries=entriesFor(remainder[1],20);
+    }
+    return entries?{kind:'note',entries,count,withheld:note[2]===scopeNoteWithheld}:null;
   }
   if(text.startsWith(`${allowListHeading}\n`)) {
     const lines=text.slice(allowListHeading.length+1).split('\n');let more=0;
@@ -515,11 +522,11 @@ function parseBridgeSuffix(brief,context={}) {
   return null;
 }
 // The requester's brief without the exact suffix the bridge appends at its end; prose before it is untouched.
-// context ({scope, outputs}) is the resubmitted scope_paths and output_paths, as suffixContext reads them.
+// context ({scope, outputs}) is the resubmitted scope_paths and output_paths, as bridgeSuffixContext reads them.
 export const withoutBridgeSuffix=(brief,context)=>typeof brief==='string'?parseBridgeSuffix(brief,context)?.stripped??brief:brief;
 // What a read-back compares an allow-list or output_paths block against: the resubmitted lists, written as
 // the builders write them (a scope path loses one leading './' and one trailing '/', as paths() does).
-const suffixContext=rendered=>({
+export const bridgeSuffixContext=(rendered={})=>({
   scope:Array.isArray(rendered.scope_paths)&&rendered.scope_paths.every(p=>typeof p==='string')?rendered.scope_paths.map(p=>p.replace(/^\.\//,'').replace(/\/$/,'')):undefined,
   outputs:Array.isArray(rendered.output_paths)&&rendered.output_paths.every(p=>typeof p==='string')?[...rendered.output_paths]:undefined});
 // Admission keeps a brief that would strip to empty and scans it as written, never admitting it
@@ -656,7 +663,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
   // Every read-back path (correct, resubmit, CLI and MCP reuse of a stored brief) passes through admission
   // here, so strip the bridge's own appended suffix before scanning; admission re-appends a fresh suffix below
   // when files are still dropped. Requester prose before that exact suffix is scanned exactly as before.
-  const bridgeSuffixContext=suffixContext(rendered),strippedBrief=briefWithoutBridgeSuffix(rendered.brief,bridgeSuffixContext);
+  const suffixContext=bridgeSuffixContext(rendered),strippedBrief=briefWithoutBridgeSuffix(rendered.brief,suffixContext);
   if(strippedBrief!==rendered.brief) rendered={...rendered,brief:strippedBrief};
   const denyTerms=rendered.deny_path_terms===undefined?[]:rendered.deny_path_terms;
   if(Object.hasOwn(rendered,'deny_path_terms')&&(rendered.execution_scope!=='implementation'||
@@ -1069,7 +1076,7 @@ function validateSubmissionBase(assignment,{sensitiveScopeOverride=null,scanInpu
     !same&&(stored!==undefined||scope.length>0)?{...rendered,scope_paths:[...scope]}:rendered;
   if(!dropped.length) {const done=withOutputPaths(withAllowList(normalized,warn));checkInstructionSize(done);return done;}
   const rebuilt=renderAssignment({...unrenderAssignment(assignment),scope_paths:narrowedScope});
-  const final={...rebuilt,brief:briefWithoutBridgeSuffix(rebuilt.brief,bridgeSuffixContext)};
+  const final={...rebuilt,brief:briefWithoutBridgeSuffix(rebuilt.brief,suffixContext)};
   const note=bridgeScopeNote(dropped,physicalWithholding);
   const brief=final.brief+note;
   const expanded={...final,brief,scope_paths:narrowedScope,scope_excluded:dropped,...(filtered?{filtered_host_read:true}:{}),...(defaultsToRepository||final.read_paths!==undefined?{read_paths:narrowedScope}:{}),...(final.read_list!==undefined?{read_list:narrowedScope}:{})};

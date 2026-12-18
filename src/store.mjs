@@ -3688,16 +3688,22 @@ export class Store {
     const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
     return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
   }
-  // R-19-P2c: work on this claim after its last substantive progress: a check that started or finished since, or a successful
-  // work call since. A repeated note after such work reports that phase again (a second test run, say); without it, a repeat
-  // is a heartbeat and renews nothing (R-19).
+  // The host stamps admitted_at only when the registered check actually
+  // begins. Queue rows and preparation/refusal timestamps are not work.
   workSinceSubstantiveProgress(id,claimId) {
     const row=this.db.prepare('SELECT last_substantive_progress_at s,last_successful_work_at w FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     const since=Date.parse(row?.s);
     if(!Number.isFinite(since)) return false;
     if(Date.parse(row.w)>since) return true;
-    return this.db.prepare('SELECT started_at,finished_at FROM check_jobs WHERE request_id=? AND claim_id=?').all(id,claimId)
-      .some(j=>Date.parse(j.started_at)>since||Date.parse(j.finished_at)>since);
+    return this.db.prepare("SELECT status,finished_at,stop_evidence FROM check_jobs WHERE request_id=? AND claim_id=? AND status NOT IN ('queued','busy')").all(id,claimId)
+      .some(job=>{
+        let evidence;
+        try { evidence=JSON.parse(job.stop_evidence??'null'); } catch { return false; }
+        const admitted=Date.parse(evidence?.admitted_at);
+        if(!Number.isFinite(admitted)||evidence?.host?.reason==='durable_host_admission_pending'||
+          evidence?.host?.reason==='host_supervisor_not_started'||evidence?.host?.reason==='durable_host_admission_sealed') return false;
+        return admitted>since||(job.status!=='interrupted'&&Date.parse(job.finished_at)>since);
+      });
   }
   recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
     const claim=this.liveHeldClaim(id,claimId,subject,worker);

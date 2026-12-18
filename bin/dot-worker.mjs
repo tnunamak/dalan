@@ -921,7 +921,7 @@ async function main() {
         // running bridge reports, from that same reload, the setting just written.
         let confirmed=false,unconfirmed=null;
         try {
-          const live=await request(`/workers/push?worker=${encodeURIComponent(name)}`,'GET',null,{'x-operator-key':operator()});
+          const live=await request(`/workers/push?worker=${encodeURIComponent(name)}`,'GET',null,{'x-operator-key':operator()},2500,true);
           confirmed=live?.loaded===true&&live.known===true&&live.worker_push===(repo==='on');
           if(!confirmed) unconfirmed=live?.loaded===false?`it could not reload workers.json${live.error?`: ${String(live.error).slice(0,120)}`:''}`:'it does not yet read the new setting';
         } catch(error) {

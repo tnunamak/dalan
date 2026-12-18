@@ -15,7 +15,7 @@ import { promisify } from 'node:util';
 import { packRepoDiff, stripPacked } from './acp-context.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
 import { redactLogEntry } from './redaction.mjs';
-import { isLiteralScopePath, submissionLimits, withheldRepoPath } from './submission-policy.mjs';
+import { bridgeSuffixContext, isLiteralScopePath, submissionLimits, withheldRepoPath } from './submission-policy.mjs';
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
@@ -242,9 +242,9 @@ export const NO_REPO_NOTE = "No repository access: the requester's checkout has 
 // Added when the checkout differs from its pushed HEAD only by untracked files: the worker reads HEAD, not those files.
 export const UNTRACKED_NOTE = 'Untracked local files in the requester\'s checkout are not included: the repository is the pushed commit, without them. If you need one, finish with BLOCKED: and name it.';
 const NOTES = [NO_REPO_NOTE, UNTRACKED_NOTE];
-export const withoutNote = brief => {
+export const withoutNote = (brief,assignment) => {
   const note = NOTES.find(n => brief.startsWith(`${n}\n\n`));
-  return stripPacked(note ? brief.slice(note.length + 2) : brief);
+  return stripPacked(note ? brief.slice(note.length + 2) : brief,bridgeSuffixContext(assignment));
 };
 // allowedRepos is a list of names or a function that returns the canonical name of an allowed repository, or null.
 function allowedName(allowedRepos, repo) {

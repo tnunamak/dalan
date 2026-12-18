@@ -190,7 +190,7 @@ function assertNativeBinding(s,continuing,row,follow=null) {
 function decisionMembership(row) {
   const assignment=row.assignment;
   return {rid:row.request_id,worker:row.target_worker,handle:row.subagent_id??null,
-    briefHash:assignment.acp_brief_hash??sha256(withoutNote(assignment.brief??'')),
+    briefHash:assignment.acp_brief_hash??sha256(withoutNote(assignment.brief??'',assignment)),
     pinHash:sha256(JSON.stringify([assignment.inputs??[],assignment.scope_paths??[],assignment.read_paths??[]]))};
 }
 function assertDecisionMembership(attachment,row) {
@@ -213,7 +213,7 @@ const attachedAdmission = row => ({
 function assertReadIntent(intent,assignment) {
   if(!intent) return;
   const input=assignment.inputs?.[0], paths=assignment.scope_paths;
-  const original=explicitReadIntent(withoutNote(assignment.brief));
+  const original=explicitReadIntent(withoutNote(assignment.brief,assignment));
   if(!original||original.repo.toLowerCase()!==intent.repo.toLowerCase()||original.sha!==intent.sha||
       original.scope.length!==intent.scope.length||!original.scope.every(file=>intent.scope.includes(file))||
       input?.github_repo?.toLowerCase()!==intent.repo.toLowerCase()||input.base_sha!==intent.sha||input.head_sha!==intent.sha||
@@ -278,7 +278,7 @@ async function acquire(s, parsed, ctl) {
       const legacyRid=attemptId(parsed.legacyRequestRoot,attempt);
       const legacy = await readRow(legacyRid, undefined, true, true);
       if(isKeyedWithdrawal(legacy,legacyRid)) {
-        const storedHash=legacy.assignment.acp_brief_hash??sha256(withoutNote(legacy.assignment.brief??''));
+        const storedHash=legacy.assignment.acp_brief_hash??sha256(withoutNote(legacy.assignment.brief??'',legacy.assignment));
         if(storedHash!==sha256(parsed.brief))throw new Refusal('The withdrawn work does not match the original brief.');
         assertReadIntent(readIntent,legacy.assignment);
         throw withdrawalRefusal(legacyRid);
@@ -305,7 +305,7 @@ async function acquire(s, parsed, ctl) {
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid, undefined, true);
     if (row) {
-      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
+      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? '',row.assignment ?? undefined));
       if (storedHash !== briefHash) {
         // A definite conflict plus the competing, owner-readable row means this intent cannot attach.
         if (definitiveConflictRid === rid && !priorSubmitUncertain) clearDefinitiveConflict(rid);
@@ -497,7 +497,7 @@ async function resultText(row, s, observeOnly = false) {
   }
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
-  if (observeOnly || !isBuild(withoutNote(row.assignment?.brief ?? ''))) {
+  if (observeOnly || !isBuild(withoutNote(row.assignment?.brief ?? '',row.assignment ?? undefined))) {
     const evidence = workerRunEvidenceLines(row);
     return [text, ...(evidence.length ? [evidence.join('\n')] : []), decideHint(row.request_id)].join('\n\n');
   }
@@ -516,7 +516,7 @@ async function resultText(row, s, observeOnly = false) {
 const MAX_TRACKED_BUILDS = 5;
 function trackBuild(s, row) {
   const art = row.report?.workspace_evidence?.patch_artifact;
-  if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
+  if (!isBuild(withoutNote(row.assignment?.brief ?? '',row.assignment ?? undefined)) || !art?.artifact_id || !art.size) return;
   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
 async function reportPresentPatches(s, queue) {
@@ -682,7 +682,7 @@ async function runTurn(s, ctl, text, say, client) {
     } else if(ctl.pending.continuing||row.subagent_id)assertNativeBinding(s,ctl.pending.continuing,row,ctl.pending.follows??null);
     assertReadIntent(incomingRead,row.assignment);
     if (ctl.pending.submission_pending) {
-      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
+      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? '',row.assignment ?? undefined));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
       if (ctl.pending.revises && row.revises?.request_id !== ctl.pending.revises) throw new Refusal('the stored work does not match the requested correction');
       delete ctl.pending.submission_pending;
@@ -697,7 +697,7 @@ async function runTurn(s, ctl, text, say, client) {
     ctl.pending.admission = attachedAdmission(row);
     ctl.pending.revises ??= row.revises?.request_id;
     ctl.pending.repositoryContext = storedRepositoryContext(row.assignment, ctl.pending.repositoryContext);
-    parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
+    parsed = { brief: withoutNote(row.assignment.brief,row.assignment), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
     if(ctl.pending.follows&&!ctl.followup)ctl.followup={prior:ctl.pending.follows};
     if(correction&&!correctionRetry) {
       const rawDelta=correction[2].trim();

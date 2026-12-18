@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -15,6 +16,25 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-push-confirm-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test('worker push bounds the optional confirmation with a short wall deadline',async()=>{
+  const code=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=code.indexOf("      if(action==='push') {");
+  const end=code.indexOf("      if(!['allow','deny']",start);
+  assert.ok(start>=0&&end>start);
+  const seen=[];
+  const call=runInNewContext("(async()=>{let result,plainOutput;switch(action){case 'push':"+code.slice(start,end)+"}return result})()",{
+    action:'push',name:'fixture',repo:'off',extra:[],file:'fixture',json:true,
+    encodeURIComponent,operator:()=> 'inert',
+    setWorkerSelfPush:()=>({changed:true}),
+    request:(...args)=>{seen.push(args);throw new Error('inert confirmation unavailable');},
+  });
+  const result=await call;
+  assert.equal(seen[0][4],2500);
+  assert.equal(seen[0][5],true);
+  assert.equal(result.bridge_confirmed,false);
+  assert.equal(result.restart_required,null);
+});
 
 function cliHome(name, { operatorKey = true, entry = { repos: [] } } = {}) {
   const home = path.join(tmp, name), config = defaultPath(home, '.config/dot-bridge'), data = defaultPath(home, '.local/share/dot-bridge');
