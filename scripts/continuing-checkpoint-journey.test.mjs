@@ -1,5 +1,6 @@
 import { requesterLocalContextMarker } from '../src/requester-local-context.mjs';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
@@ -257,6 +258,7 @@ test('only a current same-recipient claim can read the authoritative prior resul
   assert.equal(view.predecessor.kind,'prior_result_reference');
   assert.equal(view.predecessor.receipt_id,finished.receipt_id);
   assert.equal(view.predecessor.result,originalText);
+  assert.equal(view.predecessor.result_sha256,createHash('sha256').update(originalText).digest('hex'));
   assert.equal(view.predecessor.runtime_state,'not_resumed');
   assert.ok(!Object.hasOwn(store.get(after),'predecessor'));
   assert.equal(store.workerRecovery(after,null,subject,'dot',connection),null);

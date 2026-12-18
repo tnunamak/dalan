@@ -17,7 +17,7 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
       throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
     assert.equal(options.token,legacyOwner?'fixture-home-authority':'fixture-authority');
     if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
-      ...(legacyOwner?{}:{subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle}),status:'claimed',
+      ...(wrongHandle?{subagent_id:'sg_'+'f'.repeat(43)}:legacyOwner?{}:{subagent_id:handle}),status:'claimed',
       artifacts:missing?[]:[{id:art,size:large?512*1024+1:wrongSize?14:15,sha256:badDigest?'fixture-not-a-digest':sha256}]};
     assert.equal(route,'/artifact?id='+art);
     assert.equal(options.responseType,'artifact');
@@ -87,4 +87,11 @@ test('incorrect digest, missing hash agreement or wrong byte size returns no byt
     assert.ok(!r.content.some(x=>x.type==='resource'));
     assert.equal(f.calls.length,2,mode);
   }
+});
+
+test('the original owner may not label another continuing handle as the requested artifact',async()=>{
+  const f=fixture({legacyOwner:true,wrongHandle:true}),r=(await f.dispatch()).result;
+  assert.equal(r.structuredContent.code,'work_artifact_unavailable');
+  assert.ok(!r.content.some(x=>x.type==='resource'));
+  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1']);
 });

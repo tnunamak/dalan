@@ -148,7 +148,7 @@ function priorWorkReference(store,work,grant) {
   } catch {return undefined;}
   const hasArtifacts=!!db.prepare('SELECT 1 FROM artifacts WHERE request_id=? AND sealed=1 LIMIT 1').get(edge.prior_id);
   return {kind:'prior_result_reference',request_id:receipt.request_id,receipt_id:receipt.receipt_id,
-    issuer:'worker_report_accepted',...source,runtime_state:'not_resumed',
+    issuer:'worker_report_accepted',...source,result_sha256:digest(source.result),summary_sha256:digest(source.summary),runtime_state:'not_resumed',
     ...(hasArtifacts?{omissions:['artifact_delivery_not_verified']}:{}),
   };
 }

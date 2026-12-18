@@ -174,11 +174,9 @@ test('a build sends the branch its session is on as the explicit target, and not
     assert.equal(onBranch.assignment.publication, 'branch');
     assert.equal(onBranch.assignment.inputs[0].base_ref, 'feature/x', 'the branch the session is on, not main');
     assert.match(onBranch.repositoryContext, /Target branch: feature\/x \(this session's branch\)\./);
-    // A detached HEAD selects no branch: the build is sent without one, and the bridge refuses it at submit.
+    // A detached local checkout is not a default build destination.
     run(own.work, 'checkout', '-q', '--detach');
-    const detached = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
-    assert.equal(Object.hasOwn(detached.assignment.inputs[0], 'base_ref'), false);
-    assert.match(detached.repositoryContext, /Target branch: none\./);
+    await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }),refused('build_needs_repository'));
   } finally { run(own.work, 'checkout', '-q', 'main'); run(own.work, 'branch', '-qD', 'feature/x'); run(own.work, 'push', '-q', 'origin', '--delete', 'feature/x'); }
   // Another repository's default branch is resolved to a commit to work on, never taken as the target.
   const elsewhere = await prepare(own.work, '[dot-build]\nRepository: github.com/acme/target.\nAdd a test.', { resolveCommit });
@@ -219,4 +217,34 @@ test('a read keeps its previous repository rules and says it returns no patch', 
   assert.deepEqual(read.assignment.inputs, [{ github_repo: 'acme/waspflow', base_sha: other.head(), head_sha: other.head() }]);
   assert.match(read.repositoryContext, /Read-only: the worker answers in text and changes no files\. For a patch, delegate with role implementation/);
   assert.deepEqual(calls, []);
+});
+
+test('ambiguous explicit build pins and malformed chosen heads are refused before constructing the assignment',async()=>{
+  const {calls,resolveCommit}=resolver(),sha='a'.repeat(40),otherSha='b'.repeat(40);
+  for(const brief of [
+    `Move acme/one@${sha} into acme/two@${otherSha}.`,
+    `Compare acme/one@${sha} with acme/one@${otherSha}.`,
+    `Use https://github.com/acme/one/pull/7 and https://github.com/acme/two/pull/8.`,
+  ])await assert.rejects(prepare(undefined,'[dot-build]\n'+brief,{resolveCommit}),refused('ambiguous_repo'));
+  assert.deepEqual(calls,[],'do not resolve any candidate on ambiguity');
+  await assert.rejects(prepare(undefined,'[dot-build]\nWork in github.com/acme/one.',
+    {resolveCommit:async()=> 'not-a-exact-head'}),refused('base_unresolved'));
+});
+
+test('untracked work and a detached checkout never create an implicit native build',async()=>{
+  const {calls,resolveCommit}=resolver(),inert=join(own.work,'portable-inert-note.txt');
+  fs.writeFileSync(inert,'fixture only, never package me\n');
+  try {
+    for(const brief of ['Add the fixture.', 'Work in github.com/acme/own.', `Use acme/own@${own.head()}.`])
+      await assert.rejects(prepare(own.work,'[dot-build]\n'+brief,{resolveCommit}),error=>
+        refused('build_input_unpublished')(error)&&!error.message.includes('never package me')&&!error.message.includes(inert));
+    const external=await prepare(own.work,'[dot-build]\nWork in github.com/acme/target.',{resolveCommit});
+    assert.equal(external.assignment.inputs[0].base_sha,remoteSha);
+    assert.doesNotMatch(external.assignment.brief,/never package me/);
+  } finally {fs.unlinkSync(inert);}
+  run(own.work,'checkout','-q','--detach');
+  try {
+    await assert.rejects(prepare(own.work,'[dot-build]\nAdd a fixture.',{resolveCommit}),refused('build_needs_repository'));
+  } finally {run(own.work,'checkout','-q','main');}
+  assert.deepEqual(calls,[['acme/target',undefined]]);
 });
