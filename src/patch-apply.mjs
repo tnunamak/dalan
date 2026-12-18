@@ -963,7 +963,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
-    let named, refFields, link=null, unresolved=null, unresolvedTerminal=null, differs=null;
+    let named, refFields, link=null, unresolved=null, differs=null;
     const selectedEffect=draft||requireDraft?'draft':'branch';
     const fieldsFor=generation=>[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,baseSha,id,generation,preparedHead];
     try {
@@ -1020,8 +1020,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
               gateEarlier(from);
               // An unresolved indeterminate send may still land late, so it may not be followed by a new link. A conflict ends its lineage for
               // good: only the owner's explicit --new-operation (a different ref, R-012) follows one; another selection is sent to that choice.
-              const stuck=earlier.find(op=>!op.terminal||(op.terminal==='observed_conflict'&&reason!=='owner_new_target')||(op.terminal==='publication_indeterminate'&&!op.resolution));
-              unresolved=stuck?.generation??null; unresolvedTerminal=stuck?.terminal??null;
+              const stuck=earlier.filter(op=>!op.terminal||(op.terminal==='observed_conflict'&&reason!=='owner_new_target')||(op.terminal==='publication_indeterminate'&&!op.resolution));
+              unresolved=stuck.length?stuck.map(op=>({generation:op.generation,terminal:op.terminal??null})):null;
               link={from:from.op_id,reason,declared:declaredEffect,selected:selectedEffect};
               refFields=fieldsFor(earlier.length+1);
               named=encodePublicationRef(refFields);
@@ -1032,9 +1032,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     } catch(error) { if(error?.refusal) throw error; throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
     if(differs!==null) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+differs+') holds another commit on the same base, so no second branch is started; nothing was sent. To publish a separate branch anyway, run again with --new-operation'),{local_code:'earlier_publication_differs'}),'earlier_publication_differs');
     if(unresolved!==null) {
-      const why=unresolvedTerminal==='observed_conflict'?'ended in a conflict, so a later selection is not started; to publish a separate branch anyway, run again with --new-operation'
-        :'is not settled, so a later selection is not started';
-      throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+unresolved+') '+why+'; nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
+      const describe=({generation,terminal})=>'generation '+generation+(terminal==='observed_conflict'?' ended in a conflict, so a later selection is not started; to publish a separate branch anyway, run again with --new-operation':' is not settled, so a later selection is not started');
+      throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job ('+unresolved.map(describe).join('; ')+'); nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
     }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
