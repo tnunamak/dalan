@@ -7476,7 +7476,19 @@ export class Store {
     const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
+    // The caller's earlier validation is advisory. The exact attachment must still bind this fresh finish
+    // at the transaction cut, including after capture. An already accepted replay never reopens its bytes.
+    const attachmentFacts=rows=>rows.map(a=>[a.id,a.request_id,a.claim_id,a.origin_claim_id,a.origin_epoch,
+      a.kind,a.path,a.size,a.sha256,a.client_artifact_id??null]);
+    const declared=this.assertSealedArtifacts(id,claimId,replayArtifactIds);
+    const pinned=declared.length ? JSON.stringify(attachmentFacts(declared)) : null;
     if(captureEvidence) evidence=captureEvidence();
+    if(pinned!==null) {
+      let current;
+      try { current=JSON.stringify(attachmentFacts(this.assertSealedArtifacts(id,claimId,replayArtifactIds))); }
+      catch { throw new Error('finish_attachment_unavailable'); }
+      if(current!==pinned)throw new Error('finish_attachment_unavailable');
+    }
     const preparedMaterialization=evidence?.[FINISH_MATERIALIZATION];
     if(preparedMaterialization) {
       evidence={...evidence};
