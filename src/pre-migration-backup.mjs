@@ -1,3 +1,4 @@
+import { recoveryConfigGeneration } from './service-recovery-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -74,6 +75,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   try {
+    const config_generation=recoveryConfigGeneration(configRoot,key);
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
     fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
     db.prepare('VACUUM INTO ?').run(scratch);
@@ -81,7 +83,8 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const issuer = issuerGeneration(configRoot);
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
-    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
+    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }

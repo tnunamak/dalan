@@ -27,8 +27,9 @@ import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mj
 import { setSteward } from './service-steward.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
-import { REVOKE_KINDS, readRolesLeftActive, revokeRoles } from './service-roles.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
+import { REVOKE_KINDS, readRolesLeftActive, revokeRoles, assertExistingRoleStore } from './service-roles.mjs';
+import { requireRecoveryReadback } from './service-recovery-custody.mjs';
 import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -871,6 +872,9 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
   const pendingPath = pendingInstallPath(env, home);
   const pending = readPendingInstall(pendingPath);
   if (receipt && (!receipt.unit || !sameHome(receipt.home, home))) fail(`no Dalan service is installed for ${home}`);
+  const configDir=defaultPath(home,'.config/dot-bridge');
+  const recovery=receipt?requireRecoveryReadback(defaultPath(home,'.local/share/dot-bridge'),configDir):null;
+  if(receipt&&revoke.length)assertExistingRoleStore(configDir);
   const removed = [];
   let releasePending;
   if (pending && !receipt?.route_handle) {
@@ -946,7 +950,6 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
     runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn });
   }
   // The service is stopped here. Reading is read-only; only --revoke takes the AS owner lock.
-  const configDir = defaultPath(home, '.config/dot-bridge');
   const roles_left_active = readRolesLeftActive(configDir);
   const revoked = revoke.length ? revokeRoles(configDir, revoke) : null;
   for (const kind of revoke) roles_left_active[kind] = [];
@@ -956,7 +959,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
   let aside = `${home}.removed-${stamp}`;
   for (let n = 2; fs.existsSync(aside); n++) aside = `${home}.removed-${stamp}-${n}`;
   fs.renameSync(home, aside);
-  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside, roles_left_active, ...(revoked ? { revoked } : {}) };
+  return { home, removed, kept: `${aside} (secrets and data, moved aside; delete it yourself to remove them)`, moved_to: aside, roles_left_active, ...(recovery?{recovery}:{}), ...(revoked ? { revoked } : {}) };
 }
 
 // One line per role kind that stays authorized. `unknown` says why; it is never shown as an empty list.

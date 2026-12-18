@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 // The one sentence an owner sees when keys are gone. It claims nothing about what earlier jobs did.
-export const LOST_KEYS_SENTENCE = 'Keys for this home are lost. Dalan cannot prove what earlier jobs did. Start a new home and pair workers and clients again.';
+export const LOST_KEYS_SENTENCE = 'Without usable owner keys and a verified restore, missing originals cannot be recovered. Dalan cannot prove what earlier jobs did. Start a new home with a new issuer and pair workers and clients again.';
 export const RECOVERY_NEW_HOME = 'new_home_required';
 
 const hasTable = (db, name) => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;

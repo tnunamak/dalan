@@ -37,13 +37,21 @@ const failLostKeys = detail => {
 };
 
 function readKey(file, what) {
-  if (!fs.existsSync(file)) failLostKeys(`${what} is missing: ${file}`);
-  const stat = fs.lstatSync(file);
-  if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) fail(`${what} must be a regular file with mode 0600: ${file}`);
-  const key = fs.readFileSync(file);
-  if (key.length !== 32) fail(`${what} is not 32 bytes: ${file}`);
+  let fd,key,issue;
+  try {
+    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()||stat.uid!==process.getuid()||(stat.mode&0o777)!==0o600||stat.size!==32)issue=`${what} must be an owner-owned 32 byte regular file with mode 0600: ${file}`;
+    else {
+      const bytes=Buffer.alloc(33), n=fs.readSync(fd,bytes);
+      if(n===32)key=bytes.subarray(0,32); else issue=`${what} changed during read: ${file}`;
+    }
+  } catch(error) { issue=error.code==='ENOENT'?`${what} is missing: ${file}`:`${what} could not be opened as a private regular file: ${file}`; }
+  finally { if(fd!==undefined)fs.closeSync(fd); }
+  if(issue)failLostKeys(issue);
   return key;
 }
+
 const hasTable = (db, name) => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;
 
 const file = path.join(dataRoot, 'bridge.db');
