@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
+import { loadRedeliveryLimits } from './store.mjs';
 import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
@@ -57,6 +58,15 @@ function canonical(x) {
 function canonicalCatalogs(catalogs) {
   return canonical(Object.fromEntries(Object.keys(catalogs ?? {}).sort().map(worker => [worker,
     [...(catalogs[worker] ?? [])].sort((a, b) => String(a?.name).localeCompare(String(b?.name)))])));
+}
+function checkManagedLimitsBeforeSwitch(home) {
+  try { loadRedeliveryLimits(defaultPath(home, '.config/dot-bridge/limits.json')); }
+  catch (error) {
+    if (/^invalid settlement_capacity: .* is below the minimum/.test(error.message)) {
+      fail(`${error.message} Raise or remove settlement_capacity in limits.json before updating. The running service was not stopped.`);
+    }
+    throw error;
+  }
 }
 function configurationDigest(home, receipt) {
   const root = defaultPath(home, '.config/dot-bridge');
@@ -209,16 +219,9 @@ function validateSnapshot(tx) {
     if (!info.isFile() || info.size > 64 * 1024 ** 2) fail('invalid transaction snapshot marker file');
     marker = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { fail('transaction snapshot is missing or incomplete; refusing to restore service state'); }
-  // 0.9.89 wrote `{complete, roots}` with no version or entries. An update it left half done is recovered by this release, so that
-  // shape is read as it was then: complete, the roots it names, and each root present exactly when the marker says. It has no entry
-  // hashes to compare. A marker that names a version or entries is the current format and is checked in full.
-  if (marker?.complete === true && marker.version === undefined && marker.entries === undefined && marker.roots &&
-      SNAPSHOT_ROOTS.every(item => typeof marker.roots[item] === 'boolean')) {
-    for (const item of SNAPSHOT_ROOTS) {
-      const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
-      if (!!info !== marker.roots[item] || (info && (!info.isDirectory() || info.isSymbolicLink()))) fail(`transaction snapshot is incomplete for ${item}; refusing to restore service state`);
-    }
-    return;
+  // Legacy inventories did not seal entry contents. Preserve the journal and current state for manual recovery.
+  if (marker?.complete === true && marker.version === undefined && marker.entries === undefined) {
+    fail('transaction snapshot integrity is unverified: the legacy inventory did not seal its contents; refusing to restore service state. Preserve the backup and have the owner verify a complete backup before explicit recovery.');
   }
   if (marker?.complete !== true || marker.version !== 1 || !marker.roots || !Array.isArray(marker.entries) ||
       SNAPSHOT_ROOTS.some(item => typeof marker.roots[item] !== 'boolean')) fail('transaction snapshot integrity manifest is missing or invalid; refusing to restore service state');
@@ -760,6 +763,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       result = { outcome: 'skipped_failed_release', current_version: oldVersion, latest_version: r.version, failed_version: failed.version, message: `Release ${r.version} ${reason}; not retrying automatically. Run dalan service update --retry to try it again.` };
       return result;
     }
+    phase = 'preflight_limits';
+    checkManagedLimitsBeforeSwitch(home);
     attempted = r;
     phase = 'install';
     const installed = await install(home, r);
@@ -770,6 +775,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'verify_candidate';
     const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
+    checkManagedLimitsBeforeSwitch(home);
     const tested = await candidateProbe(home, receipt, candidate);
     if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
     if (base.version !== oldVersion || tested.version !== r.version) fail('service probe returned an unexpected package version');
