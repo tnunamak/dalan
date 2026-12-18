@@ -8,7 +8,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {ownerReceiptFile} from '../src/paths.mjs';
-import {INBOX_READ_HARD_CAP_MS,INBOX_SLOW_EMPTY_NOTICE,inboxNoticeOutcome,noticeAfterRead} from '../src/inbox.mjs';
+import {INBOX_READ_HARD_CAP_MS,INBOX_NOTICE_READ_BUDGET_MS,INBOX_SLOW_EMPTY_NOTICE,inboxNoticeOutcome,noticeAfterRead} from '../src/inbox.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
@@ -58,14 +58,16 @@ const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;ha
 // crosses the cap with nothing owned still prints the timeout notice, and a bare ETIMEDOUT before the cap
 // (a connect timeout, not the wall timer) does not.
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:0}),'timeout');
-assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:0}),'empty');
+// W2b-73: with no read origin (0) the read budget is the nearer limit, so "within budget" is just under it.
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS-1,ownedSize:0}),'empty');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS,ownedSize:0}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('connect timed out'),{code:'ETIMEDOUT'})}),'error');
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('wall timer'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late page error')}),'timeout');
 // A legacy bridge (no error object) or a thrown local-read error after the cap is a timeout too; within
 // budget the legacy outcome and the ordinary error are unchanged.
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,legacy:true}),'timeout');
-assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:1,legacy:true}),'legacy');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS-1,ownedSize:1,legacy:true}),'legacy');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late local read failed')}),'timeout');
 // A read that succeeds but ends past the cap with nothing new is not silent: the session is told the check was
 // slow and found nothing new, in the timeout notice's voice. Within the cap an empty read stays quiet, and a slow
@@ -73,7 +75,7 @@ assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:
 assert.match(INBOX_SLOW_EMPTY_NOTICE,/inbox check was slow and found nothing new.*dalan inbox/i);
 assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
 assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS+2500}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
-assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS-1}),{notice:null,items:[]});
+assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_NOTICE_READ_BUDGET_MS-1}),{notice:null,items:[]});
 const slowFound=noticeAfterRead([{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z',group:'finished_unread'}],{nowMs:INBOX_READ_HARD_CAP_MS});
 assert.match(slowFound.notice,/^Dalan: 1 finished job you have not read: req_slow_but_found/);
 assert.deepEqual(slowFound.items,[{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z'}]);

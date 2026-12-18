@@ -27,7 +27,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -692,26 +692,26 @@ async function inbox() {
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
 const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 async function inboxNotice() {
-  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
+  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'}), readOriginMs=performance.now(), readDeadlineMs=noticeReadDeadline(readOriginMs), outcome=fields=>inboxNoticeOutcome({nowMs:performance.now(),originMs:readOriginMs,...fields});
   try {
-    // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
-    // bridge without the route (null) is walked receipt by receipt.
-    const recent=await readRecentWindow(Date.now()-noticeWindowMs,INBOX_READ_HARD_CAP_MS);
-    if(recent?.timed_out||performance.now()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
+    // W2b-73: the read is timed from readOriginMs (taken above, after start-up and imports), and stops at the read budget or the
+    // whole-process ceiling, whichever comes first. Ask the bridge which requests changed in the notice window, as `inbox` does.
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs,readDeadlineMs);
+    if(recent?.timed_out||performance.now()>=readDeadlineMs) return timeoutNotice();
     const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
     for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
     // The walks above are synchronous and can cross the cap after the check before them; re-check before an
     // empty owned set can return silently past the budget.
-    const beforeRead=inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size});
+    const beforeRead=outcome({ownedSize:owned.size});
     if(beforeRead==='timeout') return timeoutNotice();
     if(beforeRead==='empty') return {notice:null,items:[]};
-    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
-    if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
+    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:readOriginMs,hardCapMs:readDeadlineMs-readOriginMs});
+    if((read.legacy||read.error)&&outcome({ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
     const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
-    // A read that ran past the cap and found nothing new says so instead of staying silent.
-    return noticeAfterRead(fresh,{nowMs:performance.now()});
-  } catch(error) { return inboxNoticeOutcome({nowMs:performance.now(),ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
+    // A read that itself ran past its budget and found nothing new says so instead of staying silent.
+    return noticeAfterRead(fresh,{nowMs:performance.now(),originMs:readOriginMs});
+  } catch(error) { return outcome({ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];

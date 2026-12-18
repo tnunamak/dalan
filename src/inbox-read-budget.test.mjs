@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {RECENT_INBOX_ID_LIMIT,ensureRecentOwnerInboxIndexes,recentOwnerRequestIds} from './w2-owner-inbox.mjs';
 import { readInboxPages, INBOX_READ_HARD_CAP_MS } from './inbox.mjs';
+// A namespace import, so a name missing before W2b-73 fails its own test rather than the whole file.
+import * as inbox from './inbox.mjs';
 
 const BUDGET = 300, CAP = 900, FIRST_LATE = 450; // 450 ms is past the 300 ms budget, like 4.5 s past 3 s
 const receipt = id => ({ id, token: 'cap-' + id });
@@ -25,6 +27,34 @@ const timed = async fn => { const t = performance.now(); const value = await fn(
 test('the hard cap is a named constant under the hook kill', () => {
   assert.equal(INBOX_READ_HARD_CAP_MS, 6000);
   assert.ok(INBOX_READ_HARD_CAP_MS < 10000);
+});
+
+// W2b-73: the session-start notice judges its read from when the read began, not from process start, which
+// includes Node start-up and imports. The whole-process ceiling (INBOX_READ_HARD_CAP_MS) still stops every path.
+test('slow start-up and a fast read: the normal outcome, not timeout or slow', () => {
+  const origin = INBOX_READ_HARD_CAP_MS - 300, now = origin + 100; // start-up took most of the ceiling; the read took 100 ms
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 0 }), 'empty');
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 2 }), 'read');
+  // A fast read whose bookkeeping ends just past the ceiling: nothing new stays quiet, since the read was not slow.
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: INBOX_READ_HARD_CAP_MS + 50, originMs: INBOX_READ_HARD_CAP_MS - 100 }), { notice: null, items: [] });
+});
+
+test('a slow read: its own time past the read budget gives the timeout and slow notices', () => {
+  const budget = inbox.INBOX_NOTICE_READ_BUDGET_MS;
+  assert.ok(Number.isInteger(budget) && budget > 0 && budget < INBOX_READ_HARD_CAP_MS, 'the read budget is a named constant inside the ceiling');
+  const origin = 200, now = origin + budget;
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 0 }), 'timeout');
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: now, originMs: origin }), { notice: inbox.INBOX_SLOW_EMPTY_NOTICE, items: [] });
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: now - 1, originMs: origin }), { notice: null, items: [] });
+});
+
+test('the whole-process ceiling still stops every path', () => {
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: INBOX_READ_HARD_CAP_MS, originMs: INBOX_READ_HARD_CAP_MS - 10, ownedSize: 0 }), 'timeout');
+  assert.equal(typeof inbox.noticeReadDeadline, 'function', 'the notice read has a deadline helper');
+  for (const origin of [0, 100, 2000, INBOX_READ_HARD_CAP_MS - 1, INBOX_READ_HARD_CAP_MS + 500])
+    assert.ok(inbox.noticeReadDeadline(origin) <= INBOX_READ_HARD_CAP_MS, `the read for origin ${origin} never runs past the ceiling`);
+  assert.equal(inbox.noticeReadDeadline(100), 100 + inbox.INBOX_NOTICE_READ_BUDGET_MS, 'a quick start gets the whole read budget');
+  assert.equal(inbox.noticeReadDeadline(2000), INBOX_READ_HARD_CAP_MS, 'a slow start is cut at the ceiling');
 });
 
 test('a first page that answers after budgetMs is still returned; the silent page is named', async () => {

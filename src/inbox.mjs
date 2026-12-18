@@ -80,18 +80,25 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
 //
 // The hard cap is under the 10 s kill of the SessionStart hook that runs `dalan inbox --notice`. That process also spends
 // time before this read: node start-up and imports (about 0.3 s, over 1 s on a loaded host) and one /owner-inbox/recent call
-// (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). The notice path therefore passes
-// originMs 0, so the cap counts from process start and the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
+// (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). For the notice it is the
+// whole-process ceiling, counted from process start, so the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
 export const INBOX_READ_HARD_CAP_MS = 6000;
-// What the session-start notice does at a decision point, on the performance.now() clock (origin: process start).
+// W2b-73: the notice's own read budget, counted from when the notice begins reading (after start-up and imports).
+export const INBOX_NOTICE_READ_BUDGET_MS = 5500;
+// When the notice's read must stop: its read budget from originMs or the whole-process ceiling, whichever comes first.
+export const noticeReadDeadline = (originMs, {readBudgetMs = INBOX_NOTICE_READ_BUDGET_MS, capMs = INBOX_READ_HARD_CAP_MS} = {}) =>
+  Math.min(capMs, originMs + readBudgetMs);
+// What the session-start notice does at a decision point, on the performance.now() clock. nowMs against capMs is the
+// whole-process ceiling (origin: process start); nowMs - originMs against readBudgetMs is the read itself (origin: the
+// notice's read start, 0 for a caller that has none). Either one exhausted is a timeout.
 // The receipt walks before the page read are synchronous and can cross the cap after an earlier check, so the
 // caller re-checks here after building its owned set: past the cap it prints the timeout notice even when
 // nothing is owned, instead of staying silent. A page error is the wall timer only when the cap is exhausted
 // or it carries the dalan.admin_timed_out mark; a bare ETIMEDOUT (a connect timeout) is an ordinary error.
 // The same check guards the legacy return and the catch-all, so a slow local walk that then throws, or a
 // legacy answer that lands past the cap, still prints the timeout notice instead of staying silent.
-export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null, legacy = false}) {
-  if (nowMs >= capMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
+export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, originMs = 0, readBudgetMs = INBOX_NOTICE_READ_BUDGET_MS, ownedSize, error = null, legacy = false}) {
+  if (nowMs >= capMs || nowMs - originMs >= readBudgetMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
   if (legacy || error) return legacy ? 'legacy' : 'error';
   return ownedSize === 0 ? 'empty' : 'read';
 }
@@ -188,13 +195,14 @@ export function claimNotices(dir,items,{now=Date.now()}={}) {
   }
   return fresh;
 }
-// The session-start notice after a read that succeeded. A read that ends past the hard cap with nothing new is not
-// silent: the session is told the check was slow and found nothing new, in the same voice as the timeout notice. Within
-// the cap an empty read stays quiet; a slow read that found jobs announces them as usual.
+// The session-start notice after a read that succeeded. A read that itself took its whole budget (nowMs - originMs, so
+// slow start-up does not count) with nothing new is not silent: the session is told the check was slow and found nothing
+// new, in the same voice as the timeout notice. Within budget an empty read stays quiet; a slow read that found jobs
+// announces them as usual.
 export const INBOX_SLOW_EMPTY_NOTICE='The inbox check was slow and found nothing new. Run `dalan inbox` to see everything.';
-export function noticeAfterRead(fresh,{nowMs,capMs=INBOX_READ_HARD_CAP_MS}={}) {
+export function noticeAfterRead(fresh,{nowMs,originMs=0,readBudgetMs=INBOX_NOTICE_READ_BUDGET_MS}={}) {
   const items=fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}));
-  if(!fresh.length&&nowMs>=capMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
+  if(!fresh.length&&nowMs-originMs>=readBudgetMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
   return {notice:formatNotice(fresh),items};
 }
 // One line for every job announced at this session start.
