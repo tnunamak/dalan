@@ -14,7 +14,7 @@ import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
 
-const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
+const MANUAL_SUFFIX = /\.(?:update-)?backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
 const isoOfStamp = s => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(9, 11)}:${s.slice(11, 13)}:${s.slice(13, 15)}Z`;
 const fail = (code, message) => Object.assign(new Error(message), { code });
@@ -40,11 +40,12 @@ export function inspectDatabase(file, { integrity = false } = {}) {
 // (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
 // never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
 // checked there, sealed to `out`, then overwritten and removed. `dalan restore` opens sealed copies with the same key.
-export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null } = {}) {
+export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null, managedUpdate = false } = {}) {
   if (!fs.existsSync(dbFile)) throw fail('no_database', `there is no bridge database at ${dbFile}; check DALAN_HOME`);
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
-  let dest = out ? path.resolve(out) : path.join(dir, `${base}.backup-${stamp}.bak`);
-  if (!out) for (let n = 1; fs.existsSync(dest); n++) dest = path.join(dir, `${base}.backup-${stamp}-${n}.bak`);
+  const prefix=managedUpdate?"update-backup":"backup";
+  let dest = out ? path.resolve(out) : path.join(dir, `${base}.${prefix}-${stamp}.bak`);
+  if (!out) for (let n = 1; fs.existsSync(dest); n++) dest = path.join(dir, `${base}.${prefix}-${stamp}-${n}.bak`);
   if (fs.existsSync(dest)) throw fail('backup_exists', `${dest} already exists; choose another --out so an earlier backup is not overwritten`);
   if (!fs.statSync(path.dirname(dest), { throwIfNoEntry: false })?.isDirectory()) throw fail('backup_failed', `the folder ${path.dirname(dest)} does not exist; create it first`);
   const source = new DatabaseSync(dbFile);
@@ -76,7 +77,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
       if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }

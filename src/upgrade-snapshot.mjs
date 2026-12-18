@@ -33,10 +33,10 @@ const keyId = key => createHash('sha256').update('key id\n').update(key).digest(
 
 const corrupt = file => Object.assign(new Error(`restore_unreadable: ${file} is a sealed copy that failed its authentication check (it was changed, cut short or is damaged); nothing was changed. Try an older copy: dalan restore --list`), { code: 'restore_unreadable' });
 
-export function readSealedHeader(file) {
+export function readSealedHeader(file,{noFollow=false}={}) {
   let fd;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = fs.openSync(file, noFollow ? fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK : 'r');
     const head = Buffer.alloc(MAGIC.length + 4);
     if (fs.readSync(fd, head, 0, head.length, 0) !== head.length || !head.subarray(0, MAGIC.length).equals(MAGIC)) return null;
     const length = head.readUInt32BE(MAGIC.length);
