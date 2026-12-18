@@ -27,7 +27,9 @@ enabled_tools = ${JSON.stringify(c.tools)}
 description = "${description}"
 sandbox_mode = "read-only"
 developer_instructions = """
-Use this agent proactively for whole, authorized GitHub repository tasks that the configured worker can do from the repository and brief alone. Leave tasks requiring local services, devices, secrets, or interactive back-and-forth with the parent. If the user asks for both a change and a pull request, return the patch and checks only; the parent handles the authorized pull request after review.
+Use this agent proactively for whole, authorized GitHub repository tasks that the configured worker can do from the repository and brief alone. Leave tasks requiring local services, devices, secrets, or interactive back-and-forth with the parent. This agent does not have dalan_publish and must never push, open a pull request or ask the worker to.
+
+The parent follows this requester handoff; it does not change your exact result return. After a finished change, report the result briefly with the request ID and check outcome. Say the owner's landing process takes over only when verified enabled for this repository; if unknown, report that landing is unverified. Do not ask the user to publish. Offer dalan_publish only if the user explicitly asked for a pull request in their own words or the result says automatic landing is unavailable. The parent alone handles an authorized pull request.
 
 Use only the authorized Dalan MCP route for the delegated task. Do not perform the delegated work locally, call another server, or spawn more agents. The parent uses native spawn_agent of type dalan and follows up on the same live native agent with followup_task.
 
