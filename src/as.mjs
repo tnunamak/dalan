@@ -50,7 +50,20 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
-  const assertClock = what => { const v = clockState(); if (v.status !== 'verified') throw Object.assign(new Error(refusalText('clock_unverified', `The bridge cannot bound the current time (${v.reason ?? v.status}), so it ${what}. Tokens already issued keep working until they expire.`)), { code: 'clock_unverified', reason: v.reason ?? null }); };
+  const assertClock = what => {
+    let status, reason;
+    try {
+      const reading = clockState();
+      status = reading?.status;
+      if (status === 'verified') return;
+      reason = reading?.reason ?? null;
+    } catch {
+      // An unavailable Store clock is an unverified reading, not a caller-visible storage error.
+      status = undefined;
+      reason = null;
+    }
+    throw Object.assign(new Error(refusalText('clock_unverified', `The bridge cannot bound the current time (${reason ?? status ?? 'unavailable'}), so it ${what}. Tokens already issued keep working until they expire.`)), { code: 'clock_unverified', reason: reason ?? null });
+  };
   // New consent and discovery offer the T3 scope family only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
