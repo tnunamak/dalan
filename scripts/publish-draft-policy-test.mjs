@@ -63,7 +63,7 @@ try {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, ledger: testLedger(), ...extra });
+  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra });
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const nothingPushed = async (promiseOrResult, label) => {
     const before = pushes(), made = drafts().length;

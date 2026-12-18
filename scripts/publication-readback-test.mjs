@@ -81,7 +81,7 @@ try {
   const reset = (target = { visibility: 'private' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ledger: testLedger(), ...extra }); };
+    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), ...extra }); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);

@@ -1621,7 +1621,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
@@ -1697,7 +1697,7 @@ test('a publication leaves FETCH_HEAD and the clone alone, and a base branch tha
   assert.notEqual(spawnSync('git', ['-C', f.clone, 'cat-file', '-e', `${f.shipBase}^{commit}`]).status, 0);
   const fetchHead = path.join(f.clone, '.git', 'FETCH_HEAD');
   fs.writeFileSync(fetchHead, 'the owner\'s own fetch\n');
-  const result = await f.publish('job-quiet-1', f.shipBase, 'main', { quietFetch: true });
+  const result = await f.publish('job-quiet-1', f.shipBase, 'main');
   assert.equal(result.published, true);
   assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'the owner\'s own fetch\n');
   // M-019: the manual path too. The base is fetched into Dalan's private repository, never into the clone, so the clone's FETCH_HEAD

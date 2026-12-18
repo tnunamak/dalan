@@ -277,7 +277,10 @@ export function w4DisclosureGate(got,{inputRepo,destinations}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
+  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, fetchBase=undefined, quietFetch=undefined}) {
+  // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
+  // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
+  if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');

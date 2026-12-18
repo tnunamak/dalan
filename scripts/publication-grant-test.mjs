@@ -77,7 +77,7 @@ try {
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
   const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, fetchBase: true, ledger: testLedger(), ...extra });
+  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, ledger: testLedger(), ...extra });
   const nothing = async (row, reason, label) => {
     const before = [pushes(), drafts()], result = await publish(row);
     assert.equal(result.published, false, label); assert.equal(result.reason, reason, label);

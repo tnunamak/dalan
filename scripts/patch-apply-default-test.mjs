@@ -555,7 +555,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
     commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
-    introduction, fetchBase: false, budget: {
+    introduction, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
         return gitReply(args, input, env, encoding);

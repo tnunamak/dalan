@@ -70,8 +70,7 @@ function fixture(root) {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row,
-    fetchBase: true, routeQualified: () => true, ...extra });
+  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeQualified: () => true, ...extra });
   return { root, bare, work, trace, base, patch, makeRow, calls, pushes, creates, publish, grantFile,
     remoteBranches: () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan').split('\n').filter(Boolean) };
 }
@@ -103,7 +102,7 @@ if (childRoot) {
   const store = new Store(path.join(childRoot, 'bridge.db'));
   const ledger = ledgerOver(store, { trace: spec.trace, before: { settle: () => process.kill(process.pid, 'SIGKILL') } });
   await materialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
-    recheck: async () => spec.row, fetchBase: true, routeQualified: () => true, ledger });
+    recheck: async () => spec.row, routeQualified: () => true, ledger });
   process.exit(0);
 }
 
@@ -1314,4 +1313,9 @@ test('R-205 --new-operation is never silently ignored: any outcome that started 
   for (const result of [{ reason: 'per_pr_approval_required' }, { reason: 'standing_only_not_covered' }, { published: true, generation: 1, branch: 'b' }, { pr_url: 'u', generation: 1 }, {}])
     assert.match(newOperationNote(true, result), /--new-operation had no effect/, JSON.stringify(result));
   assert.equal(newOperationNote(true, { published: true, generation: 2, branch: 'b' }), null, 'a separate publication took effect');
+});
+
+test('R-006 a removed base-fetch option is refused, never silently ignored', async () => {
+  for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
+    await assert.rejects(materialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
 });
