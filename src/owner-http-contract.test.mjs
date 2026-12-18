@@ -2,6 +2,33 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {ownerOperation,ownerOperations,ownerProblem,bindOwnerProblemResponse,tryWriteOwnerProblem} from './owner-http-problems.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {recentOwnedJobs} from './recent-requester-jobs.mjs';
+
+test('owner recent jobs project an open verification as checking before filtering',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE assignments(request_id,status,target_worker,created_at,payload);
+      CREATE TABLE claims(request_id,worker);
+      CREATE TABLE policy_work_orders(request_id,state,routing,worker,created_at,child_request_id,payload);
+      CREATE TABLE frozen_publication(request_id,fields);
+      CREATE TABLE delegated_result_obligations(request_id,kind,state);
+      INSERT INTO assignments VALUES('fixture-job','finished','dot','2026-01-01','{}');
+      INSERT INTO frozen_publication VALUES('fixture-job','{"base_ref":"dev"}');
+      INSERT INTO delegated_result_obligations VALUES('fixture-job','verification','open');`);
+    const item={id:'fixture-job',capability:'a'.repeat(64)};
+    const store={db,nowMs:()=>Date.parse('2026-01-02'),
+      owner:(id,proof)=>assert.deepEqual({id,capability:proof},item)};
+    const {jobs}=recentOwnedJobs(store,{items:[item],filter:'checking'});
+    assert.equal(jobs.length,1);
+    assert.equal(jobs[0].status,'checking');
+    assert.equal(jobs[0].target_branch,'dev');
+    assert.deepEqual(recentOwnedJobs(store,{items:[item],filter:'finished'}).jobs,[]);
+    db.prepare('DELETE FROM delegated_result_obligations').run();
+    assert.equal(recentOwnedJobs(store,{items:[item],filter:'finished'}).jobs[0].status,'finished');
+  } finally { db.close(); }
+});
+
 
 const api=JSON.parse(readFileSync(new URL('../docs/api/owner-v1.openapi.json',import.meta.url)));
 test('OpenAPI 3.1 operations match the versioned private socket aliases and problem media type',()=>{

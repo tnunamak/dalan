@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ownerReceiptFile } from './paths.mjs';
 import { redactSinkText } from './redaction.mjs';
+import { verificationOpen } from './w2-return-journal.mjs';
 
 export const recentJobLimit = 50;
 const receiptLimit = 80, lineProbe = 513, previewLimit = 160;
@@ -179,8 +180,9 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   const jobs=[];
   for(const {row,statement} of owned) {
     const preview=oneLine(statement.get(lineProbe,row.request_id)?.first_line);
-    if(options.filter&&![row.request_id,row.status,row.worker,row.created_at,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
-    jobs.push({...row,summary:preview,target_branch:targetOf(row,statement)});
+    const status=row.status==='finished'&&verificationOpen(store.db,row.request_id)?'checking':row.status;
+    if(options.filter&&![row.request_id,status,row.worker,row.created_at,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
+    jobs.push({...row,status,summary:preview,target_branch:targetOf(row,statement)});
     if(jobs.length===options.limit) break;
   }
   return recentResult(jobs);
