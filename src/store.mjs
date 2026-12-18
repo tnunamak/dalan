@@ -1,3 +1,4 @@
+import { REVIEW_MARK } from './review-cohort.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -268,6 +269,16 @@ function validateSubmitKey(key) {
 }
 // Admission controls (queue caps, preflights) may change; the accepted job's intent cannot.
 // Intent digests are persisted, so they hash the stored spelling of the source, objective key and task kind: a retry hashes the same before and after the rename.
+const reviewVerdicts=new Set(['approve','approved','request_changes','changes_requested','block','blocked','no_blockers']);
+function structuredReviewResult(result) {
+  // Do not infer a review from words in ordinary answers or fenced examples.
+  if(typeof result!=='string'||!result.trimStart().startsWith('{')) return false;
+  try {
+    const parsed=JSON.parse(result);
+    return parsed?.kind==='review'||(reviewVerdicts.has(parsed?.verdict)&&Array.isArray(parsed.findings)&&
+      parsed.findings.every(finding=>finding&&typeof finding==='object'&&typeof finding.severity==='string'));
+  } catch { return false; }
+}
 const storedMeta=(meta,legacy)=>({...meta,objective_key:storedObjectiveKey(meta.objective_key,legacy),task_kind:storedTaskKind(meta.task_kind,legacy),source:toStoredSource(meta.source,legacy)});
 export function submitIntentDigest(identity,delivery,environmentId,review,priority,meta,targetWorker,execution,requiredCapabilities,destinationRevision=null,legacyFixNames=true) {
   return hash(JSON.stringify(canonical({payload:identity,delivery,environmentId:environmentId??'',review:!!review,priority,meta:storedMeta(normalizeMeta(meta),legacyFixNames),targetWorker,execution,requiredCapabilities,...(destinationRevision===null?{}:{destination_revision:destinationRevision})})));
@@ -8078,7 +8089,7 @@ export class Store {
   recordConsumed(id,via,readers=[]) { return this.transaction(() => { const first=this.consumeOnce(id,via); this.receiveInTransaction(id,readers,via); return first; }); }
   // The named consumer of a job takes in its result by one of the read paths. Only a caller that speaks as the stored
   // consumer counts; a listing, a notice or another caller's read records nothing. A read-only result the consumer has taken in
-  // is accepted by rule (DD5) unless someone already decided it. A patch is never decided here: apply, merge and close decide it.
+  // is accepted by rule (DD5) unless someone already decided it. Reviews and patches are not decided here.
   receiveResult(id,readers,path) { return this.transaction(() => this.receiveInTransaction(id,readers,path)); }
   unreceiptedResults(now=Date.now()) { return unreceiptedResults(this.db,now); }
   unreceiptedByReader(now=Date.now()) { return unreceiptedByReader(this.db,now); }
@@ -8104,11 +8115,15 @@ export class Store {
     if(!readers?.length) return null;
     const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
-    // DD5: a read-only result its consumer took in is accepted by rule, but only a completed one that nothing replaced. A blocked
-    // or failed result was read to learn why, and a revised one is stale; neither is accepted by reading it.
+    // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer
+    // defaults to kept. A review still receives its read receipt, not a decision.
     if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
-      this.db.prepare('SELECT outcome FROM reports WHERE request_id=?').get(id)?.outcome==='completed')
-      this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
+      !this.db.prepare(REVIEW_MARK).get(id)) {
+      const report=this.db.prepare(`SELECT r.outcome,r.result,json_extract(a.payload,'$.execution_scope') scope
+        FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?`).get(id);
+      if(report?.outcome==='completed'&&!(report.scope==='read-only'&&structuredReviewResult(report.result)))
+        this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
+    }
     return receipt;
   }
   producesPatch(id) {
