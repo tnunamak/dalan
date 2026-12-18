@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
@@ -118,6 +119,8 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
       let state='failed',reason='',sendStarted=false,retryInMs;
       try {
         const row=store.get(item.request_id);
+        const questionRefusal=questionDeliveryRefusal(store,item);
+        if(questionRefusal) return {state:'suppressed',reason:questionRefusal,sendStarted};
         if(resolved(row,item)) {state='suppressed';reason='request resolved';}
         else {
           const body=deliveryBody(item);
@@ -136,6 +139,8 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
             else {
               const latest=await inspectThread(row.thread_id,row.environment_id);
               const final=store.get(item.request_id);
+              const finalQuestionRefusal=questionDeliveryRefusal(store,item);
+              if(finalQuestionRefusal) return {state:'suppressed',reason:finalQuestionRefusal,sendStarted};
               const finalQuietReason=quiet(final);
               if(finalQuietReason) { quietItem(item,finalQuietReason); state='pending'; }
               else if(store.paused()) { state='pending'; reason='bridge paused before send'; }
@@ -163,8 +168,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                   else { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
                 }
                 else if(STARTS_TURN.includes(item.kind)&&(claimed=w2Wake.claimThread({requestId:final.request_id,eventId:item.id,threadId:final.thread_id,
-                  // A human-only question (purpose set) is attention for the human, not a model clarification, so the clarification switch does not gate it.
-                  kind:item.kind==='blocker'&&body?.purpose?'attention':item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
+                  kind:item.kind,revision:Number.isSafeInteger(final.revision)&&final.revision>=0?final.revision:0,
                   bodyDigest:createHash('sha256').update(finalMessage).digest('hex'),submittedAt:final.created_at})).state!=='sending') {
                   state=claimed.state==='uncertain'?'uncertain':claimed.state==='pending'?'pending':'suppressed';
                   reason=claimed.state==='uncertain'?'T3 send unconfirmed':claimed.reason;

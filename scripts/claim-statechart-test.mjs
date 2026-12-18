@@ -198,3 +198,20 @@ test('assertion guards: HTTP 500, invalid token, wrong claim ID and wrong code n
   assert.throws(()=>assertDestinationRefusal(()=>{},'destination_changed'),assert.AssertionError);
   assert.throws(()=>assertDestinationRefusal(()=>{throw Object.assign(new Error('x'),{destination:{error:'connection_not_live'}});},'destination_changed'),assert.AssertionError);
 });
+
+test('finish revalidation after a fake preparation wait retains only the old committed report',async t=>{
+  const f=fixture(t), previous='req_consent_previous', current='req_consent_current';
+  const done=claimed(f,previous);
+  finish(f,done,previous);
+  const old=f.store.get(previous).report;
+  const pending=claimed(f,current);
+  const fence=(id,claim)=>f.store.assertFinishConnection(id,claim.claim_id,'owner','dot',f.a.connection_id);
+  assert.equal(fence(current,pending).claim_id,pending.claim_id);
+  await Promise.resolve();
+  f.auth.revokeGrant(f.a.grantId,'owner');
+  assertDestinationRefusal(()=>fence(current,pending),'connection_not_live');
+  assertDestinationRefusal(()=>fence(previous,done),'connection_not_live');
+  assertDestinationRefusal(()=>finish(f,pending,current),'connection_not_live');
+  assert.equal(f.store.get(current).report,null);
+  assert.deepEqual(f.store.get(previous).report,old);
+});

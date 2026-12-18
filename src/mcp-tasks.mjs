@@ -74,7 +74,10 @@ function describeJob(row, taskId, dates = []) {
   const visibleOutcome = status === 'completed' && ['blocked', 'failed'].includes(row.report?.outcome) ? row.report.outcome : row.status;
   const detail = status === 'cancelled' ? row.cancelled_reason
     : status === 'completed' ? row.report?.summary
-    : progress?.note ?? row.claim_denied?.message ?? row.target_worker;
+    // A status poll is not an input form. Only a typed ordinary clarification
+    // may supply question text through the separately filtered form path.
+    : (typeof progress?.note==='string'&&/^\s*QUESTION:/im.test(progress.note)?null:progress?.note)
+      ?? row.claim_denied?.message ?? row.target_worker;
   return {
     taskId, status, statusMessage: safeDiagnostic(`Work ${row.request_id}: ${visibleOutcome}${detail ? ` (${detail})` : ''}`, 500),
     createdAt: row.created_at, lastUpdatedAt: new Date(Math.max(...lastUpdated)).toISOString(),
@@ -149,6 +152,13 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
       if (method === 'tasks/get') {
         const row = checkRead(await readJob(requestId));
         const questions = terminal(row) ? [] : await questionsFor(row);
+        if(row.claim&&!terminal(row)) {
+          // Asking for questions is a separate read. Do not serve its earlier
+          // snapshot when the owner capability or the exact claim has since changed.
+          const current=checkRead(await readJob(requestId,{peek:true}));
+          if(current.status!==row.status||current.claim?.claim_id!==row.claim.claim_id||current.claim?.epoch!==row.claim.epoch)
+            throw new TaskError(-32000,'Work changed while checking questions. Read the task again.');
+        }
         const task = { ...complete, ...describeJob(row, params.taskId, questions.map(question => question.asked_at)) };
         if (task.status === 'completed') {
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.

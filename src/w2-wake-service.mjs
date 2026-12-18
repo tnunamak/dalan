@@ -278,7 +278,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   /** The resume destination's runner (it passes `runnerClaims`). `effectId` is the destination's [request_id, item id];
    *  `claim(ctx)` is its reserve + `sending` + attempt marker for this exact session route. Returns {state:'delivered'} only
    *  when the Store holds a verified turn_started receipt. */
-  async function deliver({harness,sessionId,prompt,effectId,kind='resume',route,revision=0,claim}) {
+  async function deliver({harness,sessionId,prompt,effectId,kind='resume',route,revision=0,claim,authorizeStart}) {
     const l=live({qualificationRequired:false});
     if(!l.ok||harness!==WAKE_HARNESS) return {state:'held',reason:`inbox_only:${l.reason??'harness'}`};
     // The single interim refusal (W2b): lifted only by the release switch, never by the live W2 parts. live() above
@@ -315,6 +315,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     return deliverContinuation({protectedWork:protectedWake(requestId)===true,store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
       expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
+      authorizeStart:()=>enabled(MASTER_ROUTE)&&(kind!=='blocker'||enabled(CLARIFY_ROUTE))&&
+        (targetWorkerOf(requestId)??'')===jobWorker&&authorizeStart?.()===true,
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};

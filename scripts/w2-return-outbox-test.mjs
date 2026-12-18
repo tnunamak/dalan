@@ -41,7 +41,7 @@ function harness(t) {
   const send=async row=>{
     const prompt=`Dalan result for request ${row.requestId}.`;
     return wake.deliver({harness:'claude',sessionId:SESSION,prompt,effectId:JSON.stringify([row.requestId,row.eventId]),kind:'resume',route,revision:0,
-      claim:ctx=>{
+      authorizeStart:()=>true,claim:ctx=>{
         store.w2Effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1});
         const r=store.w2Effects.reserve({owner:'owner',requestId:row.requestId,eventId:row.eventId,kind:'continue',route,caller:'receiver',
           bodyDigest:createHash('sha256').update(prompt).digest('hex'),cost:1,...ctx});

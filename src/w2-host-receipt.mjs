@@ -114,7 +114,7 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
  *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
  *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
-  currentStopGeneration,protectedWork=false,now,wallNow}) {
+  currentStopGeneration,protectedWork=false,authorizeStart=null,now,wallNow}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
@@ -138,6 +138,11 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
   if(sessionId!==row.session_id) return refuse('session_mismatch');
   if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return refuse('stop_generation_mismatch');
   if(currentStopGeneration!==row.stop_generation) return refuse('session_moved_on');
+  if(authorizeStart) {
+    let current=false;
+    try { current=authorizeStart()===true; } catch { /* Authority could not be read. */ }
+    if(!current) return refuse('binding_changed');
+  }
   const policy=continuationPolicyGate(db,{owner:row.owner_ref,now:wallNow});
   if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
   if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
@@ -334,7 +339,7 @@ export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=1200
  *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
  *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
 export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
-  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,authorizeStart=null,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
@@ -394,7 +399,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
         return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
           incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
           bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
-          protectedWork,now:now(),wallNow:wallNow()}))};
+          protectedWork,authorizeStart,now:now(),wallNow:wallNow()}))};
       }
       if(message.op==='receipt') {
         const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));

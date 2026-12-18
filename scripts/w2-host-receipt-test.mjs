@@ -54,11 +54,11 @@ function claimed(w,{requestId,bodyDigest,...ctx}) {
   return w.effects.markSending(r.effectKey)?{state:'sending',effectKey:r.effectKey}:{state:'refused',reason:'inbox_only:window_expired'};
 }
 
-function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan result for request req1.'}={}) {
+function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan result for request req1.',authorizeStart=null}={}) {
   const bodyDigest=sha(prompt), generation=w.binding().generation;
   return deliverContinuation({store:w.store,effects:w.effects,command:{argv:['runner'],tail:[],ownerExec:'direct',env:{}},
     installation:w.installation,expectedKey:w.keyFor(requestId),generation,bodyDigest,sessionId:SESSION,stopGeneration:stop,prompt,
-    currentStopGeneration:()=>current,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
+    currentStopGeneration:()=>current,authorizeStart,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
     claim:ctx=>claimed(w,{requestId,bodyDigest,...ctx})});
 }
 
@@ -475,4 +475,14 @@ test('a missed fetch from a wake reserved before wake off then on does not hold 
   assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now:T0+DAY+RESUME_FETCH_WINDOW_MS})),1);
   assert.equal(w.row(w.keyFor('req1')).reason,'resume_no_fetch');
   assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold,undefined,'the owner switched wake on after that wake was reserved');
+});
+
+test('scope revoked between authenticated reservation and fake host acceptance starts no turn',async t=>{
+  const w=world(t);let current=true;
+  const runner=fakeRunner(w,{before:{accept:()=>{current=false;}}});
+  const out=await deliver(w,runner,{authorizeStart:()=>current});
+  assert.equal(out.state,'held');
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
 });
