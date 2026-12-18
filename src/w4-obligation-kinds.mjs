@@ -35,6 +35,13 @@ export const W2_EFFECT_RECONCILE_WINDOW_SOURCE = 'UNCERTAIN_DELIVERY_MAX_AGE_MS'
 export const NOTICE_RECONCILE_GRACE_MS = 5 * 60_000;
 const NOTICE_ALERT_KINDS = new Set(['t3', 'watch', 'blocker', 'event']);
 const NOTICE_TERMINAL_REASON = 'delivery unknown, not proven undelivered; automatic retries ended after 30 minutes; new claims require positive reconciliation';
+// rel91: the terminal reason says what the unknown notice still holds back. Store.uncertainDeliveries counts every kind but a
+// wake 'event' and a 'break', so only those owner-facing kinds hold a new claim until reconciled; an event or break notice
+// holds nothing back, so its reason never asks for reconciliation.
+const WAKE_NOTICE_TERMINAL_REASON = 'delivery unknown, not proven undelivered; automatic retries ended after 30 minutes; a wake notice holds nothing back, so the job stays claimable';
+export function noticeTerminalReason(kind) { return kind === 'event' || kind === 'break' ? WAKE_NOTICE_TERMINAL_REASON : NOTICE_TERMINAL_REASON; }
+// A reason stored with the generic text (by this transition before rel91), read as the text for the notice's own kind.
+export function noticeReasonForKind(kind, text) { return text === NOTICE_TERMINAL_REASON ? noticeTerminalReason(kind) : text; }
 
 const proposalId = id => `scope:${id}`;
 // The attempt count, not the attempt id (unbounded text), tells a notice's separate unknown periods apart.
@@ -100,13 +107,14 @@ export function migrateObligationKinds(db) {
 // The terminal transition of one aged unknown notice: shared by Store.releaseAgedUncertain and the W4 deadline handler,
 // so both write the same state, reason and owner alert. Returns true when this call made the change.
 export function terminalizeUncertainNotice(db, row, at) {
+  const reason = noticeTerminalReason(row.kind);
   const changed = db.prepare("UPDATE notifications SET state='uncertain_terminal',terminal_at=?,terminal_reason=?,last_error=?,uncertain_reason=? WHERE id=? AND state='uncertain'")
-    .run(at, NOTICE_TERMINAL_REASON, NOTICE_TERMINAL_REASON, NOTICE_TERMINAL_REASON, row.id).changes === 1;
+    .run(at, reason, reason, reason, row.id).changes === 1;
   if (changed && NOTICE_ALERT_KINDS.has(row.kind)) {
     db.prepare('INSERT INTO uncertain_delivery_alerts(notification_id,request_id,created_at,reason) VALUES(?,?,?,?) ON CONFLICT(notification_id) DO NOTHING')
-      .run(row.id, row.request_id, at, NOTICE_TERMINAL_REASON);
+      .run(row.id, row.request_id, at, reason);
   }
-  return changed ? { id: row.id, request_id: row.request_id, at, reason: NOTICE_TERMINAL_REASON } : null;
+  return changed ? { id: row.id, request_id: row.request_id, at, reason } : null;
 }
 
 // Stores wired to this module, by their database handle, so the W2 ledger (which only holds the handle) can reserve.

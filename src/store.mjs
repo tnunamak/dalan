@@ -74,7 +74,7 @@ import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {defaultInputRepoObject} from './input-repo-default.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
 import {createReturningPoll,migrateReturningPoll,claimGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
-import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
+import {backfillObligationKindsInTransaction,migrateObligationKinds,noticeReasonForKind,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
@@ -4638,8 +4638,11 @@ export class Store {
     const breaks=this.breakIntervals(sub.worker);
     const denied=new Set(this.workers.legacy?this.deniedQueued(sub.worker).map(d=>d.request_id):[]);
     const reservedId=this.admissionReservation(sub.worker)?.request_id;
-    return this.queuedRows().filter(row=>{
-      if(!this.mayAct(sub.worker,row.request_id)||denied.has(row.request_id)||this.uncertainDeliveries(row.request_id)) return false;
+    // rel91: a re-wake names only work this worker's claim would grant now (offerRefusals, judged in the chooser's order).
+    const rows=this.queuedRows().filter(row=>this.mayAct(sub.worker,row.request_id)&&!denied.has(row.request_id)&&!this.uncertainDeliveries(row.request_id));
+    const refused=this.offerRefusals(rows.map(row=>({kind:'assignment',request_id:row.request_id})),sub.worker);
+    return rows.filter(row=>{
+      if(refused.has(row.request_id)) return false;
       const event=latest.get(row.request_id,subscriptionId);
       if(event?.state==='suppressed'&&/^HTTP 41[03]$/.test(event.last_error??'')) return false;
       // Named, ordinary jobs already have a per-job cadence and prior-delivery check at issuance and send.
@@ -4750,7 +4753,9 @@ export class Store {
       FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
       WHERE p.request_id=? ORDER BY p.id`).all(id).map(({worker,message_id,...event})=>
         message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker});
-    const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null}));
+    // rel91: a notice terminalized before its reason was kind-specific carries the generic text; show its own kind's text.
+    const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null,
+      last_error:noticeReasonForKind(n.kind,n.last_error),uncertain_reason:noticeReasonForKind(n.kind,n.uncertain_reason),terminal_reason:noticeReasonForKind(n.kind,n.terminal_reason)}));
     // The durable terminal notification (no blocker/question body) is inserted
     // with the report. Its stable ID is not an attempt ID or consumer ACK.
     const terminalNotice=report&&!this.isProtocolJob(id)?this.db.prepare(`SELECT id,state,attempts,attempt_started_at,uncertain_reason FROM notifications
@@ -5408,12 +5413,14 @@ export class Store {
     const what=row.status==='queued'?'it is queued'
       :row.status==='claimed'?'no live claim of yours holds it'
       :`it is ${row.status}`;
+    // rel91: a queued job this worker's claim would refuse now is not offered (offerRefusals); say that refusal, not "claim it".
+    const refusal=row.status==='queued'&&!charged?this.offerRefusalFor(row.request_id,worker):null;
     const note=charged
       ? `Not yours: ${what}, so do not work on it. It still uses one of your lanes until the bridge clears it (a lapsed claim is swept; a held run needs stop proof). Do not count that lane as free yet.`
       : row.status==='queued'
-        ? 'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'
+        ? refusal?this.offerRefusalNote(refusal):'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'
         : `Not yours; slot free. ${what[0].toUpperCase()+what.slice(1)} and it uses none of your lanes. Drop it from your active list and stop calling get on it.`;
-    return {holds_your_slot:false,uses_your_lane:charged,slot_note:note};
+    return {holds_your_slot:false,uses_your_lane:charged,slot_note:note,...(refusal?{claim_refusal:refusal}:{})};
   }
   workerGetHeartbeat(row,worker,subject,claimId) {
     const c=row.claim;
@@ -6265,31 +6272,43 @@ export class Store {
     // first listed job of a domain is the one claim() will grant. A finish handoff never takes the
     // reserved job or a lapsed one, so its order is computed without them.
     const handoffExcluded=handoffExclusions===null?null:a=>a.request_id===reservedId||this.handoffLapsed(a.request_id,worker);
-    const arrange=rows=>signalCount?rows:this.w1Arrange(rows,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded});
+    // rel91: with W1 live the signal count judges its rows in the chooser's order too, the order claims are granted in.
+    const arrange=rows=>signalCount&&!w1Live()?rows:this.w1Arrange(rows,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded});
     if(stream) {
-      const ready=[];
+      const taken=[];
+      let refused=new Map();
       // Rows have reservation and chooser order. Continue through
       // filtered or blocked rows, retaining at most the requested ready prefix. The chooser order is
       // produced lazily, so the visibility check (which can read a repository) runs only on the rows
       // this scan reaches, and the scan stops at the requested ready count.
       const checked=new Map();
       const check=row=>{ if(!checked.has(row.request_id))checked.set(row.request_id,visible(row)?classify(row):null); return checked.get(row.request_id); };
+      // rel91: the ready prefix (status ready_queued, batch claims) holds only rows a batch claim in this order grants
+      // (offerRefusals). A row's refusal depends only on the rows before it, so when one is refused the scan reads on and
+      // judges the longer prefix again.
+      const short=()=>taken.length-refused.size<batchReadyLimit;
       for(const candidate of this.w1ArrangeLazily(query.all(...bindings),check,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded})) {
         if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
-        ready.push(display(candidate));
-        if(ready.length===batchReadyLimit)break;
+        taken.push(display(candidate));
+        if(!short()) { refused=this.offerRefusals(taken,worker,{batch:true},blocked); if(!short())break; }
       }
-      return ready;
+      if(short())refused=this.offerRefusals(taken,worker,{batch:true},blocked);
+      return taken.filter(item=>!refused.has(item.request_id));
     }
     const assignments=arrange(query.all(...bindings).filter(visible).map(classify))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
-    if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
+    if(signalCount) {
+      // rel91: the count is of the jobs a claim would grant now (offerRefusals), not of every unblocked row.
+      const ready=assignments.filter(item=>!item.blocked).map(item=>({kind:'assignment',request_id:item.request_id}));
+      return ready.length-this.offerRefusals(ready,worker,batch?{batch:true}:{},blocked).size;
+    }
     const displayed=(assignmentsOnly?assignments:assignments.slice(0,50)).map(display);
-    if(batch) return displayed;
-    // M-492: with W1 live, offer only what the chooser grants when claimed in listing order (w1OfferRefused).
-    const offer=handoff=>{ const refused=this.w1OfferRefused(displayed,worker,{handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
+    // M-492, rel91: offer only what a claim on this route grants when claimed in listing order (offerRefusals: an unknown
+    // owner delivery on a requeued job, then the W1 chooser). The batch listing is judged on the batch route.
+    const offer=(handoff,route={})=>{ const refused=this.offerRefusals(displayed,worker,{...route,handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
+    if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
     const messages=(withMessages?this.listMessages(worker):[]).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
@@ -6305,6 +6324,45 @@ export class Store {
     }
     return [...resumes,...messages,...offer(false)].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
+  }
+  // rel91 (0.9.91 row 1): the one offer check. A queued job is offered (list_pending in every form, the batch ready prefix
+  // that status and progress report as ready_queued, the wake signal count, pickup obligations and re-wakes) only when this
+  // worker's claim would grant it now, and a worker `get` names the same refusal. Returns request_id -> refusal code for the
+  // listed queued assignments that claims made in listing order would refuse:
+  //  - 'uncertain_delivery': a requeued job (it has a claims row) with an owner-facing delivery still unknown. claim()
+  //    refuses every new epoch of an existing claim until it is reconciled (assertNoUncertainDelivery, before the W1 gate).
+  //    A wake 'event' or a 'break' notice never counts (uncertainDeliveries), so it never hides a job.
+  //  - 'allocation_order': a W1 chooser refusal (w1OfferRefused), judged on the rows not already refused, since a refused
+  //    claim grants nothing and moves no pointer.
+  // Blocked rows and resumes keep their own rules (a resume's rotation is checked by w1MayRotate).
+  offerRefusals(items,worker,route={},blocked=this.destinationBlockRecheck()) {
+    const refused=new Map();
+    const hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
+    for(const item of items) {
+      if(item.kind!=='assignment'||item.blocked||item.resume)continue;
+      if(hasClaim.get(item.request_id)&&this.uncertainDeliveries(item.request_id))refused.set(item.request_id,'uncertain_delivery');
+    }
+    for(const id of this.w1OfferRefused(items.filter(item=>!refused.has(item.request_id)),worker,route,blocked))refused.set(id,'allocation_order');
+    return refused;
+  }
+  // offerRefusals for rows read from the queue in no particular order (pickup obligations): judged in list_pending's queue
+  // order, the chooser's service order inside each fairness domain, so a W1 refusal is the one a claim in that order meets.
+  offerRefusalsInQueueOrder(rows,worker,blocked=this.destinationBlockRecheck()) {
+    if(!rows.length)return new Map();
+    const ids=new Set(rows.map(row=>row.request_id));
+    const queued=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE status='queued' ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('assignments'))}`).all().filter(a=>ids.has(a.request_id));
+    const ordered=w1Live()?this.w1Arrange(queued,{fillerOpen:true}):queued;
+    return this.offerRefusals(ordered.map(a=>({kind:'assignment',request_id:a.request_id})),worker,{},blocked);
+  }
+  // The refusal an exact-id claim of this one queued job would meet now, for the worker `get` text; null when it would be granted.
+  offerRefusalFor(id,worker) {
+    try { return this.offerRefusals([{kind:'assignment',request_id:id}],worker).get(id)??null; }
+    catch { return null; } // advisory text only: a get never fails on it, and the claim itself still decides.
+  }
+  offerRefusalNote(reason) {
+    return reason==='uncertain_delivery'
+      ? 'Not yours; slot free. It is queued, but a claim would be refused now (uncertain_delivery): an earlier owner-facing delivery for it is still unknown, and a new claim waits until the bridge reconciles it. It is not offered until then; leave it.'
+      : 'Not yours; slot free. It is queued, but a claim would be refused now (allocation_order): fair claim order grants an earlier job of its kind first. It is not offered until its turn; claim what list_pending offers instead.';
   }
   // M-492 (v3 line 210, Amendment 6 item 2): the request_ids of listed queued assignments that a claim on this route, made in
   // listing order, would have refused with a W1 chooser refusal (allocation_order, ...). The claim's own gate decides each row
@@ -8425,11 +8483,14 @@ export class Store {
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
   deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
-    return this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
       WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}${this.legacyClosedSql('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
       .filter(row=>!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker));
+    // rel91: a pickup obligation opens only for work this worker's claim would grant now (offerRefusals, in queue order).
+    const refused=this.offerRefusalsInQueueOrder(rows,worker,blocked);
+    return rows.filter(row=>!refused.has(row.request_id));
   }
   deadlineCapacity(worker) {
     return this.workerCapacityEvidence(worker,this.activeSubscriptions().filter(sub=>sub.worker===worker),this.limits,this.capacity);
