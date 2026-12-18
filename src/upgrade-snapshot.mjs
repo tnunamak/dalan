@@ -58,8 +58,13 @@ export function sealFile(plainFile, destFile, key, meta) {
   const headerHash = createHash('sha256').update(raw).digest();
   const input = fs.openSync(plainFile, 'r');
   let output;
-  try { output = fs.openSync(destFile, 'wx', 0o600); } catch (error) { fs.closeSync(input); throw error; }
-  let sealed = false;
+  try { output = fs.openSync(destFile, 'wx', 0o600); }
+  catch (error) {
+    try { fs.closeSync(input); } catch { /* preserve the open failure */ }
+    throw error;
+  }
+  let failure, failed = false;
+  const recordFailure = error => { if (!failed) { failed = true; failure = error; } };
   try {
     const before = fs.fstatSync(input), size = before.size, front = Buffer.alloc(4); front.writeUInt32BE(raw.length);
     fs.writeSync(output, Buffer.concat([MAGIC, front, raw]));
@@ -82,14 +87,23 @@ export function sealFile(plainFile, destFile, key, meta) {
     // sealed bytes may be a torn mix, so the copy is refused rather than marked final.
     const after = fs.fstatSync(input);
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs || after.ino !== before.ino) throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
+    fs.fchmodSync(output, 0o600);
     fs.fsyncSync(output);
-    sealed = true;
+  } catch (error) {
+    recordFailure(error);
   } finally {
-    fs.closeSync(input); fs.closeSync(output);
-    // A cut-short copy must not stay behind: its header reads as sealed, a retry to the same path would fail EEXIST, and a restore would fail corrupt.
-    if (!sealed) { try { fs.unlinkSync(destFile); } catch { /* already gone */ } }
+    for (const fd of [input, output]) {
+      try { fs.closeSync(fd); } catch (error) { recordFailure(error); }
+    }
+    // Once any part of sealing fails, discard the destination so retry is possible.
+    if (failed) {
+      try { fs.unlinkSync(destFile); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw new AggregateError([failure, error], `sealFile: failed and could not remove ${destFile}`, { cause: failure });
+      }
+    }
   }
-  fs.chmodSync(destFile, 0o600);
+  if (failed) throw failure;
 }
 
 // Decrypt a sealed copy to `outFile` (mode 0600, never overwritten). Returns the public header. A wrong key is `owner_key_required`;
