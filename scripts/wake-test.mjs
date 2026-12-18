@@ -8,7 +8,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Store, RECENT_NAMED_WAKES_SQL } from '../src/store.mjs';
+import { Store } from '../src/store.mjs';
 import { checkAlerts, publishAlert } from '../src/alerts.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 
@@ -402,50 +402,6 @@ try {
     s.db.close();new Store(file).db.close();
   }
   log('migration 24 backfills wake_kind (submit, owner_note, message), adds the re-wake indexes and keeps existing claims valid');
-  // per-tick cost does not grow with notification history: 100 queued items, 100k notification rows, in memory
-  {
-    const s=new Store(':memory:',{now:()=>now,capacity:6,limits});
-    s.subscribe('sub_a','http://127.0.0.1/hook',key,new Date(now+480*HOUR).toISOString());
-    const old=new Date(now-24*HOUR).toISOString();
-    for(let i=0;i<100;i++) s.submit(payload(`perf${i}`),'t','e','owner');
-    s.db.exec('BEGIN');
-    const a=s.db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at) VALUES(?,?,'h','t','e','finished',?)");
-    const n=s.db.prepare("INSERT INTO notifications(id,kind,request_id,subscription_id,body,state,created_at,attempt_started_at,wake_kind) VALUES(?,?,?,?,'{}','delivered',?,?,?)");
-    // history: half on finished items, half on the queued items themselves, nearly all on the one subscription
-    for(let i=0;i<1000;i++) a.run(`old${i}`,JSON.stringify(payload(`old${i}`)),old);
-    for(let i=0;i<100000;i++) n.run(`evt_old${i}`,i%5?'event':'t3',i%4===3?null:i%2?`perf${i%100}`:`old${i%1000}`,i%5?'sub_a':null,old,old,i%5?['submit','rewake','owner_note','message'][i%4]:null);
-    s.db.exec('COMMIT');
-    deliverAll(s);
-    // record every statement a tick and a send prepare, to check their plans below
-    const prepare=s.db.prepare.bind(s.db),statements=new Set();s.db.prepare=sql=>{statements.add(sql);return prepare(sql);};
-    const timed=fn=>{const start=performance.now();const value=fn();return {ms:performance.now()-start,value};};
-    now+=30*SEC;const notDue=[0,1,2].map(()=>timed(()=>tick(s)));
-    now+=90*SEC;const due=timed(()=>tick(s));
-    assert(notDue.every(t=>t.value===0)&&due.value===1,'perf ticks: '+JSON.stringify({notDue,due}));
-    const worst=Math.max(...notDue.map(t=>t.ms));
-    assert(worst<50&&due.ms<50,`tick too slow: not due ${worst.toFixed(1)} ms, due ${due.ms.toFixed(1)} ms`);
-    // the send-time recheck of a re-wake is bounded the same way
-    const row=s.db.prepare("SELECT id FROM notifications WHERE wake_kind='rewake' AND state='pending'").get(),send=timed(()=>s.startAttempt(row.id,null));
-    assert(send.value&&send.ms<50,`re-wake send check too slow: ${send.ms.toFixed(1)} ms`);
-    // the timing bound alone has slack: also require that no statement of a tick or a send scans notifications
-    s.db.prepare=prepare;
-    const scans=[...statements].filter(sql=>/^\s*SELECT/i.test(sql)&&/notifications/.test(sql)).map(sql=>[sql,prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail)]).filter(([,plan])=>plan.some(d=>/^SCAN notifications\b/.test(d)));
-    assert(scans.length===0,'re-wake statements scan notifications: '+JSON.stringify(scans));
-    console.log(`  timings: not-due tick ${worst.toFixed(1)} ms, due tick ${due.ms.toFixed(1)} ms, re-wake send check ${send.ms.toFixed(1)} ms (100 queued, 100k notifications)`);
-    // A named built-in callback route counts recent delivered wakes on every drain tick, which the tick above does not reach.
-    // Its plan must bound the index range by time, not walk every delivered wake of the subscription (a SEARCH on
-    // subscription_id and state alone read 100k rows, about 80 ms, twice a second on the live store).
-    const timeBounded=sql=>prepare('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail).some(d=>/^SEARCH n USING INDEX notifications_wake_time \(subscription_id=\? AND state=\? AND <expr>>\?\)/.test(d));
-    assert(timeBounded(RECENT_NAMED_WAKES_SQL),'recent named wakes walk the subscription history: '+JSON.stringify(prepare('EXPLAIN QUERY PLAN '+RECENT_NAMED_WAKES_SQL).all().map(r=>r.detail)));
-    assert(!timeBounded(RECENT_NAMED_WAKES_SQL.replace(/\n\s*AND n\.wake_kind IN \('submit','rewake','owner_note'\)/,'')),'plan check cannot tell the unbounded query apart');
-    const since=new Date(now-48*HOUR).toISOString(),recent=prepare(RECENT_NAMED_WAKES_SQL).get('sub_a',since).n;
-    const expected=prepare(`SELECT count(DISTINCT n.request_id) n FROM notifications n JOIN assignments a USING(request_id) WHERE n.subscription_id='sub_a'
-      AND n.state='delivered' AND n.wake_kind IN ('submit','rewake') AND a.status='queued' AND COALESCE(n.attempt_started_at,n.created_at)>?`).get(since).n;
-    assert(recent===expected&&recent>0,`recent named wakes count ${recent}, expected ${expected}`);
-    s.db.close();
-  }
-  log('100 queued items and 100k notification rows: due and not-due ticks and the send-time check each stay under 50 ms, and none scans notifications');
-  log('the named-route recent-wake count reads only its cadence window by index (plan bounded by time, same count)');
   log('wake test');
 } catch(error) {console.error(`FAIL ${error.stack||error}`);process.exitCode=1;}
 finally {if(ntfy)await new Promise(r=>ntfy.close(r));await rm(home,{recursive:true,force:true});}

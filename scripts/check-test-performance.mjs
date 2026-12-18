@@ -138,6 +138,14 @@ export function checkPerformance(dir = root) {
   check(Number.isInteger(policy.local_lanes) && policy.local_lanes >= 0 && policy.local_lanes < 11 &&
     Boolean(policy.local_lanes) === Boolean(policy.local.length),
   'Reserve a qualification lane for loopback and keep the configured local lanes tied to reviewed tests.');
+  for (const command of [
+    'timeout --kill-after=5s 60s node scripts/wake-resource-test.mjs --isolated-resource',
+    'timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs',
+  ]) {
+    const ordinal = segments.indexOf(command) + 1;
+    check(ordinal > 0 && segments.lastIndexOf(command) === ordinal - 1 && !reviewed.includes(ordinal),
+      `Keep ${command} in the isolated serial resource lane, never in a concurrent test lane.`);
+  }
   check(['scripts/request-log-ratio-test.mjs', 'scripts/db-read-volume-test.mjs']
     .every(file => segments.some(command => command.includes(file))),
   'Run the scaling and indexed-read performance tests during full qualification.');
