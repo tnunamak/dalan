@@ -84,7 +84,7 @@ export function patternMatches(pattern, branch) {
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
-export function judgeTarget(read, { baseline = null, principal }) {
+export function judgeTarget(read, { baseline = null, principal, requireExistingBranch = false }) {
   if (read.problem) return read.problem;
   if (read.login.toLowerCase() !== String(principal).toLowerCase()) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
@@ -95,6 +95,12 @@ export function judgeTarget(read, { baseline = null, principal }) {
   // any other missing classic answer is unavailable, never attested as unprotected.
   if (read.classic_protection !== false && read.protection_sources?.branch !== 'absent') {
     return { code: 'namespace_unavailable', detail: 'classic branch protection for the dalan/ branch namespace could not be certified' };
+  }
+  // A new draft reserve needs the branch itself: only a readable existing branch attested
+  // unprotected (classic_protection false, branch source 'false') may proceed. The recorded
+  // absent state above is for certification before branch creation, not for reserving a draft.
+  if (requireExistingBranch && !(read.classic_protection === false && read.protection_sources?.branch === 'false')) {
+    return { code: 'namespace_unavailable', detail: 'no readable existing non-protected dalan/ branch was recorded (the branch is recorded absent or its protection could not be read), so a draft cannot be reserved against it' };
   }
   // The repository is the one first read, by the forge's own IDs: a rename keeps them, a repository deleted and created again does not.
   if (baseline && (read.repo_id !== baseline.repo_id || read.owner_id !== baseline.owner_id)) {
