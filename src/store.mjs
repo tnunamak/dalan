@@ -18,7 +18,7 @@ import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
-import { redactOutput } from './redaction.mjs';
+import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight } from './pr-preflight.mjs';
@@ -73,7 +73,7 @@ import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribu
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {defaultInputRepoObject} from './input-repo-default.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
-import {createReturningPoll,migrateReturningPoll,claimGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
+import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
@@ -401,6 +401,10 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
   if(value.worker_run_cap_ms===null||typeof workerRunCapMs!=='object'||Array.isArray(workerRunCapMs)||
     Object.entries(workerRunCapMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<60000||ms>604800000))
     throw new Error('invalid worker_run_cap_ms');
+  const workerHandbackHoldMs=value.worker_handback_hold_ms??{};
+  if(value.worker_handback_hold_ms===null||typeof workerHandbackHoldMs!=='object'||Array.isArray(workerHandbackHoldMs)||
+    Object.entries(workerHandbackHoldMs).some(([worker,ms])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isSafeInteger(ms)||ms<1||ms>3_600_000))
+    throw new Error('invalid worker_handback_hold_ms');
   // A job whose claims expired this many times is ended as a terminal failure instead of being offered again. Absent: unlimited.
   const maxClaimExpiriesPerJob=value.max_claim_expiries_per_job??null;
   if(maxClaimExpiriesPerJob!==null&&(!Number.isSafeInteger(maxClaimExpiriesPerJob)||maxClaimExpiriesPerJob<1||maxClaimExpiriesPerJob>100))
@@ -514,7 +518,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`);
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -1641,7 +1645,24 @@ export class Store {
       this.db.exec(`CREATE TABLE IF NOT EXISTS voluntary_release_receipts(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
-        connection_key TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,epoch));`);
+        connection_key TEXT NOT NULL, release_kind TEXT, released_at TEXT, generation_key TEXT, hold_until TEXT,
+        checkpoint_note TEXT, PRIMARY KEY(request_id,claim_id,epoch));`);
+      for(const [column,type] of [['release_kind','TEXT'],['released_at','TEXT'],['generation_key','TEXT'],['hold_until','TEXT'],['checkpoint_note','TEXT']]) {
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name=?").get(column))
+          this.db.exec(`ALTER TABLE voluntary_release_receipts ADD COLUMN ${column} ${type}`);
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS release_receipts_at ON voluntary_release_receipts(released_at);
+        CREATE INDEX IF NOT EXISTS release_receipts_hold ON voluntary_release_receipts(worker,hold_until) WHERE hold_until IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS handback_progress (
+          request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+          claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, note TEXT
+        );
+        CREATE TRIGGER IF NOT EXISTS handback_progress_claim_ended AFTER UPDATE OF claim_id,state ON claims
+          WHEN OLD.claim_id IS NOT NEW.claim_id OR (OLD.state='active' AND NEW.state IS NOT 'active')
+          BEGIN DELETE FROM handback_progress WHERE request_id=OLD.request_id; END;
+        CREATE TRIGGER IF NOT EXISTS handback_progress_job_closed AFTER UPDATE OF status ON assignments
+          WHEN NEW.status IN ('finished','cancelled') AND OLD.status IS NOT NEW.status
+          BEGIN DELETE FROM handback_progress WHERE request_id=OLD.request_id; END;`);
       // One row per expired epoch that had no stop proof. An open row (resolved_at NULL) holds the claim and its lane.
       this.db.exec(`CREATE TABLE IF NOT EXISTS stop_unproved_holds(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -4048,17 +4069,19 @@ export class Store {
     const limits=this.limits?.workerClaimSilenceMs;
     if(!claim?.worker) return null;
     if(!limits||!Object.hasOwn(limits,claim.worker)) return null;
-    const limitMs=limits[claim.worker];
     const row=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(claim.request_id);
     if(!row||(claim.claim_id&&row.claim_id!==claim.claim_id)||row.run_timeout_ms!=null||this.handoffAwaitingStart(row)||this.isProtocolJob(row.request_id)) return null;
     if(this.callsInFlight.get(row.claim_id)>0) return null;
     if(Date.parse(row.declared_expected_end_at)>this.nowMs()) return null;
+    const configuredRunCap=this.limits?.workerRunCapMs?.[row.worker];
+    const work=Number.isFinite(configuredRunCap)?this.handbackProgress(row)||this.handbackCheckpoint(row):null;
+    const limitMs=work?Math.min(limits[row.worker],configuredRunCap):limits[row.worker];
     // A recorded resume (a legitimate held return, reviveHeldClaim) is one more baseline time, like claimed_at: it earns
     // one silence interval from the moment it was recorded. A bare poll records no resume, so it never moves the baseline,
     // and last_successful_work_at is not stamped: returning is not work. Same resumed_at query as recordListed.
     const resumed=this.db.prepare("SELECT e.at FROM lifecycle_events e WHERE e.request_id=? AND e.claim_id=? AND e.epoch=? AND e.type='claimed' AND e.reason='resume' ORDER BY e.rowid DESC LIMIT 1").get(row.request_id,row.claim_id,row.epoch);
     const consumed=this.db.prepare('SELECT max(consumed_at) at FROM job_questions WHERE request_id=? AND claim_id=? AND epoch=?').get(row.request_id,row.claim_id,row.epoch);
-    const workTimes=[row.claimed_at,resumed?.at,consumed?.at,row.last_successful_work_at,row.last_substantive_progress_at,new Date(this.startedMs).toISOString()].map(t=>Date.parse(t)).filter(Number.isFinite);
+    const workTimes=[row.claimed_at,resumed?.at,consumed?.at,row.last_successful_work_at,row.last_substantive_progress_at,work?.accepted_at,new Date(this.startedMs).toISOString()].map(t=>Date.parse(t)).filter(Number.isFinite);
     const newest=workTimes.length?Math.max(...workTimes):this.startedMs;
     const age=this.nowMs()-newest;
     // Preserve the configured limit's existing exact-deadline rule.
@@ -4194,6 +4217,9 @@ export class Store {
     const counts=new Map(this.db.prepare(`SELECT worker,count(*) n,max(resolved_at) last FROM stop_unproved_holds
       WHERE resolution='epoch_fenced_no_outside_effect' AND residual IS NOT NULL AND resolved_at>=? GROUP BY worker`).all(since).map(r=>[r.worker,r]));
     const held=new Map(this.db.prepare('SELECT worker,count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL GROUP BY worker').all().map(r=>[r.worker,r.n]));
+    const releases=new Map(this.db.prepare(`SELECT worker,release_kind,count(*) n FROM voluntary_release_receipts
+      WHERE released_at>=? AND release_kind IS NOT NULL GROUP BY worker,release_kind`).all(since)
+      .map(r=>[JSON.stringify([r.worker,r.release_kind]),r.n]));
     const allPushLanes=this.heldWorkerPushLanes({claimedOnly:true});
     return {by_worker:Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const declared=this.workerUnmediatedEffects(worker), key=typeof declared==='boolean'?String(declared):'undeclared';
@@ -4205,6 +4231,8 @@ export class Store {
       const pushLanes=[...allPushLanes.filter(lane=>lane.worker===worker),...cancelledHeld.flatMap(id=>this.heldWorkerPushLanes({requestId:id}))]
         .filter(lane=>lane.worker===worker).sort((a,b)=>a.held_at.localeCompare(b.held_at)||a.request_id.localeCompare(b.request_id));
       return [worker,{unmediated_effects:key,note:Store.UNMEDIATED_EFFECTS_TEXT[key],held_stop_unproved:held.get(worker)??0,
+        handback_with_progress_7d:releases.get(JSON.stringify([worker,'handback_with_progress']))??0,
+        handback_without_progress_7d:releases.get(JSON.stringify([worker,'handback_without_progress']))??0,
         held_worker_push_lanes:pushLanes.map(({request_id,held_at,cooling_until,past_cooling})=>({request_id,held_at,cooling_until,alert:past_cooling?'worker_push_held_lane_past_cooling':null,
           note:'the job asked for worker push and its guidance let the worker push, so the lane stays held until the host shows the run stopped or the owner retires the charge'})),
         fenced_releases_with_residual_7d:counts.get(worker)?.n??0,last_fenced_release_with_residual_at:counts.get(worker)?.last??null}];
@@ -5606,7 +5634,7 @@ export class Store {
       // costly repository check runs once per row for the whole batch, not again at each grant.
       // W1-03 (Amendment 6): this poll's reservation is at most the route's width; an unqualified route gets one seat.
       const width=this.reservationWidth(worker);
-      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width))).map(item=>item.request_id)
+      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width),commitGeneration(subject,connectionId))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
@@ -5831,9 +5859,9 @@ export class Store {
       } catch { return true; }
     };
   }
-  ordinaryBatchReady(worker,limit=50) {
+  ordinaryBatchReady(worker,limit=50,generation=undefined) {
     if(!Number.isInteger(limit)||limit<0||limit>50)throw new Error('invalid batch ready limit');
-    return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit});
+    return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit,generation});
   }
   // Shared by the pending listing and the W1 claim gate so both judge one selectable set.
   w1WithPlanMemo(memo,run) { this.w1PlanMemo=memo; try { return run(); } finally { this.w1PlanMemo=null; } }
@@ -6258,7 +6286,11 @@ export class Store {
     // W1-19: after the legacy cutover a queued legacy job gets no fresh grant in either W1 mode, so it is not offered either
     // (with the switch off nothing else filtered it: it was listed, then refused with legacy_admission_closed on every poll).
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch);
+    const holdKey=generation===undefined||w1Live()?undefined:this.handbackGenerationKey(generation);
+    const otherHandbacks=holdKey===undefined?null:new Set(this.db.prepare(`SELECT r.request_id FROM voluntary_release_receipts r
+      JOIN claims c USING(request_id,claim_id,epoch) WHERE r.worker=? AND r.hold_until>? AND c.state='abandoned'
+      AND r.generation_key IS NOT ?`).all(worker,this.stamp(),holdKey).map(r=>r.request_id));
+    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&!otherHandbacks?.has(a.request_id)&&this.w1Visible(a,worker,batch);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
@@ -6491,6 +6523,8 @@ export class Store {
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');
     this.assertLiveConnection(id,worker,connectionId);
+    if(a.status==='queued'&&this.handbackReserved(id,commitGeneration(subject,connectionId),subject))
+      throw Object.assign(new Error('handback_held: this job is briefly reserved for its prior authorized holder'),{code:'handback_held'});
     this.assertAttachmentRecipientQualified(id);
     const laneScope=old?.lane_scope??this.workers.laneScope;
     const laneKey=laneScope==='subject'?subject:worker;
@@ -6795,6 +6829,34 @@ export class Store {
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
   }
 
+  handbackProgress(claim) {
+    return this.db.prepare('SELECT note FROM handback_progress WHERE request_id=? AND claim_id=? AND epoch=?')
+      .get(claim.request_id,claim.claim_id,claim.epoch);
+  }
+  handbackCheckpoint(claim) {
+    return this.db.prepare('SELECT accepted_at FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch=? ORDER BY seq DESC LIMIT 1')
+      .get(claim.request_id,claim.worker,claim.epoch);
+  }
+  handbackGenerationKey(generation) {
+    return generation==null?null:createHash('sha256').update(generation).digest('hex');
+  }
+  handbackReserved(id,generation,subject=null) {
+    // W1's live chooser owns queue eligibility and its durable domain scan. Don't introduce a caller-specific
+    // reservation on that path without its own qualification. This fallback never reserves a physical seat.
+    if(w1Live())return false;
+    const r=this.db.prepare(`SELECT r.subject,r.generation_key FROM voluntary_release_receipts r
+      JOIN claims c USING(request_id,claim_id,epoch)
+      WHERE r.request_id=? AND c.state='abandoned' AND r.hold_until>?`).get(id,this.stamp());
+    return !!r&&(r.generation_key!==this.handbackGenerationKey(generation)||subject!==null&&r.subject!==subject);
+  }
+  handbackNote(grant) {
+    const generationKey=this.handbackGenerationKey(claimGeneration(grant));
+    if(generationKey===null)return undefined;
+    const r=this.db.prepare(`SELECT epoch,released_at,checkpoint_note FROM voluntary_release_receipts
+      WHERE request_id=? AND epoch=? AND worker=? AND subject=? AND generation_key=? AND checkpoint_note IS NOT NULL`)
+      .get(grant.request_id,grant.epoch-1,grant.worker,grant.subject,generationKey);
+    return r?{summary:r.checkpoint_note,epoch:r.epoch,accepted_at:r.released_at,evidence:'worker_progress_before_handback'}:undefined;
+  }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
   releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null}={}) {
@@ -6804,13 +6866,13 @@ export class Store {
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     return this.transaction(()=>{
-      const prior=this.db.prepare(`SELECT subject,worker,connection_key FROM voluntary_release_receipts
+      const prior=this.db.prepare(`SELECT subject,worker,connection_key,release_kind FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
       if(prior) {
         if(prior.subject!==subject||prior.worker!==worker||prior.connection_key!==connectionKey)
           throw new Error('invalid release receipt authority');
         this.assertLiveConnection(id,worker,connectionId);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(prior.release_kind?{handback:prior.release_kind}:{})};
       }
       // A pre-upgrade release can only replay while its own abandoned claim
       // still proves the original connection. Do not infer it from a successor.
@@ -6831,9 +6893,17 @@ export class Store {
         throw new Error('release requires the confined check to be stopped first');
       if(continuity?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
         .run(id,continuity,this.stamp(),worker);
+      const work=this.handbackProgress(claim);
+      const checkpoint=this.handbackCheckpoint(claim);
+      const handback=work||checkpoint?'handback_with_progress':'handback_without_progress';
+      const generationKey=this.handbackGenerationKey(claimGeneration(claim));
+      const holdUntil=handback==='handback_with_progress'&&generationKey!==null&&!w1Live()&&!this.pullQueue.row(id)?
+        iso(this.nowMs()+(this.limits.workerHandbackHoldMs?.[worker]??600_000)):null;
       this.abandonInTransaction(id,{actor,reason:'worker_released'});
-      this.db.prepare('INSERT INTO voluntary_release_receipts(request_id,claim_id,epoch,subject,worker,connection_key) VALUES(?,?,?,?,?,?)')
-        .run(id,claimId,epoch,subject,worker,connectionKey);
+      this.db.prepare(`INSERT INTO voluntary_release_receipts
+        (request_id,claim_id,epoch,subject,worker,connection_key,release_kind,released_at,generation_key,hold_until,checkpoint_note)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id,claimId,epoch,subject,worker,connectionKey,handback,this.stamp(),generationKey,holdUntil,work?.note??null);
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
       // An authenticated voluntary release ends the grant now. Keep the
@@ -6841,7 +6911,7 @@ export class Store {
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
         WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
-      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false};
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,handback};
     });
   }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
@@ -7204,7 +7274,10 @@ export class Store {
     if(!grant||status!=='claimed')return null;
     try {this.assertMutationConnection(id,grant,connectionId);}
     catch {return null;}
-    return projectWorkRecovery(this,id,grant);
+    // New note disclosure is limited to the exact granting credential, including external generations.
+    const recovery=projectWorkRecovery(this,id,grant);
+    const handback=claimGeneration(grant)===commitGeneration(subject,connectionId)?this.handbackNote(grant):undefined;
+    return handback&&recovery?{...recovery,handback_note:handback}:recovery;
   }
   progress(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,ctx=null,connectionId=null) {
     const result=this.transaction(()=>{
@@ -7275,6 +7348,14 @@ export class Store {
     this.recordClaimDenials(id,note,worker);
     this.db.prepare('UPDATE claims SET last_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
     if(changed)this.db.prepare('UPDATE claims SET last_substantive_progress_at=? WHERE request_id=? AND claim_id=? AND epoch=?').run(at,id,claim.claim_id,claim.epoch);
+    if(changed&&!blocker&&!/^\s*(?:BLOCKED:|QUESTION:)/im.test(text)) {
+      // A sensitive note can count as work without being copied into a successor's recovery context.
+      const safe=hasSecretContent(text)||hasCredentialFieldText(text)||artifactSecretRule(Buffer.from(text))||redactOutput(text)!==text
+        ?null:Store.clipBytes(text,2048);
+      this.db.prepare(`INSERT INTO handback_progress(request_id,claim_id,epoch,note) VALUES(?,?,?,?)
+        ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,epoch=excluded.epoch,note=excluded.note`)
+        .run(id,claimId,claim.epoch,safe);
+    }
     if(expectedEnd!=null&&changed) {
       const declared=Date.parse(expectedEnd);
       if(!Number.isFinite(declared)) throw new Error('expected_end must be an ISO timestamp');
