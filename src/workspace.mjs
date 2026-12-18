@@ -23,7 +23,7 @@ import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
-import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
+import { verifyCompanionBinding, prepareCompanionFile, companionReceipt, ownerCheckReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, SEALED_PATCH_MAX_BYTES, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
@@ -1976,6 +1976,7 @@ export class Workspace {
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
         if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
+        if(!named&&environment.owner_check)finishFacts.owner_check=environment.owner_check;
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
@@ -2268,7 +2269,11 @@ export class Workspace {
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
-    const saved=redactOutput(withCheckCoverage({...result,outcome:checkRunOutcome(result)},output.toString('utf8')));
+    // Full plan/mount provenance exists only when this exact check phase ran, not for an install or busy host.
+    const ownerCheck=finishFacts?.host_invoked===true&&result.phase==='check'?
+      publicOwnerCheckReceipt(finishFacts.owner_check,{base:result.evidence?.base_sha}):null;
+    const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
+    const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
     this.store.transaction(()=>{
       const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2349,17 +2354,21 @@ export class Workspace {
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
+  prepareOwnerSetup(options) { return preparePreparedEnv(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
+    // Recheck the digest before touching the base or preparing anything.
+    const frozenPlan=ownerCheckReceipt(ownerSpec,baseSha,{frozenDigest:options.planDigest});
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
     const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
     const companion=verified?companionReceipt(verified.receipt,ownerSpec,options.planDigest):null;
+    const receipt=prepared=>frozenPlan?{owner_check:ownerCheckReceipt(ownerSpec,baseSha,{frozenDigest:options.planDigest,prepared,companion:companion??undefined})}:{};
     const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
-    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion,companionMount}:{})};
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...receipt(),...(companion?{companion,companionMount}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
       if(compared==='unchanged') continue;
@@ -2372,9 +2381,10 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,companionMount,
+      companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
-    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
   }
   async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
@@ -2454,7 +2464,7 @@ export class Workspace {
   verifyCommittedMaterialization(requestId,reportId,candidate) {
     // Typed failures thrown while the environment is prepared; each has its own fix in src/forge-verification.mjs.
     const OWNER_PREPARATION_REFUSALS=new Set(['companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid',
-      'owner_verification_config_unavailable','setup_cancelled','host_busy']);
+      'owner_verification_config_unavailable','setup_cancelled','host_busy','verification_definition_changed']);
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
     const canConsumeReceipts=checkIds=>{
@@ -2542,6 +2552,7 @@ export class Workspace {
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
           if(environment.companion) facts.companion=environment.companion;
+          if(environment.owner_check)facts.owner_check=environment.owner_check;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
           const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);

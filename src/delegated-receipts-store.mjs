@@ -1,3 +1,4 @@
+import { publicOwnerCheckReceipt } from './check-companions.mjs';
 // Additive report receipts. Nothing in this module launches an external effect.
 import { decodeRequesterLocalContext } from './requester-local-context.mjs';
 import { knownPlanUnavailable, UNREADABLE_PLAN_REASON } from './delegated-frozen-requirements.mjs';
@@ -64,6 +65,12 @@ function checkFacts(db,requestId,claimId,candidate) {
     WHERE request_id=? AND claim_id=? AND diff_sha256=? AND delegated_finish_facts IS NOT NULL
     ORDER BY started_at DESC,id DESC LIMIT 1`).get(requestId,claimId,candidate.sha256);
   const facts = match ? JSON.parse(match.delegated_finish_facts) : null;
+  const ownerRun=candidate&&db.prepare(`SELECT r.id,r.evidence FROM check_runs r
+    JOIN check_jobs j ON j.id=r.id AND j.request_id=r.request_id AND j.claim_id=r.claim_id
+    WHERE r.request_id=? AND r.claim_id=? AND r.diff_sha256=? AND j.diff_sha256=? AND r.phase='check'
+      AND CASE WHEN json_valid(r.evidence) THEN json_type(r.evidence,'$.owner_check')='object' ELSE 0 END
+    ORDER BY j.started_at DESC,r.id DESC LIMIT 1`).get(requestId,claimId,candidate.sha256,candidate.sha256);
+  const ownerCheck=ownerRun?publicOwnerCheckReceipt(JSON.parse(ownerRun.evidence).owner_check):null;
   const prep = facts?.preparation, dep = facts?.environment;
   // Look at one extra launched row so the compact receipt can explicitly distinguish a truncated history.
   const launched = db.prepare(`SELECT j.id FROM check_jobs j
@@ -71,6 +78,7 @@ function checkFacts(db,requestId,claimId,candidate) {
     WHERE j.request_id=? AND (r.phase IN ('check','install') OR json_extract(j.delegated_finish_facts,'$.host_invoked')=1)
     ORDER BY j.started_at DESC,j.id DESC LIMIT ?`).all(requestId,MAX_SIDE_EFFECTS+1);
   return {
+    ...(ownerCheck?{workspace_check:{check_run_id:ownerRun.id,owner_check:ownerCheck}}:{}),
     environment:match&&digest(dep?.lock_sha256)?{check_run_id:match.id,lock_sha256:dep.lock_sha256}:'none',
     preparation:match&&['prepared','reused','failed'].includes(prep?.state)&&bytes(prep.duration_ms)
       ?{check_run_id:match.id,state:prep.state,duration_ms:prep.duration_ms}:'none',
@@ -116,6 +124,7 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
     environment:check.environment,
     plan,
     preparation:check.preparation,
+    ...(check.workspace_check?{workspace_check:check.workspace_check}:{}),
     queue:{submitted_at:assignment?.created_at??null,claimed_at:claim?.claimed_at??null,
       first_action_at:first?.at??null,finished_at:at},
     side_effects:check.side_effects,

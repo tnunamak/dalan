@@ -1,3 +1,4 @@
+import { publicOwnerCheckReceipt } from './check-companions.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { deriveResultFields } from './delegated-result-fields.mjs';
@@ -15,6 +16,7 @@ function withRunFacts(check, receipt, seal) {
     ...check,
     issuer: { kind: 'owner_host_check', plan },
     selector: { check_id: receipt.check_id, plan },
+    ...(receipt.owner_check?{owner_check:receipt.owner_check}:{}),
     result: { state: check.state, reason: check.reason, exit_code: receipt.exit_code },
     // Parsed from candidate-produced runner output: a claim by the runner, not an observed count (v3:672).
     runner_reported_test_count: receipt.test_count, runner_reported_test_count_reason: receipt.test_count_reason,
@@ -31,10 +33,6 @@ const RECEIPT_FACTS = Object.freeze({
   dependencies: value => ['none', 'owner_setup', 'base_lockfile'].includes(value),
   output_artifact_id: value => typeof value === 'string' && /^art_[A-Za-z0-9_-]{8,128}$/.test(value),
   output_sha256: sha256,
-  // The owner-approved companion a check read (check-companions.mjs companionReceipt): exactly these seven text fields.
-  companion: value => value && typeof value === 'object' && !Array.isArray(value) &&
-    JSON.stringify(Object.keys(value).sort()) === JSON.stringify(['algorithm', 'base_sha', 'digest', 'issuer', 'path', 'plan_digest', 'repo']) &&
-    Object.values(value).every(item => typeof item === 'string' && item.length <= 512),
   output_tail: value => typeof value === 'string' && value.length <= 8192
 });
 const receiptFacts = output => Object.fromEntries(Object.entries(RECEIPT_FACTS)
@@ -172,6 +170,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       ? sha256(output?.execution_input_sha256)?'host_execution_input_mismatch':'host_immutable_snapshot_unavailable'
       : null;
     const summary = parseTestSummary(output?.output);
+    const definition=Object.hasOwn(frozen.checkDigests??{},check_id)?frozen.checkDigests[check_id]:undefined;
+    const ownerCheck=sha256(definition)?publicOwnerCheckReceipt(output?.owner_check,{plan:definition,base:seal.base_sha}):null;
     // A zero exit that ran no tests is not a pass (only when the summary was read and says zero). It did not check the
     // change, and it is not a test failure either, so it is not run (v3 W5.4: separate test failures from other failures).
     const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
@@ -191,6 +191,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       started_at, finished_at,
       // A saved output artifact's digest replaces the raw one: it names bytes the owner can read.
       ...receiptFacts(output),
+      ...(ownerCheck?{owner_check:ownerCheck,...(ownerCheck.companion?{companion:ownerCheck.companion}:{})}:{}),
       state, reason
     });
   }
