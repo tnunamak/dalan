@@ -11,6 +11,7 @@ import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.m
 import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { assertSealedDrain, captureRunningWriter, takeStoppedWriterFence } from './service-writer-fence.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
@@ -246,11 +247,16 @@ function adoptInstall(receipt, home) {
   if (!repo || !exec || !path.isAbsolute(exec[2]) || path.resolve(exec[2]) !== path.join(repo, 'src/server.mjs') || !path.isAbsolute(exec[1])) fail(`service unit does not contain a supported Dalan command: ${file}`);
   return { ...receipt, repo: receipt.repo ?? repo, node: receipt.node ?? exec[1], unit_dir: receipt.unit_dir ?? path.dirname(file) };
 }
-function rewriteUnit(file, current, home) {
+function rewriteUnit(file, current, home, expectedOld) {
   if (!fs.existsSync(file)) fail(`service unit is missing: ${file}`);
   const st = fs.lstatSync(file);
   if (!st.isFile() || st.isSymbolicLink()) fail(`service unit must be a regular file: ${file}`);
   const before = fs.readFileSync(file, 'utf8');
+  if(expectedOld!==undefined&&before!==expectedOld)fail('the managed unit changed while preparing the rewrite');
+  atomic(file,rewrittenUnitText(before,current,home,file)); fs.chmodSync(file,st.mode&0o777); return before;
+}
+const fileSHA=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+function rewrittenUnitText(before,current,home,file) {
   const oldRepoWritten = before.match(/^WorkingDirectory=(.+)$/m)?.[1];
   const oldRepo = oldRepoWritten && path.isAbsolute(oldRepoWritten) ? path.resolve(oldRepoWritten) : oldRepoWritten;
   const exec = before.match(/^ExecStart=(.+)$/m)?.[1];
@@ -262,7 +268,7 @@ function rewriteUnit(file, current, home) {
   const i = lines.findIndex(l => /^ExecStart=/.test(l));
   const execLine = lines[i].slice('ExecStart='.length), nodeBin = execLine.slice(0, execLine.indexOf(' '));
   lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --quiet`);
-  atomic(file, lines.join('\n')); fs.chmodSync(file, st.mode & 0o777); return before;
+  return lines.join('\n');
 }
 // At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
 // from the unit this update wrote plus any auto-update unit that is exactly what this release would generate.
@@ -374,7 +380,7 @@ function refuseRollbackPastNewRows(home, tx) {
   const cannotVerify = () => Object.assign(new Error('rollback_unverified: the live database could not be read. Its history is unknown, so the update was not rolled back.'), { code: 'rollback_unverified' });
   let stat;
   try { stat = fs.lstatSync(live); } catch (error) {
-    if (error.code === 'ENOENT') return;
+    if (error.code === 'ENOENT'&&!fs.existsSync(saved)) return;
     throw cannotVerify();
   }
   if (!stat.isFile()) throw cannotVerify();
@@ -462,23 +468,30 @@ function keepForward(home, tx, refusal, state = '') {
   return refusal;
 }
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
-function restoreFiles(home, tx) {
-  validateSnapshot(tx);
-  refuseRollbackPastNewRows(home, tx);
-  const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
-  refuseWitnessAtReplacedRoot(home, witness);
-  select(home, tx.oldRepo);
-  if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
-  // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
-  // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
-  // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
-  // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
-  const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
-  if (keep && !leftover) fs.renameSync(witness, parked);
-  try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
-  finally {
-    if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
-  }
+function restoreFiles(home, tx, writerObservations) {
+  const writer=takeStoppedWriterFence(home,{...writerObservations,receipt:tx.oldReceipt});
+  try {
+    validateSnapshot(tx);
+    refuseRollbackPastNewRows(home, tx);
+    const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
+    refuseWitnessAtReplacedRoot(home, witness);
+    if(tx.unitFile&&fs.readFileSync(tx.unitFile,'utf8')!==tx.oldUnit&&
+        (!tx.switchedUnitSha256||fileSHA(tx.unitFile)!==tx.switchedUnitSha256)) fail('the managed unit changed during rollback; no service files were replaced');
+    writer.check();
+    atomic(path.join(home, 'update-transaction.json'),JSON.stringify({...tx,fence_release:tx.oldVersion}));
+    select(home, tx.oldRepo);
+    if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
+    // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
+    // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
+    // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
+    // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
+    const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
+    if (keep && !leftover) fs.renameSync(witness, parked);
+    try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
+    finally {
+      if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
+    }
+  } finally { writer.release(); }
 }
 function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
@@ -527,7 +540,7 @@ function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, r
     store: { database_restored: databaseRestored === null ? null : !!databaseRestored, ...(databaseRestored === null ? { database_restore_note: restoreNote ?? 'the restore began and did not finish; the state of the database is unknown' } : {}), drain: drain ?? null },
   };
 }
-async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
+async function recover(home, control, probe, healthTimeoutMs, outcome = {}, writerObservations) {
   const journal = readJournal(home);
   if (!journal) return;
   const { tx } = journal, oldReceipt = tx.oldReceipt;
@@ -554,8 +567,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
       return forward.message;
     }
     // The old release is about to serve again: the fence must name it before it starts.
-    atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    try { restoreFiles(home, tx); }
+    try { restoreFiles(home, tx, writerObservations); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
       throw error;
@@ -627,7 +639,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'old_writer_unverified', 'update_drain_unverified']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -637,7 +649,7 @@ async function probeLive(probe, home, receipt) {
   }
 }
 // A refused rollback that closed the update as a forward repair, by the reason it was refused: newer data, or a live database that could not be read.
-const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root']);
+const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root', 'old_writer_unverified']);
 const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
@@ -703,7 +715,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const crashRecovery = {};
   try {
     removeStaleRehearsals(home);
-    recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
+    recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery, seams.writerObservations);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
     const receipt = adoptInstall(storedReceipt, home);
@@ -768,37 +780,54 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
+    if(verifyManagedEntries(receipt).status!=='ok')throw Object.assign(new Error('Managed unit identity has not been verified. No service drain or switch was started.'),{code:'old_writer_unverified'});
+    let oldWriter;
+    try { oldWriter=captureRunningWriter(home,{...seams.writerObservations,receipt}); }
+    catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
     const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
-    let stopRequested=false, drain, carried;
+    let stopRequested=false, drain, carried, stoppedProof;
     try {
-      // Older bridges still use the complete process stop as their snapshot barrier.
+      // New cutover authority requires the positive sealed-drain receipt, not merely a stop.
       if(liveAgain.restart_drain===true) {
         phase='drain';
         drain = await sealRestart(home) ?? undefined;
+        assertSealedDrain(drain);
         phase='switch';
-      }
+      } else assertSealedDrain(null);
+      if(captureRunningWriter(home,{...seams.writerObservations,receipt}).incarnation!==oldWriter.incarnation)
+        throw Object.assign(new Error('The Store writer changed during the drain. No service switch was authorized.'),{code:'old_writer_unverified'});
+      if(verifyManagedEntries(receipt).status!=='ok'||(unitFile&&fs.readFileSync(unitFile,'utf8')!==tx.oldUnit))fail('the managed service unit changed during drain; no service switch was authorized');
       stopRequested=true;
       await control(receipt, 'stop');
-      if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
-      // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
-      try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
-      const snapshotStarted = now();
-      snapshot(home, txDir);
-      if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
-      // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
-      const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
-      if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
-      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
-      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
-      select(home, candidate);
-      if (unitFile) rewriteUnit(unitFile, current, home);
+      const writer=takeStoppedWriterFence(home,{...seams.writerObservations,receipt,expected:oldWriter});
+      try {
+        if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while stopping; update cancelled');
+        // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
+        try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
+        const snapshotStarted = now();
+        snapshot(home, txDir);
+        if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
+        // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
+        const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
+        if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
+        writer.check();
+        stoppedProof=writer.evidence;
+        if(verifyManagedEntries(receipt).status!=='ok'||(unitFile&&fs.readFileSync(unitFile,'utf8')!==tx.oldUnit))fail('the managed service unit changed before switch');
+        if(unitFile)tx.switchedUnitSha256=createHash('sha256').update(rewrittenUnitText(tx.oldUnit,current,home,unitFile)).digest('hex');
+        tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+        atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
+        select(home, candidate);
+        if (unitFile) rewriteUnit(unitFile, current, home, tx.oldUnit);
+      } finally { writer.release(); }
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthWindow);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
+      const promotedWriter=captureRunningWriter(home,{...seams.writerObservations,receipt});
+      if(promotedWriter.incarnation===oldWriter.incarnation)throw Object.assign(new Error('The selected release has not shown a new Store writer.'),{code:'old_writer_unverified'});
       const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
       phase = 'commit';
@@ -825,7 +854,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', writer_stop: stoppedProof, previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -861,10 +890,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
           }
         }
         // The old release is about to serve again: the fence must name it before it starts.
-        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
-          try { restoreFiles(home, tx); }
+          try { restoreFiles(home, tx, seams.writerObservations); }
           catch (restoreError) {
             // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
             // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
@@ -898,6 +926,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     }
     return result;
   } catch (error) {
+    if(NOT_STARTED.has(error.code)&&!error.updateOutcome)Object.assign(error,{updateOutcome:error.code,detail:error.message});
     result = failedUpdate(error, phase);
     if (attempted && UPDATE_FAILURES.has(result.outcome)) {
       try { atomic(failedFile(home), JSON.stringify({ version: attempted.version, integrity: attempted.dist.integrity, outcome: result.outcome, timestamp: new Date().toISOString() })); } catch { /* best effort */ }
@@ -919,7 +948,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'old_writer_unverified', 'update_drain_unverified', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.

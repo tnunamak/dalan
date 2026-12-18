@@ -22,6 +22,7 @@ import { readRouteSetting } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
+import { takeStoppedWriterFence } from './service-writer-fence.mjs';
 import { autoUpdateUnits, previousAutoUpdateFiles, setAutoUpdate } from './service-auto-update.mjs';
 import { installTrust, trustLines, SAME_UID_PLAN_LINE } from './service-trust.mjs';
 import { setSteward } from './service-steward.mjs';
@@ -297,7 +298,7 @@ function validateWorkspaceRuntime(home) {
 
 // What may sit at the top of a service home. `update-backup.kept-*` is what a refused rollback leaves (src/service-update.mjs `keepForward`): the saved copy
 // of the data from before the update. It is Dalan's own, so a reinstall over the home must not refuse it.
-const SERVICE_HOME_ENTRIES = ['.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
+const SERVICE_HOME_ENTRIES = ['.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal', '.service-writer.json', '.service-writer-lock.sqlite', '.service-writer-lock.sqlite-journal'];
 export const isServiceHomeEntry = name => SERVICE_HOME_ENTRIES.includes(name) || /^update-backup\.kept-[0-9TZ]+-[0-9]+$/.test(name);
 function checkHomeScope(home, configDir, o, workers) {
   if (!fs.existsSync(home)) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
@@ -665,11 +666,17 @@ async function installServiceLocked(o, seams) {
     } else writeUnitPreview(unitDir, files);
     return { schema_version: 1, home: o.home, unit: mac ? labels.service : `${name}.service`, units: Object.keys(files), target: o.target.value, started: false, route: null, port_checked: false };
   }
+  const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true);
+  const affectsExistingWriter=!!previous&&(needsEnrollmentRestart||Object.keys(replaceableUnits).length>0);
+  const requireStoppedEnrollment=()=>{
+    return affectsExistingWriter?takeStoppedWriterFence(o.home,{...seams.writerObservations,receipt:previous}):null;
+  };
+  // A legacy receipt and matching bytes do not prove the old writer has stopped.
+  requireStoppedEnrollment()?.release();
   if (o.useGozar) {
     gozar = seams.gozar ?? await resolveGozar({ env, home: previous?.gozar_home ?? pending?.home ?? gozarHome, custody: previous?.route_custody });
     assertGozarStatePath({ ...env, GOZAR_HOME: previous?.gozar_home ?? pending?.home ?? gozarHome });
   }
-  const needsEnrollmentRestart = replaceLegacyUnit || !!previous && (!previous.repo || previous.enrollment_pending === true);
   const spawn = seams.spawn ?? spawnSync;
   const warnings = [];
   if (!mac) {
@@ -751,11 +758,16 @@ async function installServiceLocked(o, seams) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
     requireRecordedPlan = requireRecordedHome = true;
   }
-  if (replaceLegacyUnit) {
-    const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
-    writeAtomic(file, files[`${name}.service`]);
-    fs.chmodSync(file, mode);
-  }
+  const enrollmentWriter=requireStoppedEnrollment();
+  try {
+    enrollmentWriter?.check();
+    if (replaceLegacyUnit) {
+      const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
+      writeAtomic(file, files[`${name}.service`]);
+      fs.chmodSync(file, mode);
+    }
+    if(!mac)writeUnits(unitDir,files,replaceableUnits);
+  } finally { enrollmentWriter?.release(); }
   if (mac) {
     fs.mkdirSync(path.join(o.home, 'logs'), { recursive: true, mode: 0o700 });
     const plistFile = path.join(unitDir, `${labels.service}.plist`);
@@ -766,7 +778,6 @@ async function installServiceLocked(o, seams) {
     const { kicked, detail } = loadAgent({ label: labels.service, plistFile, knownAbsent: changed }, seams.launchd);
     if (!kicked) fail(`launchctl kickstart ${labels.service} failed: ${detail}`);
   } else {
-    writeUnits(unitDir, files, replaceableUnits);
     runCommand('systemctl', ['--user', 'daemon-reload'], { env, spawn });
     runCommand('systemctl', ['--user', 'enable', '--now', ...enable], { env, spawn });
     if (needsEnrollmentRestart) runCommand('systemctl', ['--user', 'restart', `${name}.service`], { env, spawn });

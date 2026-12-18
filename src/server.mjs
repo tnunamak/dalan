@@ -16,6 +16,7 @@ import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mj
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+import { startManagedWriter } from './service-writer-fence.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
@@ -204,7 +205,8 @@ const homeOwnerLock=(()=>{
   try { return acquirePrivateLock(path.join(dataDir,'home-owner.sqlite'),`another Dalan service already owns this home (${dataDir}); a home has one owner. Stop that service, or give this one its own home`); }
   catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 })();
-process.on('exit',()=>{try{homeOwnerLock();}catch{}});
+const managedWriter=(()=>{try{return startManagedWriter(home);}catch(error){console.error(`dalan: startup: ${error.message}`);process.exit(1);}})();
+process.on('exit',()=>{try{homeOwnerLock();}catch{} try{managedWriter?.();}catch{}});
 const envPath = path.join(configDir, 'env');
 if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
 fs.chmodSync(envPath, 0o600);

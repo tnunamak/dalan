@@ -13,6 +13,7 @@ import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGenerat
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
+import { takeStoppedWriterFence } from './service-writer-fence.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -196,7 +197,7 @@ const liveState = dbFile => { try { return historyState(dbFile); } catch { retur
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
+export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), bridgeHome = null, writerObservations } = {}) {
   const file = path.resolve(source);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw fail('restore_no_file', `${file} is not a file; run \`dalan restore --list\` to see the copies`);
   if (fs.existsSync(dbFile) && fs.realpathSync(file) === fs.realpathSync(dbFile)) throw fail('restore_is_live', 'that file is the live database; choose a backup copy');
@@ -225,15 +226,17 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       return plan;
     }
     if (isRunning()) throw fail('restore_service_running', `the Dalan service for this home is running, and it must be stopped before its database is replaced. ${stopHelp} Then run this command again.`);
-    const fence = takeFence(dbFile, fenceWaitMs);
+    const writer=bridgeHome===null?null:takeStoppedWriterFence(bridgeHome,{...writerObservations,dbFile});
+    let fence;
     try {
+      fence=takeFence(dbFile,fenceWaitMs);
       // The decision and the swap happen under the fence, so no row can be committed between them.
       const seen = verdict(liveState(dbFile));
       if (!seen.ok) throw seen.error;
       plan.witness = { ok: true, generation: seen.generation, at: seen.at };
       // The standalone restore check cannot verify the witness, so its own report stays archive-only
       // (v3 Slice 3 MissingOrStaleWitnessIsArchiveOnly); this in-place restore did verify it.
-      plan.restore_qualification = { status: 'verified_in_place', witness_generation: seen.generation, witness_at: seen.at };
+      plan.restore_qualification = { status: 'verified_in_place', witness_generation: seen.generation, witness_at: seen.at, ...(writer?{writer_stop:writer.evidence}:{}) };
       // The copy keeps the live sequence high-water and gets a new Store incarnation before it is checked and swapped in (v3 W4.2).
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
@@ -254,6 +257,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
         plan.restore_check = { ok: true, output: reportOutput };
         fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
       }
+      writer?.check();
       let aside = path.join(dir, `${base}.replaced-${stamp}`);
       for (let n = 1; fs.existsSync(aside); n++) aside = path.join(dir, `${base}.replaced-${stamp}-${n}`);
       const moved = [];
@@ -269,7 +273,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       plan.applied = true;
       plan.moved_aside = moved.length ? aside : null;
       plan.start_help = startHelp;
-    } finally { fence.release(); }
+    } finally { try { fence?.release(); } finally { writer?.release(); } }
     return plan;
   } finally { stage.discard(); }
 }
