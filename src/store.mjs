@@ -5605,7 +5605,8 @@ export class Store {
       // W1.1: the plan's visibility answers are reused by this batch's own chooser checks below, so a
       // costly repository check runs once per row for the whole batch, not again at each grant.
       // W1-03 (Amendment 6): this poll's reservation is at most the route's width; an unqualified route gets one seat.
-      const width=this.reservationWidth(worker);
+      const route_reservation=this.routeReservation(worker,subject,connectionId);
+      const width=route_reservation.width;
       const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
@@ -5623,7 +5624,7 @@ export class Store {
       // Keep format 2 slot keys on rollback. Older readers see replay-only
       // even if the new plan sealed zero grants.
       const queue_entries=ids.map(id=>this.batchQueueEntry(id));
-      const fresh={parameters,ids,queue_entries,format:2,granted:true,settlement:{sealed:false,slots}};
+      const fresh={parameters,ids,queue_entries,...(w1Live()?{route_reservation}:{}),format:2,granted:true,settlement:{sealed:false,slots}};
       this.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(fresh));
       reserveBatchSlotsInTransaction(this,digest,slots); // W4: all planned slots or none (w4-batch-slot.mjs)
       return {plan:fresh,retry:false,runCap:this.acquireWorkerRunCap(worker,subject,acquisitionId)};
@@ -5638,6 +5639,11 @@ export class Store {
     } else {
       const settle=Promise.resolve().then(async()=>{
         const refused=new Map();
+        const recordConnectionRevocation=error=>{
+          if(!plan.route_reservation||error?.destination?.error!=='connection_not_live')return;
+          for(const slot of this.batchPlan(key).settlement.slots)
+            if(slot.status==='pending')refused.set(slot.slot,'connection_not_live');
+        };
         try {
           for(const [slot,id] of plan.ids.entries()) {
             const livePlan=this.batchPlan(key);
@@ -5648,6 +5654,7 @@ export class Store {
             this.assertLiveConnection(id,worker,connectionId);
             const preparationRefusal=this.paused()?'admission_paused':
               this.workerRunCapEnded(runCap)?'run_cap_ended':
+              !this.routeReservationAllows(livePlan.route_reservation,slot,worker,subject,connectionId)?'route_width_changed':
               !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
               this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
               this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':
@@ -5667,7 +5674,8 @@ export class Store {
                 continue;
               }
             } catch(error) {
-              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
+              recordConnectionRevocation(error);
+              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','route_width_changed'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
               if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
@@ -5677,7 +5685,8 @@ export class Store {
             if(this.batchPlan(key).settlement.slots[slot]?.status!=='pending') break;
             if(!refused.has(slot))refused.set(slot,'claim_refused');
           }
-        } finally {this.sealBatchPlan(key,refused);}
+        } catch(error) {recordConnectionRevocation(error);throw error;}
+        finally {this.sealBatchPlan(key,refused);}
       });
       this.batchSettlements.set(key,settle);
       try {await settle;}
@@ -5717,7 +5726,8 @@ export class Store {
     });
     if(!settled.settlement&&!claims.length) throw new Error('acquisition_id was already used for a batch whose claims have all ended; call claim again with a fresh acquisition_id');
     return {claims,retry,...(settled.settlement?{acquisition_receipt:{
-      acquisition_id:acquisitionId,slots:settled.settlement.slots
+      acquisition_id:acquisitionId,slots:settled.settlement.slots,
+      ...(settled.route_reservation?{route_width:this.routeReservationView(settled.route_reservation)}:{})
     }}:{})};
   }
 
@@ -5767,7 +5777,7 @@ export class Store {
       JSON.stringify(expected)===JSON.stringify(this.batchQueueEntry(id));
   }
 
-  assertBatchQueueEntry(id,acquisitionId) {
+  assertBatchQueueEntry(id,acquisitionId,worker,subject,connectionId) {
     if(!this.db.isTransaction)throw new Error('batch queue entry check requires a caller-owned transaction');
     const match=typeof acquisitionId==='string'&&/^batch_([a-f0-9]{64})_([0-7])$/.exec(acquisitionId);
     if(!match)return;
@@ -5776,6 +5786,7 @@ export class Store {
     const slot=Number(match[2]), pending=plan.settlement?.slots[slot];
     if(plan.settlement?.sealed||pending?.status!=='pending'||pending.request_id!==id)
       throw new Error('batch slot is no longer open');
+    this.assertRouteReservation(plan.route_reservation,slot,worker,subject,connectionId);
     if(!this.matchesBatchQueueEntry(plan,slot,id))
       throw Object.assign(new Error('queue_entry_changed: a fresh batch is required for this queue entry'),{code:'queue_entry_changed'});
   }
@@ -6447,14 +6458,16 @@ export class Store {
     } catch(error) { throw this.destinationConfigurationError(id,error); }
     if(digest!==approval.snapshot.connections_digest)throw refuse('Claim retry refused: the approved connection set changed.');
   }
-  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
+  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null,handoffReservation=null) {
     const requestedLeaseMs=arguments[7]??null;
     const claim=this.destinationOutcome(this.w1Contended(id,()=>this.transaction(()=>{
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
-        this.assertBatchQueueEntry(id,acquisitionId);
+        this.assertBatchQueueEntry(id,acquisitionId,worker,subject,connectionId);
       }
+      if(handoffReservation&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId))
+        this.assertRouteReservation(handoffReservation.ticket,handoffReservation.slot,worker,subject,connectionId);
       this.assertPoolCapacity(id,worker,subject,capacity);
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
       return this.isProtocolJob(id)
@@ -6978,11 +6991,39 @@ export class Store {
       // M-398: every open stop_unproved hold stays charged, even once the fence would release the epoch.
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id));
   }
-  // W1-03 (Amendment 6): fresh seats one poll may reserve for this worker's route.
-  // A fixture's qualified width wins; otherwise the owner's route-width record, otherwise width 1.
-  reservationWidth(worker) {
-    if(!w1Live())return Infinity;
-    return this.w1QualifiedReservationWidth!==null?w1ReservationWidth(worker,this.w1QualifiedReservationWidth):routeWidth(this,worker).width;
+  // W1-03: a worker-wide owner record is not a reservation for every caller.
+  // Extra seats bind to the live, authenticated connection generation. If
+  // the transport actually identified an executor session, bind that too.
+  // Modern stateless calls never invent an executor session.
+  routeReservation(worker,subject,connectionId) {
+    if(!w1Live())return {width:Infinity,source:'disabled'};
+    if(this.w1QualifiedReservationWidth!==null) return {width:w1ReservationWidth(worker,this.w1QualifiedReservationWidth),source:'fixture'};
+    const {width,generation,source}=routeWidth(this,worker);
+    if(!connectionId)return {width:1,generation,source:width>1?'unqualified_connection':'default'};
+    const transport=currentTransportSession();
+    if(transport&&!this.db.prepare(`SELECT 1 FROM transport_sessions WHERE session_id=? AND worker=? AND subject=?
+      AND connection_id=? AND ended_at IS NULL`).get(transport,worker,subject,connectionId)) return {width:1,generation,source:'unqualified_session'};
+    try { this.assertLiveConnection(null,worker,connectionId); }
+    catch { return {width:1,generation,source:'unqualified_connection'}; }
+    const binding=createHash('sha256').update(JSON.stringify([worker,subject,connectionId,transport,grantedCredentialGeneration(connectionId)])).digest('hex');
+    return {width,generation,source,binding,transport_observed:transport!==null};
+  }
+  routeReservationView(ticket) {
+    return {width:ticket.width,source:ticket.source,...(ticket.generation===undefined?{}:{generation:ticket.generation}),...(ticket.binding?{binding:'live_connection',transport_session:ticket.transport_observed?'observed':'unknown'}:{})};
+  }
+  reservationWidth(worker,subject,connectionId) {
+    return this.routeReservation(worker,subject,connectionId).width;
+  }
+  routeReservationAllows(ticket,slot,worker,subject,connectionId) {
+    if(!w1Live())return true;
+    if(slot===0)return !ticket?.binding||ticket.binding===this.routeReservation(worker,subject,connectionId).binding;
+    if(!ticket||!Number.isInteger(slot)||slot<0||slot>=ticket.width)return false;
+    const current=this.routeReservation(worker,subject,connectionId);
+    return slot<current.width&&ticket.source===current.source&&ticket.generation===current.generation&&ticket.binding===current.binding;
+  }
+  assertRouteReservation(ticket,slot,worker,subject,connectionId) {
+    if(!this.routeReservationAllows(ticket,slot,worker,subject,connectionId))
+      throw Object.assign(new Error('route_width_changed: no extra seat was reserved for this live session at the current width generation; poll again'),{code:'route_width_changed'});
   }
   routeWidths() { return routeWidthsView(this); }
   setRouteWidth(worker,width,options) { return this.withPoolWitness(()=>setRouteWidth(this,worker,width,options)); }

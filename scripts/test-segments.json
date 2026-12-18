@@ -637,6 +637,7 @@
   "node --test scripts/w4-restore.test.mjs",
   "node --test scripts/w4-gates.test.mjs",
   "node --test scripts/w4-batch-slot.test.mjs",
+  "node --test scripts/w1-route-reservation.test.mjs",
   "node --test scripts/w4-clock.test.mjs",
   "node --test scripts/w4-obligation-kinds.test.mjs",
   "node --test scripts/w4-http-routes.test.mjs",
