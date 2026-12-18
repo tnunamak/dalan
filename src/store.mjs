@@ -7656,7 +7656,9 @@ export class Store {
     const bridge=box.reason==='verified'?`Bridge side: ${box.host_sandboxes} host sandbox check${box.host_sandboxes===1?'':'s'} stopped and verified.`
       :box.reason==='no_host_sandbox_ran'?'Bridge side: no host sandbox ran for this job, so there was nothing to stop here.'
       :`Bridge side: ${box.unverified.length} host sandbox check${box.unverified.length===1?'':'s'} not verified stopped.`;
-    return `Withdrawn: the job no longer has authority. ${bridge} Not stopped: the worker's own compute. A hosted agent may keep thinking until its next call; that call is refused, and anything it sends is kept only as audit evidence.`;
+    const held=this.db.prepare('SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND resolved_at IS NULL LIMIT 1').get(id);
+    const capacity=held?' The lane remains charged while the stop is unverified.':'';
+    return `Withdrawn: the job no longer has authority. ${bridge} Not stopped: the worker's own compute. A hosted agent may keep thinking until its next call; that call is refused. Only a bounded report from the still-authorized original holder can be kept as audit evidence, not a result.${capacity}`;
   }
   // Cancel only while the row is still queued, in one transaction, so a claim cannot slip in between a check and the cancel.
   // Returns the resulting state either way: cancelled:true when this call cancelled it, false when it was already claimed,
