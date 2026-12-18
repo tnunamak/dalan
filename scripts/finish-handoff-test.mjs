@@ -542,6 +542,25 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   } finally { store.db.close(); }
 }
 
+// W1: a row this finish already tried (handoff exclusion) but did not lapse is still a selectable older head, so the handoff
+// offers nothing behind it, as a claim past it would be refused. Once the row lapses, it is outside the handoff's order and
+// the fresh tail is offered. This pins the excluded-mix case that the lapsed-only fixture above no longer covers.
+if (w1Live()) {
+  const now = Date.parse('2026-11-27T00:00:00.000Z');
+  const store = new Store(':memory:', { now: () => now });
+  try {
+    const head = 'req_excluded_head', tail = 'req_excluded_tail', lapsed = new Set();
+    store.submit(assignment(head), { mode: 'none' }, null, 'owner');
+    store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
+    store.handoffLapsed = id => lapsed.has(id);
+    const behind = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: new Set([head]) });
+    assert.equal(behind.next_queued?.[0]?.request_id, undefined, 'an excluded but selectable head hides the tail under W1');
+    lapsed.add(head);
+    const after = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: new Set([head]) });
+    assert.equal(after.next_queued?.[0]?.request_id, tail, 'a lapsed head is outside the handoff order, so the tail is offered');
+  } finally { store.db.close(); }
+}
+
 // An expired normal claim can be reattached by the handoff. Real Store and clock;
 // do not sweep the expired grant into an ordinary queued assignment.
 {
@@ -603,10 +622,10 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({ wait_ms: 45000 }), { waitMs: 45000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, declaredMaxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, declaredMaxJobs: 8, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000 });
+  assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000, declaredIdleLeaseMs: 60000 });
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000 });
+  assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000, declaredIdleLeaseMs: 1000 });
   assert.deepEqual(parse({ lease: 'idle' }), parse({}));
   assert.deepEqual(parse({ lease: 'working' }), { waitMs: 20000, maxJobs: 1, lease: 'working' });
   assert.throws(() => parse({lease:'working',idle_lease_ms:1000}), /idle_lease_ms cannot be used/);
