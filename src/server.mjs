@@ -94,7 +94,7 @@ import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
-import { preflightPR } from './pr-preflight.mjs';
+import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
@@ -4490,6 +4490,11 @@ if(workspace) {
   Promise.all([adminListening,publicListening]).then(()=>{setTimeout(cleanup,1000).unref();setInterval(cleanup,3600000).unref();});
 }
 setInterval(()=>{if(!sealing()&&t3PostHandler.hasHeld())void trackRestartEffect(()=>t3PostHandler.flushDue()).catch(()=>{});},60000).unref();
+const watchQueuedPrReviews=createQueuedPrReviewWatch(store,{
+  now:()=>store.nowMs(),canCheck:()=>!sealing()&&!store.paused(),onWithdraw:notifyStalePrCancellation
+});
+setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_review_watch_failed',reason:error.message})),
+  QUEUED_PR_REVIEW_INTERVAL_MS).unref();
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.

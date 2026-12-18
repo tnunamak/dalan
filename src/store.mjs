@@ -21,7 +21,7 @@ import { validateOwnerNote } from './submission-policy.mjs';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
-import { assertPreflight } from './pr-preflight.mjs';
+import { assertPreflight, queuedPrReviewWithdrawalReason } from './pr-preflight.mjs';
 import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
@@ -4953,6 +4953,29 @@ export class Store {
       FROM scoped_input_receipts WHERE request_id=? ORDER BY epoch,sha256`).all(id)
       .map(({epoch,worker,sha256,metadata,complete})=>({...JSON.parse(metadata),epoch,worker,sha256,all_chunks_served:!!complete}));
   }
+  queuedPrReviews(cursor=null) {
+    return this.db.prepare(`SELECT request_id,owner_hash,payload,created_at,
+      (SELECT epoch FROM claims c WHERE c.request_id=assignments.request_id) AS claim_epoch
+      FROM assignments WHERE status='queued' AND review=1 AND cancelled_at IS NULL AND ${live(this.nowMs())}
+      AND ${noPrClaimBlock('assignments')} AND json_type(payload,'$.inputs[0].pr_number')='integer'
+      AND (created_at,request_id)>(?,?) ORDER BY created_at,request_id LIMIT 4`)
+      .all(cursor?.created_at??'',cursor?.request_id??'');
+  }
+  withdrawQueuedPrReview(snapshot,evidence) { return this.transaction(()=>{
+    const now=this.nowMs();
+    const row=this.db.prepare(`SELECT request_id FROM assignments
+      WHERE request_id=? AND owner_hash=? AND payload=? AND created_at=? AND status='queued' AND review=1 AND cancelled_at IS NULL
+      AND ${live(now)} AND ${noPrClaimBlock('assignments')}
+      AND (SELECT epoch FROM claims c WHERE c.request_id=assignments.request_id) IS ?
+      AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=assignments.request_id AND c.state='active')`)
+      .get(snapshot.request_id,snapshot.owner_hash,snapshot.payload,snapshot.created_at,snapshot.claim_epoch);
+    if(!row||this.uncertainDeliveries(row.request_id)) return false;
+    const reason=queuedPrReviewWithdrawalReason(JSON.parse(snapshot.payload),evidence,now);
+    if(!reason) return false;
+    this.cancelInTransaction(row.request_id,reason,'system');
+    if(this.isProtocolJob(row.request_id)) this.protocolEventInTransaction(row.request_id,'cancelled',{reason});
+    return true;
+  }); }
   recordPrClaimMismatch(id,{pinned,observed}) { return this.transaction(()=>{
     const recorded=this.db.prepare(`INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at)
       SELECT request_id,?,?,? FROM assignments WHERE request_id=? AND status='queued' AND json_extract(payload,'$.inputs[0].head_sha')=?
