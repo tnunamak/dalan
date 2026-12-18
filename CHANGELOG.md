@@ -4,6 +4,7 @@ This file lists user-visible changes, newest first. Check the section for your t
 
 ## Unreleased
 
+- Updating from 0.9.89 to 0.9.90 needs two steps from you: check `publisher.json` (it is now checked strictly), and record the wake checks again with `dalan wake w24 record`. See [the 0.9.90 upgrade notes](docs/releases/0.9.90-upgrade-notes.md).
 - The bridge database moves from schema 88 to 89 on first start, because this release rebuilds some of its tables. Dalan saves a copy first (`bridge.db.pre-v88-…bak`), and 0.9.86 and earlier refuse to open the upgraded database. To go back, run `dalan restore` with that copy.
 - Restore now also refuses when the file that says which backup record is newest has been deleted together with the newest record itself: records written since that file was introduced say so, and a folder holding any of them without the file is refused instead of letting an older backup look latest. Folders written by 0.9.83, before either existed, still restore as before, and a fresh `dalan backup` repairs a folder whose head file was deleted.
 
