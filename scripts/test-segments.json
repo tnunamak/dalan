@@ -629,6 +629,7 @@
   "node --test scripts/w4-cli-carry.test.mjs",
   "node --test scripts/w4-relationship-fairness.test.mjs",
   "node --test scripts/w4-settlement-alert.test.mjs",
+  "node --test scripts/w4-backup-alert.test.mjs",
   "node --test scripts/w4-settlement-limits.test.mjs",
   "node --test scripts/w4-inputs.test.mjs",
   "node --test scripts/w4-input-authority.test.mjs",
