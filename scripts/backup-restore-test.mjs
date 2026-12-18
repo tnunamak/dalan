@@ -559,6 +559,59 @@ test('a restore never brings back a revoked relationship or a deleted result, an
   assert.equal(restore(copy).applied, true);
 });
 
+test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
+  const { home, data, db } = makeHome();
+  const witnessRoot = witnessDir(home);
+  let now = Date.UTC(2026, 0, 1);
+  const until = new Date(now + 10_000).toISOString();
+  const open = () => new Store(db, { allowDefaultHomeMigration: true, now: () => now });
+  const copy = name => backupDatabase(db, { out: path.join(data, name + '.bak'), witnessRoot }).path;
+  const restore = file => restoreDatabase(db, file, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot, now });
+  const relationship = 'rel_explicitly_ended';
+  const owner = 'inert-original-owner-capability';
+  const resultText = 'original retained report';
+  const expiredId = 'expired-original';
+  const completedId = 'owner-retained';
+  const revokedId = 'revoked-original';
+  const old = open();
+  try {
+    old.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'requester','retired-fixture','outbound_only','unknown','none',?)").run(relationship, old.stamp());
+    old.submit({ ...job(expiredId), valid_until: until }, { mode: 'none' }, null, owner);
+    old.submit(job(revokedId), { mode: 'none' }, null, owner);
+    old.submit(job(completedId), { mode: 'none' }, null, owner);
+    old.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id IN (?,?)').run(relationship, revokedId, completedId);
+    const finishedClaim = old.claim(completedId, 'fixture runner');
+    old.finish(completedId, finishedClaim.claim_id, 'completed', 'kept', resultText);
+  } finally { old.db.close(); }
+  const oldCopy = copy('before-end');
+  let endedAt, retained;
+  const ending = open();
+  try {
+    endedAt = ending.endRelationship(relationship).relationship.ended_at;
+    ending.owner(completedId, owner);
+    retained = ending.get(completedId).report;
+    assert.equal(retained.result, resultText);
+    assert.equal(ending.get(expiredId).valid_until, until);
+  } finally { ending.db.close(); }
+
+  now += 10_001;
+  assert.throws(() => restore(oldCopy), error => error.code === 'restore_unverified' && error.reason === 'rollback_past_new_commit');
+  assert.deepEqual(asideFiles(data), [], 'the stale copy never moved the database');
+  const current = copy('after-end');
+  assert.equal(restore(current).witness.ok, true);
+  const restored = open();
+  try {
+    assert.equal(restored.get(expiredId).valid_until, until);
+    assert.throws(() => restored.claim(expiredId, 'fixture runner'), /assignment_expired/);
+    assert.equal(restored.get(revokedId).cancelled_reason, 'requester_authority_revoked');
+    assert.equal(restored.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationship).ended_at, endedAt);
+    assert.throws(() => restored.claim(revokedId, 'fixture runner'));
+    restored.owner(completedId, owner);
+    assert.throws(() => restored.owner(completedId, 'other-inert-reader'), /invalid owner capability/);
+    assert.deepEqual(restored.get(completedId).report, retained);
+  } finally { restored.db.close(); }
+});
+
 test('the default witness folder is beside the bridge home, never inside it, and checkpoints an earlier Dalan kept inside move there', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['beside-1']);
