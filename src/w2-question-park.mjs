@@ -3,6 +3,7 @@
 // proof (the worker releases, or stop is proved; an owner abandon is only a stop request, never proof). An answer
 // makes the job input_ready; a new claim at a new epoch consumes the answer exactly once. Expiry, decline and a job
 // deadline that passes with an accepted but unconsumed answer each end the job blocked with their own typed reason.
+import {createHash} from 'node:crypto';
 import { continuingEvent } from './continuing-events.mjs';
 
 // v3 W2.3 proposed default: a parked question waits at most 72 hours, and never past the job's own W4 deadline.
@@ -17,12 +18,14 @@ export function migrateQuestionParks(db) {
     CREATE TABLE IF NOT EXISTS question_parks(
       request_id TEXT NOT NULL, question_id TEXT NOT NULL, epoch INTEGER NOT NULL, claim_id TEXT NOT NULL,
       purpose TEXT NOT NULL, respondent TEXT NOT NULL CHECK(respondent IN ('parent_agent','human_owner')),
-      checkpoint_seq INTEGER, parked_at TEXT NOT NULL, expires_ms INTEGER NOT NULL,
+      checkpoint_seq INTEGER, checkpoint_intent TEXT, parked_at TEXT NOT NULL, expires_ms INTEGER NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('parked','input_ready','consumed','expired','declined','retired','no_successor')),
       answer_digest TEXT, answered_at TEXT, successor_claim_id TEXT, successor_epoch INTEGER,
       ended_at TEXT, end_reason TEXT,
       PRIMARY KEY(request_id,question_id));
     CREATE INDEX IF NOT EXISTS question_parks_open ON question_parks(request_id) WHERE state IN ${OPEN_STATES};`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('question_parks') WHERE name='checkpoint_intent'").get())
+    db.exec('ALTER TABLE question_parks ADD COLUMN checkpoint_intent TEXT');
 }
 
 export const obligationId = (id, questionId) => `${id}:${questionId}`;
@@ -57,10 +60,11 @@ export function parkQuestionInTransaction(store, claim, question) {
     requestId: id, dueMs: now + QUESTION_PARK_MAX_MS });
   const jobDue = store.settlement.deadlineMs(id);
   const expires = Math.min(now + QUESTION_PARK_MAX_MS, jobDue ?? Infinity);
-  const checkpoint = db.prepare('SELECT seq FROM work_checkpoints WHERE request_id=? AND epoch<=? ORDER BY seq DESC LIMIT 1').get(id, claim.epoch)?.seq ?? null;
-  db.prepare(`INSERT INTO question_parks(request_id,question_id,epoch,claim_id,purpose,respondent,checkpoint_seq,parked_at,expires_ms,state)
-    VALUES(?,?,?,?,?,?,?,?,?,'parked')`).run(id, question.questionId, claim.epoch, claim.claim_id, purpose,
-    purpose === 'clarification' ? 'parent_agent' : 'human_owner', checkpoint, at, expires);
+  const checkpoint = db.prepare('SELECT seq,intent FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch<=? ORDER BY seq DESC LIMIT 1')
+    .get(id, claim.worker, claim.epoch);
+  db.prepare(`INSERT INTO question_parks(request_id,question_id,epoch,claim_id,purpose,respondent,checkpoint_seq,checkpoint_intent,parked_at,expires_ms,state)
+    VALUES(?,?,?,?,?,?,?,?,?,?,'parked')`).run(id, question.questionId, claim.epoch, claim.claim_id, purpose,
+    purpose === 'clarification' ? 'parent_agent' : 'human_owner', checkpoint?.seq??null, checkpoint?.intent??null, at, expires);
   // The run's grant ends now: its lease is over and the W1 hold keeps its lane charged until stop proof.
   store.endLeaseNowInTransaction(id, claim.claim_id);
   store.holdStopUnprovedInTransaction(claim, PARK_HOLD_REASON);
@@ -81,17 +85,42 @@ export function answerParkedInTransaction(store, park, text, digest) {
   return { request_id: id, question_id: park.question_id, answered: true, answer_digest: digest };
 }
 
+const latestAnswerPark=(db,id)=>openPark(db,id)??db.prepare(
+  "SELECT * FROM question_parks WHERE request_id=? AND state='consumed' ORDER BY rowid DESC LIMIT 1").get(id);
+function parkedQuestion(db,park) {
+  const q=db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(park.request_id,park.question_id);
+  const deny=()=>{ throw typed('parked_answer_unverified','The original parked answer or checkpoint cannot be verified; no answer was released.'); };
+  if(!q||q.epoch!==park.epoch||typeof q.answer!=='string'||q.answer_digest!==park.answer_digest||
+    createHash('sha256').update(q.answer).digest('hex')!==park.answer_digest) deny();
+  if(park.checkpoint_seq!==null) {
+    const saved=db.prepare('SELECT intent,summary,artifact_refs FROM work_checkpoints WHERE request_id=? AND seq=? AND worker=? AND epoch<=?')
+      .get(park.request_id,park.checkpoint_seq,q.worker,park.epoch);
+    if(!saved||(park.checkpoint_intent!==null&&park.checkpoint_intent!==saved.intent)) deny();
+    let refs;
+    try { refs=JSON.parse(saved.artifact_refs); } catch { deny(); }
+    if(typeof saved.summary!=='string'||!Array.isArray(refs)||refs.some(x=>typeof x?.artifact_id!=='string')||
+      createHash('sha256').update(JSON.stringify([saved.summary,refs.map(x=>x.artifact_id)])).digest('hex')!==saved.intent) deny();
+  }
+  return q;
+}
+
+export function assertParkedAnswerReady(db,id) {
+  const park=latestAnswerPark(db,id);
+  if(park&&['input_ready','consumed'].includes(park.state)) parkedQuestion(db,park);
+}
+
 // A successor claim (a later epoch) reads the parked answer exactly once.
 export function consumeParkedInTransaction(store, park, claim) {
   const { db } = store, id = park.request_id;
-  const question = db.prepare('SELECT * FROM job_questions WHERE request_id=? AND question_id=?').get(id, park.question_id);
-  if (park.state === 'consumed' && park.successor_claim_id === claim.claim_id)
+  if (park.state === 'consumed' && park.successor_claim_id === claim.claim_id) {
+    const question=parkedQuestion(db,park);
     return { question_id: park.question_id, question: question.text, answer: question.answer, duplicate: true };
+  }
   if (claim.epoch <= park.epoch) throw runFencedRefusal(id, claim.claim_id, park);
   if (park.state === 'declined') return { question_id: park.question_id, answer: null, duplicate: false, disposition: 'declined' };
   if (park.state !== 'input_ready') throw Object.assign(new Error(park.state === 'parked' ? 'NO_ANSWER: question has not been answered' :
     `STALE_EPOCH: this question's answer was already used or the question ended (${park.state})`), { code: park.state === 'parked' ? 'NO_ANSWER' : 'STALE_EPOCH' });
-  const at = store.stamp();
+  const question=parkedQuestion(db,park), at=store.stamp();
   db.prepare("UPDATE question_parks SET state='consumed',successor_claim_id=?,successor_epoch=?,ended_at=? WHERE request_id=? AND question_id=? AND state='input_ready'")
     .run(claim.claim_id, claim.epoch, at, id, park.question_id);
   db.prepare('UPDATE job_questions SET consumed_at=? WHERE request_id=? AND question_id=?').run(at, id, park.question_id);
@@ -101,15 +130,15 @@ export function consumeParkedInTransaction(store, park, claim) {
 
 // What a new claim learns about the parked answer it must consume.
 export function parkedAnswerForClaim(db, id, epoch) {
-  const park = openPark(db, id) ?? db.prepare("SELECT * FROM question_parks WHERE request_id=? AND state='consumed' ORDER BY rowid DESC LIMIT 1").get(id);
-  if (!park || epoch <= park.epoch) return null;
-  const q = db.prepare('SELECT text,answer FROM job_questions WHERE request_id=? AND question_id=?').get(id, park.question_id);
+  const park=latestAnswerPark(db,id);
+  if (!park || epoch <= park.epoch || !['input_ready','consumed'].includes(park.state)) return null;
+  const q=parkedQuestion(db,park);
   // An earlier successor read the answer and then stopped: this run gets the same answer to continue with, not a second consume.
   if (park.state === 'consumed') return epoch > park.successor_epoch ? { question_id: park.question_id, question: q.text, answer: q.answer,
-    asked_in_epoch: park.epoch, consumed_in_epoch: park.successor_epoch, checkpoint_seq: park.checkpoint_seq,
+    asked_in_epoch: park.epoch, consumed_in_epoch: park.successor_epoch, checkpoint_seq: park.checkpoint_seq, answer_digest:park.answer_digest,
     next: 'An earlier run already consumed this answer. Continue the work with it from the last checkpoint; do not call consume_answer.' } : null;
   if (park.state !== 'input_ready') return null;
-  return { question_id: park.question_id, question: q.text, answer: q.answer, asked_in_epoch: park.epoch, checkpoint_seq: park.checkpoint_seq,
+  return { question_id: park.question_id, question: q.text, answer: q.answer, asked_in_epoch: park.epoch, checkpoint_seq: park.checkpoint_seq, answer_digest:park.answer_digest,
     next: `Call consume_answer with this claim and question_id ${park.question_id} before you continue; then continue the work from the last checkpoint.` };
 }
 

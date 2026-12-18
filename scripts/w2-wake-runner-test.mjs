@@ -39,10 +39,10 @@ async function fixture(t,{accept={ok:true}}={}) {
   const f={stateDir,root,invocations,pairedKeyPem:null,sessions:[]};
   f.fakeCli=path.join(root,'dalan.mjs');
   fs.writeFileSync(f.fakeCli,`import fs from 'node:fs';fs.appendFileSync(${JSON.stringify(invocations)},process.argv.slice(2).join(' ')+'\\n');
-if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({state:'delivered'}));`);
+if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({state:'delivered',session_id:process.argv[4],effect_id:process.argv[5]}));`);
   // A stand-in `sudo` first on PATH: it logs its arguments and answers like the resume helper.
   f.sudoLog=path.join(root,'sudo.log'); const bin=path.join(root,'bin'); fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin,'sudo'),`#!/bin/sh\necho "$*" >> ${JSON.stringify(f.sudoLog)}\necho '{"state":"delivered"}'\n`,{mode:0o755});
+  fs.writeFileSync(path.join(bin,'sudo'),`#!/bin/sh\necho "$*" >> ${JSON.stringify(f.sudoLog)}\nprintf '{"state":"delivered","session_id":"%s","effect_id":"%s"}\n' "$5" "$6" \n`,{mode:0o755});
   f.sudoCalls=()=>fs.existsSync(f.sudoLog)?fs.readFileSync(f.sudoLog,'utf8').trim().split('\n'):[];
   f.path=`${bin}:${process.env.PATH}`;
   f.sd=['--state-dir',stateDir];
@@ -108,13 +108,13 @@ test('pair speaks stdio, writes 0700/0600 state with no credential or token, pri
 test('start handshake: auth signature verifies, accept ok, delivered, signed receipt, local record',async t=>{
   const f=await fixture(t); await f.pair();
   const r=await f.start(); const se=f.sessions[0];
-  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started'); assert.equal(f.invoked(),1);
+  assert.equal(r.code,0); assert.equal(r.last.stage,'receiver_stored'); assert.equal(f.invoked(),1);
   assert.deepEqual(se.hello,{op:'hello',installation_id:'inst1',incarnation:3,kid:'kid1',effect_key:KEY1});
   const authText=`dalan-w2-auth\n${se.nonce}\ninst1\n3\nkid1`;
   assert.equal(verify(null,Buffer.from(authText),createPublicKey(f.pairedKeyPem),Buffer.from(se.auth.signature,'base64url')),true);
   assert.deepEqual(se.next,{op:'accept',credential:'cred-1',effect_key:KEY1,generation:1,body_digest:'D1',session_id:SESS,stop_generation:STOP});
   assert.equal(se.receipt.op,'receipt'); assert.equal(verifies(f.pairedKeyPem,se.receipt),true);
-  const payload=decode(se.receipt); assert.equal(payload.stage,'turn_started'); assert.equal(payload.receipt_id,r.last.receipt_id);
+  const payload=decode(se.receipt); assert.equal(payload.stage,'receiver_stored'); assert.equal(payload.receipt_id,r.last.receipt_id);
   assert.equal(payload.v,1); assert.deepEqual(Object.keys(payload),Object.keys(payload).slice().sort());
   assert.equal(fs.readdirSync(path.join(f.stateDir,'effects')).length,1);
   assert.ok(r.seen.every(o=>typeof o.op==='string'));
@@ -123,7 +123,7 @@ test('start handshake: auth signature verifies, accept ok, delivered, signed rec
 test('a second start with the same key says bye and neither accepts nor invokes again',async t=>{
   const f=await fixture(t); await f.pair(); await f.start();
   const r=await f.start(); const se=f.sessions[1];
-  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started');
+  assert.equal(r.code,0); assert.equal(r.last.stage,'receiver_stored');
   assert.equal(se.next.op,'bye'); assert.equal(r.seen.some(o=>o.op==='accept'),false); assert.equal(f.invoked(),1);
 });
 
@@ -165,11 +165,11 @@ function listing(dir) {
 test('query is read-only and answers not_observed or the signed stage',async t=>{
   const f=await fixture(t); await f.pair(); await f.start();
   const before=JSON.stringify(listing(f.stateDir));
-  const q=(key,digest,id)=>plain(['query','--effect-key',key,'--generation','1','--body-digest',digest,'--query-id',id,...f.sd]);
+  const q=(key,digest,id)=>plain(['query','--effect-key',key,'--generation','1','--body-digest',digest,'--query-id',id,'--session',SESS,...f.sd]);
   const unknown=await q('NOPE','D1','q1'); assert.equal(decode(unknown.last).stage,'not_observed');
   const mismatch=await q(KEY1,'OTHER','q2'); assert.equal(decode(mismatch.last).stage,'not_observed');
   const known=await q(KEY1,'D1','q3'); const p=decode(known.last);
-  assert.equal(p.stage,'turn_started'); assert.equal(p.query_id,'q3'); assert.ok(p.receipt_id);
+  assert.equal(p.stage,'receiver_stored'); assert.equal(p.query_id,'q3'); assert.ok(p.receipt_id);
   assert.equal(verifies(f.pairedKeyPem,known.last),true);
   assert.equal(JSON.stringify(listing(f.stateDir)),before);
 });
@@ -211,7 +211,7 @@ test('a sudo start runs the owner turn as the account recorded at pair time',asy
   const f=await fixture(t); await f.pair(OTHER);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.stateDir,'installation.json'),'utf8')).owner_account,'nobody');
   const r=await f.start(KEY1,{ownerExec:'sudo',env:OTHER});
-  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started');
+  assert.equal(r.code,0); assert.equal(r.last.stage,'receiver_stored');
   assert.deepEqual(f.sudoCalls(),[`-n -u nobody /usr/local/libexec/dalan-wake/resume-claude ${SESS} ${KEY1} go`]);
 });
 
@@ -229,7 +229,7 @@ test('a pairing saved before owners were recorded takes the owner from sudo at i
   const file=path.join(f.stateDir,'installation.json'), st=JSON.parse(fs.readFileSync(file,'utf8'));
   delete st.owner_account; delete st.owner_uid; fs.writeFileSync(file,JSON.stringify(st)+'\n',{mode:0o600});
   const r=await f.start(KEY1,{ownerExec:'sudo',env:ME});
-  assert.equal(r.code,0); assert.equal(r.last.stage,'turn_started');
+  assert.equal(r.code,0); assert.equal(r.last.stage,'receiver_stored');
   assert.deepEqual(f.sudoCalls(),[`-n -u ${ME.SUDO_USER} /usr/local/libexec/dalan-wake/resume-claude ${SESS} ${KEY1} go`]);
   const after=JSON.parse(fs.readFileSync(file,'utf8'));
   assert.equal(after.owner_account,ME.SUDO_USER); assert.equal(after.owner_uid,process.getuid());

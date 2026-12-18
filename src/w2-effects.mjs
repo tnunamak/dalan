@@ -553,9 +553,34 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
         ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h}),bindings};
     }
-    out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
+    const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
+    out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,ledger_updated_ms:r.updated_ms})); // ledger time, not wall time: no ISO rendering (R-31e)
+      .map(r=>{
+        const compatibility=r.kind!=='continue'||r.route.startsWith('t3:');
+        let observations;
+        if(hostRows&&!compatibility) {
+          const accepted=db.prepare('SELECT accepted_ms FROM w2_host_acceptances WHERE effect_key=?').get(r.effect_key);
+          const receipts=db.prepare(`SELECT stage,payload_b64,verified_ms FROM w2_host_receipts WHERE effect_key=?
+            AND stage IN ('receiver_stored','turn_started') ORDER BY verified_ms DESC, rowid DESC LIMIT 12`).all(r.effect_key);
+          const executed=receipts.find(x=>{
+            if(x.stage!=='turn_started')return false;
+            try { const evidence=JSON.parse(Buffer.from(x.payload_b64,'base64url')).execution;
+              return evidence?.kind==='host_run'&&/^[-A-Za-z0-9_]{8,128}$/.test(evidence.run_id??''); }catch{return false;}
+          });
+          const stored=receipts.find(x=>x.stage==='receiver_stored');
+          const watch=db.prepare('SELECT fetched_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(r.effect_key);
+          observations={host_accepted_ledger_ms:accepted?.accepted_ms??null,receiver_input_stored_verified_ledger_ms:stored?.verified_ms??null,
+            matching_turn_verified_ledger_ms:executed?.verified_ms??null,owner_read_observed_ledger_ms:watch?.fetched_ms??null,
+            explicit_owner_use_recorded:r.state==='used'};
+        }
+        // Legacy input-marker receipts and T3 acknowledgments did not prove execution. Preserve their ledger/charge as written.
+        const live=!compatibility&&HOST_RECEIPT_LIVE&&!(observations&&r.state==='turn_started'&&observations.matching_turn_verified_ledger_ms===null);
+        const reason=r.route.startsWith('t3:')&&r.reason?.startsWith('host_accepted:t3')?
+          r.reason.replace('host_accepted:t3','transport_accepted:t3'):r.reason;
+        return {request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,live),reason,route:r.route,
+          ledger_updated_ms:r.updated_ms,...(observations?{observations}:{})};
+      }); // Ledger observation times only; cross-host lag cannot be inferred.
     return out;
   }
 

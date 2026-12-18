@@ -25,8 +25,10 @@ export function fakeRunner(w,{owner='delivered',before={},dieAt=null,receiptKeys
     if(args[0]==='query') {
       calls.queries++;
       if(!queryStage) return {final:null,code:2};
+      const accepted=w.fixtureAcceptance?.get(a['effect-key']);
       return {final:signed(keys,inst.kid,{v:1,query_id:a['query-id'],installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
-        effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage:queryStage}),code:0};
+        effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage:queryStage,session_id:a.session,acceptance_seq:accepted,
+        ...(queryStage==='turn_started'?{execution:{kind:'host_run',run_id:'fixture-run'}}:{})}),code:0};
     }
     if(dieAt==='hello') return {final:null,code:null};
     const challenge=handle({op:'hello',installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,effect_key:a['effect-key'],...before.hello});
@@ -37,12 +39,14 @@ export function fakeRunner(w,{owner='delivered',before={},dieAt=null,receiptKeys
     before.accept?.();
     const accept=handle({op:'accept',credential:cred.credential,effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],
       session_id:a.session,stop_generation:a['stop-generation']});
+    if(accept.ok) (w.fixtureAcceptance??=new Map()).set(a['effect-key'],accept.acceptance_seq);
     if(dieAt==='after-accept') return {final:null,code:null};
     const receipt=stage=>{
       before.receipt?.();
       const r=handle({op:'receipt',...signed(receiptKeys??keys,inst.kid,{v:1,installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
         effect_key:a['effect-key'],generation:Number(a.generation),body_digest:a['body-digest'],stage,session_id:a.session,observed_at_ms:w.clock.now+(w.wallOffset??0),
-        receipt_id:randomBytes(16).toString('base64url')})});
+        receipt_id:randomBytes(16).toString('base64url'),acceptance_seq:accept.acceptance_seq,
+        ...(stage==='turn_started'?{execution:{kind:'host_run',run_id:'fixture-run'}}:{})})});
       return {final:{op:'done',stage,receipt_result:r},code:stage==='turn_started'?0:2};
     };
     if(!accept.ok) return receipt('preaccept_rejected');
