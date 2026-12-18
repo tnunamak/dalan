@@ -125,7 +125,8 @@ import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './a
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { admissionConsumer as consumerAtAdmission, admissionAction, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
+import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import { w1LegacyAdmissionClosed, w1Live } from './w1-chooser.mjs';
 import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 // A contract-version-1 submit with no consumer stays admitted as unnamed-legacy until the W1 cutover release, then is refused.
@@ -149,18 +150,17 @@ const home = os.homedir();
 // kind REACHABILITY_ENFORCED turns on (steward, session, subagent and T3). Steward state is stewardHealth(), the
 // same source /status and the alerts use. T3 state is the live route records /status shows as caller_routes (callerRoutes), read
 // at each check: qualified only when the records hold at least one T3 route and every T3 route is qualified; an unreadable record
-// set counts as not qualified. The return mode is the one admission seals, so a session its own host follows (native_followed,
-// sent by the client or decided here for a resume route to that session) is reachable.
+// set counts as not qualified. Reachability uses the bridge-selected disposition, never the raw request's return mode.
 const reachabilityEnforced=()=>process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_REACHABILITY_ENFORCED')==='1'?true:REACHABILITY_ENFORCED;
 const t3RouteQualified=()=>{
   const routes=callerRoutes(process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_ROUTE_RECORDS_DIR')||undefined);
   const t3=routes==='unavailable'?[]:routes.filter(route=>String(route.route_id).startsWith('t3-'));
   return t3.length>0&&t3.every(route=>route.qualified===true);
 };
-const assertReachable=(consumer,body,delivery,returnMode=body?.return_mode)=>consumer==null?consumer:assertConsumerReachable(consumer,{delivery,enforced:reachabilityEnforced(),
-  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,nativeFollowed:returnMode==='native_followed',
+const assertReachable=(consumer,body,delivery,disposition)=>assertReachableWithDisposition(consumer,disposition,{delivery,enforced:reachabilityEnforced(),
+  callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
-  t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer.startsWith('t3:')?t3RouteQualified():false});
+  t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer?.startsWith('t3:')?t3RouteQualified():false});
 const configDir = defaultPath(home,'.config/dot-bridge');
 const dataDir = defaultPath(home,'.local/share/dot-bridge');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
@@ -1954,7 +1954,7 @@ async function submitPolicy(body,req,dryRun) {
   const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
   if(execution==='host')throw new Error('routing v1 supports execution none or worker only');
   const delivery=parseDelivery(body.delivery??'none'),destination=await destinations.for(delivery);
-  if(!old)assertReachable(consumer,body,delivery);
+  if(!old)assertReachable(consumer,body,delivery,selectReachabilityDisposition('policy'));
   if(body.allow_main===true)adminOperator(req);
   destination.admit(delivery,{allowMain:body.allow_main===true});
   if(delivery.mode==='t3'&&!legacyProfile&&!(await (await import('./t3.mjs')).t3Available()))throw new Error('delivery t3 needs T3 Code on the bridge host');
@@ -2968,11 +2968,12 @@ const adminServer=http.createServer(async(req,res)=>{
       checkWorkerPushAsk({wanted:body.worker_push,asker:'requester',stored:null,assignment:null,routed:true});
     }
     if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
-    if(url.pathname==='/submit'&&body.after!==undefined) {
+    const submitsAfter=url.pathname==='/submit'&&body.after!==undefined;
+    if(submitsAfter) {
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
       const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
-      if(!(typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id)))
-        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery));
+      if(!(typeof body.assignment?.request_id==='string'&&(store.hasAssignment(body.assignment.request_id)||hasHeldFollowup(store.db,body.assignment.request_id))))
+        assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
       const reply=submitAfter(store,body);
@@ -3064,8 +3065,12 @@ const adminServer=http.createServer(async(req,res)=>{
       // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
       const consumer=sentConsumer===undefined&&store.hasAssignment(body.assignment.request_id)?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
-      // A held --after job was checked when it was held; the release replay (follows set, ID held) is not checked again.
-      if(!retry&&!(body.follows!==undefined&&hasHeldFollowup(store.db,body.assignment.request_id)))assertReachable(consumer,body,delivery,returnRequest?.mode);
+      // A release replay is a new admission. Recheck the current delivery, but do not convert the held request into native evidence.
+      if(!retry) {
+        const heldAdmission=submitsAfter||(follows!==null&&hasHeldFollowup(store.db,body.assignment.request_id));
+        const selectedMode=store.returnModeOf(returnRequest,w2Horizon);
+        assertReachable(consumer,body,delivery,selectReachabilityDisposition(heldAdmission?'held':'direct',selectedMode));
+      }
       // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt (the store refuses a changed one).
       const action=(body.action===undefined||body.action===null)&&store.hasAssignment(body.assignment.request_id)?null:admissionAction(body.action,body.assignment.schema_version);
       // v3 Amendment 10: a linked follow-up carries its predecessor's result whatever route sent it, decided here once.
