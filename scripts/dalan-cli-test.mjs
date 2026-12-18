@@ -60,7 +60,11 @@ test('an existing broken install cannot silently fall back to the invoking CLI',
     ['unknown-command','--help'],
   ])
     assert.throws(()=>select(argv),{code:'DALAN_CURRENT_UNAVAILABLE'},`not a recognized help request: ${argv.join(' ')}`);
-  assert.equal(select(['--home',home]),null,'an explicit home keeps its existing semantics');
+  // M-434: an explicit --home that names the selected home still follows its current pointer; only another home stays in this package.
+  assert.throws(()=>select(['--home',home]),{code:'DALAN_CURRENT_UNAVAILABLE'},'--home naming the selected home follows current');
+  assert.throws(()=>select([`--home=${home}`]),{code:'DALAN_CURRENT_UNAVAILABLE'},'--home=<selected home> follows current');
+  assert.equal(select(['--home',path.join(home,'other')]),null,'a different explicit home keeps its existing semantics');
+  assert.equal(select([`--home=${path.join(home,'other')}`]),null,'a different explicit home (= form) keeps its existing semantics');
   assert.equal(select([], {DALAN_FOLLOWED:'1'}),null,'the followed CLI does not recurse');
   assert.equal(select([], {DALAN_NO_FOLLOW:'1'}),null,'the explicit local CLI mode is unchanged');
   fs.unlinkSync(current);
