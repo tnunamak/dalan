@@ -77,6 +77,19 @@ export function bindingMismatch(stored, fresh) {
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
 }
 
+// Effects are ordered by what gets sent: both selections can create a branch, only a draft also creates a pull request.
+export function publicationEffectChange(before, after) {
+  if (!['branch', 'draft'].includes(before) || !['branch', 'draft'].includes(after)) return 'unbound';
+  if (before === after) return 'same';
+  return before === 'draft' ? 'narrowing' : 'widening';
+}
+
+export const publicationEffectRefusals = Object.freeze({
+  publication_effect_unbound: 'the earlier publication has no comparable effect binding; start a separate publication with --new-operation',
+  publication_effect_widening: 'the earlier publication selected a branch only and cannot be widened to a draft; start a separate publication with --new-operation',
+  publication_effect_requires_owner_link: 'changing a draft to a branch needs the owner’s explicit --branch-only selection and a new linked operation',
+});
+
 // The pull request base of a publication (W3-11, M-048, M-509): the owner's --base, else the branch the requester named, else the owner's
 // binding frozen at admission, else the steward's current default. Never the repository's default branch.
 export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
