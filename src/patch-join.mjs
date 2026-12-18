@@ -120,7 +120,11 @@ function joinJob(run, id) {
 
   const read = run.read.get(id);
   const decision = run.decision.get(id);
-  const firstMissing = LINKS.find(l => links[l].state === 'missing') ?? null;
+  // An unmet draft is a missing step of the push leg, in chain order: the branch is
+  // present, but the draft the job asked for never opened, so the chain is not
+  // complete and 'draft' is its first missing step unless an earlier link is missing.
+  const firstMissingLink = LINKS.find(l => links[l].state === 'missing' || (l === 'push' && links.push.draft === 'unmet'));
+  const firstMissing = firstMissingLink === 'push' && links.push.draft === 'unmet' ? 'draft' : firstMissingLink ?? null;
   return {
     request_id: id, links, first_missing: firstMissing, complete: firstMissing === null,
     decision: decision ? { decision: decision.decision, at: decision.at } : null,
@@ -140,7 +144,8 @@ export function summarize(jobs) {
   for (const j of jobs) if (j.first_missing) first_missing[j.first_missing] = (first_missing[j.first_missing] ?? 0) + 1;
   return {
     jobs: jobs.length,
-    complete_chains: jobs.filter(j => j.complete).length,
+    complete_chains: jobs.filter(j => j.complete && j.links.push?.draft !== 'unmet').length,
+    draft_unmet: jobs.filter(j => j.links.push?.draft === 'unmet').length,
     verified: jobs.filter(j => j.links.verified?.state === 'present').length,
     verified_then_used: jobs.filter(verifiedThenUsed).length,
     verification_state_passed: jobs.filter(j => j.links.verification_state_passed?.state === 'present').length,
