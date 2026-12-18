@@ -137,6 +137,15 @@ try {
   assert.equal(unavailable.outcome.jwks_outcome, 'http_error');
   assert.equal(unavailable.outcome.jwks_http_status, 503);
   jwksStatus = 200;
+  // M-228: the failed fetch starts a cooldown, so the next request is refused without asking the endpoint again.
+  const failedFetches = jwksRequests;
+  const throttled = await rpc('tools/list');
+  assert.equal(throttled.response.status, 401);
+  assert.equal(throttled.outcome.jwks_outcome, 'refresh_throttled');
+  assert.equal(jwksRequests, failedFetches);
+  // The cooldown is process memory and lasts 30 s; restart the bridge instead of waiting it out.
+  await stop();
+  await start();
   const valid = await tool('list_pending');
   assert.equal(valid.json.result.isError, false);
   assert.equal(valid.outcome.tool, 'list_pending');
