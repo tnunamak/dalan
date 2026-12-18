@@ -6886,7 +6886,7 @@ export class Store {
   nextQueued(free,exceptId=null,worker='dot',{applyHint=true,handoffExclusions=null,reservedId=null,generation=undefined}={}) {
     const hint=applyHint?this.claimHint(worker):null,lanesFree=free;
     if(!reservedId&&free<=0) return {};
-    const all=this.listPending(worker,{handoffExclusions,generation}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
+    const all=this.listPending(worker,{handoffExclusions,generation,withMessages:false}).filter(x=>x.kind==='assignment'&&!x.blocked&&x.request_id!==exceptId);
     const reserved=reservedId!==null&&all[0]?.request_id===reservedId;
     free+=Number(reserved);
     if(hint!==null) free=Math.min(free,Math.max(Number(reserved),hint-this.recentClaimCount(worker)));

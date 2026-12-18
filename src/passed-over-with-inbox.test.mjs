@@ -107,3 +107,19 @@ test('lane hints count the queue and name the reserved job when the inbox fills 
   assert.deepEqual(store.laneState(subject,worker,8,1),empty,'sixty inbox messages change nothing the lane hints say');
 });
 
+test('the suggested next jobs are the same with a full inbox as with an empty one',t=>{
+  const {store,submit,fill,subject}=laneFixture(t);
+  submit('held',true);
+  submit('next-1');
+  submit('next-2');
+  const ids=reply=>(reply.next_queued??[]).map(x=>x.request_id);
+  const reserved=store.laneState(subject,worker,8,1).reserved_request_id;
+  const withReserve=()=>store.nextQueued(0,null,worker,{reservedId:reserved});
+  const plain=()=>store.nextQueued(2,null,worker);
+  const reserveEmpty=withReserve(),plainEmpty=plain();
+  assert.deepEqual(ids(reserveEmpty),['held'],'fixture: the reserved lane suggests the held job');
+  assert.ok(ids(plainEmpty).length>0,'fixture: a free lane suggests a job');
+  fill();
+  assert.deepEqual(withReserve(),reserveEmpty);
+  assert.deepEqual(plain(),plainEmpty);
+});
