@@ -209,6 +209,17 @@ function validateSnapshot(tx) {
     if (!info.isFile() || info.size > 64 * 1024 ** 2) fail('invalid transaction snapshot marker file');
     marker = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { fail('transaction snapshot is missing or incomplete; refusing to restore service state'); }
+  // 0.9.89 wrote `{complete, roots}` with no version or entries. An update it left half done is recovered by this release, so that
+  // shape is read as it was then: complete, the roots it names, and each root present exactly when the marker says. It has no entry
+  // hashes to compare. A marker that names a version or entries is the current format and is checked in full.
+  if (marker?.complete === true && marker.version === undefined && marker.entries === undefined && marker.roots &&
+      SNAPSHOT_ROOTS.every(item => typeof marker.roots[item] === 'boolean')) {
+    for (const item of SNAPSHOT_ROOTS) {
+      const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
+      if (!!info !== marker.roots[item] || (info && (!info.isDirectory() || info.isSymbolicLink()))) fail(`transaction snapshot is incomplete for ${item}; refusing to restore service state`);
+    }
+    return;
+  }
   if (marker?.complete !== true || marker.version !== 1 || !marker.roots || !Array.isArray(marker.entries) ||
       SNAPSHOT_ROOTS.some(item => typeof marker.roots[item] !== 'boolean')) fail('transaction snapshot integrity manifest is missing or invalid; refusing to restore service state');
   if (canonical(snapshotInventory(root, marker.roots)) !== canonical(marker.entries)) fail('transaction snapshot integrity check failed; refusing to restore service state');

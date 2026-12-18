@@ -805,6 +805,22 @@ test('a receipt that records its home through a link is read as that home', () =
   assert.notEqual(readServiceReadiness(home).reason,'installer-record-unusable');
   assert.equal(serviceRestartCommand(home,{platform:'linux'}),'systemctl --user restart dalan-unit.service');
 });
+test('an update 0.9.89 left half done is recovered by this release (its snapshot marker has no version or entries)', () => {
+  const legacy = f => fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': false } }));
+  const f = fixture(); interruptedSwitch(f); legacy(f);
+  fs.writeFileSync(path.join(f.home, '.config', 'dot-bridge', 'junk'), 'candidate state');
+  assert.deepEqual(recoverService({ home: f.home }), { outcome: 'recovered' });
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
+  assert.equal(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'junk')), false);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-transaction.json')), false);
+  // A legacy marker whose roots disagree with the copy is still refused, and a current-format marker still needs its entries.
+  const bad = fixture(); interruptedSwitch(bad);
+  fs.writeFileSync(path.join(bad.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  assert.throws(() => recoverService({ home: bad.home }), /incomplete for \.local/);
+  const half = fixture(); interruptedSwitch(half);
+  fs.writeFileSync(path.join(half.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots: { '.config': true, '.local': false } }));
+  assert.throws(() => recoverService({ home: half.home }), /integrity manifest/);
+});
 test('a switched journal without its complete saved copy stays held instead of restarting into a refusal', () => {
   const seen=[];
   const f=fixture(); interruptedSwitch(f);
