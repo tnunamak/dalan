@@ -916,8 +916,11 @@ try {
       await b.submit('req_pause_ready2');
       const paused = await b.finish(second);
       assert.equal(paused.next_job,undefined,'the automatic handoff is paused');
-      // W1-03: this route is recorded as starting three jobs from one poll (an unrecorded route starts one).
-      assert.equal((await b.admin('/pool',{op:'set_width',pool:'dot',width:3,evidence:'fixture: three jobs start from one poll',generation:0},b.operator)).status,200);
+      // M-084 (a6c59139a): a route width can never exceed the declared max_jobs. This worker declares 1, so recording a width of 3
+      // is refused. This fixture does not run the W1 chooser, so the poll below is not width-limited and still offers all three.
+      const wide = await b.admin('/pool',{op:'set_width',pool:'dot',width:3,evidence:'fixture: three jobs start from one poll',generation:0},b.operator);
+      assert.equal(wide.status,400);
+      assert.equal(JSON.parse(wide.body.error).error,'route_width_above_limit');
       const offer = await b.ok('list_pending',{free_slots:3});
       assert.equal(offer.claim_command.arguments.next,3);
       assert.equal(offer.claim_command.arguments.request_id,undefined);
