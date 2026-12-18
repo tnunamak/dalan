@@ -22,8 +22,8 @@ test('omitting the new limits preserves Store defaults and either key can be set
   const omitted = configure({});
   assert.equal(Object.hasOwn(omitted, 'settlementCapacity'), false);
   assert.equal(Object.hasOwn(omitted, 'settlementHorizonMs'), false);
-  const capacityOnly = configure({ settlement_capacity: 2 });
-  assert.equal(capacityOnly.settlementCapacity, 2);
+  const capacityOnly = configure({ settlement_capacity: 3 });
+  assert.equal(capacityOnly.settlementCapacity, 3);
   assert.equal(Object.hasOwn(capacityOnly, 'settlementHorizonMs'), false);
   const horizonOnly = configure({ settlement_horizon_ms: 7_200_000 });
   assert.equal(horizonOnly.settlementHorizonMs, 7_200_000);
@@ -37,7 +37,7 @@ test('omitting the new limits preserves Store defaults and either key can be set
 
 test('inclusive limits boundaries are accepted and reach the Store', t => {
   const configure = fixture(t);
-  for (const [capacity, horizonMs] of [[1, 3_600_000], [100_000, 2_592_000_000]]) {
+  for (const [capacity, horizonMs] of [[3, 3_600_000], [100_000, 2_592_000_000]]) {
     const limits = configure({ settlement_capacity: capacity, settlement_horizon_ms: horizonMs });
     assert.equal(limits.settlementCapacity, capacity);
     assert.equal(limits.settlementHorizonMs, horizonMs);
@@ -52,7 +52,7 @@ test('inclusive limits boundaries are accepted and reach the Store', t => {
 test('out-of-range, noninteger and nonnumeric settlement limits are rejected', t => {
   const configure = fixture(t);
   for (const [key, values] of [
-    ['settlement_capacity', [0, 100_001, 1.5, '2', null, false]],
+    ['settlement_capacity', [0, 1, 2, 100_001, 1.5, '2', null, false]], // below 1 + reserved transitions (3) admits no job
     ['settlement_horizon_ms', [3_599_999, 2_592_000_001, 3_600_000.5, '3600000', null, true]],
   ]) {
     for (const value of values)
