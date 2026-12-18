@@ -39,11 +39,24 @@ const terminalConfig = (name, dir = fresh(name), entrypoint = 'cli', sessionId =
 const recordCallingSession = (home, pid, name) =>
   wake.recordSession(defaultPath(home, '.local/share/dot-bridge'), { pid, sessionId: claudeId, configDir: terminalConfig(name) });
 const terminalHome = name => { const home = fresh(name); terminalConfig(null, path.join(home, '.claude')); return home; };
-const SESSION_VARS = ['CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'DALAN_CONSUMER'];
+// Hermetic: this test must pass inside a real agent session, so no session variable the code under test reads may leak
+// in from the caller. That is every CLAUDE_*/CODEX_* variable (CLAUDE_CODE_SESSION_ID, CLAUDE_CONFIG_DIR, CODEX_THREAD_ID,
+// CODEX_HOME), every DALAN_*/DOT_BRIDGE_* setting (DALAN_CONSUMER, DALAN_CALLER_HOME, DALAN_HOME, DALAN_WORKERS_FILE and
+// their legacy aliases, read through src/env.mjs) and the other harness homes (T3CODE_HOME, COPILOT_HOME, XDG_*). Only the
+// test-runner variables below pass through, and a variable a case sets explicitly in `extra` always wins.
+const SESSION_VARS = ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_CONFIG_DIR', 'CODEX_THREAD_ID', 'CODEX_HOME', 'DALAN_CONSUMER',
+  'DALAN_CALLER_HOME', 'DALAN_HOME', 'DALAN_WORKERS_FILE', 'T3CODE_HOME', 'COPILOT_HOME',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'npm_command'];
+const SESSION_PREFIXES = ['CLAUDE_', 'CODEX_', 'DALAN_', 'DOT_BRIDGE_', 'DOT_ACP_', 'DOT_DEADMAN_'];
+const TEST_VARS = new Set(['DALAN_TEST_UNIT_SUFFIX', 'DALAN_HOST_CHECK_UNIT_SUFFIX', 'DALAN_TEST_ROUTE_RECORDS_DIR']);
+const isSessionVar = k => !TEST_VARS.has(k) && (SESSION_VARS.includes(k) || SESSION_PREFIXES.some(prefix => k.startsWith(prefix)));
+// The in-process MCP cases read process.env directly, so clear the caller's session there too; each case then sets
+// exactly the session it means to exercise.
+for (const k of Object.keys(process.env)) if (isSessionVar(k)) delete process.env[k];
 const scrub = (home, extra = {}) => {
-  const e = { ...process.env, HOME: home, NO_COLOR: '1', ...extra };
-  for (const k of ['DALAN_HOME', 'DALAN_WORKERS_FILE', 'npm_command', ...SESSION_VARS]) if (!(k in extra)) delete e[k];
-  return e;
+  const e = { ...process.env, HOME: home, NO_COLOR: '1' };
+  for (const k of Object.keys(e)) if (isSessionVar(k) && !(k in extra)) delete e[k];
+  return Object.assign(e, extra);
 };
 const run = (args, home, extra = {}) => new Promise(resolve => {
   const child = spawn(process.execPath, ['bin/dalan.mjs', ...args], { cwd: repo, env: scrub(home, extra) });
@@ -52,6 +65,24 @@ const run = (args, home, extra = {}) => new Promise(resolve => {
   child.on('close', code => resolve({ code, stdout, stderr })); child.stdin.end('');
 });
 const job = (id = `req_${randomUUID()}`) => ({ schema_version: 1, request_id: id, brief: 'binding fixture', inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
+
+test('hermetic: a poisoned agent-session environment reaches neither child processes nor this process', () => {
+  const poison = { CLAUDE_CODE_SESSION_ID: '11111111-2222-4333-8444-555555555555', CLAUDE_CONFIG_DIR: '/poison/claude',
+    CODEX_THREAD_ID: 'thr-poison', CODEX_HOME: '/poison/codex', DALAN_CONSUMER: 'owner-digest',
+    DALAN_CALLER_HOME: '/poison/home', DALAN_HOME: '/poison/dalan', DOT_BRIDGE_HOME: '/poison/legacy',
+    T3CODE_HOME: '/poison/t3', XDG_CONFIG_HOME: '/poison/xdg' };
+  const saved = Object.fromEntries(Object.keys(poison).map(k => [k, process.env[k]]));
+  try {
+    Object.assign(process.env, poison);
+    const child = scrub(fresh('hermetic'));
+    for (const k of Object.keys(poison)) assert.equal(child[k], undefined, `${k} must not leak into a child`);
+    assert.equal(scrub(fresh('hermetic-explicit'), { CLAUDE_CODE_SESSION_ID: claudeId }).CLAUDE_CODE_SESSION_ID, claudeId,
+      'a session a case sets explicitly still stands');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+  for (const k of SESSION_VARS) assert.equal(process.env[k], undefined, `${k} cleared in-process at load`);
+});
 
 // A stand-in bridge on the admin socket that keeps exactly what the CLI sends.
 async function standIn(home) {
@@ -163,7 +194,7 @@ test('MCP dalan_submit: the session is the default binding; return_to none stays
   const saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
   try {
     Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
-    delete process.env.CODEX_THREAD_ID; delete process.env.DALAN_CONSUMER;
+    for (const k of SESSION_VARS) if (!['DALAN_HOME', 'CLAUDE_CODE_SESSION_ID'].includes(k)) delete process.env[k];
     const call = async args => {
       const before = b.seen.length;
       const out = await callTool('dalan_submit', { assignment: job(), worker: 'local', execution: 'none', ...args });
@@ -191,6 +222,7 @@ test('MCP dalan_submit: the session is the default binding; return_to none stays
 test('MCP dalan_work_offer: the recorded session is bound with wake off; return_to none is an opt-out the bridge is told about', async t => {
   const home = fresh('offer-home'), saved = Object.fromEntries(['HOME', 'DALAN_HOME', ...SESSION_VARS].map(k => [k, process.env[k]]));
   Object.assign(process.env, { HOME: home, DALAN_HOME: home, CLAUDE_CODE_SESSION_ID: claudeId });
+  for (const k of SESSION_VARS) if (!['DALAN_HOME', 'CLAUDE_CODE_SESSION_ID'].includes(k)) delete process.env[k];
   const mcp = await import('../src/mcp-stdio.mjs');
   t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
