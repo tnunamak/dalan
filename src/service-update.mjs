@@ -12,7 +12,7 @@ import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gat
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
-import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
+import { compareRetainedEffects, historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -382,8 +382,12 @@ function refuseRollbackPastNewRows(home, tx) {
   try { now = historyState(live); } catch { throw cannotVerify(); }
   let before = null;
   if (fs.existsSync(saved)) { try { before = savedHistoryState(saved, path.dirname(tx.snapshot)); } catch { before = undefined; } }
+  const effectRefusal=compareRetainedEffects(before,now);
+  if(effectRefusal==='retained_effect_evidence_incomparable')
+    throw Object.assign(new Error('rollback_unverified: retained local effect evidence cannot be compared to the saved copy. The update was not rolled back.'),
+      {code:'rollback_unverified',reason:effectRefusal});
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
-  if (before) {
+  if (before&&!effectRefusal) {
     const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
     if (!effect) { if (before.history_digest === now.history_digest) return; } // no rehearsal report: the version-1 decision
     else {
@@ -396,7 +400,7 @@ function refuseRollbackPastNewRows(home, tx) {
       if (sameHistory && sameFacts) return;
     }
   }
-  if (before === null && rows(now) === 0) return;
+  if (before === null && !effectRefusal && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
 }
 // A witness that IS a replaced root cannot be parked: parking moves the whole current root aside, the snapshot root is put back,

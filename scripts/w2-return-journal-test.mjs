@@ -658,6 +658,18 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const archived=await readW2ReportViaOwner(fakeInbox,fakeArchive,requestId,owner,fixtureConsent);
   assert.equal(JSON.parse(archived.toString('utf8')).result,result);
   assert.equal(createHash('sha256').update(archived).digest('hex'),ready.artifact.sha256);
+  // R29: replace the wake installation after the original result was sealed.
+  // Neither activation incarnation owns the result or alters its manual return.
+  const {generateReceiptKeyPair,pairInstallation,verifyInstallation}=await import('../src/w2-installation.mjs');
+  const pair=()=>store.inTransaction(()=>pairInstallation(store.db,{owner:'owner',harness:'claude',
+    receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',now:clock}));
+  const first=pair(), current=pair();
+  assert.equal(first.ok,true);
+  assert.equal(current.incarnation,first.incarnation+1);
+  assert.equal(store.inTransaction(()=>verifyInstallation(store.db,{...first,now:clock,needCredential:false})).reason,'incarnation_superseded');
+  assert.deepEqual(store.readW2Inbox(requestId,owner),ready);
+  assert.deepEqual(await readW2ReportViaOwner(fakeInbox,fakeArchive,requestId,owner,fixtureConsent),archived);
+  assert.throws(()=>store.readW2Inbox(requestId,current.installationId),/invalid owner capability/u);
   const archiveRef={receiptId:ready.receipt_id,artifactId:ready.artifact.artifact_id,
     sha256:ready.artifact.sha256,size:ready.artifact.size};
   assert.throws(()=>store.readW2Report(requestId,'other-fixture-owner',archiveRef),/invalid owner capability/u);
