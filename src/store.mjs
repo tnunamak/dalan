@@ -1,3 +1,4 @@
+import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -514,7 +515,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`);
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
-  return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
+  return {...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 
 // Gates that cap one rolling hour. They hold background work before agent-requested work (see rollingUsage).
@@ -1618,6 +1619,7 @@ export class Store {
       migrateRequesterAllowance(this.db);
       // Additive pickup evidence columns and notice episodes; an older binary ignores them.
       migratePickupEvidence(this.db);
+      migrateDotLiveness(this.db);
       // The backfill of notices left pending by earlier versions runs once, when the consumer column is first added.
       if(migrateConsumption(this.db)) settleConsumedWaitNotices(this.db,new Date().toISOString());
       // Which entry point admitted the job (src/requester-route.mjs). Nullable: rows from before it are reported as unrecorded.
@@ -8035,7 +8037,12 @@ export class Store {
   }
   // Read-only view of one request for the owner's inbox: what the owner has and has not seen. Writes nothing.
   ownerInbox(id) {
-    const policyInbox=this.pullQueue.inbox(id);if(policyInbox)return policyInbox;
+    const stall=dotLivenessInbox(this.db,id);
+    // An alternate observed earlier can disappear on policy reload. Never render it as a current offer without current admission.
+    if(stall?.alternate_offer!==null&&stall?.alternate_offer!==undefined)
+      stall.alternate_offer=this.dotLivenessRecheck(id,false)?.alternate===stall.alternate_offer?stall.alternate_offer:null;
+    const liveness=stall?{dot_pickup_stall:stall}:{};
+    const policyInbox=this.pullQueue.inbox(id);if(policyInbox)return {...policyInbox,...liveness};
     const a=this.db.prepare('SELECT status,payload,target_worker,created_at,cancelled_at,cancelled_reason,owner_read_at FROM assignments WHERE request_id=?').get(id);
     const one=(sql,...p)=>this.db.prepare(sql).get(...p);
     const report=one('SELECT outcome,created_at FROM reports WHERE request_id=?',id);
@@ -8059,6 +8066,7 @@ export class Store {
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
+      ...liveness,
     };
   }
   // The oldest wake still held for this request, with the typed reason its wake_held event recorded. Reads only.
@@ -8505,11 +8513,40 @@ export class Store {
     if(!this.db.prepare('SELECT 1 FROM pickup_deadlines WHERE worker=? AND closed_at IS NULL LIMIT 1').get(worker))return;
     this.deadlines.clock(worker,at,this.allDeadlineLanesStarted(worker));
   }
-  sweepDispatchDeadlines() { return this.inTransaction(()=>{
+  dotLivenessSnapshot(eligible,policy) {
+    const worker='dot',empty={state:'unknown'};
+    if(!policy||this.paused()||!this.workers.workers.has(worker)||this.holdingBreak(worker)||
+        this.capacityHoldUntil(worker))return {ready:new Set(),capacity:empty};
+    const capacity=this.deadlineCapacity(worker), ready=new Set(eligible(worker));
+    // Pull work is a separately sealed route. Its existing queue is not copied, rerouted or acquired.
+    if(this.policyAdmit&&capacity.free_lanes>0) {
+      const rows=this.db.prepare(`SELECT request_id FROM policy_work_orders WHERE state='queued' AND child_request_id IS NULL
+        AND EXISTS(SELECT 1 FROM json_each(routing,'$.allowed_workers') WHERE value='dot') ORDER BY service_sequence,request_id LIMIT 50`).all();
+      for(const row of rows)if(this.dotLivenessRecheck(row.request_id,false)?.ready)ready.add(row.request_id);
+    }
+    return {ready,capacity};
+  }
+  dotLivenessRecheck(id,ordinary) {
+    if(ordinary) {
+      // Fresh transaction guard even when the deadline sweep already supplied this id.
+      return {ready:!this.pickupDeadlineClosure({request_id:id,worker:'dot'})&&
+        !this.destinationBlockRecheck()(id)};
+    }
+    if(!this.policyAdmit)return null;
+    const candidate=this.pullQueue.w1Order(id,'dot');
+    if(!candidate||!this.pullQueue.w1OrderSelectable(candidate,'dot',this.policyAdmit))return null;
+    const workers=JSON.parse(candidate.order.routing).allowed_workers;
+    const alternate=workers.find(worker=>worker!=='dot'&&this.workers.workers.has(worker)&&!this.holdingBreak(worker)&&
+      !this.capacityHoldUntil(worker)&&this.pullQueue.w1OrderSelectable(candidate,worker,this.policyAdmit));
+    return {ready:true,alternate};
+  }
+  sweepDispatchDeadlines(policy=this.limits.dotLivenessLadder) { return this.inTransaction(()=>{
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
     this.scanPickupNotices();
+    const {ready,capacity}=this.dotLivenessSnapshot(eligible,policy);
+    return observeDotLiveness(this,{policy,ready,capacity,recheck:id=>this.dotLivenessRecheck(id,eligible('dot').has(id))});
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.
   pickupStageState(row,capacityOf) {
@@ -8742,7 +8779,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {...(limits.dotLivenessLadder?{dot_liveness:dotLivenessStatus(this.db)}:{}),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

@@ -1,0 +1,94 @@
+// The existing deadline sweep samples the Dot queue. No timer, claim, route change, or worker wake is added.
+const sampleGapMs=90_000; // The existing alert pass samples every minute; a larger gap is unobserved.
+export function dotLivenessPolicy(value) {
+  if(value===undefined||value===false)return null;
+  const keys=['alternate_ms','requester_ms','owner_ms'];
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==3||
+      keys.some((k,i)=>!Object.hasOwn(value,k)||!Number.isInteger(value[k])||value[k]<(i?value[keys[i-1]]+60_000:60_000)||value[k]>86_400_000))
+    throw new Error('invalid dot_liveness_ladder: use false or increasing alternate_ms, requester_ms, owner_ms thresholds at least one minute apart');
+  return keys.map(k=>value[k]);
+}
+
+export function migrateDotLiveness(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS dot_liveness (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, opened_ms INTEGER NOT NULL,
+    sampled_ms INTEGER NOT NULL, alternate TEXT, alternate_checked_ms INTEGER, requester_ms INTEGER,
+    alert_state TEXT, closed_ms INTEGER, closure TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS dot_liveness_active ON dot_liveness((1)) WHERE closed_ms IS NULL;
+  CREATE INDEX IF NOT EXISTS dot_liveness_inbox ON dot_liveness(request_id,id);`);
+}
+
+// Inputs are fresh, bounded Store observations, not queue timestamps. All rows and intent writes share one writer transaction.
+// Consecutive compatible samples support a suspected stall; continuity between samples is explicitly unknown.
+export function observeDotLiveness(store,{policy,ready,capacity,recheck}) {
+  if(!store.db.isTransaction)throw new Error('Dot liveness requires a fresh queue transaction');
+  const db=store.db, now=store.nowMs();
+  let row=db.prepare('SELECT * FROM dot_liveness WHERE closed_ms IS NULL').get();
+  if(!policy&&!row)return null;
+  const close=reason=>{
+    db.prepare('UPDATE dot_liveness SET closed_ms=?,closure=? WHERE id=? AND closed_ms IS NULL').run(now,reason,row.id);
+    row=null;
+  };
+  if(!policy){close('disabled');return null;}
+  if(row&&(!ready.has(row.request_id)||capacity.state!=='known'||!(capacity.free_lanes>0))) {
+    close(!ready.has(row.request_id)?'not_ready_on_observation':capacity.state!=='known'?'capacity_unknown':'no_free_lane');
+    return null;
+  }
+  if(row&&(now<row.sampled_ms||now-row.sampled_ms>sampleGapMs))close('observation_gap');
+  if(capacity.state!=='known'||!(capacity.free_lanes>0)||!ready.size)return null;
+  const rid=row?.request_id??ready.values().next().value;
+  // Current queue status and sealed admissions must still match before recording a rung or offering an alternate.
+  const current=recheck(rid);
+  if(!current?.ready) {
+    if(row)close('queue_changed_before_rung');
+    return null;
+  }
+  if(!row) {
+    db.prepare('DELETE FROM dot_liveness WHERE closed_ms<?').run(now-7*86_400_000);
+    db.prepare('INSERT INTO dot_liveness(request_id,opened_ms,sampled_ms) VALUES(?,?,?)').run(rid,now,now);
+    return null;
+  }
+  const age=now-row.opened_ms;
+  const [first,second,third]=policy;
+  if(age>=first&&row.alternate_checked_ms===null) {
+    db.prepare('UPDATE dot_liveness SET sampled_ms=?,alternate=?,alternate_checked_ms=? WHERE id=? AND closed_ms IS NULL')
+      .run(now,current.alternate??null,now,row.id);
+    return null;
+  }
+  if(age>=second&&row.requester_ms===null) {
+    db.prepare('UPDATE dot_liveness SET sampled_ms=?,requester_ms=? WHERE id=? AND closed_ms IS NULL').run(now,now,row.id);
+    return null;
+  }
+  if(age>=third&&row.requester_ms!==null&&row.alert_state===null) {
+    // Reserve once before leaving the transaction. An interrupted/unconfirmed attempt is not a delivery
+    // receipt and is not retried automatically. The requester inbox stays available.
+    db.prepare("UPDATE dot_liveness SET sampled_ms=?,alert_state='reserved' WHERE id=? AND closed_ms IS NULL").run(now,row.id);
+    return {id:row.id,request_id:rid,observed_ms:age};
+  }
+  db.prepare('UPDATE dot_liveness SET sampled_ms=? WHERE id=? AND closed_ms IS NULL').run(now,row.id);
+  return null;
+}
+
+export function dotLivenessInbox(db,id) {
+  const row=db.prepare('SELECT requester_ms,alternate FROM dot_liveness WHERE request_id=? AND requester_ms IS NOT NULL AND closed_ms IS NULL ORDER BY id DESC LIMIT 1').get(id);
+  if(!row)return null;
+  return {kind:'dot_pickup_stall',at:new Date(row.requester_ms).toISOString(),continuity:'unknown_between_samples',
+    alternate_offer:row.alternate??null};
+}
+
+export function settleDotLiveness(db,id,ok) {
+  db.prepare("UPDATE dot_liveness SET alert_state=? WHERE id=? AND alert_state='reserved'").run(ok?'accepted':'unconfirmed',id);
+}
+
+// Operator readback; an observed recovery closes the current episode without an
+// invented pickup, host-stop proof or a second owner page.
+export function dotLivenessStatus(db) {
+  const row=db.prepare('SELECT * FROM dot_liveness ORDER BY id DESC LIMIT 1').get();
+  if(!row)return null;
+  return {episode_id:row.id,request_id:row.request_id,state:row.closed_ms===null?'open':'closed',
+    opened_ms:row.opened_ms,last_sample_ms:row.sampled_ms,continuity:'unknown_between_samples',
+    alternate_state:row.alternate_checked_ms===null?'not_due':row.alternate?'eligible_when_checked':'no_eligible_alternate',
+    requester_state:row.requester_ms===null?'not_due':'recorded',owner_alert:row.alert_state??'not_due',
+    closed_ms:row.closed_ms,closure:row.closure};
+}

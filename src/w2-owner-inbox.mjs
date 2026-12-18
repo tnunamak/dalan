@@ -216,6 +216,7 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
 export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  const hasLiveness=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dot_liveness'").get();
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
   // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
   // recent ids can never cut an old question; `more` still reports recent rows past the cap. The question partition has its own
@@ -234,6 +235,7 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) 
         AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
         AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
       UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      ${hasLiveness?"UNION ALL SELECT request_id,strftime('%Y-%m-%dT%H:%M:%fZ',requester_ms/1000.0,'unixepoch'),0 FROM dot_liveness WHERE requester_ms IS NOT NULL AND closed_ms IS NULL":''}
       ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
     ) GROUP BY request_id
     ) WHERE rn<=CASE open_q WHEN 1 THEN ?5 ELSE ?4 END ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1,RECENT_INBOX_ID_LIMIT+1);
