@@ -41,10 +41,14 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base }),
     changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, remote: remoteFor(entry.clone, repo), baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
-    async materialize({ id, clone, prBase }) {
+    async materialize({ id, clone, prBase, recordPrepared }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
+    },
+    async readPublicationReceipt(id, operation) {
+      const reply=await deps.request('/publication/peek','POST',{op_id:operation},headers(id));
+      return reply?.op ?? null;
     },
     // The job a content-addressed branch was published for, from the publication record.
     requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,

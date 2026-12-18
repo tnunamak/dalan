@@ -93,7 +93,7 @@ const policyOf = repos => ({ ...validateStewardPolicy({ schema_version: 1, publi
 const repoEntry = (extra = {}) => ({ clone: '/work/widget', publish: true, ...extra });
 const repair = (extra = {}) => ({ worker: 'builder', execution: 'host', max_fix_attempts: 2, ...extra });
 const finishedJob = (id, { repo = REPO, at = '2026-12-10T00:00:00.000Z', scope = 'implementation', base = sha('base') } = {}) => ({
-  request_id: id, status: 'finished', assignment: { inputs: [{ github_repo: repo, base_sha: base }], execution_scope: scope },
+  request_id: id, status: 'finished', target_worker:'builder', execution:'host', assignment: { inputs: [{ github_repo: repo, base_sha: base }], execution_scope: scope, scope_paths:['src/widget.js'] },
   report: { outcome: 'completed', created_at: at, workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: `art_${id}`, size: 10, sha256: 'f'.repeat(64) } } } });
 const check = (name, state = 'failed', workflow = null) => ({ name, workflow, state, detailsUrl: null, jobId: '1' });
 const pull = (id, headSha, extra = {}) => ({ number: 1, head: `dalan/${id}`, headSha, base: 'main', state: 'open', merged: false, mergeable: 'mergeable', url: `https://github.com/${REPO}/pull/${extra.number ?? 1}`, checks: [], ...extra });
@@ -156,7 +156,7 @@ test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
   const first = await w.pass();
-  assert.deepEqual(w.calls.materialize, [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
   assert.equal(first.counts.published, 1);
   assert.match(first.actions[0].result, /published https:\/\/github.com\/acme\/widget\/pull\/1/);
   assert.ok(w.record.isPushed(REPO, 1, sha('head-job-alpha-1')));
@@ -188,7 +188,7 @@ test('pr_base reaches publication, and exclude patterns hold a job back without 
   w.addJob(finishedJob('exact-id-1'));
   w.addJob(finishedJob('job-keep-1'));
   const pass = await w.pass();
-  assert.deepEqual(w.calls.materialize, [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
   assert.deepEqual(pass.actions.filter(item => item.result === 'excluded').map(item => item.object).sort(), ['draft-notes-7', 'exact-id-1']);
   assert.equal(w.record.get('publish:draft-notes-7'), null);
   assert.equal(w.record.get('excluded:draft-notes-7').action, 'excluded');
@@ -553,7 +553,7 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   assert.equal(sent.request_id, jobId('fix', head));
   assert.deepEqual(sent.inputs, [{ github_repo: REPO, base_sha: head }]);
   assert.equal(sent.execution_scope, 'implementation');
-  assert.deepEqual(sent.scope_paths, ['.']);
+  assert.deepEqual(sent.scope_paths, ['src/widget.js']);
   assert.match(sent.brief, /expected 1 to equal 2/);
   assert.deepEqual([w.calls.submit[1].worker, w.calls.submit[1].execution], ['builder', 'host']);
   assert.equal(ok.counts.fix_submitted, 1);
@@ -1040,20 +1040,29 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   assert.ok(long.endsWith(`-123456789-${head.slice(0, 12)}`));
   // Two repositories with the same pull request number and head each get their own job.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }), 'other/widget': repoEntry({ repair: repair() }) } });
-  w.owned.add('job-shared-1');
-  for (const repo of [REPO, 'other/widget']) {
-    w.record.addPushed(repo, 1, head);
-    w.pulls.set(repo, [pull('job-shared-1', head, { checks: [check('unit')] })]);
+  const other='other/widget';
+  const historical=(id,repo)=>finishedJob(id,{repo,at:'2026-11-30T00:00:00.000Z'});
+  const failed=(repo,id)=>pull(id,head,{url:`https://github.com/${repo}/pull/1`,checks:[check('unit')]});
+  w.addJob(historical('job-shared-1',REPO));
+  for (const repo of [REPO,other]) {
+    w.record.addPushed(repo,1,head);
+    w.pulls.set(repo,[failed(repo,'job-shared-1')]);
   }
+  // Same head and PR number do not bridge repository authority.
+  const held=await w.pass();
+  assert.equal(w.calls.submit.length,1);
+  assert.ok(held.actions.some(item=>item.object===other+'#1'&&item.result.includes('repair_authority_changed')));
+  w.addJob(historical('job-other-1',other));
+  w.pulls.set(other,[failed(other,'job-other-1')]);
   await w.pass();
   const ids = w.calls.submit.map(call => JSON.parse(call.payload).request_id);
   assert.deepEqual(ids.sort(), [jobId('fix', head, 1, REPO), jobId('fix', head, 1, 'other/widget')].sort());
   // Repositories whose slugs are the same, with the same pull request number and head, each get their own job too.
   const twins = world({ repos: { 'a-b/c': repoEntry({ repair: repair() }), 'a/b-c': repoEntry({ repair: repair() }) } });
-  twins.owned.add('job-twins-1');
-  for (const repo of ['a-b/c', 'a/b-c']) {
-    twins.record.addPushed(repo, 1, head);
-    twins.pulls.set(repo, [pull('job-twins-1', head, { checks: [check('unit')] })]);
+  for (const [repo,id] of [['a-b/c','job-twins-1'],['a/b-c','job-twins-2']]) {
+    twins.addJob(historical(id,repo));
+    twins.record.addPushed(repo,1,head);
+    twins.pulls.set(repo,[failed(repo,id)]);
   }
   const twinPass = await twins.pass();
   assert.deepEqual(twinPass.errors, []);
@@ -1061,9 +1070,9 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   // A job whose repository name is too long to fit whole is still found from its key alone.
   const LONG = `${'o'.repeat(39)}/${'r'.repeat(100)}`;
   const v = world({ repos: { [LONG]: repoEntry({ repair: repair() }) } });
-  v.owned.add('job-long-name');
-  v.record.addPushed(LONG, 1, head);
-  v.pulls.set(LONG, [pull('job-long-name', head, { checks: [check('unit')] })]);
+  v.addJob(historical('job-long-name',LONG));
+  v.record.addPushed(LONG,1,head);
+  v.pulls.set(LONG,[failed(LONG,'job-long-name')]);
   await v.pass();
   const sent = JSON.parse(v.calls.submit[0].payload).request_id;
   assert.equal(sent.length, 128);
@@ -1289,9 +1298,21 @@ test('pull requests on the old name and on a content-addressed name are both fou
   u.pulls.set(REPO, [{ ...pull('x', sha('u'), { checks: [check('unit')] }), head: V1_UNKNOWN }]);
   assert.deepEqual((await u.pass()).actions, []);
   assert.deepEqual(u.calls.submit, []);
-  u.owned.add('job-known-1'); u.record.addPushed(REPO, 1, sha('u'));
+  const historical = finishedJob('job-known-1', { at: '2026-11-30T00:00:00.000Z' });
+  const withoutScope = structuredClone(historical);
+  delete withoutScope.assignment.scope_paths;
+  u.addJob(withoutScope);
+  u.record.addPushed(REPO, 1, sha('u'));
   u.ops.requestIdForBranch = (branch, repo) => (branch === V1_UNKNOWN && repo === REPO ? 'job-known-1' : null);
+  const unproven = await u.pass();
+  assert.ok(unproven.actions.some(item => item.result.includes('repair_authority_changed')));
+  assert.deepEqual(u.calls.submit, []);
+  // Branch attribution is not a write grant. The original same-owner result supplies it separately.
+  u.addJob(historical);
   assert.equal((await u.pass()).counts.fix_submitted, 1);
+  assert.deepEqual(JSON.parse(u.calls.submit[0].payload).scope_paths, historical.assignment.scope_paths);
+  assert.equal(u.calls.submit[0].worker, historical.target_worker);
+  assert.equal(u.calls.submit[0].execution, historical.execution);
 
   // A legacy name still names its job on its own.
   const l = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
@@ -1764,7 +1785,8 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   const dataDir = path.join(home, '.local/share/dot-bridge/steward');
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const handHead = sha('published by hand before the steward existed');
-  w.owned.add('job-hand-1');
+  // This older owned result holds the original repair authority, but predates auto-publication.
+  const historical = w.addJob(finishedJob('job-hand-1', { at: '2026-11-30T00:00:00.000Z' }));
   w.pulls.set(REPO, [pull('job-hand-1', handHead, { checks: [check('unit')] })]);
   const deps = { home, root: home, receipts: path.join(home, 'receipts') };
   const seams = { ops: w.ops };
@@ -1803,10 +1825,19 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   assert.equal(rows.find(row => row.key === `human_owned:${REPO}#1`), undefined);
   const plain = await stewardCommand(['adopt', `${REPO}#1`], deps, seams);
   assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} now counts as Dalan's/);
-  // The next pass repairs it like any other, and a person's later push still ends the steward's work.
+  // Adoption establishes branch ownership, not a write grant. Unscoped historical work still refuses.
+  w.addJob({ ...historical, assignment: { ...historical.assignment, scope_paths: ['.'] } });
+  const unproven = await stewardCommand(['tick', '--json'], deps, seams);
+  assert.ok(unproven.result.actions.some(item => item.result.includes('repair_authority_changed')));
+  assert.deepEqual(w.calls.submit, []);
+  w.addJob(historical);
+  // With original authority, it repairs like any other; a later human push still ends its work.
   const after = await stewardCommand(['tick', '--json'], deps, seams);
   assert.deepEqual(after.result.actions.map(item => item.action), ['submit_fix']);
   assert.equal(w.calls.submit.length, 1);
+  assert.deepEqual(JSON.parse(w.calls.submit[0].payload).scope_paths, historical.assignment.scope_paths);
+  assert.equal(w.calls.submit[0].worker, historical.target_worker);
+  assert.equal(w.calls.submit[0].execution, historical.execution);
   const stranger = sha('a person pushed after the adoption');
   w.pulls.set(REPO, [pull('job-hand-1', stranger, { checks: [check('unit')] })]);
   const handed = await stewardCommand(['tick', '--json'], deps, seams);
@@ -1830,4 +1861,61 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
   const file = path.join(dir, 'publisher.json'), good = JSON.parse(fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
   await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
+});
+
+test('a lost publication reply hydrates the exact checkpointed draft without publishing twice', async () => {
+  const w=world({repos:{[REPO]:repoEntry()}}), id='job-frozen-draft';
+  w.addJob(finishedJob(id));
+  const head=sha('authorized-head'), branch='dalan/'+id, url='https://github.com/'+REPO+'/pull/1';
+  w.materializeImpl=async ({recordPrepared})=>{
+    recordPrepared({operation:'fixture-operation',repo:REPO,branch,head,base:'main'});
+    assert.equal(JSON.parse(w.record.get('publication_prepared:'+id).detail).head,head);
+    throw new Error('fixture reply lost');
+  };
+  w.ops.readPublicationReceipt=async ()=>({op_id:'fixture-operation',request_id:id,repo:REPO,branch_ref:'refs/heads/'+branch,
+    commit_oid:head,intent_fields:[null,null,null,null,null,null,'refs/heads/main'],stage:'observed_draft',terminal:'published',pr_url:url});
+  await w.pass();
+  w.record.close();
+  w.record=openRecord(w.dir,{now:()=>w.clock});
+  w.advance(3_600_001);
+  const matching=w.ops.readPublicationReceipt;
+  w.ops.readPublicationReceipt=async ()=>({...await matching(),commit_oid:sha('not-the-candidate')});
+  await w.pass();
+  assert.equal(w.record.isPushed(REPO,1,head),false);
+  assert.equal(w.calls.materialize.length,1);
+  w.ops.readPublicationReceipt=matching;
+  await w.pass();
+  assert.equal(w.calls.materialize.length,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('a repair retry keeps the original narrow authority and refuses changed worker policy',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-frozen-scope';
+  const head=await publishAndWatch(w,id,{checks:[check('unit')]});
+  const original=w.jobs.get(id);
+  Object.assign(original,{target_worker:'builder',execution:'host'});
+  original.assignment.scope_paths=['src/widget.js'];
+  w.failSubmit=1;
+  await w.pass();
+  assert.deepEqual(JSON.parse(w.calls.submit[0].payload).scope_paths,['src/widget.js']);
+  w.policy=policyOf({[REPO]:repoEntry({repair:repair({worker:'other'})})});
+  const result=await w.pass();
+  assert.equal(w.calls.submit.length,1);
+  assert.ok(result.actions.some(x=>x.result.includes('repair_authority_changed')));
+});
+
+test('a locally built change at a closed or merged head is not evidence of publication or use',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({decide_merged:true})}}),id='job-local-fix';
+  await publishAndWatch(w,id);
+  const head=sha('only-built'),obj=REPO+'#1';
+  w.record.begin({key:'apply:fixture-local',object:obj,action:'apply_fix',input:'fixture'});
+  w.record.settle('apply:fixture-local','terminal',JSON.stringify({reason:'fix_ready',sha:head}));
+  w.onBase=true;
+  for(const merged of [false,true]){
+    w.pulls.set(REPO,[pull(id,head,{state:'closed',merged,mergeCommit:sha('merge-fixture')})]);
+    await w.pass();
+  }
+  assert.deepEqual(w.calls.decide,[]);
+  assert.deepEqual(w.calls.integrated,[]);
+  assert.deepEqual(w.calls.changesOnBase,[]);
 });
