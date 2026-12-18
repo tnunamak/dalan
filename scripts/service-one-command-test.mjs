@@ -166,7 +166,7 @@ try {
 
   // ---- macOS: one command, then nothing to change on the second run -----------------------------------------------------------------
   const mac = seamsFor('mac', 'darwin');
-  const first = await serviceMain(['install', '--worker', 'muse', '--route', 'work', '--auto-update'], { ...mac.seams, out: () => {} });
+  const first = await serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work', '--auto-update'], { ...mac.seams, out: () => {} });
   const labels = launchdLabels(path.basename(first.home) && JSON.parse(fs.readFileSync(path.join(defaultPath(first.home, '.config/dot-bridge'), 'service-install.json'), 'utf8')).unit);
   assert.equal(first.started, true); assert.equal(first.already_installed, false);
   assert.match(first.origin, /^https:\/\/fake-\d+\.route\.invalid$/, 'the public address comes from the route, not the command line');
@@ -192,7 +192,7 @@ try {
   await assert.rejects(installService(options(mac), mac.seams), error => error.message.startsWith(`managed_entry_drift: ${plistFile} was changed by hand`));
   assert.deepEqual(fs.readFileSync(plistFile), edited, 'the hand-edited plist is untouched');
   fs.writeFileSync(plistFile, plistOriginal);
-  const lines = []; await serviceMain(['install', '--worker', 'muse', '--route', 'work'], { ...mac.seams, out: line => lines.push(line) });
+  const lines = []; await serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work'], { ...mac.seams, out: line => lines.push(line) });
   const text = lines.join('\n');
   assert.match(text, /Connector URL \(keep private\): in .*resource-url/); assert.match(text, /Next: dalan connect start --worker muse/); assert.match(text, /Check: dalan doctor --auth/);
   assert.ok(!text.includes(fs.readFileSync(first.resource_url_file, 'utf8').trim()), 'the secret URL is never printed');
@@ -365,7 +365,7 @@ try {
   await assert.rejects(installService(options(label, { route: 'public' }), label.seams), error => error.code === 'route_not_found');
   assert.deepEqual(label.gozar.fake.state.effects, [], 'matching a label substring cannot select a route');
   const automatic = seamsFor('automatic', 'linux');
-  const installed = await serviceMain(['install', '--worker', 'muse'], { ...automatic.seams, out() {} });
+  const installed = await serviceMain(['install', '--accept-same-uid', '--worker', 'muse'], { ...automatic.seams, out() {} });
   assert.match(installed.origin, /^https:\/\//, 'Gozar ranks the available routes when the owner gives no name');
 
   // ---- a read-only preflight refusal allocates no public route ---------------------------------------------------

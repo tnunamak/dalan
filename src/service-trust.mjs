@@ -8,8 +8,8 @@ export const OWNER_OPERATION = 'owner_operated';
 export const SAME_UID_PLAN_LINE = "Same-UID standalone, operator-trusted: model tools running as this user can reach the bridge's owner key. Not tenant-isolated.";
 
 // A --public-url address is owner-managed; a Gozar-allocated route is Gozar's. Dalan verifies neither.
-export function installTrust({ ownerManagedOrigin }) {
-  return { isolation: SAME_UID_ISOLATION, operation: OWNER_OPERATION, origin_assurance: ownerManagedOrigin ? 'owner_asserted' : 'gozar_route' };
+export function installTrust({ ownerManagedOrigin, optIn }) {
+  return { ...(optIn ? { opt_in: optIn } : {}), isolation: SAME_UID_ISOLATION, operation: OWNER_OPERATION, origin_assurance: ownerManagedOrigin ? 'owner_asserted' : 'gozar_route' };
 }
 
 // A receipt without the fields predates the opt-in: same values, recorded:false.

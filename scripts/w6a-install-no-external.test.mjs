@@ -63,7 +63,7 @@ function rig(t) {
     lines.push(...printed);
     return { result, printed, changed, started: calls.slice(startedAt) };
   }
-  const install = ['install', '--worker', 'dot', '--home', home, '--public-url', 'https://owner.example.test', '--port', '8799', '--target', '127.0.0.1:8799'];
+  const install = ['install', '--accept-same-uid', '--worker', 'dot', '--home', home, '--public-url', 'https://owner.example.test', '--port', '8799', '--target', '127.0.0.1:8799'];
   return { root, home, unitDir, ownerFiles, xdg, env, record, calls, lines, run, install, uninstall: ['uninstall', '--home', home] };
 }
 const inside = (dir, file) => file === dir || file.startsWith(`${dir}${path.sep}`);

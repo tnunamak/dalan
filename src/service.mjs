@@ -68,7 +68,7 @@ function validateTopology({ port, target, lanPort = null, verifyCmd }) {
 function parseOptions(argv, env) {
   const parsed = parseArgs(argv, {
     values: ['--home', '--public-url', '--port', '--target', '--worker', '--verify-cmd', '--route', '--lan-port'],
-    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--auto-update', '--no-auto-update', '--json', '--help'],
+    flags: ['--write-units-only', '--enable-workspace', '--enable-t3', '--gozar', '--accept-same-uid', '--auto-update', '--no-auto-update', '--json', '--help'],
   });
   if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
   if (parsed['--help']) return { help: true };
@@ -96,7 +96,7 @@ function parseOptions(argv, env) {
   if (parsed['--verify-cmd']?.length > 4096) fail('--verify-cmd is too long');
   const route = parsed['--route'];
   if (route !== undefined && (!route || route.startsWith('-'))) fail('--route must name a Gozar route');
-  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
+  return { home, auto, homeExplicit: parsed['--home'] !== undefined, origin, port, target, lanPort, enableWorkspace: parsed['--enable-workspace'] === true, enableT3: parsed['--enable-t3'] === true, gozar: parsed['--gozar'] === true, sameUidAccepted: parsed['--accept-same-uid'] === true, workers, verifyCmd: parsed['--verify-cmd'] ?? null,
     route, autoUpdate: parsed['--auto-update'] ? true : parsed['--no-auto-update'] ? false : undefined,
     writeUnitsOnly: parsed['--write-units-only'] === true, json: parsed['--json'] === true };
 }
@@ -265,8 +265,8 @@ const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
 
 function installReceipt(home, configDir, o, workers, previous = null) {
-  // An install from before the opt-in keeps its original plan digest; a fresh install records the opt-in.
-  const trust = previous && previous.isolation === undefined ? {} : installTrust({ ownerManagedOrigin: !o.auto });
+  // An install from before the opt-in keeps its original plan digest; a fresh install records the opt-in, and a re-run keeps the recorded answer.
+  const trust = previous && previous.isolation === undefined ? {} : installTrust({ ownerManagedOrigin: !o.auto, optIn: previous ? previous.opt_in : o.sameUidOptIn });
   return { schema_version: 1, install_phase: 'prepared', home, origin: o.origin, port: o.port, target: o.target.value, enable_workspace: !!o.enableWorkspace, enable_t3: !!o.enableT3,
     unit: unitName(home), workers: [...workers].sort(), ...trust, created_at: new Date().toISOString() };
 }
@@ -1057,6 +1057,18 @@ export async function serviceMain(argv, seams = {}) {
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
   const out0 = seams.out ?? console.log;
+  // v3 W6.1: same-UID standalone mode needs an explicit operator-trusted opt-in. The caveat comes before anything is written.
+  if (!o.writeUnitsOnly || o.sameUidAccepted) {
+    if (!o.json) out0(SAME_UID_PLAN_LINE);
+    if (o.sameUidAccepted) o.sameUidOptIn = 'flag';
+    else {
+      const answer = seams.sameUidOptIn ? await seams.sameUidOptIn(SAME_UID_PLAN_LINE) : process.stdin.isTTY && process.stdout.isTTY
+        ? await (async () => { const rl = (await import('node:readline/promises')).createInterface({ input: process.stdin, output: process.stdout });
+          try { return /^y(es)?$/i.test((await rl.question('Accept this and install? [y/N] ')).trim()); } finally { rl.close(); } })() : false;
+      if (!answer) fail(`${SAME_UID_PLAN_LINE} Nothing was installed. Pass --accept-same-uid (or answer y in a terminal) to accept it.`);
+      o.sameUidOptIn = 'prompt';
+    }
+  }
   // Route consent is collected after showing the exact review returned by Gozar.
   const consent = seams.consent ?? (async candidate => {
     out0(describeCandidate(candidate).join('\n')); out0(describeDisclosure(candidate).join('\n'));
@@ -1090,7 +1102,6 @@ export async function serviceMain(argv, seams = {}) {
     const out = seams.out ?? console.log;
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
-    out(SAME_UID_PLAN_LINE);
     if (o.writeUnitsOnly) {
       out(`Local target: ${result.target} (not checked)`);
       out('No service was started. No public route or connector URL was created.');
