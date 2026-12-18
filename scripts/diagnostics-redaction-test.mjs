@@ -134,17 +134,17 @@ await rows(4, {
 
 // Row 4b: `dalan try` child stderr at Error construction, and the saved server.log.
 const { runTry } = await import('../src/try.mjs');
-const { reservedPort } = await import('../src/test-support/port.mjs');
+const { listenFixtureLoopback } = await import('../src/test-support/port.mjs');
 const preload = mode => { const f = path.join(tmp, `preload-${mode}.cjs`); fs.writeFileSync(f, `if (process.argv[1].endsWith(${JSON.stringify(mode)})) { const a = ${JSON.stringify(`password=${OPAQUE} Bearer ${OPAQUE} ${HEX} `)}; process.stderr.write(a + ${JSON.stringify(GH.slice(0, 12))}); setTimeout(() => { process.stderr.write(${JSON.stringify(GH.slice(12))} + '\\n'); if (${JSON.stringify(mode)} === 'dalan.mjs') process.exit(1); }, 60); }\n`); return f; };
 await rows('4b', {
   async dalanChildStderrInError() {
     const home = path.join(tmp, 'try-a');
-    await assert.rejects(runTry({ argv: ['--home', home], env: { PATH: process.env.PATH, NODE_OPTIONS: `--require ${preload('dalan.mjs')}` }, out: { write() {} }, input: new PassThrough(), pickPort: async () => reservedPort(), errorContext: {} }),
+    await assert.rejects(runTry({ argv: ['--home', home], env: { PATH: process.env.PATH, NODE_OPTIONS: `--require ${preload('dalan.mjs')}` }, out: { write() {} }, input: new PassThrough(), pickPort: async () => 23456, errorContext: {} }),
       e => (assertClean('runTry error', e.message), assert.match(e.message, /dalan init .* failed/), true));
   },
   async serverLogIsSanitized() {
-    const home = path.join(tmp, 'try-b'), port = await reservedPort();
-    const blocker = net.createServer(); await new Promise(r => blocker.listen(port, '127.0.0.1', r));
+    const home=path.join(tmp,'try-b'), blocker=net.createServer();
+    const port=await listenFixtureLoopback(blocker);
     try {
       await assert.rejects(runTry({ argv: ['--home', home, '--port', String(port)], env: { PATH: process.env.PATH, NODE_OPTIONS: `--require ${preload('server.mjs')}` }, out: { write() {} }, input: new PassThrough(), pickPort: async () => port, errorContext: {} }));
     } finally { blocker.close(); }

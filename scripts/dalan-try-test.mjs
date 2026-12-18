@@ -14,8 +14,7 @@ import { PassThrough } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, openSession, workJob } from '../src/demo-worker.mjs';
 import { checkPublicIdentity, verifyPublicReady } from '../src/try-exposure.mjs';
-import { finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry } from '../src/try.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { finishedNotice, reviewFinishedJob, describeAttempt, describeTryError, parsePending, parseTryArgs, runTry, tryInternals } from '../src/try.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { WORKER_INSTRUCTIONS } from '../src/worker-instructions.mjs';
 
@@ -382,8 +381,8 @@ test('try errors distinguish pre-start guidance from post-start log recovery, an
 
 test('a bridge that does not start prints its log, a retry and a concrete new-home command', { timeout: 60_000 }, async () => {
   const home = path.join(tmp, "no start's home");
-  const port = await reservedPort();
-  const blocker = await listenOn(port);
+  const blocker=await listenOn(0);
+  const port=blocker.address().port;
   const cli = path.resolve(dalanBin);
   const errorContext = { started: false, shellCli: `'${cli}'` };
   try {
@@ -558,8 +557,8 @@ test('DALAN_HOME selects the bridge home for other commands, relative paths incl
 });
 
 test('a port that is in use stops try with a clear message', async () => {
-  const port = await reservedPort();
-  const blocker = await listenOn(port);
+  const blocker=await listenOn(0);
+  const port=blocker.address().port;
   try {
     const run = startTry(['--home', path.join(tmp, 'busy'), '--port', String(port)]);
     const exit = await run.exitsWithin(30_000, 'a named port that is in use');
@@ -682,7 +681,7 @@ test('local trial determines startup from the streams without rereading its log'
 
 test('a diagnostic mentioning EADDRINUSE does not retry startup', { timeout: 60_000 }, async () => {
   const picks = [];
-  const ports = [await reservedPort(), await reservedPort(), await reservedPort()];
+  const ports = [23456,23457,23458]; // spawnServer below does not bind
   const home = path.join(tmp, 'diagnostic-not-a-bind-error');
   await assert.rejects(runTry({
     argv: ['--home', home], env: cleanEnv(), out: { write() {} }, input: new PassThrough(),
@@ -697,7 +696,7 @@ test('a trial retry forgets the saved port when it discards partial setup', asyn
   const configDir = path.join(home, '.config/dalan');
   fs.mkdirSync(configDir, { recursive: true });
   fs.writeFileSync(path.join(home, '.dalan-trial'), '');
-  const port = await reservedPort();
+  const port = 23456; // spawnServer below is a diagnostic-only process
   fs.writeFileSync(path.join(configDir, 'as.json'), JSON.stringify({ version: 1, callbacks: [], public_url: `http://127.0.0.1:${port}` }), { mode: 0o600 });
   const retryReached = new Error('retry reached');
   const picks = [];
@@ -714,23 +713,32 @@ test('a trial retry forgets the saved port when it discards partial setup', asyn
 });
 
 test('a port lost to another process between the check and the bind is retried on the next one', { timeout: 60_000 }, async () => {
-  const [lost, free] = [await reservedPort(), await reservedPort()];
-  const blocker = await listenOn(lost);
+  const blocker=await listenOn(0);
+  const lost=blocker.address().port;
+  let free;
   const picks = [];
   const controller = new AbortController();
   let out = '';
   const finished = runTry({
     argv: ['--home', path.join(tmp, 'race')], env: { PATH: process.env.PATH, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}) },
     out: { write: text => { out += text; } }, input: new PassThrough(), signal: controller.signal,
-    // The search offers a port that looks free (the blocker already holds it) first, then a real free one.
-    pickPort: async ({ skip }) => { picks.push([...skip]); return skip.has(lost) ? free : lost; },
+    // Plant a real occupied port as the first candidate, then let the
+    // product pick and handle any incidental conflict through its real bind.
+    pickPort: async args => {
+      picks.push([...args.skip]);
+      return args.skip.has(lost)?tryInternals.choosePort(args):lost;
+    },
   });
   try {
-    for (let waited = 0; !out.includes(`Bridge up on http://127.0.0.1:${free}`); waited += 100) {
-      if (waited > 30_000) throw new Error(`no retry onto ${free}:\n${scrub(out)}`);
-      await new Promise(resolve => setTimeout(resolve, 100));
+    for(let waited=0;free===undefined;waited+=100) {
+      const ready=/Bridge up on http:\/\/127\.0\.0\.1:(\d+)/.exec(out);
+      if(ready){free=Number(ready[1]);break;}
+      if(waited>30_000)throw new Error(`no retry after ${lost}:\n${scrub(out)}`);
+      await new Promise(resolve=>setTimeout(resolve,100));
     }
-    assert.deepEqual(picks, [[], [lost]], 'the second search skipped the port that failed');
+    assert.notEqual(free,lost);
+    assert.deepEqual(picks.slice(0,2),[[],[lost]],'the second search skipped the port that failed');
+    assert.ok(picks.slice(1).every(skip=>skip.includes(lost)),'later searches never revisit the planted conflict');
   } finally {
     controller.abort();
     await finished;
@@ -769,13 +777,12 @@ test('a second signal during the stop does not cut the cleanup short', { timeout
 // so a stage-specific error, not the parent timeout, names the failure.
 test('one persisted trial home cleans up on EOF, rejects route changes and reuses its private port', { timeout: 240_000 }, async t => {
   const home = path.join(tmp, 'eof');
-  const port = await reservedPort();
-  const other = await reservedPort();
+  let port,other;
   const asJson = path.join(home, '.config/dalan/as.json');
   let routeIdentity;
 
   await t.test('EOF finishes the demo, revokes its grant, removes owned files and frees the port', async () => {
-    const first = startTry(['--home', home, '--port', String(port)]);
+    const first = startTry(['--home',home]);
     first.child.stdin.end();
     const exit = await first.exitsWithin(60_000, 'input ended before the demo finished');
     assert.equal(exit.code, 0, first.stderr);
@@ -796,8 +803,12 @@ test('one persisted trial home cleans up on EOF, rejects route changes and reuse
     assert.equal(guideText, WORKER_INSTRUCTIONS, 'the one shared guidance text');
     assert.match(guideText, /There is no `execute` tool/);
     assert.match(guideText, /Never write a tool call as text/);
-    assert.ok(await portClosed(port));
     routeIdentity = fs.readFileSync(asJson, 'utf8');
+    port=Number(new URL(JSON.parse(routeIdentity).public_url).port);
+    assert.ok(await portClosed(port));
+    // The rejected alternative is not a future bind. Its only requirement
+    // is to differ from the persisted issuer.
+    other=await tryInternals.choosePort({skip:new Set([port])});
   });
 
   await t.test('a changed or busy port is refused on the saved route without mutation or another listener', async () => {
@@ -971,7 +982,7 @@ test('without python3 the repository step is skipped with the fix, and the first
   fs.mkdirSync(bin, { recursive: true });
   const git = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   fs.symlinkSync(git, path.join(bin, 'git'));
-  const run = startTry(['--home', path.join(tmp, 'no-python'), '--port', String(await reservedPort())], { env: { PATH: bin } });
+  const run = startTry(['--home', path.join(tmp, 'no-python')], { env: { PATH: bin } });
   run.child.stdin.end();
   const exit = await run.exitsWithin(60_000, 'try without python3');
   assert.equal(exit.code, 0, run.stderr);

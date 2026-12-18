@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Vendor, CALLBACK } from './live-trial/fake-vendor.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
 // BEGIN durable worker policy fixture
@@ -56,7 +56,6 @@ const forwardedSockets = new Set();
 let forwardPort;
 let socketActivator = null;
 let child = null;
-let childExit = null;
 let stderr = '';
 let port;
 let publicUrl;
@@ -92,20 +91,6 @@ const serverEnv = {
   DALAN_T3CODE_BIN: path.join(stubBin, 't3code'),
   T3CODE_HOME: path.join(home, '.t3-unused'),
 };
-
-async function waitForReady() {
-  let output = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-  child.once('exit', code => { childExit = code; });
-  const start = Date.now();
-  while (Date.now() - start < 12000 && childExit === null) {
-    const match = output.match(/MCP listening on 127\.0\.0\.1:(\d+)/);
-    if (match) return;
-    await new Promise(resolve => setTimeout(resolve, 40));
-  }
-  throw new Error(`bridge did not start; exit=${childExit}; stdout=${output}; stderr=${stderr}`);
-}
 
 async function stop() {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -173,14 +158,34 @@ function submit(requestId, worker) {
   assert.equal(result.code, 0, `${worker} submit failed: ${result.stderr}${result.stdout}`);
 }
 
+const makeForwarder=()=>net.createServer(client=>{
+  const upstream=net.connect(port,'127.0.0.1');
+  for(const socket of [client,upstream]) {
+    forwardedSockets.add(socket);
+    socket.on('close',()=>forwardedSockets.delete(socket));
+    socket.on('error',()=>{client.destroy();upstream.destroy();});
+  }
+  client.pipe(upstream);upstream.pipe(client);
+});
+const listenForwarder=(server,port)=>new Promise((resolve,reject)=>{
+  server.once('error',reject);
+  server.listen(port,forwardHost,()=>resolve(server.address().port));
+});
+
 async function main() {
   try {
+    const sharedPort=process.platform==='linux';
+    if(!sharedPort) {
+      // Own the actual advertised listener before configuring the issuer.
+      forwarder=makeForwarder();
+      forwardPort=await listenForwarder(forwarder,0);
+    }
     await reservedPort({attempts: 5, start:async candidate=>{
       port=candidate;
-      forwardPort=process.platform==='linux'?port:await reservedPort();
+      if(sharedPort)forwardPort=port;
       publicUrl=`http://${forwardHost}:${forwardPort}`;
       serverEnv.DALAN_PORT=String(port);
-      childExit=null;stderr='';
+      stderr='';
       fs.mkdirSync(configDir,{recursive:true,mode:0o700});
       fs.writeFileSync(path.join(configDir,'workers.json'),JSON.stringify({
         workers:Object.fromEntries(workers.map(worker=>[worker,{capabilities:['t3'],workspaceAllowed:['dot','muse'].includes(worker)}])),
@@ -193,8 +198,9 @@ async function main() {
       asConfig.limits={registrations:20,interactions:20};
       fs.writeFileSync(asConfigPath,JSON.stringify(asConfig,null,2)+'\n',{mode:0o600});
       child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:serverEnv,stdio:['ignore','pipe','pipe']});
+      child.stderr.setEncoding('utf8').on('data',chunk=>{stderr+=chunk;});
       try {
-        await waitForReady();
+        await fixtureListening(child,{port,timeout:12_000});
         // Exercise the installed Linux forwarding program when available; other hosts use a transparent test forwarder.
         if (process.platform === 'linux' && fs.existsSync('/usr/bin/systemd-socket-activate') && fs.existsSync('/usr/lib/systemd/systemd-socket-proxyd')) {
           socketActivator = spawn('/usr/bin/systemd-socket-activate', ['-l', `${forwardHost}:${forwardPort}`, '/usr/lib/systemd/systemd-socket-proxyd', `127.0.0.1:${port}`], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -202,22 +208,21 @@ async function main() {
           socketActivator.stderr.on('data', chunk => { activationLog += chunk; });
           for (let attempt = 0; attempt < 100; attempt++) {
             if (activationLog.includes('Listening on')) break;
+            if(socketActivator.exitCode!==null&&activationLog.split('\n').some(line=>
+              line.includes(`${forwardHost}:${forwardPort}`)&&line.endsWith('Address already in use')))
+              throw Object.assign(new Error(activationLog),{code:'EADDRINUSE'});
             assert.equal(socketActivator.exitCode, null, activationLog);
             await new Promise(resolve => setTimeout(resolve, 20));
           }
           assert.match(activationLog, /Listening on/, 'socket activation did not start');
-        } else {
-          forwarder = net.createServer(client => {
-            const upstream = net.connect(port, '127.0.0.1');
-            for (const socket of [client, upstream]) { forwardedSockets.add(socket); socket.on('close', () => forwardedSockets.delete(socket)); socket.on('error', () => { client.destroy(); upstream.destroy(); }); }
-            client.pipe(upstream); upstream.pipe(client);
-          });
-          await new Promise((resolve, reject) => { forwarder.once('error', reject); forwarder.listen(forwardPort, forwardHost, resolve); });
+        } else if(sharedPort) {
+          forwarder=makeForwarder();
+          await listenForwarder(forwarder,forwardPort);
         }
       } catch(error) {
-        await closeForwarder();
+        if(sharedPort)await closeForwarder();
         await stop();
-        if(error.code!=='EADDRINUSE'&&!/EADDRINUSE|Address already in use/i.test(stderr+'\n'+error.message))throw error;
+        if(error.code!=='EADDRINUSE')throw error;
         fs.rmSync(configDir,{recursive:true,force:true});
         throw Object.assign(error,{code:'EADDRINUSE'});
       }
