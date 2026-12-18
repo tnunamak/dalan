@@ -1,5 +1,11 @@
 # Dalan operations
 
+## Wake runner shim
+
+The isolated wake runner is split in two. A small, stable shim (`src/w2-wake-runner-shim.mjs`) is installed root-owned at `/opt/dalan-wake/w2-wake-runner.mjs` and runs as the `dalan-wake` account; it changes only when its own interface changes (the allowlist format, the installed paths, or the runner argv and JSON-lines contract). The runner logic (`src/w2-wake-runner.mjs`) is release-owned and may change every release: the shim starts it only after its sha256 matches `/opt/dalan-wake/allowlist.json`, a root-written, user-readable file naming the logic path and its allowed hashes. The shim refuses code whose hash is not on the allowlist, and runs exactly the bytes it hashed. Ordinary releases therefore need no sudo step for wake records to keep being written.
+
+When a release does change the shim, `dalan service update` preflight compares the installed shim with the release's shim. If they differ, it stages the new allowlist in the service home, prints the exact one-line `sudo install ...` step, and pages the owner once for that shim; repeat updates do not page again. Until that one step is run, the old shim keeps gating the logic it already allows.
+
 ## Wake delivery and job pickup
 
 An accepted wake means the receiver took the event, not that the worker took a job. Dalan starts a pickup clock for each live, eligible job when a wake is accepted, and the worker's capacity shows a free lane. A worker with unknown capacity gets no pickup clock. Polling does not stop that clock; claiming that job does. Later wakes and restarts do not reset it. A queued job waiting for a fresh accepted wake is shown separately as eligible, not woken.

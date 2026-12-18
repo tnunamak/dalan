@@ -1,6 +1,8 @@
-// W2 wake installation runner (docs/design/target-architecture-v3.md:358,373,374). One self-contained file: it is installed
-// root-owned as /opt/dalan-wake/w2-wake-runner.mjs and runs as the isolated `dalan-wake` account, so it imports ONLY node:
-// builtins and nothing the owner can write. Do not add relative or package imports, or any dynamic module loading.
+// W2 wake installation runner logic (docs/design/target-architecture-v3.md:358,373,374). Release-owned: the stable
+// root-owned shim (src/w2-wake-runner-shim.mjs, installed as /opt/dalan-wake/w2-wake-runner.mjs) starts this file as the
+// isolated `dalan-wake` account only after its sha256 matches the root-written allowlist, so releases may change this
+// file without a sudo reinstall. It stays one self-contained file importing ONLY node: builtins and nothing the owner
+// can write beyond this verified copy. Do not add relative or package imports, or any dynamic module loading.
 // The bridge is reached only as JSON lines on stdin/stdout (its owner routes sit on a 0600 unix socket this account cannot open).
 import {createHash,createPrivateKey,generateKeyPairSync,randomBytes,sign as signBytes} from 'node:crypto';
 import fs from 'node:fs';
