@@ -92,6 +92,10 @@ test('abandoning the held claim again is refused while retirement is off; the re
   const first = s.abandon('a', { actor: 'operator', reason: 'first' });
   assert.match(first.note, /until the host proves the run stopped/);
   assert.match(first.note, new RegExp(`off for ${worker}`));
+  assert.doesNotMatch(first.note, /releases the job itself/, 'the abandoned run cannot release the job (M-027)');
+  const view = s.stopUnprovedView({ state: 'active', request_id: 'a', claim_id: a.claim_id }).stop_unproved;
+  assert.doesNotMatch(view.remedy, /releases the job itself|same decision/);
+  assert.match(view.remedy, /does not retire it.*generation_required.*dalan retire decide/);
   assert.doesNotMatch(first.note, /retire decide/, 'no route this bridge would refuse');
   let message = '';
   try { s.abandon('a', { actor: 'operator', reason: 'second' }); } catch (error) { assert.equal(error.code, 'disabled'); message = JSON.parse(error.message).message; }
