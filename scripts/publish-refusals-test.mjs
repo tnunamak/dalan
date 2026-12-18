@@ -247,6 +247,36 @@ try {
         error => { refusedShape(error, 'w4_class_missing', id); return true; }, 'a new operation linked to an op naming another repository');
       assert.equal(writes(), before, 'zero writes');
     }
+    // R-05-P2 (1): the first destination gate runs before anything is written, ahead of the checkout's own prerequisite checks. A
+    // disclosure record that appears after the early materialize gate (here, while the patch downloads) is refused there: with that
+    // gate gone, the same publish stops later on the two matching push URLs instead.
+    {
+      const id = 'refuse_w4_first_gate_1', row = makeRow(id, regular), before = writes();
+      git(work, 'remote', 'add', 'elsewhere', remote);
+      try {
+        const download = async () => { row.report.delegated_result.disclosure = { class: 'appeared_mid_publish' }; return regular; };
+        await assert.rejects(publish(row, regular, { download }),
+          error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /no W4 disclosure record.*nothing pushed/); return true; },
+          'a record appearing before the first write is refused by the first destination gate');
+      } finally { git(work, 'remote', 'remove', 'elsewhere'); }
+      assert.equal(writes(), before, 'first gate: zero writes');
+    }
+    // R-05-P2 (2): the gate on a linked earlier publication record. An earlier op of this job on another base (an owner_base link)
+    // whose binding and intent name another repository refuses before any write; with that gate gone, the link is made and the
+    // branch is pushed.
+    {
+      const id = 'refuse_w4_owner_base_1', ledger = testLedger();
+      const otherBase = { ...ledger, peek: async payload => payload.op_id === id + '~1'
+        ? { ok: true, op: { op_id: id + '~1', generation: 1, intent_sha256: '0'.repeat(64), terminal: 'completed',
+            intent_fields: ['example-owner', 'github.com', 'someone-else', 'other-repo', 'someone-else', 'other-repo', 'refs/heads/release', base, id, 1, base],
+            binding: { repo_name_at_reserve: 'someone-else/other-repo', effect: { selected: 'branch' } } } }
+        : ledger.peek(payload) };
+      const before = writes();
+      await assert.rejects(publish(makeRow(id, regular), regular, { ledger: otherBase, timeoutMs: 120000 }),
+        error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /nothing pushed/); return true; },
+        'an owner_base link to an earlier op naming another repository');
+      assert.equal(writes(), before, 'owner_base link: zero writes');
+    }
     // The push-phase and pr-phase gates re-judge the disclosure state at each write: a record appearing mid-publish
     // (seen at the recheck) refuses that write. Push phase: nothing written. Pr phase: the branch exists, no draft.
     {
