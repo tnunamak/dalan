@@ -74,7 +74,7 @@ import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
-import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
+import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
@@ -3634,7 +3634,9 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
       const limit=url.searchParams.get('limit');
-      return json(res,200,recentOwnerRequestIds(store.db,{sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)})}));
+      const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)})};
+      const consumer=url.searchParams.get('consumer');
+      return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer}));
     }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
@@ -3662,6 +3664,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
         try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
+        if(Object.hasOwn(body,'notice_consumer')) {
+          if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
+          return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
+        }
         return ownerStateRow(requestId);
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.

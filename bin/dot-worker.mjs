@@ -27,7 +27,7 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
@@ -64,7 +64,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, admissionConsumer, consumerCandidates, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
@@ -607,18 +607,18 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff, deadline = null) {
+async function readRecentWindow(cutoff, deadline = null, consumer = null) {
   const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
   if(timeLeft<=0) return {timed_out:true};
   let got;
   try {
-    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(consumer===null?'':'&consumer='+encodeURIComponent(consumer)),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
   }
   catch(error) {
     if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
     return null;
   }
-  if(!Array.isArray(got?.ids)) return null;
+  if(!Array.isArray(got?.ids)||(consumer!==null&&got.consumer!==consumer)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
     let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
@@ -688,27 +688,32 @@ async function inbox() {
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
-// One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
+// One line for this session’s own finished jobs, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
 const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 async function inboxNotice() {
   const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'}), readOriginMs=performance.now(), readDeadlineMs=noticeReadDeadline(readOriginMs), outcome=fields=>inboxNoticeOutcome({nowMs:performance.now(),originMs:readOriginMs,...fields});
+  const consumer=sessionNoticeConsumer();
+  if(!consumer) return {notice:null,items:[]};
   try {
     // W2b-73: the read is timed from readOriginMs (taken above, after start-up and imports), and stops at the read budget or the
-    // whole-process ceiling, whichever comes first. Ask the bridge which requests changed in the notice window, as `inbox` does.
-    const recent=await readRecentWindow(Date.now()-noticeWindowMs,readDeadlineMs);
+    // whole-process ceiling, whichever comes first. A bridge that cannot attest this scope must not fall back to an owner-wide notice.
+    const recent=await readRecentWindow(Date.now()-noticeWindowMs,readDeadlineMs,consumer);
     if(recent?.timed_out||performance.now()>=readDeadlineMs) return timeoutNotice();
-    const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
-    for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
+    if(!recent||recent.ids.size===0) return {notice:null,items:[]};
+    const producer=consumer.slice(consumer.lastIndexOf(':')+1);
+    const owned=new Map(nativeInboxReceipts(producer).filter(r=>recent.ids.has(r.id)).map(r=>[r.id,r]));
+    for(const receipt of recent.receipts) owned.set(receipt.id,receipt);
     // The walks above are synchronous and can cross the cap after the check before them; re-check before an
     // empty owned set can return silently past the budget.
     const beforeRead=outcome({ownedSize:owned.size});
     if(beforeRead==='timeout') return timeoutNotice();
     if(beforeRead==='empty') return {notice:null,items:[]};
-    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:readOriginMs,hardCapMs:readDeadlineMs-readOriginMs});
+    const read=await readInboxPages([...owned.values()],(items,timeout,signal)=>
+      request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal),{originMs:readOriginMs,hardCapMs:readDeadlineMs-readOriginMs});
     if((read.legacy||read.error)&&outcome({ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
     if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
-    const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
+    const fresh=claimNotices(noticeDir,buildInbox(sessionNoticeStates(read.states,consumer),consumer,{cutoff:Date.now()-noticeWindowMs}).items);
     // A read that itself ran past its budget and found nothing new says so instead of staying silent.
     return noticeAfterRead(fresh,{nowMs:performance.now(),originMs:readOriginMs});
   } catch(error) { return outcome({ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
