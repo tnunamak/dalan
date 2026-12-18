@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
+import { historyState } from './restore-witness.mjs';
 
 const TIMEOUT_MS = 120_000;
 
@@ -73,7 +74,12 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     const migration_ms = Math.max(0, Math.round(performance.now() - started));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
-    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms };
+    // The migrated copy's digests let a later rollback compare the live database with the snapshot after the same
+    // migrations (M-506), so a value-rewriting migration alone never refuses a rollback. Best effort: without them
+    // the rollback keeps its version-1 decision.
+    let migrated;
+    try { const state = historyState(copy); migrated = { history_digest: state.history_digest, fact_digest: state.fact_digest, fact_shape: state.fact_shape }; } catch { /* version-1 fallback */ }
+    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
