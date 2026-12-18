@@ -324,4 +324,30 @@ const stoppedOutcome=(fn,pattern)=>{
   stoppedOutcome(()=>s.claim(id,'dot','local-principal',2,null,'dot','protocol-run',HOUR,{key:'claim',revision:1}),/lease_expired/);
   log('live protocol replay decorates old-shape progress, but expired replay cannot continue');
 }
+// R-19-P2c: the same phase note sent again with nothing done in between is a heartbeat and renews nothing (R-19), but the same
+// note after a check ran on the claim reports that phase again (a second test run) and renews the lease and the work clock.
+{
+  const s=fresh('repeat-phase'),id='repeat-phase';
+  submit(s,id); const c=claim(s,id);
+  const lease=()=>s.db.prepare('SELECT lease_deadline_at d,last_substantive_progress_at p FROM claims WHERE request_id=?').get(id);
+  const t0=now;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'the first phase note renews');
+  now+=10*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'an idle repeat of the note is a heartbeat: no renewal');
+  s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?)")
+    .run('check_repeat_phase',id,c.claim_id,'tests','','completed',iso(now+MIN),iso(now+20*MIN));
+  now+=30*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(now+HOUR),`a repeat after a check ran renews the lease (deadline ${lease().d})`);
+  assert(lease().p===iso(now),'a repeat after a check ran is substantive progress');
+  now+=10*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().p===iso(now-10*MIN),'a further repeat with no new work is a heartbeat again');
+  now+=25*MIN;
+  s.sweepStaleLeases();
+  assert(row(s,id).status==='claimed','the renewed claim is not swept at the old deadline');
+  log('a repeated phase note renews only after work happened since the last substantive note');
+}
 console.log('lease-sweep-test ok');

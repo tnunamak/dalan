@@ -3678,6 +3678,17 @@ export class Store {
     const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
     return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
   }
+  // R-19-P2c: work on this claim after its last substantive progress: a check that started or finished since, or a successful
+  // work call since. A repeated note after such work reports that phase again (a second test run, say); without it, a repeat
+  // is a heartbeat and renews nothing (R-19).
+  workSinceSubstantiveProgress(id,claimId) {
+    const row=this.db.prepare('SELECT last_substantive_progress_at s,last_successful_work_at w FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    const since=Date.parse(row?.s);
+    if(!Number.isFinite(since)) return false;
+    if(Date.parse(row.w)>since) return true;
+    return this.db.prepare('SELECT started_at,finished_at FROM check_jobs WHERE request_id=? AND claim_id=?').all(id,claimId)
+      .some(j=>Date.parse(j.started_at)>since||Date.parse(j.finished_at)>since);
+  }
   recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
     const claim=this.liveHeldClaim(id,claimId,subject,worker);
     if(!claim||this.isProtocolJob(id))return false;
@@ -7349,7 +7360,8 @@ export class Store {
     const prior=fingerprint===null?null:this.db.prepare(
       'SELECT note_digest FROM claim_progress_dedup WHERE request_id=? AND claim_id=?'
     ).get(id,claimId)?.note_digest;
-    const changed=fingerprint!==null&&prior!==fingerprint;
+    // R-19-P2c: the same note again is substantive only when work happened on the claim since the last substantive note.
+    const changed=fingerprint!==null&&(prior!==fingerprint||this.workSinceSubstantiveProgress(id,claimId));
     if(changed)this.db.prepare(`INSERT INTO claim_progress_dedup(request_id,claim_id,note_digest) VALUES(?,?,?)
       ON CONFLICT(request_id) DO UPDATE SET claim_id=excluded.claim_id,note_digest=excluded.note_digest`).run(id,claimId,fingerprint);
     const at=this.stamp();
