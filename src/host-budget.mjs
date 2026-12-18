@@ -113,6 +113,12 @@ export async function runHostBudget(options) {
       const result = await runHostBudgetAttempt(options,()=>{spawned=true;});
       if (!result[busyBeforeStart]) return busyRetries ? {...result,busy_retries:busyRetries} : result;
       delete result[busyBeforeStart];
+      // Governed callers wait once in the fair queue, not in competing native retry
+      // loops. A busy reply is not a stop proof, even when no guest bytes arrived.
+      if(options.singleAttempt) {
+        return result.notStarted ? {...result,check_busy:true,busy_retries:0} :
+          {...result,error:'host budget stop unverified: native admission returned busy without an exact stop receipt'};
+      }
       waitStarted ??= performance.now();
       const deadline = waitStarted + busyWait;
       await waitForHostAdmission(Math.min(deadline,performance.now()+1000+Math.random()*2000),cancelled);

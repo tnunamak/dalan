@@ -647,3 +647,14 @@ test('workspace check stores bridge evidence, a budget failure, and default-off 
     const introduced=await ws.check(id,claim,'subject','introduced');assert.equal(introduced.status,'capability_not_available');assert.match(introduced.reason,/host_check_not_allowlisted/,'a candidate cannot authorize another check ID');
   }finally{delete process.env.DALAN_HOST_CHECKS;store.db.close();}
 });
+
+test('governed admission does not retry or turn ambiguous native busy into stop', {skip: !linux}, async () => {
+  await withFakeHostAdmission(() => ({diagnostic:busyUnitDiagnostic}), 1000, async (run, units) => {
+    const result=await run({singleAttempt:true});
+    assert.equal(units.length,1);
+    assert.equal(result.check_busy,undefined);
+    assert.equal(result.notStarted,false);
+    assert.equal(result.stop.verified,false);
+    assert.match(result.error,/^host budget stop unverified: native admission returned busy/);
+  });
+});

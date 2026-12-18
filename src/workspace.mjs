@@ -32,6 +32,7 @@ import { scheduleCommittedVerification } from './delegated-verification-followup
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
+import { runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
@@ -2362,7 +2363,21 @@ export class Workspace {
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
+  async runConfined(requestId,dir,command,spec,options={}) {
+    const {checkRunId}=options;
+    // Legacy/native administrative callers without a durable check identity
+    // retain their existing gate; do not create a weaker proof path for them.
+    if(!checkRunId)return this.runAdmittedCheck(requestId,dir,command,spec,options);
+    const owner=this.store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
+    const cancelled=options.cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed');
+    return runInCheckerLane({
+      owner:owner??'legacy-owner',cancelled,
+      verifyStop:()=>readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId}),
+      run:()=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true}),
+    });
+  }
+
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -2388,7 +2403,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
+    return runHostBudget({dir,budgets,singleAttempt,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
