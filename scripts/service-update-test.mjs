@@ -757,6 +757,27 @@ test('a pending update whose updater died is handed to recovery, and a live one 
   assert.equal(updateWindowOpen(bare.home,{onAbandoned}),true);
   assert.deepEqual(seen,['switched','prepared'],'a journal recovery cannot act on stays held');
 });
+test('a recovery that already failed for this journal is not handed over again, so a persistent refusal is a held bridge and not a restart loop', () => {
+  const seen=[]; let clock=1_000_000;
+  const opts={onAbandoned:(home,phase)=>seen.push(phase),now:()=>clock};
+  const f=fixture(); interruptedSwitch(f);
+  assert.equal(updateWindowOpen(f.home,opts),true);
+  assert.deepEqual(seen,['switched']);
+  // The server starts again (a new process, so the probe clock is long past); recovery did not remove the journal.
+  for (let start=0; start<3; start++) { clock+=60_000; assert.equal(updateWindowOpen(f.home,opts),true); }
+  assert.deepEqual(seen,['switched'],'the same journal is handed over once');
+  // A journal the updater writes again is a new transaction.
+  const marker=path.join(f.home,'update-transaction.json');
+  const journal=JSON.parse(fs.readFileSync(marker,'utf8'));
+  fs.writeFileSync(marker,JSON.stringify({...journal,phase:'prepared'}),{mode:0o600});
+  fs.utimesSync(marker,new Date(clock+1000),new Date(clock+1000));
+  clock+=60_000; updateWindowOpen(f.home,opts);
+  assert.deepEqual(seen,['switched','prepared']);
+  // A recovery that completes removes the folder that holds the record.
+  const g=fixture(); interruptedSwitch(g);
+  updateWindowOpen(g.home,opts); assert.equal(recoverService({home:g.home}).outcome,'recovered');
+  assert.equal(fs.existsSync(path.join(g.home,'update-backup')),false);
+});
 test('by default the server exits with an error so its service manager restarts it through recovery', () => {
   const f=fixture(); interruptedSwitch(f);
   const gate=new URL('../src/service-update-gate.mjs',import.meta.url).href;

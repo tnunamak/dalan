@@ -1,10 +1,12 @@
 import { writeProblem } from './http-problems.mjs';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 
 const JOURNAL = 'update-transaction.json';
+const ATTEMPT = 'recovery-attempt';
 const PHASES = new Set(['prepared', 'switched', 'committed']);
 // What a refused rollback leaves (src/service-update.mjs `keepForward`); the same names src/service.mjs `isServiceHomeEntry` accepts.
 const KEPT = /^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
@@ -62,10 +64,27 @@ function handOnIfAbandoned(home, onAbandoned, now) {
   try { release = acquireUpdateLock(home); } catch { return; } // a running updater, or a lock that cannot be judged: leave it
   // Holding the lock: no updater can start, and one that finished just now has removed or settled its journal.
   try {
-    let phase;
-    try { phase = JSON.parse(fs.readFileSync(path.join(home, JOURNAL), 'utf8'))?.phase; } catch { return; }
-    if (phase === 'prepared' || phase === 'switched') onAbandoned(home, phase);
+    let phase, text, mtime;
+    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; phase = JSON.parse(text)?.phase; } catch { return; }
+    if ((phase === 'prepared' || phase === 'switched') && markRecoveryAttempt(home, text, mtime)) onAbandoned(home, phase);
   } finally { release(); }
+}
+// Recovery is handed over once per journal. `recoverable` only checks what it can see before the work starts, so a later refusal
+// would repeat on every start and the service manager would restart the bridge in a loop. After one attempt the bridge stays held
+// and refuses calls with the recovery error, as before; `dalan service recover` still runs by hand. The record lives in the update
+// backup folder, so a recovery that finishes or is closed (the folder is removed or kept aside) leaves nothing behind, and a journal
+// the updater writes again has a new identity. Returns false when this journal was already handed over or the record cannot be made.
+function markRecoveryAttempt(home, journalText, mtime) {
+  const identity = crypto.createHash('sha256').update(`${mtime}\n${journalText}`).digest('hex');
+  const dir = path.join(home, 'update-backup'), file = path.join(dir, ATTEMPT);
+  try {
+    if (fs.readFileSync(file, 'utf8').trim() === identity) return false;
+  } catch (error) { if (error.code !== 'ENOENT') return false; }
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, `${identity}\n`, { mode: 0o600 });
+    return true;
+  } catch { return false; }
 }
 function exitForRecovery(home, phase) {
   console.error(`dalan: an update stopped part way (phase ${phase}) and no updater is running. Exiting so the service manager starts this bridge again; the start runs \`dalan service recover --home ${home}\` first, which finishes or undoes that update.`);
