@@ -2,14 +2,14 @@
   "schema_version": 1,
   "record_kind": "draft_internal_route_qualification_record_not_wire_protocol",
   "adapter_id": "t3-acp-facade",
-  "observed_on": "2026-12-17",
+  "observed_on": "2026-12-18",
   "pins": {
-    "dalan_commit": "707a98d84dd5999fa4bd1e321f28c19486a6c23f",
+    "dalan_commit": "5576cb05a490dfc34b1455f3071d833dcd589c6c",
     "requester_ref": "T3 Code provider instance worker-a (acpRegistry, bin/dot-acp-agent.mjs)",
     "worker_host_ref": "hosted worker A (worker-a)",
     "protocol": "acp",
     "sdk": null,
-    "catalog_fingerprint": "f556fef738800eecb3a4b9a2f46bc554e0892a2998cdce7798ef0117401aa768"
+    "catalog_fingerprint": "4a5b9012b5a4cef44d16ca16e1f8b250b223baff7ecd2bd27325cfb6476dc1f7"
   },
   "roles": [
     "requester"
@@ -91,11 +91,16 @@
       "T3 child on worker-a-rc (0.9.90 candidate facade, live bridge 0.9.89), 20:13Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
       "T3 child on worker-a-rc (0.9.90 candidate facade, live bridge 0.9.89), 19:29Z: facade killed while queued, then Continue relaunched the facade, which re-attached the saved pending work via session/load; the first copy expired unclaimed during the worker A starve and the re-attached facade resubmitted it as _r2 (19:59Z) and delivered its result (done: 30)",
       "T3 child on worker-a-rc (0.9.90 candidate facade, live bridge 0.9.89), 2026-12-17 (resubmitted _r2 19:56Z after the first copy expired unclaimed): worker question surfaced as a T3 pending request, answered red; result chosen: red",
-      "T3 child on worker-a-rc (0.9.90 candidate facade, live bridge 0.9.89), 20:07Z: job queued (the facade's resubmit after the first copy expired unclaimed); live bridge restarted 20:13:21Z (systemctl restart) while it was queued; worker A claimed it 20:13:51Z and the child received the result (done: 80)"
+      "T3 child on worker-a-rc (0.9.90 candidate facade, live bridge 0.9.89), 20:07Z: job queued (the facade's resubmit after the first copy expired unclaimed); live bridge restarted 20:13:21Z (systemctl restart) while it was queued; worker A claimed it 20:13:51Z and the child received the result (done: 80)",
+      "T3 Code child task on provider worker-a-rc (0.9.90 candidate ACP facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: self-contained brief submitted, child turn returned the worker's exact answer (words: 15, sum: 42, first: The)",
+      "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
+      "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: facade killed while queued, then Continue relaunched the facade, which re-attached via session/load and delivered the result (done: 130)",
+      "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:31Z: worker question surfaced as a T3 pending request, answered red; result chosen: red",
+      "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:32Z: job queued; live bridge restarted 15:32:51Z (systemctl restart) while it was outstanding; the worker claimed it 15:33:49Z and the child received the result (done: 200)"
     ]
   },
   "limits": [
-    "Qualified by the 2026-12-17 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 707a98d8) with worker A as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade reads unqualified (src/caller-route-status.mjs) until a new live wave records it.",
+    "Qualified by the 2026-12-18 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 5576cb05) with worker A as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade reads unqualified (src/caller-route-status.mjs) until a new live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
     "Question handling needs T3's elicitation support; without it the facade holds the turn on the saved question and says so (bin/dot-acp-agent.mjs:982-991#ea3065318af9)."
   ],
@@ -410,6 +415,141 @@
       "store_binding": {
         "method": "bridge_db_readonly",
         "verified_on": "2026-12-17"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-a+chatgpt-dots/submit",
+      "wave_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "submit",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-18",
+      "evidence_ref": "T3 Code child task on provider worker-a-rc (0.9.90 candidate ACP facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: self-contained brief submitted, child turn returned the worker's exact answer (words: 15, sum: 42, first: The)",
+      "work_id": "acp-e48513e903ef3a121d8976cf",
+      "attempt_id": "run_d5144753a1689bfa2ddfa5fe7685fa02",
+      "paired_route": "chatgpt-dots",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T1",
+      "red_mutation": {
+        "scenario_id": "T1",
+        "description": "the facade's acquire() refuses before submitting, so the prompt turn returns without a bridge job",
+        "evidence_ref": "scripts/acp-e2e.mjs red ('throw new Error(`ACP first prompt ${root1} ended before its queue row: ${cause || earlyPrompt?.result?.stopReason || 'no refusal message'}`);') at cdad0138; baselines PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-18"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-a+chatgpt-dots/end_turn",
+      "wave_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "end_turn",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-18",
+      "evidence_ref": "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: facade process killed while the job was queued; child turn ended (SIGKILL); job stayed outstanding and finished on the bridge",
+      "work_id": "acp-89194a5a0242c4e8bd13936c",
+      "attempt_id": "run_2c6064d43ebd083b0ff24def4bac8bc5",
+      "paired_route": "chatgpt-dots",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T5",
+      "red_mutation": {
+        "scenario_id": "T5",
+        "description": "publishPending() writes no durable pending-work record for the session",
+        "evidence_ref": "scripts/acp-crash-points-e2e.mjs red ('throw new Error(`timed out: ${label}`);') and scripts/acp-robustness-e2e.mjs red ('AssertionError [ERR_ASSERTION]: pending identity survives without the late response writer') at cdad0138; baselines PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-18"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-a+chatgpt-dots/recover",
+      "wave_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "recover",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-18",
+      "evidence_ref": "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:25Z: facade killed while queued, then Continue relaunched the facade, which re-attached via session/load and delivered the result (done: 130)",
+      "work_id": "acp-6b3561f843e282fbfbfdb225",
+      "attempt_id": "run_85b04361d828b356bee751b3841bed16",
+      "paired_route": "chatgpt-dots",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T9",
+      "red_mutation": {
+        "scenario_id": "T9",
+        "description": "session/load ignores the saved pending record (ctl.pending = null), so a relaunched facade does not re-attach",
+        "evidence_ref": "scripts/acp-crash-points-e2e.mjs red ('throw new Error(`timed out: ${label}`);') at cdad0138; baselines PASS; reverted (acp-robustness-e2e.mjs did not catch it)"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-18"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-a+chatgpt-dots/clarification",
+      "wave_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "clarification",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-18",
+      "evidence_ref": "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:31Z: worker question surfaced as a T3 pending request, answered red; result chosen: red",
+      "work_id": "acp-6af4a5e1327d16d84df924b6",
+      "attempt_id": "run_d6f5892c9210a692ad578096fc3485ba",
+      "paired_route": "chatgpt-dots",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T7",
+      "red_mutation": {
+        "scenario_id": "T7",
+        "description": "the facade drops the requester's answer instead of posting it to the bridge /answer",
+        "evidence_ref": "scripts/acp-malformed-clarification-accept-test.mjs red ('AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:') and scripts/acp-question-failure-regression-test.mjs red ('AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:') at cdad0138; baselines PASS; reverted (acp-e2e.mjs did not catch it)"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-18"
+      }
+    },
+    {
+      "receipt_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89/t3-child-worker-a+chatgpt-dots/restart_recovery",
+      "wave_id": "wave-2026-12-18-t3-0.9.90 candidate facade on bridge 0.9.89",
+      "serving_release_id": "84bf083e53c5cf1ff44c1c8093d28116ae948fe8d3aa15302e8bf491c5966a40",
+      "scenario": "restart_recovery",
+      "outcome_kind": "live",
+      "outcome": "passed",
+      "issuer": "operator:tnunamak-audit-lane",
+      "issued_on": "2026-12-18",
+      "evidence_ref": "T3 child on worker-a-rc (0.9.90 candidate facade cdad0138, live bridge 0.9.89), 2026-12-18 15:32Z: job queued; live bridge restarted 15:32:51Z (systemctl restart) while it was outstanding; the worker claimed it 15:33:49Z and the child received the result (done: 200)",
+      "work_id": "acp-721dc7a5add73e953052859c",
+      "attempt_id": "run_482ece8f840412c2eb23fd01d603df36",
+      "paired_route": "chatgpt-dots",
+      "wake_enabled": false,
+      "activated_run": null,
+      "scenario_id": "T9",
+      "red_mutation": {
+        "scenario_id": "T9",
+        "description": "waitLoop gives up on the first bridge transport error instead of waiting through the outage",
+        "evidence_ref": "scripts/acp-robustness-e2e.mjs red ('throw new Error(`timed out: ${label}\\n${serviceOutput.slice(-2000)}`);') at cdad0138; baselines PASS; reverted"
+      },
+      "adapter_case": null,
+      "store_binding": {
+        "method": "bridge_db_readonly",
+        "verified_on": "2026-12-18"
       }
     }
   ],
