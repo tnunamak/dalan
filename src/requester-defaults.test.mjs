@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';
 import { runInNewContext } from 'node:vm';
 import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
@@ -17,6 +20,7 @@ function fallbackFixture(gitRows, ghReply = null) {
   const importLine = "import { execFile } from 'node:child_process';";
   const shaImport = "import { isCommitSha } from './assignment-input.mjs';";
   const baseImport = "import { validPrBase } from './publication-binding.mjs';";
+  const policyImport = "import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';";
   assert.equal(source.split(importLine).length, 2);
   assert.equal(source.split(shaImport).length, 2);
   assert.equal(source.split(baseImport).length, 2);
@@ -28,7 +32,7 @@ function fallbackFixture(gitRows, ghReply = null) {
     callback(reply === null ? new Error('fixture command unavailable') : null, reply);
   };
   const resolve = runInNewContext(
-    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
+    source.replace(importLine, '').replace(shaImport, '').replace(baseImport, '').replace(policyImport, '').replace(/^export /gm, '') + '\nresolveGithubCommit;',
     { execFile, isCommitSha, validPrBase, process: { env: {} } },
   );
   return { calls, resolve };
@@ -295,4 +299,31 @@ test('a re-reserve refuses when audience or qualification receipt changed, not w
   assert.deepEqual(changed(f => { f.audience.visibility = 'public'; }), ['audience.visibility']);
   assert.deepEqual(changed(f => { f.qualification.receipt_id = 'receipt-2'; }), ['qualification.receipt_id']);
   assert.deepEqual(changed(f => { f.publisher.credential_id = 'cred-2'; }), []);
+});
+
+test('configured requester repo policy checks the complete plan before resolving any refs', async () => {
+  const calls = [];
+  const resolve = async (...args) => { calls.push(args); return SHA; };
+  const allowRepository = name => name === 'o/r';
+  await assert.rejects(completeRequest({repo:'o/r', base:'main',
+    assignment:{inputs:[{kind:'repo',repo:'o/archive',ref:'main'}]}},
+    {resolve,allowRepository}), {code:'repo_not_allowed'});
+  assert.deepEqual(calls, []);
+  assert.equal((await completeRequest({repo:'o/r',base:'main'},{resolve,allowRepository})).args.base,SHA);
+  assert.deepEqual(calls,[['o/r','main']]);
+});
+
+test('the installed requester policy loader applies owner and repo exclusion independently', async t => {
+  const root=mkdtempSync(join(tmpdir(),'fixture-requester-repo-policy-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const config=join(root,'producer.json');
+  writeFileSync(config,JSON.stringify({repo_selection:{exclude:['o/archive-*']},deny_path_terms:[]}));
+  const env={DALAN_ACP_BUILD_OWNERS:'o',DALAN_ACP_REPO_CONFIG:config};
+  const seen=[];
+  const opts={allowRepository:requesterRepositoryAllowance(env),resolve:async (...args)=>{seen.push(args);return SHA;}};
+  for (const denied of ['o/archive-sample','unlisted-owner/r'])
+    await assert.rejects(completeRequest({repo:denied,base:'main'},opts),{code:'repo_not_allowed'});
+  assert.deepEqual(seen,[]);
+  assert.equal((await completeRequest({repo:'o/r',base:'#8'},opts)).args.base,SHA);
+  assert.deepEqual(seen,[['o/r','#8']]);
 });

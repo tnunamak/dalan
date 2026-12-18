@@ -771,6 +771,14 @@ function repositoryReadScope(assignment) {
     :{scope_paths:assignment.scope_paths};
   return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
 }
+// A patch target is persisted assignment identity, not the caller's current directory or a fresh ref lookup.
+function repositoryPatchTarget(assignment) {
+  if(assignment?.execution_scope!=='implementation') return {};
+  let input;
+  try { input=assignmentInput(assignment); } catch { return {}; }
+  const {github_repo,base_sha,head_sha}=input;
+  return {repository_patch_target:{github_repo,base_sha,head_sha:head_sha??base_sha,apply_in:'matching_repository_checkout'}};
+}
 function projectedOwnerRead(response,exactOwner=false) {
   const out=ownerReportProjection(response,exactOwner);
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
@@ -3392,7 +3400,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       const stamped=store.db.prepare('SELECT delivery,consumer FROM assignments WHERE request_id=?').get(payload.request_id);
       // target_branch: the branch the requester selected for publication, frozen at admission, or null when the job named none (M-509).
-      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+      return json(res,200,{...result,...store.continuingAttribution(payload.request_id),...(follows!==null?{prior_result_carried:priorResultCarried}:{}),return_binding:returnBindingReceipt({delivery:stamped?.delivery??'none',consumer:stamped?.consumer??consumer,reason:body.return_binding_reason}),admission:{...observedAdmission,w5:readW5Admission(store.db,payload.request_id)},execution:storedExecution,target_branch:store.publicationTarget(payload.request_id),...repositoryReadScope(stored),...repositoryPatchTarget(stored),...(stored.scope_excluded?.length?{scope_excluded:stored.scope_excluded,scope_paths:stored.scope_paths}:{}),...(readiness?{check_readiness:readiness}:{}),...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
     }
     if(url.pathname==='/admission'&&req.method==='GET') { const requestId=id(url.searchParams.get('id'));const row=store.db.prepare('SELECT cancelled_reason FROM assignments WHERE request_id=?').get(requestId)??store.pullQueue.row(requestId); return json(res,200,{exists:!!row,...(row?.cancelled_reason==='expired'?{cancelled_reason:'expired'}:{})}); }
     if(req.method==='GET'&&(url.pathname==='/continuing/events'||url.pathname==='/continuing/questions')) {

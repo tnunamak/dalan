@@ -1,5 +1,8 @@
-import {readFileSync} from 'node:fs';
+import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 import {Readable} from 'node:stream';
+import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {Client} from '@modelcontextprotocol/client';
@@ -287,9 +290,12 @@ test('a refused pin names the check that refused it',()=>{
     error=>error.continuing_selection_code==='no_eligible_worker'&&error.continuing_selection_detail===undefined);
 });
 
-test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',()=>{
+test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',t=>{
   const workers=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'none'},{builtin:true});
-  const store=new Store(':memory:',{workers});
+  const root=mkdtempSync(join(tmpdir(),'dalan-fixture-handle-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const open=()=>new Store(join(root,'store.sqlite'),{workers});
+  let store=open();
   const author='fixture-owner',handle='sg_'+'a'.repeat(22),first='fixture_sticky_initial',next='fixture_sticky_follow';
   function original(id){return {request_id:id,schema_version:1,brief:'Read one inert item.',inputs:[],
     expected_output:'One observation.',execution_scope:'read-only'};}
@@ -320,6 +326,25 @@ test('continuing exact replay, follow and owner history preserve the stored work
     assert.deepEqual(store.subagentHistory(handle,author).work.map(x=>[x.request_id,x.selected_worker]),
       [[first,'alpha'],[next,'alpha']]);
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
+    const page=store.subagentHistory(handle,author,0,1);
+    assert.equal(page.work[0].request_id,first);
+    store.db.close();
+    try {
+      const script=`
+        import assert from 'node:assert/strict';
+        import { Store } from ${JSON.stringify(new URL('./store.mjs',import.meta.url).href)};
+        const [file,handle,author,cursor,expected]=process.argv.slice(1);
+        const store=new Store(file);
+        try {
+          assert.equal(store.subagentOwner(handle,author).target_worker,'alpha');
+          assert.deepEqual(store.subagentHistory(handle,author,Number(cursor),1).work.map(x=>x.request_id),[expected]);
+          assert.throws(()=>store.subagentHistory(handle,'another-fixture-owner',Number(cursor),1),/subagent_unavailable/);
+        } finally { store.db.close(); }`;
+      const reopened=spawnSync(process.execPath,['--input-type=module','-e',script,join(root,'store.sqlite'),
+        handle,author,String(page.next_after),next],{encoding:'utf8',timeout:10_000});
+      assert.equal(reopened.status,0,reopened.stderr||String(reopened.error??''));
+    } finally { store=open(); }
+
   }finally{store.db.close();}
 });
 

@@ -899,7 +899,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
         try { ({args,filled}=await complete(rawArgs)); }
-        catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
+        catch(e) { throw unavailable(['invalid_repo','invalid_base','base_unresolved','repo_not_allowed'].includes(e?.code)?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
@@ -1037,7 +1037,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding','repository_patch_target']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
