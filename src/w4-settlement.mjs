@@ -291,13 +291,12 @@ export function createSettlement(store, options = {}) {
       db.exec('SAVEPOINT settlement_row');
       try {
         settleNormally(e, ended);
-        db.exec('RELEASE settlement_row');
-        clearRetry();
-        return true;
       } catch (error) {
+        // SQLite may already have unwound the write transaction. Preserve its
+        // actual failure instead of replacing it with a missing savepoint.
+        if (storageFailure(error) || error?.settlementStorage || !db.isTransaction) throw error;
         db.exec('ROLLBACK TO settlement_row');
         db.exec('RELEASE settlement_row');
-        if (storageFailure(error) || error?.settlementStorage) throw error;
         const attempts = (db.prepare('SELECT attempts FROM settlement_retries WHERE seq=?').get(e.seq)?.attempts ?? 0) + 1;
         if (transientFault(error) && attempts < cfg.retryLimit) {
           // Still open and still charged; the next attempt comes after a doubling backoff.
@@ -307,8 +306,10 @@ export function createSettlement(store, options = {}) {
           return false;
         }
         fault = error;
-        clearRetry();
       }
+      if (!fault) db.exec('RELEASE settlement_row');
+      clearRetry();
+      if (!fault) return true;
     }
     const isolated = db.prepare("UPDATE settlement_envelopes SET state='isolated',outcome='settlement_fault',settled_at=? WHERE seq=? AND state='open'")
       .run(store.stamp(), e.seq);
@@ -528,27 +529,51 @@ export function createSettlement(store, options = {}) {
       if (clock.versionPaused()) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended: [] }; }
       const o = observer();
       const ended = [];
-      let receipt;
+      let receipt, witness;
       try {
-        receipt = store.transaction(() => {
+        const round = store.transaction(() => {
           const m = meta();
-          const step = m.opportunity_seq + 1;
-          // The cutoff is the authority clock's protected lower bound L: a row is ended only once its deadline is proved
-          // reached. Retry backoff is scheduled on the bridge's elapsed time (now), never on the authority clock.
+          // Freeze both clocks and the bounded cohort. The authority cutoff
+          // never expands while a round is in progress.
           const cutoff = Math.max(Math.floor(clock.advanceInTransaction().L), m.cutoff_ms);
           const now = store.nowMs();
-          // W4-22 measurement: the oldest proved-due row (retry backoff included) and each removed row's lateness.
           const oldestDue = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?").get(LOCAL_TENANT, cutoff).due;
-          const lateness = [];
-          const due = db.prepare(`SELECT * FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
+          const due = db.prepare(`SELECT seq,integrity FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
             .all(LOCAL_TENANT, cutoff, now, cfg.budget);
-          const removed = [];
-          for (const e of due) {
-            // v3 W4.1 version skew: once a burst of future-kind/version faults paused the profile, the rest of the round
-            // waits for operator reconciliation instead of being quarantined row by row (M-091).
-            if (clock.versionPaused()) break;
-            if (settleOne(e, ended, now)) { removed.push(`e${e.seq}`); lateness.push(store.nowMs() - e.due_ms); }
+          return { incarnation: m.incarnation, step: m.opportunity_seq + 1, cutoff, now, due, oldestDue };
+        });
+        const { incarnation, step, cutoff, now, due, oldestDue } = round;
+        const assertRound = () => {
+          const m = meta();
+          if (m.incarnation !== incarnation || m.opportunity_seq + 1 !== step || clock.read().L < cutoff)
+            throw unverified('drain opportunity changed before it could be verified');
+        };
+        const removed = [], lateness = [];
+        for (const selected of due) {
+          const rowEnded = [];
+          const settled = store.transaction(() => {
+            assertRound();
+            if (clock.versionPaused()) return null;
+            const e = db.prepare(`SELECT * FROM settlement_envelopes WHERE seq=? AND ${READY}`)
+              .get(selected.seq, LOCAL_TENANT, cutoff, now);
+            // Another terminal path may have ended the row while we released
+            // the writer. Never count it as our transition or replace it.
+            if (!e) return false;
+            if (e.integrity !== selected.integrity)
+              throw unverified(`envelope ${e.seq} changed after the drain captured it`);
+            return settleOne(e, rowEnded, now) ? store.nowMs() - e.due_ms : false;
+          });
+          if (settled === null) break;
+          if (settled !== false) {
+            // Claims, notices and waiter results count only after this row
+            // commits, even if a subsequent row or the round proof fails.
+            ended.push(...rowEnded);
+            removed.push(`e${selected.seq}`);
+            lateness.push(settled);
           }
+        }
+        receipt = store.transaction(() => {
+          assertRound();
           const paused = clock.versionPaused();
           const empty = !db.prepare(`SELECT 1 FROM settlement_envelopes WHERE ${DUE} LIMIT 1`).get(LOCAL_TENANT, cutoff);
           const deferred = db.prepare(`SELECT count(*) n FROM settlement_envelopes e JOIN settlement_retries r ON r.seq=e.seq
@@ -559,18 +584,18 @@ export function createSettlement(store, options = {}) {
           return { status: 'committed', tenant: LOCAL_TENANT, step, cutoff, now, removed, empty, deferred, paused, lateness,
             oldestDueAgeMs: oldestDue == null ? null : now - oldestDue };
         });
+        if (receipt.paused) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended }; }
+        // An independent read of the due index after commit is the witness for the round.
+        const seqs = receipt.removed.map(id => Number(id.slice(1)));
+        const stillOpen = new Set(seqs.length ? db.prepare(`SELECT seq FROM settlement_envelopes WHERE state='open' AND seq IN (${seqs.map(() => '?').join(',')})`).all(...seqs).map(r => r.seq) : []);
+        const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${DUE}`).get(LOCAL_TENANT, receipt.cutoff).due;
+        witness = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick, step: receipt.step, cutoff: receipt.cutoff,
+          removed: receipt.removed.filter((_, i) => !stillOpen.has(seqs[i])),
+          oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };
       } catch (error) {
         lastError = String(error?.message ?? error).slice(0, 200);
-        return { status: 'unverified', reason: lastError, ended: [] };
+        return { status: 'unverified', reason: lastError, ended };
       }
-      if (receipt.paused) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended }; }
-      // An independent read of the due index after commit is the witness for the round.
-      const seqs = receipt.removed.map(id => Number(id.slice(1)));
-      const stillOpen = new Set(seqs.length ? db.prepare(`SELECT seq FROM settlement_envelopes WHERE state='open' AND seq IN (${seqs.map(() => '?').join(',')})`).all(...seqs).map(r => r.seq) : []);
-      const oldest = db.prepare(`SELECT min(due_ms) due FROM settlement_envelopes WHERE ${DUE}`).get(LOCAL_TENANT, receipt.cutoff).due;
-      const witness = { source: 'independent-index', tenant: LOCAL_TENANT, tick: o.tick, step: receipt.step, cutoff: receipt.cutoff,
-        removed: receipt.removed.filter((_, i) => !stillOpen.has(seqs[i])),
-        oldestDueSince: oldest == null ? null : Math.max(0, o.tick - (store.nowMs() - oldest)) };
       service.heartbeat(o, receipt.step);
       const verdict = service.observeRound(o, receipt, witness);
       if (verdict.status !== 'verified') {
