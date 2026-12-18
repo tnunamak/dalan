@@ -55,7 +55,7 @@ function checkRewakeHops() {
       if (sql.includes('claim_at')) hopsSql = sql;
       return db.prepare(sql);
     } } };
-    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { observed: 2, p50_ms: 1000 });
+    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { basis:'same_request_after_callback_intent', causal:false, observed: 2, p50_ms: 1000 });
     db.prepare(`INSERT INTO lifecycle_events(request_id,type,source,at)
       WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<300000)
       SELECT 'unrelated','claimed','live',? FROM seq`).run(stamp(-2500));
@@ -67,7 +67,7 @@ function checkRewakeHops() {
     assert.doesNotMatch(plan, /lifecycle_events_type_at/);
     assert.match(plan, /lifecycle_events_request/);
     const start = performance.now();
-    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { observed: 1002, p50_ms: 2500 });
+    assert.deepEqual(Store.prototype.ordinaryRewakeStatus.call(fixture).claim_delay_24h, { basis:'same_request_after_callback_intent', causal:false, observed: 1002, p50_ms: 2500 });
     const ms = performance.now() - start;
     assert.ok(ms < 300, `rewake status took ${ms.toFixed(1)} ms`);
     console.log(`PASS rewake status: exact earliest claims; 300,000 unrelated claims and 1,000 wakes in ${ms.toFixed(1)} ms`);

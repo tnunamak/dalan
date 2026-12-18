@@ -29,6 +29,7 @@ import { loopbackRequestAllowed } from './loopback.mjs';
 import { normalizeRequestHost } from './gozar-routes.mjs';
 import { watchServicePublication } from './route-publication.mjs';
 import { createPhaseTrace } from './phase-trace.mjs';
+import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callback-evidence.mjs';
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
@@ -321,6 +322,8 @@ if(!legacyProfile) {
   catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
 }
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
+const callbackEnvironment=()=>readEnv('DALAN_ENVIRONMENT_ID')??os.hostname();
+const workerCallbackEvidence=createWorkerCallbackEvidence({store,ackLedger,environment:callbackEnvironment});
 const notifyLedger=new NotifyLedger(path.join(dataDir,'notify-sent.db'));
 process.on('exit',()=>{try{ackLedger.close();}catch{}try{notifyLedger.close();}catch{}});
 if(legacyProfile&&store.profileModeSeen()&&readEnv('DALAN_LEGACY_PROFILE')!=='1') {
@@ -3751,7 +3754,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4286,7 +4289,7 @@ async function reconcileTick() {
       if(item.kind==='event') {
         const sub=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
         if(sub&&store.subscriptionActive(sub)&&store.mayAct(sub.worker,item.request_id??item.message_id)) {
-          const binding=`webhook\0${sub.id}\0${sub.url}\0${sub.worker}\0${sub.principal}\0${readEnv('DALAN_ENVIRONMENT_ID')??os.hostname()}`;
+          const binding=webhookAckBinding(sub,callbackEnvironment());
           const key=ackLedger.key(item.id,item.body,binding);
           if(ackLedger.has(key)) outcome={state:'confirmed',reason:'recovered from durable webhook acceptance acknowledgment'};
           else outcome={state:'ambiguous',reason:'no durable webhook acceptance acknowledgment'};
@@ -4353,7 +4356,7 @@ async function drain() {
           }
           else if(workerWakeBodyRefusal(item.body)) { state='suppressed'; reason=workerWakeBodyRefusal(item.body); }
           else {
-            const binding=`webhook\0${sub.id}\0${sub.url}\0${sub.worker}\0${sub.principal}\0${readEnv('DALAN_ENVIRONMENT_ID')??os.hostname()}`;
+            const binding=webhookAckBinding(sub,callbackEnvironment());
             const ack=ackLedger.key(item.id,item.body,binding);
             // An earlier ACK is not a new callback and must not clear callback failures.
             if(ackLedger.has(ack)) { ackDurablyRecorded=true; state='delivered'; reason='recovered from durable webhook acceptance acknowledgment'; }
