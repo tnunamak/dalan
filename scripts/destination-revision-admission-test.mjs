@@ -523,7 +523,8 @@ test('runnable idle claims and messages precede blocked work at the list cap',t=
   assert.equal(items.length,50);
   // v3 W1.1 (lines 191, 193; audit ruling on W1-08): the idle claim's resume is a new epoch behind the job queued before it,
   // and the poll offers only what the claim would grant, so it waits; the message and the queued job lead the list.
-  assert.deepEqual(items.slice(0,2).map(x=>x.request_id),[message,queued]);
+  // rel91: the claimable job comes ahead of the inbox message.
+  assert.deepEqual(items.slice(0,2).map(x=>x.request_id),[queued,message]);
   assert.ok(items.slice(2).every(x=>x.blocked));
   assert.ok(items.some(x=>x.request_id===blockedIdle));
   assert.ok(!items.some(x=>x.request_id===idle));

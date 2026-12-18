@@ -761,6 +761,7 @@ export class Store {
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});
       this.w1Exchanges=new W1Exchanges(this.db,()=>this.nowMs());
       this.ensureReadIndexes();
+      this.ensureMessageRepeatColumns();
       this.pullQueue=new PullQueue(this);
       this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
@@ -5309,6 +5310,19 @@ export class Store {
     }
     worker??='dot';
     if(worker==='pool') throw new Error('worker \"pool\" is not supported');
+    // rel91: an identical unacknowledged notice to the same worker counts again on its pending row instead of adding another.
+    // Only unbound notices merge (a work-bound message belongs to its job); a merged repeat queues no second wake event.
+    if(!work) {
+      const same=this.db.prepare(`SELECT message_id,created_at,told_count FROM messages m WHERE m.status='pending' AND m.target_worker=?
+        AND m.text_sha256=? AND m.text=? AND NOT EXISTS(SELECT 1 FROM work_messages w WHERE w.message_id=m.message_id)
+        ORDER BY m.created_at,m.message_id LIMIT 1`).get(worker,hash(text),text);
+      if(same) {
+        const toldAt=this.stamp();
+        this.db.prepare('UPDATE messages SET told_count=told_count+1,last_told_at=? WHERE message_id=?').run(toldAt,same.message_id);
+        return {message_id:same.message_id,status:'pending',created_at:same.created_at,text_sha256:hash(text),preview:text.slice(0,200),
+          coalesced:true,told_count:same.told_count+1,last_told_at:toldAt};
+      }
+    }
     const messageId=`msg_${randomUUID()}`, preview=text.slice(0,200), createdAt=this.stamp();
     this.db.prepare('INSERT INTO messages(message_id,text,text_sha256,preview,created_at,target_worker) VALUES(?,?,?,?,?,?)').run(messageId,text,hash(text),preview,createdAt,worker);
     if(work) this.db.prepare('INSERT INTO work_messages(message_id,request_id) VALUES(?,?)').run(messageId,work.requestId);
@@ -5339,16 +5353,19 @@ export class Store {
     return {bound_request_id:binding.request_id,stale:!['queued','claimed'].includes(binding.status)};
   }
   listMessages(worker='dot') {
-    return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all()
+    return this.db.prepare("SELECT message_id,preview,created_at,told_count,last_told_at FROM messages WHERE status='pending' ORDER BY created_at").all()
       .filter(r=>this.mayAct(worker,r.message_id)).slice(0,50)
-      .map(r=>({...r,...this.messageBindingForWorker(r.message_id,worker)}));
+      .map(({told_count,last_told_at,...r})=>({...r,...Store.repeatFields(told_count,last_told_at),...this.messageBindingForWorker(r.message_id,worker)}));
   }
   getMessage(id,worker=null) {
     if(worker!==null&&!this.mayAct(worker,id)) throw new Error('message not found');
-    const row=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at FROM messages WHERE message_id=?').get(id);
-    if(!row) throw new Error('message not found');
+    const found=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at,told_count,last_told_at FROM messages WHERE message_id=?').get(id);
+    if(!found) throw new Error('message not found');
+    const {told_count,last_told_at,...rest}=found, row={...rest,...Store.repeatFields(told_count,last_told_at)};
     return worker===null?row:{...row,...this.messageBindingForWorker(id,worker)};
   }
+  // rel91: a notice told more than once shows how often and when last; a notice told once reads as before.
+  static repeatFields(toldCount,lastToldAt) { return toldCount>1?{told_count:toldCount,last_told_at:lastToldAt}:{}; }
   ackMessage(id,worker='dot') { return this.transaction(() => {
     if(!this.mayAct(worker,id)) throw new Error('message not found');
     const row=this.db.prepare('SELECT status FROM messages WHERE message_id=?').get(id);
@@ -6327,7 +6344,9 @@ export class Store {
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
       return [...eligible,...offer(true)].slice(0,50);
     }
-    return [...resumes,...messages,...offer(false)].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+    // rel91: claimable jobs come ahead of inbox messages, so a crowded inbox never pushes them off the first page; blocked rows last.
+    const pageRank=row=>row.blocked?2:row.kind==='message'?1:0;
+    return [...resumes,...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
   }
   // rel91 (0.9.91 row 1): the one offer check. A queued job is offered (list_pending in every form, the batch ready prefix
@@ -8699,6 +8718,31 @@ export class Store {
   claimHistoryTime(worker,latest=false) {
     return this.db.prepare(`SELECT claimed_at FROM claims WHERE CAST(worker AS TEXT)=? ORDER BY claimed_at ${latest?'DESC':'ASC'} LIMIT 1`).get(worker)?.claimed_at??null;
   }
+  // rel91: a repeated identical notice raises told_count and last_told_at on its pending row (tell).
+  ensureMessageRepeatColumns() {
+    const columns=new Set(this.db.prepare("SELECT name FROM pragma_table_info('messages')").all().map(c=>c.name));
+    if(!columns.has('told_count')) this.db.exec('ALTER TABLE messages ADD COLUMN told_count INTEGER NOT NULL DEFAULT 1');
+    if(!columns.has('last_told_at')) this.db.exec('ALTER TABLE messages ADD COLUMN last_told_at TEXT');
+  }
+  // rel91: how long a worker may leave claimable work unclaimed before status calls it stalled. limits.workerStallMs, then
+  // DALAN_WORKER_STALL_MINUTES, then 30 minutes.
+  workerStallMs(limits=this.limits) {
+    if(Number.isFinite(limits?.workerStallMs)&&limits.workerStallMs>0) return limits.workerStallMs;
+    const minutes=Number(readEnv('DALAN_WORKER_STALL_MINUTES'));
+    return Number.isFinite(minutes)&&minutes>0?minutes*60_000:30*60_000;
+  }
+  // rel91: the per-worker stall verdict in status(), read-only from the eligible queue, the latest claim and the last poll. since
+  // is the later of the oldest claimable job's submit time and the worker's latest claim. A worker that polled after since
+  // passes over the jobs it was shown; one that did not poll has simply made no claim.
+  static workerStall({eligible,lastClaimAt,lastPollAt,freeLanes,paused,onBreak,now,thresholdMs}) {
+    const facts={threshold_ms:thresholdMs,claimable_queued:eligible?.count??0,last_claim_at:lastClaimAt??null,last_list_pending_at:lastPollAt??null};
+    if(!eligible?.count||paused||onBreak||freeLanes===0) return {state:'ok',...facts};
+    const sinceMs=Math.max(Date.parse(eligible.oldest),lastClaimAt?Date.parse(lastClaimAt):-Infinity);
+    if(!Number.isFinite(sinceMs)||now-sinceMs<thresholdMs) return {state:'ok',...facts};
+    const polled=!!lastPollAt&&Date.parse(lastPollAt)>sinceMs;
+    return {state:'stalled',reason:polled?'polls_with_free_lanes_without_claiming':'no_claims',since:new Date(sinceMs).toISOString(),
+      stalled_for_ms:now-sinceMs,...facts};
+  }
   claimHistoryWorkers() {
     // Seek past the previous binary-sorted worker rather than scan its claim rows.
     const first=this.db.prepare('SELECT CAST(worker AS TEXT) worker FROM claims WHERE CAST(worker AS TEXT)>=? ORDER BY CAST(worker AS TEXT) LIMIT 1');
@@ -8803,6 +8847,11 @@ export class Store {
         signalPoll:!!this.signalPollSubject?.(worker)});
       return [worker,{scope:'worker',...deadlines,wake_mode:refreshWorkerMode(this.db,worker,statusNow),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
+    // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
+    const stallMs=this.workerStallMs(limits);
+    for(const [worker,view] of Object.entries(by_worker)) view.stall=Store.workerStall({eligible:eligibleByWorker.get(worker),
+      lastClaimAt:this.claimHistoryTime(worker,true),lastPollAt:view.last_list_pending_at,freeLanes:view.capacity?.free_lanes,
+      paused:!!pause.paused_at,onBreak:!!view.worker_break,now:statusNow,thresholdMs:stallMs});
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
       const evidence=by_worker[worker].capacity;
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];

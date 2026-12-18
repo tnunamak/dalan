@@ -36,8 +36,11 @@ function workerLine(name, w, { now, oldestMs }) {
   const alert=push?.pickup_poll?.state==='stale'?`${push.eligible_queued} eligible, worker pickup poll overdue`:
     push?.queued_without_verified_subscription?
       `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
+  // rel91: the store's stall verdict, with its reason and since-when.
+  const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
+  const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:null;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),
+    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
       `start: ${w.start.open} open, ${w.start.lapsed} lapsed, ${w.start.not_observable} not observable`]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };

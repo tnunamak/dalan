@@ -45,7 +45,8 @@ test('exact-id claims of later work count against a requeued head even when the 
   for(const id of later) { advance(MIN); submit(id); }
   assert.ok(held.claim_id);
   const ready=['xr-head',...later];
-  assert.equal(store.listPending(worker).filter(x=>x.kind==='assignment').length,0,'fixture: the plain first page is all inbox messages');
+  // rel91: the plain page now lists claimable jobs ahead of the inbox; the claim's pass-over count is still checked below.
+  assert.notEqual(store.listPending(worker)[0].kind,'message','the plain first page puts jobs ahead of the inbox');
   for(const id of later.slice(0,3)) {
     advance(MIN);
     const listed=poll(store,ready);
@@ -81,7 +82,9 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   store.claim(ids[53],'dot',subject,8);
   assert.equal(row(store,ids[0]).passed_over,1,'the oldest queued job was passed over');
   assert.equal(row(store,ids[52]).passed_over,0,'only jobs the worker had seen listed count');
-  assert.equal(row(store,ids[8]).passed_over,0,'a job never shown to the worker is not counted');
+  // rel91: jobs now list ahead of the inbox, so the page showed queued-00 to queued-49 and the first unshown job is queued-50.
+  assert.equal(row(store,ids[8]).passed_over,1,'a job shown past the pickup ids is counted');
+  assert.equal(row(store,ids[50]).passed_over,0,'a job never shown to the worker is not counted');
 });
 
 // The same crowding hid the queue from three more readers of the plain list: the admission reservation, the lane hints on
