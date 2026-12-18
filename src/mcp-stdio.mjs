@@ -37,7 +37,7 @@ import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
-import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
+import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -45,7 +45,8 @@ const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge and the job format versions it accepts (supported_assignment_versions), dalan_publish previews or opens a finished patch as a draft pull request. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
+const WORK_VERSION_META = 'dalan/workContractVersion';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge and the job format versions it accepts (supported_assignment_versions), dalan_publish previews or opens a finished patch as a draft pull request. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs. Work contract version: '+WORK_CONTRACT_VERSION+' (separate from assignment format and MCP protocol).';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
@@ -215,7 +216,9 @@ const localSelectionProps = {
   require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
 };
 function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
-  return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
+  return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties:{
+    ...properties,contract_version:{type:'integer',default:WORK_CONTRACT_VERSION,description:'Optional continuing work contract pin; distinct from the assignment schema.'}
+  },required},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
 const continuingAssignment = {
@@ -876,6 +879,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     }
   }
   return async (name,rawArgs) => {
+    const incompatible=workContractVersionRefusal(rawArgs?.contract_version);
+    if(incompatible)return asResult({isError:true,value:incompatible});
     let mutationSent=false;
     let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
@@ -1229,7 +1234,8 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions,
+        _meta:{[WORK_VERSION_META]:WORK_CONTRACT_VERSION} });
       case 'ping': return ok({});
       case 'tools/list': return ok(modern ? {tools:[...toolsFor(clientProfile),...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...toolsFor(clientProfile),...workTools]});
       case 'tools/call': {
@@ -1239,11 +1245,16 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
+          const incompatible=workContractVersionRefusal(params.arguments?.contract_version);
+          if(incompatible)return ok(asResult({isError:true,value:incompatible}));
           if(isRecord(params.arguments)&&params.arguments.require_native_tasks===true) {
             if(!hasTasks)return missingTasks();
             return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
           }
-          return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
+          return ok(await invokeTool(workTool,params.arguments,args=>{
+            const {contract_version,...operation}=args;
+            return requesterWork(workTool.name,operation);
+          }));
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
