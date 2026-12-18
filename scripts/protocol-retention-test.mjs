@@ -120,6 +120,26 @@ try {
   } finally {store.isProtocolJob=real;}
   assert.equal(tomb(unbound),undefined,'the skipped job is not tombstoned by the sweep');
   assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'and is not selected again');
+  // A failure whose skip record cannot be written is surfaced, not swallowed, and does not
+  // starve later due jobs: with limit:1 the pass steps over the unrecordable head job.
+  const head='skip-head',later='skip-later';
+  submit(payload(head,now+100));submit(payload(later,now+200));now+=1000;
+  store.db.prepare('UPDATE job_retention_policy SET worker=? WHERE job=?').run('other-worker',head);
+  store.db.exec(`CREATE TRIGGER fail_skip_insert BEFORE INSERT ON protocol_retention_sweep_skips
+    WHEN NEW.job='${head}' BEGIN SELECT RAISE(ABORT,'skip_insert_failed'); END`);
+  try {
+    const stepped=sweep(store,{limit:1});
+    assert.deepEqual(stepped.expired,[later],'later due job expires despite the unrecordable head');
+    assert.equal(stepped.failed.length,1);
+    assert.equal(stepped.failed[0].job,head);
+    assert.equal(stepped.failed[0].reason,'retention_conflict');
+    assert.match(stepped.failed[0].skip_record_failed,/skip_insert_failed/,
+      'the failed skip insert is surfaced on the failed entry');
+    assert.equal(tomb(later).purge_pending,1);
+  } finally {store.db.exec('DROP TRIGGER fail_skip_insert');}
+  // Once the insert works again the head failure is recorded and reported once, as before.
+  assert.deepEqual(sweep(store),{expired:[],failed:[{job:head,reason:'retention_conflict'}],skipped:[]});
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
   assert.throws(()=>sweep(store,{limit:0}),/invalid_limit/);
   store.db.close();store=open();
   assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'the disposition survives a restart');
