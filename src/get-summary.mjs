@@ -67,7 +67,7 @@ const DEPENDENCY_WORDS = {
   base_lockfile: "prepared by the bridge from the base commit's lockfile; not offline.",
   none: 'none (the owner check has no setup command).'
 };
-function checkEvidenceLines(verification, receipts, cli = 'dalan') {
+export function checkEvidenceLines(verification, receipts, cli = 'dalan') {
   if (!verification?.checks?.length) return [];
   const ran = verification.checks.filter(check => check.state === 'passed' || check.state === 'failed').length;
   const evidence = verification.evidence === 'attested_exit' && ran < verification.checks.length
@@ -120,5 +120,8 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
-  return `Job ${id}: ${state}${tail}`;
+  const verified=result?.delegated_result?.verification;
+  const label=state==='finished'&&Object.hasOwn(EVIDENCE_WORDS,verified?.evidence)
+    ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
+  return `Job ${id}: ${state}${label}${tail}`;
 }

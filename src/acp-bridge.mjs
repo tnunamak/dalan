@@ -1,4 +1,5 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
+import { checkEvidenceLines } from './get-summary.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
 export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
@@ -813,6 +814,8 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
+  const delegated=row.report?.delegated_result;
+  if (row.status==='finished') lines.push(...checkEvidenceLines(delegated?.verification,delegated?.receipts?.e5_check_runs));
   if (row.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`owner-host checks: not requested (execution=${row.host_check_availability.execution}). ${row.host_check_availability.owner_action}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
