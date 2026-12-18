@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import {createA2aRequester,assertA2aRequesterConfig} from './a2a-requester.mjs';
+import {resolveWorker,canUseWorkerConnection} from './workers.mjs';
+import {Store} from './store.mjs';
+import {issueTransportSession,observeTransportSession} from './transport-sessions.mjs';
+import {createA2aRequester,assertA2aRequesterConfig,permitsA2aRequester,loadRequesterOnlyConnections} from './a2a-requester.mjs';
 
 const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',client_id:'fixture',connection_id:'a',worker:'requester'},
   b={...a,subject:'owner-b',connection_id:'b'};
@@ -105,10 +108,16 @@ test('initial unknown acceptance can later recover by GET without resubmitting',
   }finally{db.close();}
 });
 
-test('startup rule: built-in auth, a pinned connection, and a separate configured target', () => {
-  const workers={workers:new Map([['client',{}],['inbound',{}]])},ok={builtin:true,worker:'client',connection:'c1',target:'inbound',workers};
+test('startup requires separately approved exact origin, principal, connection and unexpired requester profile', () => {
+  const workers={workers:new Map([['client',{}],['inbound',{}]])};
+  const now=Date.parse('2026-12-18T10:00:00.000Z'),origin='https://fixture.invalid';
+  const ok={builtin:true,worker:'client',connection:'c1',target:'inbound',workers,
+    origin,installedOrigin:origin,issuer:origin,subject:'fixture-subject',clientId:'fixture-client',
+    expiresAt:'2026-12-18T11:00:00.000Z',now};
   assertA2aRequesterConfig(ok);
-  for(const bad of [{builtin:false},{connection:''},{target:'client'},{target:'missing'},{worker:'missing'}])
+  for(const bad of [{builtin:false},{connection:''},{target:'client'},{target:'missing'},{worker:'missing'},
+    {origin:undefined},{origin:'https://other.invalid'},{origin:origin+'/route'},
+    {subject:undefined},{clientId:undefined},{expiresAt:undefined},{expiresAt:'2026-12-18T10:00:00.000Z'}])
     assert.throws(()=>assertA2aRequesterConfig({...ok,...bad}),/A2A requester requires/);
 });
 
@@ -132,4 +141,86 @@ test('an admitted task keeps its ID through a bridge 5xx, and an open worker que
     job.lifecycle_events.push({type:'waiting',reason:'question:answer:q1'},{type:'working',reason:'question:consume:q1'});
     assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'working');
   }finally{f.db.close();}
+});
+
+test('request and perform remain separate across exact credential, stale epoch and transport session',async()=>{
+  const now0=Date.parse('2026-12-18T10:00:00.000Z'),origin='https://fixture.invalid';
+  const workers={workers:new Map([['requester',{}],['performer',{}]])};
+  const profile=assertA2aRequesterConfig({builtin:true,worker:'requester',connection:'fixture-request-connection',
+    target:'performer',workers,origin,installedOrigin:origin,issuer:origin+'/issuer',subject:'fixture-subject',
+    clientId:'fixture-request-client',expiresAt:'2026-12-18T11:00:00.000Z',now:now0});
+  let now=now0,live=true,adminCalls=0,job;
+  const requester={builtin:true,connection:{worker:'requester'},subject:profile.subject,
+    issuer:profile.issuer,client_id:profile.clientId,connection_id:profile.connection,scopes:new Set(['dalan.read','dalan.work'])};
+  const performer={...requester,worker:'performer',connection:{worker:'performer'},client_id:'fixture-perform-client',
+    connection_id:'fixture-perform-connection'};
+  const db=new DatabaseSync(':memory:'),store=new Store(':memory:');
+  try{
+    const api=createA2aRequester({db,endpoint:origin+'/a2a',worker:'performer',
+      authorize:p=>permitsA2aRequester(profile,p,{now,connectionIsLive:c=>live&&c===profile.connection}),
+      credential:context=>'inert-request-receipt-'+context,admin:async(route,{token,payload})=>{
+        adminCalls++;
+        assert.match(token,/^inert-request-receipt-/);
+        if(route==='/submit'){
+          assert.equal(payload.worker,'performer');
+          assert.equal(payload.assignment.execution_scope,'read-only');
+          assert.deepEqual(payload.assignment.inputs,[]);
+          job={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+        }
+        return job;
+      }});
+    const sent=await api.dispatch(send('one-fixture-operation','Inert scoped request.'),requester);
+    assert.ok(sent.result.id);
+    const read=e('tasks/get',{id:sent.result.id}),seen=adminCalls;
+
+    // Synthetic credentials only: no alternate requester can handle this exact job.
+    for(const other of [performer,{...requester,client_id:'different-fixture-client'},
+      {...requester,connection_id:'different-fixture-connection'},{...requester,issuer:origin+'/other'},
+      {...requester,subject:'different-fixture-subject'}]){
+      await assert.rejects(api.dispatch(read,other));
+    }
+    live=false;
+    await assert.rejects(api.dispatch(read,requester));
+    live=true;
+    now=profile.deadline; // equality is already expired
+    await assert.rejects(api.dispatch(read,requester));
+    assert.equal(adminCalls,seen);
+
+    // The two MCP runtime callers (ordinary dispatch and listen reauth) share
+    // worker resolution before reading or issuing the transport session.
+    assert.throws(()=>resolveWorker(workers,requester,{requesterOnly:profile}),{code:'requester_only_connection'});
+    assert.throws(()=>resolveWorker(workers,{...requester,connection_id:'rotated-fixture'},{requesterOnly:profile}),
+      {code:'requester_only_connection'});
+    assert.equal(resolveWorker(workers,performer,{requesterOnly:profile}),'performer');
+    assert.equal(loadRequesterOnlyConnections(db).size,0);
+    loadRequesterOnlyConnections(db,profile);
+    const reloaded=loadRequesterOnlyConnections(db); // profile disabled on restart
+    assert.throws(()=>resolveWorker(workers,requester,{requesterConnections:reloaded}),{code:'requester_only_connection'});
+    assert.equal(resolveWorker(workers,performer,{requesterConnections:reloaded}),'performer');
+    assert.equal(canUseWorkerConnection('performer',profile.connection,{requesterConnections:reloaded}),false);
+    assert.equal(canUseWorkerConnection('performer',performer.connection_id,{requesterConnections:reloaded}),true);
+    const session=issueTransportSession(store.db,performer,new Date(now0));
+    assert.ok(observeTransportSession(store.db,session,performer));
+    assert.equal(observeTransportSession(store.db,session,{...performer,connection_id:'other-fixture'}),null);
+
+    // Install this inert accepted worker claim in the in-memory store. No
+    // execution, real approval, credentials, local host or endpoint involved.
+    const assignment={schema_version:1,request_id:sent.result.id,brief:'Inert work.',inputs:[],
+      execution_scope:'read-only',expected_output:'Inert'};
+    store.submit(assignment,{mode:'none'},null,'inert-owner',false,null,'normal',null,assignment,null,'dot');
+    store.destinationProfile=()=>store.workers;
+    store.connectionIsLive=id=>id===performer.connection_id||id==='other-fixture';
+    const take=(who)=>store.claim(assignment.request_id,who,'local-principal',8,null,'dot',null,60000,null,performer.connection_id);
+    const old=take('original fixture runner');
+    store.releaseWorkerClaim(assignment.request_id,old.claim_id,old.epoch,'fixture stopped',{connectionId:performer.connection_id});
+    const held=take('current fixture runner');
+    const readClaim=()=>store.assertClaim(assignment.request_id,held.claim_id,'local-principal','dot',{revive:false});
+    const c=readClaim();
+    assert.equal(c.epoch,2);
+    assert.throws(()=>store.assertMutationConnection(assignment.request_id,c,'other-fixture'), error=>error.destination?.error==='connection_not_live');
+    const before=store.db.prepare('SELECT claim_id,epoch,connection_id FROM claims WHERE request_id=?').get(assignment.request_id);
+    store.assertMutationConnection(assignment.request_id,c,performer.connection_id);
+    assert.throws(()=>store.assertClaim(assignment.request_id,old.claim_id,'local-principal','dot',{revive:false}),/invalid claim/);
+    assert.deepEqual(store.db.prepare('SELECT claim_id,epoch,connection_id FROM claims WHERE request_id=?').get(assignment.request_id),before);
+  }finally{db.close();store.db.close();}
 });

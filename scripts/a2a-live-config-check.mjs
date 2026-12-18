@@ -42,13 +42,16 @@ try{
     // The requester lines are read from the drop-in the service will load, then run through the startup rule.
     const text=fs.readFileSync(dropin,'utf8'),get=k=>text.match(new RegExp('^Environment=DALAN_A2A_REQUESTER_'+k+'=(.+)$','m'))?.[1]?.trim();
     const [rw,rc,rt]=[get('WORKER'),get('CONNECTION'),get('TARGET')];
-    assertA2aRequesterConfig({builtin:true,worker:rw,connection:rc,target:rt,workers});
     const asConfig=JSON.parse(fs.readFileSync(path.join(configDir,'as.json'),'utf8'));
+    const installedOrigin=new URL(asConfig.public_url).origin;
+    const requesterApproval=assertA2aRequesterConfig({builtin:true,worker:rw,connection:rc,target:rt,workers,
+      origin:get('ORIGIN'),installedOrigin,issuer:installedOrigin,subject:get('SUBJECT'),clientId:get('CLIENT_ID'),expiresAt:get('APPROVED_UNTIL')});
     const db=new DatabaseSync(path.join(configDir,'as.sqlite'),{readOnly:true});
     let live;
-    try{live=db.prepare('SELECT connection_id,scopes FROM connections WHERE worker=? AND revoked_at IS NULL').get(rw);}finally{db.close();}
+    try{live=db.prepare('SELECT connection_id,client_id,scopes FROM connections WHERE worker=? AND revoked_at IS NULL').get(rw);}finally{db.close();}
     assert.ok(live,`no active connection for requester worker ${rw}; pair it first`);
     assert.equal(live.connection_id,rc,'the drop-in pins a connection that is not the active one');
+    assert.ok(live.client_id===requesterApproval.clientId,'the active connection is not the approved requester principal');
     assert.ok(['dalan.read','dalan.work'].every(x=>live.scopes.split(/\s+/).includes(x)),'the requester connection needs dalan.read and dalan.work');
     const endpoint=new URL('/a2a',asConfig.public_url).href;
     createA2aRequester({db:new DatabaseSync(':memory:'),endpoint,worker:rt,authorize:()=>false,credential:()=>'x',admin:async()=>{throw Error('no request');}});

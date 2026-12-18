@@ -262,9 +262,17 @@ function parseOwnerWorkers(value) {
   const external=entries.some(worker=>Array.isArray(worker?.connections)&&worker.connections.length>0);
   return parseWorkers(value,{builtin:!external});
 }
-export function resolveWorker(profile,principal) {
+// Both worker transport and delegated outbound execution use this role
+// exclusion before their existing per-connection/per-claim checks.
+export function canUseWorkerConnection(worker,connection,{requesterOnly,requesterConnections}={}) {
+  return !requesterConnections?.has(connection)&&
+    !(requesterOnly&&(worker===requesterOnly.worker||connection===requesterOnly.connection));
+}
+export function resolveWorker(profile,principal,authority) {
   if(principal.builtin) {
     const name=principal.connection?.worker;
+    if(!canUseWorkerConnection(name,principal.connection_id,authority))
+      throw Object.assign(new Error('requester_only_connection'),{code:'requester_only_connection'});
     if(typeof name!=='string'||!profile.workers.has(name)) throw Object.assign(new Error('unknown_connection'),{code:'unknown_connection'});
     return name;
   }

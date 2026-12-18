@@ -12,7 +12,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs';
-import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
+import { createA2aRequester, assertA2aRequesterConfig, permitsA2aRequester, loadRequesterOnlyConnections } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
@@ -50,7 +50,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
-import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, canUseWorkerConnection, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -686,7 +686,7 @@ if(a2aRouteFile){
   const config=loadA2aOwnerConfig({file:a2aRouteFile,token,workers});
   registerSecret(token);
   a2aOwnerWorker=createA2aOwnerWorker({store,config,
-    connectionLive:(id,worker)=>as.store.liveConnectionIds(worker).includes(id),
+    connectionLive:(id,worker)=>canUseWorkerConnection(worker,id,{requesterOnly,requesterConnections})&&as.store.liveConnectionIds(worker).includes(id),
     authenticatedFetch:(url,init)=>{
       const headers=new Headers(init.headers);headers.set('Authorization','Bearer '+token);
       return fetch(url,{...init,headers,redirect:'error'});
@@ -2703,18 +2703,26 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
 }
 // Gozar loads only for an install that uses one of its routes; an address the owner serves never loads it.
 const verifyService=builtinMode&&readEnv('DALAN_GOZAR_SERVICE')==='1'?(await import('@tnunamak/gozar')).createServiceVerifier():null;
-const requesterWorker=readEnv('DALAN_A2A_REQUESTER_WORKER');
-const requesterConnection=readEnv('DALAN_A2A_REQUESTER_CONNECTION');
-const requesterTarget=readEnv('DALAN_A2A_REQUESTER_TARGET');
-let a2aRequester=null;
-if(requesterWorker||requesterConnection||requesterTarget){
-  assertA2aRequesterConfig({builtin:!!as,worker:requesterWorker,connection:requesterConnection,target:requesterTarget,workers});
-  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',as.publicUrl).href,worker:requesterTarget,
-    authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
-      p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
-    credential:context=>createHmac('sha256',operatorKey).update('a2a-requester-owner:'+context).digest('hex'),
+const requesterSettings=Object.fromEntries(Object.entries({
+  worker:'WORKER',connection:'CONNECTION',target:'TARGET',origin:'ORIGIN',
+  subject:'SUBJECT',clientId:'CLIENT_ID',expiresAt:'APPROVED_UNTIL',
+}).map(([key,setting])=>[key,readEnv('DALAN_A2A_REQUESTER_'+setting)]));
+let a2aRequester=null,requesterOnly=null;
+if(Object.values(requesterSettings).some(Boolean)){
+  requesterOnly=assertA2aRequesterConfig({...requesterSettings,builtin:!!as,installedOrigin:as?.publicUrl.origin,
+    issuer:as?.issuer,workers,now:store.nowMs(),allowExpired:true});
+  const requesterSecret=readOwnerSecret(store.ownerSecretFile);
+  if(!requesterSecret)throw Error('A2A requester requires its protected local owner receipt secret');
+  const approval=requesterOnly;
+  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',approval.origin).href,worker:approval.target,
+    authorize:p=>permitsA2aRequester(approval,p,{now:store.nowMs(),connectionIsLive:id=>as.store.connectionIsLive(id)}),
+    credential:context=>createHmac('sha256',requesterSecret).update('dalan:a2a-requester-owner:v2\0')
+      .update(JSON.stringify([approval.origin,approval.issuer,approval.subject,approval.clientId,approval.worker,
+        approval.connection,approval.target,approval.expiresAt,context])).digest('hex'),
     admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText});
 }
+
+const requesterConnections=loadRequesterOnlyConnections(store.db,requesterOnly);
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
@@ -2755,7 +2763,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(req.url!==publicPath) { log({kind:'mcp_inbound',status:404,route:'other',http_method:req.method,path_shape:pathShape(req.url),auth_header_present:(req.headers.authorization??'').startsWith('Bearer '),ua:uaToken(req)}); res.writeHead(404); res.end(); return; }
     let principal={local:true,subject:'local-principal',scopes:new Set(offeredScopes(t3ToolsEnabled))};
     if(oauth) { try { principal=as?await as.verifyBearer(req.headers.authorization,outcome.state):await verifyBearer(req.headers.authorization,oauth,outcome.state); } catch { res.writeHead(401,{'WWW-Authenticate':challenge(oauth)});res.end();return; } }
-    try { principal.worker=resolveWorker(workers,principal); } catch(error) {
+    try { principal.worker=resolveWorker(workers,principal,{requesterOnly,requesterConnections}); } catch(error) {
       outcome.state.auth_reason=error.code??'unknown_connection';
       log({kind:'connection_denied',reason:error.code??'unknown_connection',client_id:principal.client_id??null});
       json(res,403,{error:error.code??'unknown_connection'});return;
@@ -2810,7 +2818,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
         if(listenerGone.signal.aborted)return false;
         const fresh=as?await as.verifyBearer(req.headers.authorization):await verifyBearer(req.headers.authorization,oauth);
         return fresh.issuer===principal.issuer&&fresh.subject===principal.subject&&(fresh.client_id??null)===(principal.client_id??null)&&(fresh.connection_id??null)===(principal.connection_id??null)&&
-          resolveWorker(workers,fresh)===principal.worker&&fresh.scopes.has('dalan.read');
+          resolveWorker(workers,fresh,{requesterOnly,requesterConnections})===principal.worker&&fresh.scopes.has('dalan.read');
       }catch{return false;}};
       const exchange=await workerListen({rpc,headers:req.headers,principal,signal:listenerGone.signal,stillAuthorized});
       return await writeWorkerListen(res,exchange,listenerGone.signal);
