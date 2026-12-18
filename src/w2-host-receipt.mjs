@@ -228,33 +228,55 @@ export function markContinuationUsed(db,effects,{requestId}) {
     .filter(r=>markUsed(effects,r)).length;
 }
 
-/** Count one delivery attempt; 0 when this occurrence already had 3 (in the last 15 minutes for the pre-reservation counter).
+/** Count one delivery attempt; 0 when this occurrence already had 3.
  *  One occurrence, one count (R-073): attempts made before the effect had a ledger row sit in w2_host_attempts and attempts after it
- *  in w2_attempts (which also carries the binding for the route share), so a row's count is the larger of the two. The caller writes
- *  the ledger attempt for a failed start (deliverContinuation), including the last one, before it returns. */
-export function takeDeliveryAttempt(db,{effectKey,now}) {
+ *  in w2_attempts (which also carries the binding for the route share), so a row's count is the larger of the two. With a row, the
+ *  attempt is written to the ledger here, in this transaction, before the runner is reached (lb91-133): a crash before the runner
+ *  reports, or a second call meanwhile, reads it as used. The pre-row counter has no window (lb91-135): an occurrence that spent its
+ *  attempts before any row existed stays exhausted once the 15 minutes roll over. */
+export function takeDeliveryAttempt(db,{effectKey,now}) { return reserveDeliveryAttempt(db,{effectKey,now}).attempt; }
+
+const occurrenceAttempts=(db,row)=>db.prepare(`SELECT count(*) n FROM w2_attempts a JOIN w2_effects e ON e.effect_key=a.effect_key
+  WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.action_kind=?`).get(row.owner_ref,row.request_id,row.event_id,row.action_kind).n;
+
+/** Bring the occurrence's ledger count up to `attempt` under `row`'s key. Attempts made before the row existed are folded in with
+ *  the time they were made (w2_host_attempts), so the route share and its window read when they really started (lb91-134); their
+ *  binding is the occurrence's, the only one it may ever start on (v3:452). Never adds a row the occurrence already counts, under
+ *  this key or an earlier revision's. Returns the last row written, or null. */
+function ledgerAttemptsUpTo(db,{row,attempt,at}) {
+  const times=db.prepare('SELECT attempt_ms FROM w2_host_attempts WHERE effect_key=? ORDER BY attempt_ms,rowid').all(row.effect_key).map(r=>r.attempt_ms);
+  let made=occurrenceAttempts(db,row), last=null;
+  let n=db.prepare('SELECT COALESCE(MAX(n),0) n FROM w2_attempts WHERE effect_key=?').get(row.effect_key).n;
+  for(;made<attempt;made++) {
+    n++;
+    last={effectKey:row.effect_key,n,bindingId:row.binding_id,startedMs:times[made]??at};
+    db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(last.effectKey,last.n,last.bindingId,last.startedMs);
+  }
+  return last;
+}
+
+/** takeDeliveryAttempt with the ledger row it reserved ({effectKey,n,bindingId,startedMs}), or null when it wrote none. */
+function reserveDeliveryAttempt(db,{effectKey,now}) {
   requireTransaction(db);
   // Before any reservation there is no row to bind to, so w2_host_attempts is the only durable counter.
-  // Returns the attempt number, or 0 when exhausted.
-  const preRow=db.prepare('SELECT count(*) n FROM w2_host_attempts WHERE effect_key=? AND attempt_ms>?').get(effectKey,now-DELIVERY_WINDOW_MS).n;
+  const preRow=db.prepare('SELECT count(*) n FROM w2_host_attempts WHERE effect_key=?').get(effectKey).n;
   const row=effectRow(db,effectKey);
   if(row) {
-    const made=db.prepare(`SELECT count(*) n FROM w2_attempts a JOIN w2_effects e ON e.effect_key=a.effect_key
-      WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.action_kind=?`).get(row.owner_ref,row.request_id,row.event_id,row.action_kind).n;
-    const total=Math.max(made,preRow);
-    return total>=DELIVERY_ATTEMPTS?0:total+1;
+    const total=Math.max(occurrenceAttempts(db,row),preRow);
+    if(total>=DELIVERY_ATTEMPTS) return {attempt:0,reservation:null};
+    return {attempt:total+1,reservation:ledgerAttemptsUpTo(db,{row,attempt:total+1,at:now})};
   }
-  if(preRow>=DELIVERY_ATTEMPTS) return 0;
+  if(preRow>=DELIVERY_ATTEMPTS) return {attempt:0,reservation:null};
   db.prepare('INSERT INTO w2_host_attempts VALUES(?,?)').run(effectKey,now);
-  return preRow+1;
+  return {attempt:preRow+1,reservation:null};
 }
 
 /** Record that a start failed before the host accepted it, durably, under this occurrence's ledger counter. When that was the last
  *  allowed attempt, also settle the reserved row as held: nothing more may start, and a later authorized call finds it so. */
 function recordFailedAttempt(db,effects,{effectKey,row,attempt,at,reason}) {
-  // Fill every attempt number up to this one: attempts made before the row existed are folded into the ledger counter here, so the
-  // ledger count is never behind the driver's and a call after the last attempt reads none remaining.
-  for(let n=1;n<=attempt;n++) db.prepare('INSERT OR IGNORE INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,row.binding_id,at);
+  // Bring the ledger count up to this attempt: attempts made before the row existed are folded in here when the row appeared during
+  // the call, so the ledger count is never behind the driver's and a call after the last attempt reads none remaining.
+  ledgerAttemptsUpTo(db,{row,attempt,at});
   if(attempt>=DELIVERY_ATTEMPTS) effects.transition(effectKey,'reserved','held',reason);
 }
 
@@ -316,10 +338,24 @@ export async function deliverContinuation({store,effects,command,installation,ex
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
+  // lb91-133: for a reserved row, the attempt is already in the ledger when the runner is spawned. markSending (inside the claim)
+  // writes the started attempt itself, so the reservation is dropped first, in the claim's own transaction, and the attempt counts
+  // once. A refused claim keeps it: a runner was spent on it. A claim that throws rolls the drop back with everything else.
+  let reservation=null;
+  const claimAttempt=claim;
+  claim=context=>{
+    const held=reservation; reservation=null;
+    if(held) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(held.effectKey,held.n);
+    const r=claimAttempt(context);
+    if(held&&r?.state!=='sending') db.prepare('INSERT OR IGNORE INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)')
+      .run(held.effectKey,held.n,held.bindingId,held.startedMs);
+    return r;
+  };
   for(;;) {
     const existing=effectRow(db,expectedKey);
     if(existing&&existing.state!=='reserved') return outcome(existing);
-    const attempt=tx(()=>takeDeliveryAttempt(db,{effectKey:expectedKey,now:now()}));
+    const taken=tx(()=>reserveDeliveryAttempt(db,{effectKey:expectedKey,now:now()}));
+    const attempt=taken.attempt; reservation=taken.reservation;
     if(!attempt) {
       // Out of attempts: a reserved row (older than the settling below) is closed now, so it stops counting as pending.
       if(existing) tx(()=>effects.transition(expectedKey,'reserved','held','inbox_only:delivery_attempts_exhausted'));
