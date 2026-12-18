@@ -174,7 +174,7 @@ test('the version 2 digest covers every table but the named caches, full rows in
   const dir = tmp(), file = path.join(dir, 'bridge.db'), db = database(file);
   factTables(db);
   const base = historyState(file);
-  assert.equal(base.digest_version, 3);
+  assert.equal(base.digest_version, 4);
   for (const [change, undo] of [
     ["UPDATE relationships SET ended_at='2026-12-16T00:00:00Z'", "UPDATE relationships SET ended_at=NULL"],
     ["UPDATE relationships SET publish_grant=NULL", `UPDATE relationships SET publish_grant='{"repos":["a/b"]}'`],
@@ -220,7 +220,7 @@ test('a restore is refused when the live database holds a fact the copy lacks, a
   db.exec('UPDATE relationships SET ended_at=NULL');
   // A version 2 checkpoint of the same copy.
   writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'v2' });
-  assert.equal(latestWitness(root, home).digest_version, 3);
+  assert.equal(latestWitness(root, home).digest_version, 4);
   assert.equal(check(liveOver())().witness_generation, 2);
   db.exec("INSERT INTO decisions VALUES (1,'a','applied')");
   assert.throws(check(liveOver()), refused('decisions'));
@@ -327,6 +327,12 @@ test('R-142: bridge_state timers are not accepted facts; a version 2 checkpoint 
   writeWitness(old, home, { kind: 'backup', state: { ...candidate, digest_version: 2, fact_digest: fact_digest_v2 }, issuer: 'g1', copy: 'v2' });
   assert.equal(latestWitness(old, home).digest_version, 2);
   assert.equal(checkRestore({ witnessRoot: old, homeId: home, candidate, issuer: 'g1', live: liveOver() }).witness_generation, 1);
+  // A version 3 checkpoint left bridge_state out entirely: its copy still matches it, and a durable key (a batch plan) added later is a fact under version 4.
+  const v3root = path.join(dir, 'witness-v3');
+  writeWitness(v3root, home, { kind: 'backup', state: { ...candidate, digest_version: 3, fact_digest: candidate.fact_digest_v3 }, issuer: 'g1', copy: 'v3' });
+  assert.equal(checkRestore({ witnessRoot: v3root, homeId: home, candidate, issuer: 'g1', live: liveOver() }).witness_generation, 1);
+  db.exec("INSERT INTO bridge_state VALUES ('batch_plan:x','{}')");
+  assert.throws(check, error => error.reason === 'rollback_past_new_commit' && error.message.includes('bridge_state'));
   db.close();
   fs.rmSync(dir, { recursive: true });
 });

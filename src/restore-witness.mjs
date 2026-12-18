@@ -82,7 +82,8 @@ export const DIGEST_VERSION = 4;
 // Preserve historical v3 checkpoint verification. The current digest must also cover exact batch plans and settlements.
 const NOT_FACTS_V3 = new Set(['bridge_state']);
 // Exclude only known observation/retry bookkeeping; unknown keys are durable by default.
-const volatileBridgeState = key => typeof key === 'string' && (key === 'pickup_scan' || key.startsWith('legacy_stranded_alert_retry:'));
+const VOLATILE_BRIDGE_STATE_PREFIXES = ['legacy_stranded_alert_retry:', 'dispatch_deadline_round_observations:', 'worker_declared_idle_v1:'];
+const volatileBridgeState = key => typeof key === 'string' && (key === 'pickup_scan' || key.endsWith(':page_count') || VOLATILE_BRIDGE_STATE_PREFIXES.some(prefix => key.startsWith(prefix)));
 // Version 2 leaves out only tables that hold no accepted fact: SQLite's own tables, virtual tables and their shadow tables (derived indexes), and the
 // caches, counters, cursors, heartbeats and leases below, which the bridge rewrites while it runs or opens without anyone deciding anything. Changing
 // this list changes what version 2 means: add a new version instead.
