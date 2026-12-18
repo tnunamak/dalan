@@ -55,6 +55,12 @@ export const maskedCredentials = (env = {}, managerNames = []) => [...new Set([.
   ...managerNames.filter(name => typeof name === 'string' && ENV_NAME_RE.test(name) && !inherited(name))])]
   .filter(key => !Object.hasOwn(env ?? {}, key) && key !== 'DALAN_RUN_OUT' && key !== 'DALAN_RUN_ID');
 export const credentialMaskProperties = (env = {}, managerNames = []) => { const keys = maskedCredentials(env, managerNames); return keys.length ? [`UnsetEnvironment=${keys.join(' ')}`] : []; };
+// The wrapper's own argv. The manager is asked to drop the masked names (UnsetEnvironment=), and the wrapper refuses to start the
+// command if one is still set, but a manager that keeps one anyway (a hosted CI image keeps JAVA_HOME_11_X64) would then refuse every
+// run. So `env -u` drops each name before the wrapper starts: the wrapper's process never holds it, not even in /proc/<pid>/environ,
+// which the command could read. The refusal stays as the proof that nothing got through.
+export const wrapperArgv = (unset, nodePath, wrapper, launchFile) => unset?.length
+  ? ['/usr/bin/env', ...unset.flatMap(name => ['-u', name]), nodePath, wrapper, launchFile] : [nodePath, wrapper, launchFile];
 // The directories a hidden-home run must still read: the node install (bin's parent), Dalan's package root and each PATH entry.
 export function programDirs(nodePath, wrapper, pathValue = '') {
   const real = file => { try { return fs.realpathSync(file); } catch { return file; } };
@@ -345,7 +351,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
       ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env, managerEnv)];
     try {
-      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, envFile: path.join(dir, 'unit.env'), cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
+      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, envFile: path.join(dir, 'unit.env'), cwd: path.join(dir, 'src'), argv: wrapperArgv(expect.unset, nodePath, wrapper, path.join(dir, 'launch.json')) });
     } catch (error) {
       // A failed systemd-run proves nothing started only when the manager says the unit does not exist. Otherwise leave the row at
       // `starting`: reconcile decides from evidence, and the resource stays held.

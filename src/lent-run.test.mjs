@@ -8,7 +8,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation } from './lent-run.mjs';
+import { fileURLToPath } from 'node:url';
+import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation, wrapperArgv } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
 const suffix = `t${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -492,6 +493,42 @@ test('M-042: a real lent command sees none of the manager\'s environment beyond 
     const seen = JSON.parse(/ENV (.*)/.exec(fs.readFileSync(path.join(r.dir, 'out.log'), 'utf8'))[1]);
     assert.deepEqual(seen.filter(name => expected.includes(name)), [], 'manager variables reached the command');
   } finally { f.cleanup(); }
+});
+
+// A hosted CI image's manager keeps some masked names (JAVA_HOME_11_X64) whatever UnsetEnvironment= says, and the wrapper then refused
+// every run. Here the manager is made to keep one name (Environment=, with no UnsetEnvironment=); `env -u` must drop it before the wrapper starts.
+test('a manager that keeps a masked variable does not stop the run: env -u drops it before the wrapper starts, and the command never sees it', { skip }, async () => {
+  const f = fixture(), wrapper = fileURLToPath(new URL('./lent-wrapper.mjs', import.meta.url)), name = 'ZZ_LENT_KEPT_BY_MANAGER';
+  const start = async (tag, argvFor) => {
+    const dir = fs.mkdtempSync(path.join(f.root, `${tag}-`));
+    for (const file of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, file), 'a', 0o600));
+    const launch = path.join(dir, 'launch.json');
+    fs.writeFileSync(launch, JSON.stringify({ argv: [nodeBin, '-e', `console.log("SEES " + (process.env.${name} ?? "nothing"))`], cwd: dir, expect: { unset: [name] } }));
+    const unit = `dalan-run-${suffix}-keep-${tag}`;
+    await systemd.launch({ unit, properties: ['Type=exec', `Environment=${name}=secret`], env: {}, cwd: dir, argv: argvFor(launch) });
+    // `until` polls a run; here the "run" is the unit's exit.json, which the wrapper writes last.
+    await until({ reconcile: async () => {}, row: () => ({}) }, null, () => fs.readFileSync(path.join(dir, 'exit.json'), 'utf8') !== '');
+    return { out: fs.readFileSync(path.join(dir, 'out.log'), 'utf8'), exit: JSON.parse(fs.readFileSync(path.join(dir, 'exit.json'), 'utf8')) };
+  };
+  try {
+    // Control: without `env -u` this manager hands the name to the wrapper, which refuses (so the case below is not vacuous).
+    const bare = await start('bare', launch => [nodeBin, wrapper, launch]);
+    assert.equal(bare.exit.code, 126, bare.out); assert.match(bare.out, new RegExp(`still in the environment \\(${name}\\)`));
+    const guarded = await start('guarded', launch => wrapperArgv([name], nodeBin, wrapper, launch));
+    assert.equal(guarded.exit.code, 0, guarded.out); assert.match(guarded.out, /SEES nothing/); assert.ok(!guarded.out.includes('secret'));
+  } finally { f.cleanup(); }
+});
+
+test('the wrapper starts under env -u for every masked name, and plainly when nothing is masked', () => {
+  assert.deepEqual(wrapperArgv(['A', 'B'], '/n', '/w', '/l.json'), ['/usr/bin/env', '-u', 'A', '-u', 'B', '/n', '/w', '/l.json']);
+  assert.deepEqual(wrapperArgv([], '/n', '/w', '/l.json'), ['/n', '/w', '/l.json']);
+  const s = scripted({ names: ['PATH', 'NPM_TOKEN', 'DISPLAY'] });
+  return working(s).then(live => {
+    const unset = JSON.parse(fs.readFileSync(path.join(live.dir, 'launch.json'), 'utf8')).expect.unset;
+    const argv = s.launched[0].argv;
+    assert.deepEqual(argv.slice(0, 1 + unset.length * 2), ['/usr/bin/env', ...unset.flatMap(n => ['-u', n])]);
+    assert.ok(unset.includes('NPM_TOKEN') && argv.includes('NPM_TOKEN') && !argv.includes('PATH'));
+  }).finally(() => s.cleanup());
 });
 
 test('a launch refuses a lent variable that would change where systemd-run connects (R-179)', () => {
