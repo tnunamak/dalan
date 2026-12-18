@@ -264,6 +264,13 @@ export function verificationOpen(db,id) {
   }
 }
 
+// A digest-valid open descriptor is not a current index binding. Both
+// descriptor projection and byte recovery require the same stored custody.
+function sameArtifactBinding(candidate,current) {
+  return !!candidate&&!!current&&current.path===candidate.path&&current.claim_id===candidate.claim_id&&
+    current.origin_claim_id===candidate.origin_claim_id&&current.origin_epoch===candidate.origin_epoch;
+}
+
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
 export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // Read the assignment status and journal presence in one SQLite snapshot. A finish between
@@ -293,8 +300,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // An open file can still verify after its private index has been retired or rebound.
   // Keep availability tied to the same committed reference, without exposing its path.
   const current=verified?exactOwnerArtifact(db,id,ref):null;
-  const sameBinding=current!==null&&current.path===candidate.path&&current.claim_id===candidate.claim_id&&
-    current.origin_claim_id===candidate.origin_claim_id&&current.origin_epoch===candidate.origin_epoch;
+  const sameBinding=sameArtifactBinding(candidate,current);
   // Sample time after the last read; a backwards/unavailable clock cannot establish readiness.
   const checkedAt=verified?now():null;
   const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
@@ -321,8 +327,10 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   if(!matchesOriginalTerminal(terminal)||!matchesOriginalAdmission(terminal,id))return null;
   const cutoff=witnessedCutoff(terminal);
   if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
-  const bytes=readVerifiedOwnerBytes(exactOwnerArtifact(db,id,{kind:'owner-report',artifact_id:artifactId,size,sha256}),reader);
-  if(!bytes)return null;
+  const ref={kind:'owner-report',artifact_id:artifactId,size,sha256};
+  const candidate=exactOwnerArtifact(db,id,ref);
+  const bytes=readVerifiedOwnerBytes(candidate,reader);
+  if(!bytes||!sameArtifactBinding(candidate,exactOwnerArtifact(db,id,ref))||verificationOpen(db,id))return null;
   const checkedAt=now();
   return epochMs(checkedAt)&&checkedAt>=at&&checkedAt<cutoff?bytes:null;
 }

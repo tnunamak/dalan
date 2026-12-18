@@ -89,8 +89,16 @@ const formSupported = capabilities => {
 };
 
 const complete = { resultType: 'complete' };
-const jobStatuses = new Set(['queued', 'claimed', 'finished', 'cancelled']);
+const jobStatuses = new Set(['queued', 'claimed', 'checking', 'finished', 'cancelled']);
 const terminal = row => ['finished', 'cancelled'].includes(row.status);
+const nativeReturn = Object.freeze({result_readback:'prepared_for_caller',host_acceptance:'not_observed',
+  turn_start:'not_observed',automatic_resume:'not_armed'});
+function matchedRead(reply,id) {
+  const row=checkRead(reply);
+  if(row?.request_id!==id||!jobStatuses.has(row.status))throw new TaskError(-32603,'Dalan could not confirm the matching task status. Check the bridge and retry.');
+  return row;
+}
+const readableTerminal = row => row.status==='finished'&&row.report!=null&&row.w2_return?.state!=='verification_pending';
 
 // A native follow never starts a turn here and never takes a ledger permit; its submit is marked `return_to: none` by the caller
 // so the bridge arms no receiver continuation for the same events (v3:434, exclusive native compatibility).
@@ -147,14 +155,22 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
       }
       const requestId = requestIdFor(params.taskId);
       if (method === 'tasks/get') {
-        const row = checkRead(await readJob(requestId));
+        // Polling is a peek. Only the existing owner result read may record receipt/acceptance policy;
+        // neither that server-side read nor preparing the response proves host acceptance or a new turn.
+        let row = matchedRead(await readJob(requestId,{peek:true}),requestId);
+        if(readableTerminal(row))row=matchedRead(await readJob(requestId),requestId);
+        if(row.status==='checking'||row.w2_return?.state==='verification_pending')
+          return {...complete,...describeJob({...row,status:'checking',report:null},params.taskId),
+            statusMessage:`Work ${requestId}: result checks are still settling. No result was returned.`};
         const questions = terminal(row) ? [] : await questionsFor(row);
         const task = { ...complete, ...describeJob(row, params.taskId, questions.map(question => question.asked_at)) };
         if (task.status === 'completed') {
+          if(!readableTerminal(row))return {...task,statusMessage:
+            `Work ${requestId}: no report was available on this task read. Recover the original ID with dalan_result or dalan get in the same bridge home.`};
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.
           const { request_id, status, target_worker, report, ...history } = row;
           // The same owner-exact read as dalan_result (v3:405, v3:407); capped() keeps its over-frame pointer.
-          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history }, allowOwnerExact: true }) } };
+          return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history, native_return:nativeReturn }, allowOwnerExact: true }) } };
         }
         if (task.status === 'cancelled' || !questions.length) return task;
         const inputRequests = Object.fromEntries(questions
@@ -170,7 +186,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
         return { ...task, statusMessage: `Work ${requestId}: waiting for an answer. Read dalan_questions and answer through the requester or operator.` };
       }
 
-      const row = checkRead(await readJob(requestId, { peek: true }));
+      const row = matchedRead(await readJob(requestId, { peek: true }),requestId);
       if (method === 'tasks/cancel') {
         // v3:406: only unaccepted work is withdrawn here. Accepted work needs the owner's choice of wait or stop, and
         // the task reads cancelled only once the bridge records it (v3:409).
@@ -178,7 +194,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
           statusMessage: `Work ${requestId}: a worker already accepted this job, so it was not cancelled. Choose one: wait for the result `
             + `(keep reading this task), or withdraw it with dalan_cancel request_id ${requestId}. A withdrawal does not prove the worker `
             + 'stopped; the task shows cancelled only after the bridge records it.' });
-        if (terminal(row)) return complete;
+        if (terminal(row)||row.status==='checking') return complete;
         if (row.status === 'claimed') return accepted();
         const reply = await withdraw(requestId);
         const disposition = reply.isError ? undefined : reply.structuredContent?.disposition;
@@ -193,7 +209,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
       if (!responses || typeof responses !== 'object' || Array.isArray(responses)) {
         throw new TaskError(-32602, 'inputResponses must be an object');
       }
-      if (terminal(row)) return complete;
+      if (terminal(row)||row.status==='checking') return complete;
       const read = row.claim ? checkRead(await readQuestions(requestId)) : { questions: [] };
       const all = read.questions;
       const live = new Set(liveClaimQuestions(row, all, read.bridge_time).map(question => question.question_id));

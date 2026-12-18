@@ -818,3 +818,20 @@ test('the real bridge records a W2.4 pass only for the owner, bound to its runni
     fs.rmSync(bridgeHome,{recursive:true,force:true});
   }
 });
+
+test('a recorded transcript is not called deleted when a project may hide its absence',()=>{
+  const configDir=path.join(root,'incomplete-project-inventory'),dir=path.join(configDir,'projects','before-close');
+  fs.mkdirSync(dir,{recursive:true});
+  const sessionId='0a88d798-dc7b-45dd-a5c3-430c59760031';
+  const transcriptPath=path.join(dir,`${sessionId}.jsonl`);
+  fs.writeFileSync(transcriptPath,JSON.stringify({type:'user',timestamp:'2026-01-01T00:00:00Z',entrypoint:'cli'})+'\n');
+  wake.recordSession(dataDir,{pid:2_000_000_121,sessionId,transcriptPath,configDir});
+  const route=`resume:claude:${sessionId}`;
+  assert.equal(wake.returnRoute({dataDir,returnTo:route}),route);
+  fs.unlinkSync(transcriptPath);
+  fs.symlinkSync(path.join(root,'intentionally-missing-fixture-directory'),path.join(configDir,'projects','incomplete'));
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId}).state,'unknown');
+  assert.equal(wake.returnRoute({dataDir,returnTo:route}),'none');
+  fs.unlinkSync(path.join(configDir,'projects','incomplete'));
+  assert.equal(wake.inspectClaudeSession({dataDir,sessionId}).state,'deleted');
+});
